@@ -53,7 +53,8 @@ uv run debox --json operations   # structured execution result on stdout
 
 ```python
 import debox
-out = debox.run("system.operations")   # out.result (ExecutionResult), out.report
+
+out = debox.run("system.operations")  # out.result (ExecutionResult), out.report
 ```
 
 ## Contracts
