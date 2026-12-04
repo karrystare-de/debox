@@ -1,0 +1,89 @@
+# Design Proposal
+
+**Project:** debox, a personal Data Engineering toolbox and workspace
+
+**Status:** Proposed
+
+**Source:** [Data Engineering Toolbox Scope](https://chatgpt.com/c/6b130871-4cb8-83ec-ac0e-3cb41745ceab)
+
+## Goal
+
+Build a portable collection of engineering utilities that can be run independently and combined into larger workflows. Use the same workspace to capture ideas, develop designs, and maintain reusable components that need a host application. The first integrated workflow should take a dataset from a configured source through extraction and into DuckDB for manual analysis and transformation.
+
+## Architecture
+
+| Layer | Responsibility | Examples |
+| --- | --- | --- |
+| 1. Personal infrastructure | Look up connections and shared settings | SQLite connection profiles and secret references, namespaced configuration, query and snippet registry |
+| 2. Reusable toolbox | Perform individual engineering tasks from the command line or a script | Connection tests, metadata collection, capability checks, extracts, validation, profiling and reconciliation |
+| 3. Engineering applications | Combine tools into repeatable workflows | Dataset registry, extraction manager, DuckDB and JupyterLab workbench |
+| 4. Engineering workspace | Capture, discover, relate and develop engineering assets | Searchable registry, idea inbox, design documents, component library, Git history and IDE integration |
+
+The toolbox should run without the workspace UI. An individual connector should document its prerequisites, authentication, minimum setup, a sample invocation, expected output, and common errors. Shared contracts make it possible to combine tools while retaining vendor-specific metadata where it matters.
+
+## Personal infrastructure
+
+- **Connection vault.** Store named profiles, tags, and secret references in SQLite. Resolve secrets through the OS keyring by default. For a portable vault, encrypt individual secret values using authenticated encryption, such as AES-GCM, with the key kept outside SQLite. Support references to approved external secret providers for managed environments. Keep credentials out of logs, command-line arguments, notebook outputs and Git.
+- **Lookup registry.** Provide get, set, search, list, delete, import and export for namespaced non-sensitive values such as environment labels, dataset identifiers, schema aliases and reusable settings.
+- **Query and snippet registry.** Store searchable SQL templates, code snippets and usage notes. Link each entry to its engine, parameters, related assets and applicable connection profiles.
+
+## Toolbox backlog
+
+| Capability | Candidate utilities | Priority |
+| --- | --- | --- |
+| Connectivity | Standalone per-engine connection tests, DNS, TCP, TLS and authentication checks, driver diagnostics, transaction, Unicode and timezone checks | P0 |
+| Disposable environments | Bootstrap databases, create narrowly scoped test accounts, seed repeatable sample schemas and reset fixtures | P0 |
+| Metadata and catalog | Inventory schemas, tables, columns, constraints, indexes, views, routines and dependencies. Normalize, snapshot, search, diff and export metadata | P0 |
+| Capability assessment | Report identity, active roles, effective grants, visible catalog objects, DDL export and execution capabilities. Track declared grants and verified capabilities separately | P0 |
+| DDL and schema management | Export native DDL and object source, order dependencies, compare snapshots and generate proposed migration scripts | P0 |
+| Data extraction and exchange | Dump bounded extracts to Parquet, CSV or JSON, record manifests, import into DuckDB and export derived outputs | P0 |
+| Profiling and quality | Profile nulls, cardinality and distributions. Validate keys, accepted values, freshness and partitions. Support metadata-only, sampled, partitioned, approximate and exact modes | P0 |
+| Reconciliation | Compare counts, checksums, key coverage and mismatched rows across datasets or environments | P1 |
+| Pipeline operations | Add watermark and checkpoint handling, incremental extraction, observability and repeatable recovery procedures | P1 |
+| Specialized adapters and labs | Add CDC, federated queries, object storage integrations and benchmarks as concrete use cases arise | P2 |
+
+Treat this inventory as a backlog. Use Oracle for the first end-to-end workflow given the source discussion's Oracle use cases. Add a second engine to validate the common contracts against real differences in drivers, types and catalogs.
+
+## Local analytical workbench
+
+1. Select a named connection profile and resolve credentials at execution time.
+2. Run an extraction with a query or table reference and explicit limits or partition filters.
+3. Write a local dataset and manifest containing the profile reference, extraction inputs, timestamps, format, schema and row count. Record failures and distinguish partial extracts from completed datasets.
+4. Register the dataset so it can be searched and reused. Load it into a DuckDB workspace or query the extract in place.
+5. Open the workspace in JupyterLab for manual transformation, validation and reconciliation. Save derived outputs and link them to their input datasets.
+
+Use portable files such as Parquet for snapshots, DuckDB for local SQL, and SQLite for searchable registry metadata. A notebook should be able to find a prior extract and rerun its transformation without retrieving source credentials again.
+
+## Engineering workspace
+
+- **Asset registry.** Give each asset a stable identity, type, summary, tags, links and lifecycle metadata. Support ideas, research, designs, patterns, algorithms, snippets, scripts, components, libraries, templates, contracts, prototypes, experiments, benchmarks, notebooks, reference implementations, blueprints, projects, integrations, decision records, case studies, runbooks, knowledge notes, external references, problems and anti-patterns.
+- **Asset pages.** Show applicable sections for the problem, requirements, design, alternatives, decisions, source, integration instructions, dependencies, examples, tests, benchmarks, limitations, history and generated artifacts.
+- **Lifecycle and relationships.** Let an idea mature into a prototype or project with its history intact. Track development status alongside design, implementation and integration maturity. Store relationships such as `implements`, `depends_on`, `validates` and `supersedes` in SQLite.
+- **Development.** Open an asset's actual files in VS Code or code-server. Use the IDE for editing, debugging, terminals, builds and tests. Link JupyterLab for notebook work and use Markdown and text-based diagrams for designs under version control.
+- **Interface.** Start with asset search, filtering, an idea inbox and detailed asset pages. Evaluate a VS Code extension and a local web portal with IDE links once the registry and workflows are proven.
+
+## Project layout
+
+Keep the proposal in `docs/`. Introduce directories as the first assets land.
+
+| Path | Contents |
+| --- | --- |
+| `docs/` | Proposal, design notes and decisions |
+| `connections/<engine>/` | Standalone scripts, setup instructions and example configuration |
+| `tools/` | Reusable metadata, validation, extraction and reconciliation utilities |
+| `components/` | Reusable libraries and code intended for integration |
+| `apps/` | Vault, workbench and workspace application code |
+| `notebooks/` | Shareable examples and reproducible analyses |
+
+Keep credentials, local vault files, private datasets and generated outputs outside versioned source.
+
+## Delivery plan
+
+1. **Standalone Oracle tools.** Document setup and deliver a connection test, account capability report, metadata snapshot and bounded extract. Verify each tool using an authorized account or a disposable fixture.
+2. **Integrated analytical workflow.** Add SQLite profiles, keyring resolution, dataset manifests and one JupyterLab notebook that transforms an extract with DuckDB.
+3. **Portability and reuse.** Add a second engine, compare normalized metadata across engines and add dataset reconciliation. Extract shared library code where the two implementations establish reusable behavior.
+4. **Engineering workspace.** Add the file-backed asset registry, search, lifecycle and relationship tracking. Link assets to their source, notebooks and IDE entry points.
+
+## Design checks
+
+The integrated workflow should produce a reusable, traceable extract without putting credentials in persisted artifacts. Database inspection should use scoped identities and report unsupported or unverified capabilities explicitly. Cost controls should be available before running large profiles or extracts. Native DDL and type details should remain available alongside the normalized representation. The early milestones should remain useful on their own if the workspace UI is deferred.
