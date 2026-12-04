@@ -1,0 +1,95 @@
+"""`debox` command-line entry point.
+
+Every command is executed through the Dispatcher (project rule): the CLI parses
+arguments into an operation name plus params, dispatches, renders, and always shuts
+the dispatcher down, including on Ctrl-C and SIGTERM.
+
+Output: by default the operation's report is printed to stdout as JSON and a one-line
+status goes to stderr. With ``--json`` the structured ExecutionResult is printed to
+stdout instead. The exit code comes from the result (see debox.contracts.ExitCode).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import signal
+import sys
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from debox import __version__
+from debox.contracts import ExitCode
+from debox.handlers import build_dispatcher
+from debox.runtime import Dispatcher, DispatchResult
+
+# A subcommand turns parsed args into (operation name, params).
+CommandBuilder = Callable[[argparse.Namespace], tuple[str, dict[str, Any]]]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="debox", description="Portable data engineering toolbox.")
+    parser.add_argument("--version", action="version", version=f"debox {__version__}")
+    parser.add_argument(
+        "--json", action="store_true", help="print the structured execution result on stdout"
+    )
+    parser.add_argument("-v", "--verbose", action="count", default=0, help="more diagnostics")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    ops = sub.add_parser("operations", help="list supported operations")
+    ops.set_defaults(build=lambda args: ("system.operations", {}))
+
+    return parser
+
+
+def render(outcome: DispatchResult, *, as_json: bool) -> None:
+    result = outcome.result
+    if as_json:
+        print(result.to_json())
+    elif outcome.report:
+        print(json.dumps(dict(outcome.report), indent=2, default=str))
+    for warning in result.warnings:
+        print(f"warning: {warning.code}: {warning.message}", file=sys.stderr)
+    for error in result.errors:
+        print(f"error: {error.code}: {error.message}", file=sys.stderr)
+    print(f"{result.tool}: {result.status.value} ({result.duration_ms} ms)", file=sys.stderr)
+
+
+def _raise_on_sigterm(signum: int, frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    dispatcher_factory: Callable[[], Dispatcher] = build_dispatcher,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.WARNING - 10 * min(args.verbose, 2),
+        format="%(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    build: CommandBuilder | None = getattr(args, "build", None)
+    if build is None:
+        parser.print_help(sys.stderr)
+        return int(ExitCode.INVALID_INPUT)
+
+    operation, params = build(args)
+    previous = signal.signal(signal.SIGTERM, _raise_on_sigterm)
+    try:
+        with dispatcher_factory() as dispatcher:
+            outcome = dispatcher.dispatch(operation, params)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    render(outcome, as_json=args.json)
+    return int(outcome.result.exit_code)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

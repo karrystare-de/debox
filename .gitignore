@@ -1,2 +1,20 @@
 .DS_Store
 docs/.obsidian/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local state and outputs (kept in the configurable workspace, never in source)
+.debox/
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.parquet
+!tests/fixtures/**/*.parquet
