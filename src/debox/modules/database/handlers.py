@@ -1,5 +1,5 @@
-"""Engine-neutral database handlers: ``db.connection_test``, ``db.permissions`` and
-``db.catalog``.
+"""Engine-neutral database handlers: ``db.connection_test``, ``db.permissions``,
+``db.catalog`` and ``db.extract``.
 
 Every call runs through the Dispatcher (see CLAUDE.md). Handlers receive the
 ``AdapterRegistry`` by constructor injection and pick the adapter named by the
@@ -13,7 +13,7 @@ Request params: ``platform`` (required) plus the adapter's connection params
 ``db.catalog`` takes ``schemas`` (list of strings; default every visible user
 schema) and ``output`` (snapshot directory; default
 ``$DEBOX_HOME/artifacts/catalog/<run_id>``, with ``DEBOX_HOME`` defaulting to
-``~/.debox``).
+``~/.debox``). ``db.extract`` params are listed on ``ExtractHandler``.
 
 Passwords are never params: adapters read them from an environment variable or a
 terminal prompt.
@@ -22,19 +22,32 @@ terminal prompt.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
+import re
+import shutil
 import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from debox.contracts import Artifact, ErrorCategory, Issue, Status
+from debox.contracts import Artifact, ErrorCategory, Issue, SourceReference, Status
 from debox.contracts.catalog import COLLECTED, DENIED, SNAPSHOT_FILENAME, UNSUPPORTED
+from debox.datasets.publish import DatasetWriter, check_dataset_name, parquet_module
 from debox.runtime import Handler, HandlerContext, HandlerError, Outcome, Request
 from debox.state.guard import ensure_outside_worktree
 
-from .adapter import CATALOG, CONNECTION_TEST, PERMISSIONS, AdapterRegistry, DatabaseAdapter
+from .adapter import (
+    CATALOG,
+    CONNECTION_TEST,
+    EXTRACT,
+    PERMISSIONS,
+    AdapterRegistry,
+    DatabaseAdapter,
+    ExtractPlan,
+    UnsupportedColumnsError,
+)
 from .catalog import OutputExistsError, SnapshotWriter
 from .reports import FAILED, PASSED, SKIPPED
 
@@ -43,7 +56,7 @@ if TYPE_CHECKING:
 
 
 def register(dispatcher: Dispatcher, adapters: AdapterRegistry) -> None:
-    for cls in (ConnectionTestHandler, PermissionsHandler, CatalogHandler):
+    for cls in (ConnectionTestHandler, PermissionsHandler, CatalogHandler, ExtractHandler):
         dispatcher.register(cls.name, lambda cls=cls: cls(adapters), safety_tier=cls.safety_tier)
 
 
@@ -119,6 +132,10 @@ class DatabaseHandler(Handler):
         with self._connections_lock:
             self._connections.append(connection)
         return connection
+
+    def _home(self) -> Path:
+        home = self.context.settings.get("home") or os.environ.get("DEBOX_HOME") or "~/.debox"
+        return Path(home).expanduser().resolve()
 
     def _release(self, connection: Any) -> None:
         with self._connections_lock:
@@ -381,8 +398,224 @@ class CatalogHandler(DatabaseHandler):
                     ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "output must be a path"
                 )
             return ensure_outside_worktree(Path(output).expanduser().resolve())
-        home = self.context.settings.get("home") or os.environ.get("DEBOX_HOME") or "~/.debox"
-        return (Path(home).expanduser() / "artifacts" / "catalog" / run_id).resolve()
+        return self._home() / "artifacts" / "catalog" / run_id
+
+
+class ExtractHandler(DatabaseHandler):
+    """Extract a table or query into a new, immutable Parquet dataset version.
+
+    Params: ``dataset`` (name), exactly one of ``table`` (``OWNER.NAME``) or ``sql``,
+    ``where`` (table only; values go in ``binds``), ``binds`` (name to scalar),
+    ``columns`` / ``exclude_columns``, limits ``max_rows`` (default 1,000,000),
+    ``max_bytes`` (in-memory Arrow bytes, default 2 GiB) and ``batch_size``,
+    ``number_as`` / ``number_scale`` / ``call_timeout`` (passed to the reader),
+    ``run_date`` (recorded in the manifest) and ``dry_run`` (plan only, no rows).
+
+    The version lands under ``$DEBOX_HOME/datasets/<dataset>/``. Hitting a limit
+    publishes what was read and makes the result ``partial`` with ``TRUNCATED``.
+    Bind values are never stored: the manifest keeps a hash of the SQL only.
+    """
+
+    name = "db.extract"
+    safety_tier = "S2"  # reads row data and writes local datasets
+    capability = EXTRACT
+    extra_params = frozenset(
+        {
+            "dataset",
+            "table",
+            "sql",
+            "where",
+            "binds",
+            "columns",
+            "exclude_columns",
+            "max_rows",
+            "max_bytes",
+            "batch_size",
+            "number_as",
+            "number_scale",
+            "call_timeout",
+            "run_date",
+            "dry_run",
+        }
+    )
+
+    def __init__(self, adapters: AdapterRegistry) -> None:
+        super().__init__(adapters)
+        self._writer: DatasetWriter | None = None
+        self._fetching: tuple[Any, Any] | None = None  # (reader, connection)
+
+    def on_shutdown(self) -> None:
+        fetching, self._fetching = self._fetching, None
+        if fetching is not None:  # interrupted mid-fetch: stop the statement first
+            with contextlib.suppress(Exception):
+                fetching[0].cancel(fetching[1])
+        super().on_shutdown()
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.discard()
+
+    def on_handle(self, request: Request) -> Outcome:
+        params = request.params
+        adapter, reader = self._adapter(params)
+        spec = _extract_spec(params)
+        home = ensure_outside_worktree(self._home())
+        if not spec["dry_run"]:
+            _check_disk_budget(home, spec["max_bytes"])
+        settings = self._settings(adapter, params)
+        target = settings.result_target()
+
+        try:
+            connection = self._connect(adapter, settings)
+        except Exception as exc:  # noqa: BLE001 - classified by the adapter
+            diagnosis = adapter.diagnose(exc, settings)
+            return Outcome(
+                status=Status.FAILED,
+                target=target,
+                errors=(diagnosis.to_issue("LOGIN_FAILED", prefix="login failed: "),),
+            )
+        try:
+            try:
+                plan = _plan(reader, connection, spec)
+            except UnsupportedColumnsError as exc:
+                raise HandlerError(
+                    ErrorCategory.UNSUPPORTED, "UNSUPPORTED_COLUMN_TYPE", str(exc)
+                ) from exc
+            except HandlerError:
+                raise
+            except ValueError as exc:
+                raise HandlerError(
+                    ErrorCategory.INVALID_INPUT, "INVALID_EXTRACT", str(exc)
+                ) from exc
+            except Exception as exc:  # noqa: BLE001
+                diagnosis = adapter.diagnose(exc, settings)
+                return Outcome(
+                    status=Status.FAILED,
+                    target=target,
+                    errors=(diagnosis.to_issue("PLAN_FAILED"),),
+                )
+            if spec["dry_run"]:
+                return Outcome(
+                    status=Status.SUCCESS,
+                    target=target,
+                    warnings=plan.warnings,
+                    report={
+                        "dry_run": True,
+                        "dataset": spec["dataset"],
+                        "destination": str(home / "datasets" / spec["dataset"]),
+                        "sql": plan.sql,
+                        "bind_names": sorted(plan.binds),
+                        "limit_pushed_down": plan.limit_pushed_down,
+                        "max_rows": spec["max_rows"],
+                        "max_bytes": spec["max_bytes"],
+                        "columns": [c.to_dict() for c in plan.columns],
+                    },
+                )
+            return self._extract(request, adapter, settings, reader, connection, plan, spec, home)
+        finally:
+            self._release(connection)
+
+    def _extract(self, request, adapter, settings, reader, connection, plan, spec, home):
+        target = settings.result_target()
+        pq = parquet_module()
+        import pyarrow as pa  # present whenever pyarrow.parquet is
+
+        writer = DatasetWriter(home, spec["dataset"], request.run_id)
+        self._writer = writer
+        rows = nbytes = 0
+        truncated = False
+        failure: Issue | None = None
+        try:
+            sink = pq.ParquetWriter(writer.staging / "part-0000.parquet", plan.schema)
+            self._fetching = (reader, connection)
+            try:
+                batches = reader.batches(connection, plan, spec["batch_size"])
+                with contextlib.closing(batches):
+                    for batch in batches:
+                        if batch.schema != plan.schema:
+                            batch = batch.cast(plan.schema)
+                        room = spec["max_rows"] - rows
+                        if batch.num_rows > room:
+                            batch, truncated = batch.slice(0, room), True
+                        sink.write_table(batch)
+                        rows += batch.num_rows
+                        nbytes += batch.nbytes
+                        if truncated:
+                            break
+                        if nbytes > spec["max_bytes"]:
+                            truncated = True
+                            break
+            finally:
+                self._fetching = None
+                sink.close()
+        except OSError as exc:  # includes Arrow I/O errors
+            failure = Issue("OUTPUT_FAILED", f"Could not write the dataset: {type(exc).__name__}")
+        except pa.ArrowException as exc:
+            failure = Issue(
+                "SCHEMA_DRIFT",
+                f"A batch did not fit the planned column types ({type(exc).__name__}); "
+                "for unconstrained NUMBER columns, raise number_scale or use number_as=double.",
+            )
+        except Exception as exc:  # noqa: BLE001 - classified by the adapter
+            failure = adapter.diagnose(exc, settings).to_issue("EXTRACT_FAILED")
+        if failure is not None:
+            writer.discard()
+            self._writer = None
+            return Outcome(
+                status=Status.FAILED, target=target, warnings=plan.warnings, errors=(failure,)
+            )
+
+        try:
+            manifest, final = writer.publish(
+                row_count=rows,
+                columns=plan.columns,
+                source=SourceReference(
+                    connection=getattr(settings, "profile", None),
+                    query_hash=hashlib.sha256(plan.sql.encode()).hexdigest(),
+                    run_date=spec["run_date"],
+                ),
+                tool=self.name,
+                tool_version=self.version,
+            )
+        except OSError as exc:
+            writer.discard()
+            raise HandlerError(
+                ErrorCategory.EXECUTION,
+                "OUTPUT_FAILED",
+                f"Could not publish the dataset: {type(exc).__name__}",
+            ) from exc
+        except HandlerError:
+            writer.discard()
+            raise
+        finally:
+            self._writer = None
+
+        warnings = plan.warnings
+        if truncated:
+            limit = "max_bytes" if rows < spec["max_rows"] else "max_rows"
+            warnings += (
+                Issue("TRUNCATED", f"Stopped at {limit}; the dataset holds the first {rows} rows."),
+            )
+        return Outcome(
+            status=Status.PARTIAL if truncated else Status.SUCCESS,
+            target=target,
+            metrics={"rows": rows, "arrow_bytes": nbytes, "columns": len(plan.columns)},
+            warnings=warnings,
+            artifacts=(
+                Artifact(
+                    "dataset", "parquet", f"datasets/{manifest.dataset}/{manifest.version_id}"
+                ),
+            ),
+            report={
+                "dataset": manifest.dataset,
+                "version": manifest.version,
+                "version_id": manifest.version_id,
+                "path": str(final),
+                "row_count": rows,
+                "truncated": truncated,
+                "limit_pushed_down": plan.limit_pushed_down,
+                "columns": [c.to_dict() for c in plan.columns],
+            },
+        )
 
 
 def _strings(params: Mapping[str, Any], key: str) -> list[str]:
@@ -392,3 +625,94 @@ def _strings(params: Mapping[str, Any], key: str) -> list[str]:
             ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", f"{key} must be a list of strings"
         )
     return list(value)
+
+
+_BIND_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]*$")
+_SCALARS = (str, int, float, bool, type(None))
+
+
+def _extract_spec(params: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate ``db.extract`` params before any connection is opened."""
+
+    def bad(message: str) -> HandlerError:
+        return HandlerError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message)
+
+    def text(key: str) -> str | None:
+        value = params.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise bad(f"{key} must be a non-empty string")
+        return value
+
+    def positive(key: str, default: int) -> int:
+        value = params.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise bad(f"{key} must be a positive integer")
+        return value
+
+    dataset, table, sql = text("dataset"), text("table"), text("sql")
+    if dataset is None:
+        raise bad("dataset is required")
+    check_dataset_name(dataset)
+    if (table is None) == (sql is None):
+        raise bad("give exactly one of table or sql")
+    where = text("where")
+    if where is not None and table is None:
+        raise bad("where applies to table extracts; put the condition in the SQL instead")
+    binds = params.get("binds") or {}
+    if not isinstance(binds, Mapping) or not all(
+        isinstance(k, str) and _BIND_NAME.match(k) and isinstance(v, _SCALARS)
+        for k, v in binds.items()
+    ):
+        raise bad("binds must map bind names to strings, numbers, booleans or null")
+    dry_run = params.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise bad("dry_run must be true or false")
+    columns = _strings(params, "columns") or None
+    return {
+        "dataset": dataset,
+        "table": table,
+        "sql": sql,
+        "where": where,
+        "binds": dict(binds),
+        "columns": columns,
+        "exclude": _strings(params, "exclude_columns"),
+        "max_rows": positive("max_rows", 1_000_000),
+        "max_bytes": positive("max_bytes", 2 * 1024**3),
+        "batch_size": positive("batch_size", 10_000),
+        "run_date": text("run_date"),
+        "dry_run": dry_run,
+        "options": {
+            k: params[k] for k in ("number_as", "number_scale", "call_timeout") if k in params
+        },
+    }
+
+
+def _plan(reader: Any, connection: Any, spec: Mapping[str, Any]) -> ExtractPlan:
+    if spec["table"] is not None:
+        return reader.plan_table(
+            connection,
+            spec["table"],
+            columns=spec["columns"],
+            exclude=spec["exclude"],
+            where=spec["where"],
+            binds=spec["binds"],
+            limit=spec["max_rows"] + 1,  # one extra row tells a full result from a truncated one
+            options=spec["options"],
+        )
+    if spec["columns"] or spec["exclude"]:
+        raise ValueError("columns and exclude_columns apply to table extracts; select in the SQL")
+    return reader.plan_query(connection, spec["sql"], binds=spec["binds"], options=spec["options"])
+
+
+def _check_disk_budget(home: Path, max_bytes: int) -> None:
+    existing = home
+    while not existing.exists():
+        existing = existing.parent
+    free = shutil.disk_usage(existing).free
+    if free < 2 * max_bytes:
+        raise HandlerError(
+            ErrorCategory.EXECUTION,
+            "DISK_BUDGET",
+            f"Only {free // 2**20} MiB free under the debox home; an extract with "
+            f"max_bytes={max_bytes} needs twice that. Free space or lower max_bytes.",
+        )

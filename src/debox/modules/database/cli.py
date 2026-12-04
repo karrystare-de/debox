@@ -8,12 +8,14 @@ the handlers in ``debox.modules.database.handlers``, which pick the adapter name
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
     db = subparsers.add_parser(
-        "db", help="database connection test, permissions report and catalog (any platform)"
+        "db",
+        help="database connection test, permissions report, catalog and extract (any platform)",
     )
     commands = db.add_subparsers(dest="db_command", metavar="COMMAND")
 
@@ -108,6 +110,100 @@ def register(subparsers: argparse._SubParsersAction) -> None:
             },
         )
     )
+
+    extract = commands.add_parser(
+        "extract",
+        allow_abbrev=False,
+        help="extract a table or query into a new Parquet dataset version",
+        description=(
+            "Read a table or query with exact column types into a new, immutable Parquet "
+            "dataset version under $DEBOX_HOME/datasets/<dataset>/. Reads only; row and "
+            "byte limits are always on. Bind values are never stored."
+        ),
+    )
+    _connection_arguments(extract)
+    source = extract.add_mutually_exclusive_group(required=True)
+    source.add_argument("--table", metavar="OWNER.NAME", help="table or view to extract")
+    source.add_argument(
+        "--sql-file", dest="sql", type=_read_sql, metavar="FILE", help="file holding one query"
+    )
+    extract.add_argument("--dataset", required=True, help="dataset name (lowercase a-z, 0-9, _.-)")
+    extract.add_argument("--where", help="row filter for --table; put values in --bind")
+    extract.add_argument(
+        "--bind",
+        dest="binds",
+        action="append",
+        default=[],
+        type=_bind,
+        metavar="NAME=VALUE",
+        help="bind value, passed as a string (repeatable)",
+    )
+    extract.add_argument(
+        "--column", dest="columns", action="append", default=[], help="column to keep (repeatable)"
+    )
+    extract.add_argument(
+        "--exclude-column",
+        dest="exclude_columns",
+        action="append",
+        default=[],
+        help="column to leave out, e.g. one of an unsupported type (repeatable)",
+    )
+    extract.add_argument("--max-rows", type=int, help="row limit (default 1,000,000)")
+    extract.add_argument("--max-bytes", type=int, help="in-memory size limit (default 2 GiB)")
+    extract.add_argument(
+        "--number-as",
+        choices=["decimal", "double"],
+        help="type for NUMBER without precision (default decimal; double may lose precision)",
+    )
+    extract.add_argument(
+        "--number-scale", type=int, help="decimal scale for NUMBER without precision (default 10)"
+    )
+    extract.add_argument("--call-timeout", type=float, help="per-call timeout in seconds")
+    extract.add_argument("--run-date", help="business date recorded in the manifest")
+    extract.add_argument(
+        "--dry-run", action="store_true", help="show the plan and column types; fetch nothing"
+    )
+    extract.set_defaults(build=_extract_request)
+
+
+def _extract_request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
+    params: dict[str, Any] = {
+        **_connection_params(args),
+        "dataset": args.dataset,
+        "binds": dict(args.binds),
+        "columns": args.columns,
+        "exclude_columns": args.exclude_columns,
+        "dry_run": args.dry_run,
+    }
+    for key in (
+        "table",
+        "sql",
+        "where",
+        "max_rows",
+        "max_bytes",
+        "number_as",
+        "number_scale",
+        "call_timeout",
+        "run_date",
+    ):
+        if getattr(args, key) is not None:
+            params[key] = getattr(args, key)
+    return "db.extract", params
+
+
+def _read_sql(path: str) -> str:
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"cannot read {path}: {exc.strerror}") from exc
+    return text.strip().rstrip(";")  # drivers refuse a trailing terminator
+
+
+def _bind(text: str) -> tuple[str, str]:
+    name, sep, value = text.partition("=")
+    if not sep or not name:
+        raise argparse.ArgumentTypeError("expected NAME=VALUE")
+    return name, value
 
 
 def _connection_arguments(parser: argparse.ArgumentParser) -> None:

@@ -106,6 +106,14 @@ INSERT INTO debox_owner.customers (customer_id, full_name, country_code)
 INSERT INTO debox_owner.customers (customer_id, full_name, country_code)
   VALUES (2, 'Jane Example', 'GB')
 /
+-- Round-trip edge cases: NULL, non-ASCII text and both sides of a DST change
+-- (Europe/London moves from GMT to BST at 01:00 UTC on 2026-03-29).
+INSERT INTO debox_owner.customers VALUES
+  (3, 'Zoë Null-Country', NULL, TIMESTAMP '2026-03-29 02:30:00 Europe/London')
+/
+INSERT INTO debox_owner.customers VALUES
+  (4, 'Trần Thị Bình', 'VN', TIMESTAMP '2026-03-29 00:30:00 Europe/London')
+/
 INSERT INTO debox_owner.accounts VALUES (100, 1, 'VND', 2500000, DATE '2024-01-15')
 /
 INSERT INTO debox_owner.accounts VALUES (101, 2, 'GBP', 1200.50, DATE '2024-03-01')

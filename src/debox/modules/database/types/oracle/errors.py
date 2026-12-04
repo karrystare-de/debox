@@ -64,6 +64,8 @@ _RULES: dict[str, tuple[str, str]] = {
     "DPY-6005": (NETWORK, "The client could not connect to the database."),
     "DPY-6000": (NETWORK, "The listener refused the connection."),
     "DPY-4011": (NETWORK, "The database or network closed the connection."),
+    "DPY-4024": (EXECUTION, "The statement exceeded the call timeout and was cancelled."),
+    "ORA-01013": (EXECUTION, "The statement was cancelled."),
 }
 
 

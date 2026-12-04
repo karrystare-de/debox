@@ -48,6 +48,7 @@ class OracleBatchReader:
         if LIMIT_BIND in binds:
             raise ValueError(f"The bind name {LIMIT_BIND!r} is reserved.")
         number_as, number_scale = _number_options(options)
+        _apply_call_timeout(connection, options)
         described = _describe(connection, f"SELECT * FROM {ref.sql()}", {})
         selected = _select(described, columns, exclude)
 
@@ -83,6 +84,7 @@ class OracleBatchReader:
     ) -> ExtractPlan:
         pa = _pyarrow()
         number_as, number_scale = _number_options(options)
+        _apply_call_timeout(connection, options)
         fields, schema_cols, warnings, unsupported = [], [], [], {}
         for d in _describe(connection, sql, binds):
             mapped = _map(pa, d, number_as, number_scale)
@@ -255,6 +257,15 @@ def _number_options(options: Mapping[str, Any]) -> tuple[str, int]:
     if not isinstance(scale, int) or not 0 <= scale <= 38:
         raise ValueError("number_scale must be an integer from 0 to 38.")
     return number_as, scale
+
+
+def _apply_call_timeout(connection: Any, options: Mapping[str, Any]) -> None:
+    seconds = options.get("call_timeout")
+    if seconds is None:
+        return
+    if isinstance(seconds, bool) or not isinstance(seconds, int | float) or seconds <= 0:
+        raise ValueError("call_timeout must be a positive number of seconds.")
+    connection.call_timeout = int(seconds * 1000)  # per round trip, in milliseconds
 
 
 def _quote(name: str) -> str:

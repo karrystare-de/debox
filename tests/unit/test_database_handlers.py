@@ -33,6 +33,7 @@ from debox.modules.database.catalog import CatalogCollection, SnapshotWriter
 from debox.modules.database.handlers import (
     CatalogHandler,
     ConnectionTestHandler,
+    ExtractHandler,
     PermissionsHandler,
 )
 from debox.runtime import HandlerContext, HandlerError, HandlerState, Request
@@ -485,3 +486,243 @@ def test_database_operations_declare_and_report_safety_tiers():
     tiers = out.report["safety_tiers"]
     assert tiers["db.connection_test"] == tiers["db.permissions"] == tiers["db.catalog"] == "S1"
     assert out.result.safety_tier is None  # system.operations is local introspection only
+
+
+# -- extract -------------------------------------------------------------------------
+
+
+class FakeReader:
+    """Yields ``batches`` of ``rows`` int64 rows each, optionally failing after some."""
+
+    def __init__(self, batches=3, rows=2, fail_after=None, error=None, plan_error=None):
+        self.batches_n, self.rows, self.fail_after = batches, rows, fail_after
+        self.error = error or RuntimeError("ORA-03113 end-of-file")
+        self.plan_error = plan_error
+        self.planned = None
+        self.closed = False
+        self.cancelled = False
+
+    def _plan(self, sql, binds, pushed):
+        import pyarrow as pa
+
+        from debox.contracts import ColumnSchema
+        from debox.modules.database import ExtractPlan
+
+        if self.plan_error:
+            raise self.plan_error
+        schema = pa.schema([("ID", pa.int64())])
+        plan = ExtractPlan(
+            sql=sql,
+            binds=binds,
+            columns=(ColumnSchema("ID", "int64", "NUMBER(10,0)", False),),
+            schema=schema,
+            fetch_schema=schema,
+            warnings=(Issue("UNCONSTRAINED_NUMBER", "X: note"),),
+            limit_pushed_down=pushed,
+        )
+        self.planned = plan
+        return plan
+
+    def plan_table(self, connection, table, *, columns, exclude, where, binds, limit, options):
+        self.table_args = dict(table=table, where=where, limit=limit, options=options)
+        return self._plan(f"SELECT * FROM {table}", {**binds, "debox_limit": limit}, True)
+
+    def plan_query(self, connection, sql, *, binds, options):
+        return self._plan(sql, dict(binds), False)
+
+    def batches(self, connection, plan, size):
+        import pyarrow as pa
+
+        try:
+            for i in range(self.batches_n):
+                if self.fail_after is not None and i >= self.fail_after:
+                    raise self.error
+                start = i * self.rows
+                yield pa.table({"ID": pa.array(range(start, start + self.rows), pa.int64())})
+        finally:
+            self.closed = True
+
+    def cancel(self, connection):
+        self.cancelled = True
+
+
+def extract_handler(tmp_path, monkeypatch, reader=None):
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("DEBOX_HOME", str(tmp_path / "home"))
+    adapter = FakeAdapter()
+    adapter.extract = reader or FakeReader()
+    return started(ExtractHandler(AdapterRegistry([adapter]))), adapter
+
+
+def extract(handler, **params):
+    base = dict(platform="fake", user="u", dataset="customers", table="APP.CUSTOMERS")
+    base.update(params)
+    return handler.handle(request("db.extract", **base))
+
+
+def test_extract_publishes_a_verified_parquet_version(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
+    from debox.contracts import DatasetManifest
+
+    handler, adapter = extract_handler(tmp_path, monkeypatch)
+    outcome = extract(
+        handler, binds={"d": "secret-bind-value"}, run_date="2026-12-04", profile="dev"
+    )
+    assert outcome.status is Status.SUCCESS
+    assert outcome.metrics["rows"] == 6
+    assert [w.code for w in outcome.warnings] == ["UNCONSTRAINED_NUMBER"]
+    final = tmp_path / "home" / "datasets" / "customers" / outcome.report["version_id"]
+    assert outcome.report["path"] == str(final.resolve())
+    assert outcome.artifacts[0].path == f"datasets/customers/{outcome.report['version_id']}"
+    manifest = DatasetManifest.load(final / "manifest.json")
+    assert manifest.verify(final) == []
+    assert manifest.row_count == 6 and manifest.columns[0].native_type == "NUMBER(10,0)"
+    assert manifest.source.connection == "dev" and manifest.source.run_date == "2026-12-04"
+    assert len(manifest.source.query_hash) == 64
+    assert "secret-bind-value" not in (final / "manifest.json").read_text()
+    assert pq.read_table(final / "part-0000.parquet").column("ID").to_pylist() == list(range(6))
+    assert adapter.extract.table_args["limit"] == 1_000_001
+    assert adapter.connections[0].closed and adapter.extract.closed
+
+
+def test_extract_truncates_at_max_rows_and_reports_partial(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
+    handler, adapter = extract_handler(tmp_path, monkeypatch)
+    outcome = extract(handler, max_rows=3)
+    assert outcome.status is Status.PARTIAL
+    assert outcome.report["truncated"] and outcome.report["row_count"] == 3
+    assert "TRUNCATED" in [w.code for w in outcome.warnings]
+    assert pq.read_table(outcome.report["path"] + "/part-0000.parquet").num_rows == 3
+    assert adapter.extract.closed  # the generator was closed early
+    assert adapter.extract.table_args["limit"] == 4
+
+
+def test_extract_with_zero_rows_publishes_an_empty_typed_file(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
+    handler, _ = extract_handler(tmp_path, monkeypatch, FakeReader(batches=0))
+    outcome = extract(handler)
+    assert outcome.status is Status.SUCCESS and outcome.report["row_count"] == 0
+    assert str(pq.read_schema(outcome.report["path"] + "/part-0000.parquet").field("ID").type) == (
+        "int64"
+    )
+
+
+def test_extract_failure_mid_stream_publishes_nothing(tmp_path, monkeypatch):
+    handler, adapter = extract_handler(tmp_path, monkeypatch, FakeReader(fail_after=2))
+    outcome = extract(handler)
+    assert outcome.status is Status.FAILED
+    assert outcome.errors[0].code == "FAKE-1"
+    datasets = tmp_path / "home" / "datasets"
+    assert not (datasets / "customers").exists()
+    assert list((datasets / ".staging").iterdir()) == []
+    assert adapter.connections[0].closed and handler.open_connections == 0
+
+
+def test_extract_dry_run_fetches_nothing_and_lists_bind_names_only(tmp_path, monkeypatch):
+    handler, adapter = extract_handler(tmp_path, monkeypatch)
+    outcome = extract(handler, dry_run=True, where="ccy = :ccy", binds={"ccy": "GBP"})
+    assert outcome.status is Status.SUCCESS
+    assert outcome.report["bind_names"] == ["ccy", "debox_limit"]
+    assert "GBP" not in str(outcome.report)
+    assert outcome.report["columns"][0]["name"] == "ID"
+    assert not (tmp_path / "home" / "datasets").exists()
+    assert not adapter.extract.closed  # batches never started
+
+
+def test_extract_query_mode_and_reader_errors_map_to_categories(tmp_path, monkeypatch):
+    from debox.modules.database import UnsupportedColumnsError
+
+    handler, _ = extract_handler(tmp_path, monkeypatch)
+    outcome = extract(handler, table=None, sql="SELECT 1 AS id FROM dual", max_rows=4)
+    assert outcome.status is Status.PARTIAL and not outcome.report["limit_pushed_down"]
+
+    for error, code in [
+        (UnsupportedColumnsError({"SHAPE": "OBJECT"}), "UNSUPPORTED_COLUMN_TYPE"),
+        (ValueError("No column named 'X' in the table."), "INVALID_EXTRACT"),
+    ]:
+        handler, _ = extract_handler(tmp_path, monkeypatch, FakeReader(plan_error=error))
+        with pytest.raises(HandlerError) as exc:
+            extract(handler)
+        assert exc.value.code == code
+    handler, _ = extract_handler(tmp_path, monkeypatch, FakeReader(plan_error=RuntimeError("x")))
+    assert extract(handler).errors[0].code == "FAKE-1"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"dataset": None},
+        {"dataset": "Bad Name"},
+        {"sql": "SELECT 1 FROM dual"},  # both table and sql
+        {"table": None},  # neither
+        {"table": None, "sql": "SELECT 1 FROM dual", "where": "x = 1"},
+        {"binds": {"1bad": "x"}},
+        {"binds": {"x": ["list"]}},
+        {"max_rows": 0},
+        {"max_rows": True},
+        {"dry_run": "yes"},
+    ],
+)
+def test_extract_rejects_bad_params_before_connecting(tmp_path, monkeypatch, params):
+    handler, adapter = extract_handler(tmp_path, monkeypatch)
+    base = dict(platform="fake", user="u", dataset="customers", table="APP.CUSTOMERS")
+    base.update(params)
+    with pytest.raises(HandlerError) as exc:
+        handler.handle(request("db.extract", **{k: v for k, v in base.items() if v is not None}))
+    assert exc.value.category is ErrorCategory.INVALID_INPUT
+    assert adapter.connections == []
+
+
+def test_extract_refuses_when_the_disk_budget_is_short(tmp_path, monkeypatch):
+    handler, adapter = extract_handler(tmp_path, monkeypatch)
+    with pytest.raises(HandlerError) as exc:
+        extract(handler, max_bytes=2**62)
+    assert exc.value.code == "DISK_BUDGET" and adapter.connections == []
+
+
+def test_extract_shutdown_cancels_a_running_fetch_and_discards_staging(tmp_path, monkeypatch):
+    from debox.datasets.publish import DatasetWriter
+
+    handler, adapter = extract_handler(tmp_path, monkeypatch)
+    connection = adapter.connect(None)
+    handler._connections.append(connection)
+    handler._fetching = (adapter.extract, connection)
+    handler._writer = DatasetWriter(tmp_path / "home", "customers", "r1")
+    handler.shutdown()
+    assert adapter.extract.cancelled and connection.closed
+    assert list((tmp_path / "home" / "datasets" / ".staging").iterdir()) == []
+
+
+def test_extract_cli_maps_arguments(tmp_path, monkeypatch):
+    from debox.cli import build_parser
+
+    sql = tmp_path / "q.sql"
+    sql.write_text("SELECT 1 FROM dual;\n")
+    args = build_parser().parse_args(
+        [
+            "db",
+            "extract",
+            "--platform",
+            "oracle",
+            "--sql-file",
+            str(sql),
+            "--dataset",
+            "d",
+            "--bind",
+            "a=1",
+            "--bind",
+            "b=x=y",
+            "--max-rows",
+            "5",
+            "--dry-run",
+        ]
+    )
+    operation, params = args.build(args)
+    assert operation == "db.extract"
+    assert params["sql"] == "SELECT 1 FROM dual"
+    assert params["binds"] == {"a": "1", "b": "x=y"}
+    assert params["max_rows"] == 5 and params["dry_run"] is True
+    assert "table" not in params

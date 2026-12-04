@@ -32,17 +32,21 @@ STAGING_DIR = ".staging"
 CLAIMS_DIR = ".claims"
 
 
+def check_dataset_name(dataset: str) -> None:
+    if not DATASET_NAME.match(dataset):
+        raise HandlerError(
+            ErrorCategory.INVALID_INPUT,
+            "BAD_DATASET_NAME",
+            "Dataset names are 1-100 characters of lowercase a-z, 0-9, '_', '.' or '-', "
+            "starting with a letter or digit.",
+        )
+
+
 class DatasetWriter:
     """Stages one dataset version. Call ``publish`` once, or ``discard`` on failure."""
 
     def __init__(self, home: Path, dataset: str, run_id: str) -> None:
-        if not DATASET_NAME.match(dataset):
-            raise HandlerError(
-                ErrorCategory.INVALID_INPUT,
-                "BAD_DATASET_NAME",
-                "Dataset names are 1-100 characters of lowercase a-z, 0-9, '_', '.' or '-', "
-                "starting with a letter or digit.",
-            )
+        check_dataset_name(dataset)
         self.root = ensure_outside_worktree(Path(home)) / "datasets"
         self.dataset = dataset
         self.run_id = run_id
@@ -117,15 +121,21 @@ class DatasetWriter:
                 n += 1
 
 
-def _parquet_rows(staging: Path, files: list[str]) -> int:
+def parquet_module():
+    """``pyarrow.parquet``, or ``DRIVER_MISSING`` when the 'data' extra is not installed."""
     try:
         import pyarrow.parquet as pq
     except ImportError as exc:
         raise HandlerError(
             ErrorCategory.UNSUPPORTED,
             "DRIVER_MISSING",
-            "Parquet publication needs pyarrow: install the 'data' extra (uv sync --extra data).",
+            "Parquet datasets need pyarrow: install the 'data' extra (uv sync --extra data).",
         ) from exc
+    return pq
+
+
+def _parquet_rows(staging: Path, files: list[str]) -> int:
+    pq = parquet_module()
     return sum(
         pq.ParquetFile(staging / f).metadata.num_rows for f in files if f.endswith(".parquet")
     )
