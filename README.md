@@ -92,7 +92,9 @@ To add an engine, subclass `DatabaseAdapter` in `src/debox/modules/database/type
 Fields: `schema_version`, `tool`, `tool_version`, `run_id`, `status`
 (`success` / `partial` / `failed`), `started_at` (UTC), `duration_ms`, `target`
 (platform plus a profile reference, never credentials), `metrics`, `warnings`, `errors`,
-`artifacts` (relative paths). See
+`artifacts` (relative paths), and optionally `safety_tier` (`S0`–`S5`, declared per
+operation and listed by `debox operations`) and `classification`. `target` may carry the
+`user` the operation ran as. See
 [`tests/fixtures/contracts/result_partial.json`](tests/fixtures/contracts/result_partial.json).
 
 **Dataset manifest** (`debox.contracts.DatasetManifest`): written as `manifest.json`

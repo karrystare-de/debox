@@ -144,12 +144,12 @@ Precedence: CLI flags > project `debox.toml` (a git-root file, **read-only**; de
 
 **Files:** modify `src/debox/contracts/result.py`, `src/debox/modules/database/handlers.py`, `src/debox/cli.py`; create `src/debox/state/guard.py`; tests
 
-- [ ] `Target` gains optional `user` (the authorization identity) and `ExecutionResult` gains optional `safety_tier` (`S0`–`S5`) and `classification`. Both are omitted from JSON when `None`. Test: a round trip, plus `tests/fixtures/contracts/result_partial.json` still loads.
-- [ ] Each `db.*` handler declares `safety_tier: ClassVar[str]` (`connection_test`, `permissions`, `catalog`: S1). The dispatcher copies it into the result, and `system.operations` lists tiers.
-- [ ] `guard.ensure_outside_worktree(path)` walks up from the resolved path looking for a `.git` dir or file. If one is found it raises `HandlerError(INVALID_INPUT, "PATH_IN_SOURCE_TREE", …)` naming only the worktree root.
-- [ ] Apply it in `CatalogHandler._destination` for an explicit `output`. Tests: an output inside a temporary `git init` dir is refused; the default `DEBOX_HOME` path is accepted.
-- [ ] Ctrl-C: the existing `KeyboardInterrupt` branch in `cli.py` emits a `failed` result with issue code `CANCELLED` (category `execution`, exit 1) when `--json` is set. Test with a fake handler that raises `KeyboardInterrupt`.
-- [ ] Commit: `feat: safety tier, auth identity and source-tree guard`.
+- [x] `Target` gains optional `user` (the authorization identity) and `ExecutionResult` gains optional `safety_tier` (`S0`–`S5`) and `classification`. Both are omitted from JSON when `None`. Test: a round trip, plus `tests/fixtures/contracts/result_partial.json` still loads.
+- [x] Each `db.*` handler declares `safety_tier: ClassVar[str]` (`connection_test`, `permissions`, `catalog`: S1). The dispatcher copies it into the result, and `system.operations` lists tiers.
+- [x] `guard.ensure_outside_worktree(path)` walks up from the resolved path looking for a `.git` dir or file. If one is found it raises `HandlerError(INVALID_INPUT, "PATH_IN_SOURCE_TREE", …)` naming only the worktree root.
+- [x] Apply it in `CatalogHandler._destination` for an explicit `output`. Tests: an output inside a temporary `git init` dir is refused; the default `DEBOX_HOME` path is accepted.
+- [x] Ctrl-C: the existing `KeyboardInterrupt` branch in `cli.py` emits a `failed` result with issue code `CANCELLED` (category `execution`; exit stays 130) when `--json` is set. Test with a fake handler that raises `KeyboardInterrupt`.
+- [x] Commit: `feat: safety tier, auth identity and source-tree guard`.
 
 ### Task 1.2: Dataset publication writer (Layer 3 core)
 
@@ -207,8 +207,8 @@ class DatasetWriter:
         shutil.rmtree(self.staging, ignore_errors=True)
 ```
 
-- [ ] Tests: publish → `DatasetManifest.load(...).verify(dir) == []`; a row mismatch leaves no version; two writers for the same dataset get versions 1 and 2 (thread test); invalid names are refused; `discard` removes staging; a crashed claim (a claim dir with no version) leaves a gap and is never reused.
-- [ ] Commit: `feat: atomic dataset publication with claimed versions`.
+- [x] Tests: publish → `DatasetManifest.load(...).verify(dir) == []`; a row mismatch leaves no version; two writers for the same dataset get versions 1 and 2 (thread test); invalid names are refused; `discard` removes staging; a crashed claim (a claim dir with no version) leaves a gap and is never reused.
+- [x] Commit: `feat: atomic dataset publication with claimed versions`.
 
 ### Task 1.3: `extract` capability and Oracle batch reader
 

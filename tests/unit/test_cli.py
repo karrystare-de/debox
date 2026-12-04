@@ -93,3 +93,25 @@ def test_module_entry_point():
 
 def test_outcome_default_is_success():
     assert Outcome().status.value == "success"
+
+
+def test_ctrl_c_with_json_prints_a_cancelled_result(capsys):
+    class Interrupted(Handler):
+        name = "system.operations"
+
+        def on_handle(self, request):
+            raise KeyboardInterrupt
+
+    def factory():
+        d = Dispatcher()
+        d.register_handler(Interrupted)
+        return d
+
+    assert main(["--json", "operations"], dispatcher_factory=factory) == 130
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "failed"
+    assert result["errors"][0] == {
+        "code": "CANCELLED",
+        "message": "interrupted by the user",
+        "category": "execution",
+    }

@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from debox.contracts import Artifact, ErrorCategory, Issue, Status
 from debox.contracts.catalog import COLLECTED, DENIED, SNAPSHOT_FILENAME, UNSUPPORTED
 from debox.runtime import Handler, HandlerContext, HandlerError, Outcome, Request
+from debox.state.guard import ensure_outside_worktree
 
 from .adapter import CATALOG, CONNECTION_TEST, PERMISSIONS, AdapterRegistry, DatabaseAdapter
 from .catalog import OutputExistsError, SnapshotWriter
@@ -42,9 +43,8 @@ if TYPE_CHECKING:
 
 
 def register(dispatcher: Dispatcher, adapters: AdapterRegistry) -> None:
-    dispatcher.register(ConnectionTestHandler.name, lambda: ConnectionTestHandler(adapters))
-    dispatcher.register(PermissionsHandler.name, lambda: PermissionsHandler(adapters))
-    dispatcher.register(CatalogHandler.name, lambda: CatalogHandler(adapters))
+    for cls in (ConnectionTestHandler, PermissionsHandler, CatalogHandler):
+        dispatcher.register(cls.name, lambda cls=cls: cls(adapters), safety_tier=cls.safety_tier)
 
 
 class DatabaseHandler(Handler):
@@ -130,6 +130,7 @@ class DatabaseHandler(Handler):
 
 class ConnectionTestHandler(DatabaseHandler):
     name = "db.connection_test"
+    safety_tier = "S1"  # metadata reads only
     capability = CONNECTION_TEST
 
     def on_handle(self, request: Request) -> Outcome:
@@ -169,6 +170,7 @@ class ConnectionTestHandler(DatabaseHandler):
 
 class PermissionsHandler(DatabaseHandler):
     name = "db.permissions"
+    safety_tier = "S1"  # metadata reads only
     capability = PERMISSIONS
     extra_params = frozenset({"tables", "routines", "required_privileges"})
 
@@ -253,6 +255,7 @@ class CatalogHandler(DatabaseHandler):
     """
 
     name = "db.catalog"
+    safety_tier = "S1"  # metadata reads only
     capability = CATALOG
     extra_params = frozenset({"schemas", "output"})
 
@@ -377,7 +380,7 @@ class CatalogHandler(DatabaseHandler):
                 raise HandlerError(
                     ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "output must be a path"
                 )
-            return Path(output).expanduser().resolve()
+            return ensure_outside_worktree(Path(output).expanduser().resolve())
         home = self.context.settings.get("home") or os.environ.get("DEBOX_HOME") or "~/.debox"
         return (Path(home).expanduser() / "artifacts" / "catalog" / run_id).resolve()
 

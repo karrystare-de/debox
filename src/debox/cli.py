@@ -16,11 +16,14 @@ import json
 import logging
 import signal
 import sys
+import time
+import uuid
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 from debox import __version__
-from debox.contracts import ExitCode
+from debox.contracts import ErrorCategory, ExecutionResult, ExitCode, Issue, Status
 from debox.handlers import build_dispatcher
 from debox.modules.database import cli as db_cli
 from debox.runtime import Dispatcher, DispatchResult
@@ -59,6 +62,19 @@ def render(outcome: DispatchResult, *, as_json: bool) -> None:
     print(f"{result.tool}: {result.status.value} ({result.duration_ms} ms)", file=sys.stderr)
 
 
+def _cancelled(operation: str, started_at: datetime, t0: float) -> ExecutionResult:
+    # No new Status value (that would change the contract): cancelled is failed + CANCELLED.
+    return ExecutionResult(
+        tool=operation,
+        tool_version=__version__,
+        run_id=uuid.uuid4().hex,
+        status=Status.FAILED,
+        started_at=started_at,
+        duration_ms=int((time.monotonic() - t0) * 1000),
+        errors=(Issue("CANCELLED", "interrupted by the user", ErrorCategory.EXECUTION),),
+    )
+
+
 def _raise_on_sigterm(signum: int, frame: object) -> None:
     raise SystemExit(128 + signum)
 
@@ -81,11 +97,14 @@ def main(
         return int(ExitCode.INVALID_INPUT)
 
     operation, params = build(args)
+    started_at, t0 = datetime.now(UTC), time.monotonic()
     previous = signal.signal(signal.SIGTERM, _raise_on_sigterm)
     try:
         with dispatcher_factory() as dispatcher:
             outcome = dispatcher.dispatch(operation, params)
     except KeyboardInterrupt:
+        if args.json:
+            print(_cancelled(operation, started_at, t0).to_json())
         print("interrupted", file=sys.stderr)
         return 130
     finally:

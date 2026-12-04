@@ -73,20 +73,29 @@ class Dispatcher:
         self._new_run_id = new_run_id
         self._lock = threading.RLock()
         self._factories: dict[str, HandlerFactory] = {}
+        self._tiers: dict[str, str | None] = {}
         self._handlers: dict[str, Handler] = {}  # insertion order == start order
         self._runs: dict[str, ActiveRun] = {}
         self._closed = False
 
     # -- registry ---------------------------------------------------------------------
 
-    def register(self, name: str, factory: HandlerFactory) -> None:
+    def register(
+        self, name: str, factory: HandlerFactory, *, safety_tier: str | None = None
+    ) -> None:
         with self._lock:
             if name in self._factories:
                 raise ValueError(f"operation already registered: {name}")
             self._factories[name] = factory
+            self._tiers[name] = safety_tier
 
     def register_handler(self, handler_cls: type[Handler]) -> None:
-        self.register(handler_cls.name, handler_cls)
+        self.register(handler_cls.name, handler_cls, safety_tier=handler_cls.safety_tier)
+
+    def safety_tier(self, operation: str) -> str | None:
+        """The declared safety tier of a registered operation, without starting it."""
+        with self._lock:
+            return self._tiers.get(operation)
 
     def operations(self) -> list[str]:
         with self._lock:
@@ -133,6 +142,7 @@ class Dispatcher:
                 warnings=outcome.warnings,
                 errors=outcome.errors,
                 artifacts=outcome.artifacts,
+                safety_tier=self.safety_tier(operation),
             )
             return DispatchResult(result, MappingProxyType(dict(outcome.report)))
 

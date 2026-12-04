@@ -107,3 +107,21 @@ def test_artifact_paths_must_stay_relative(path):
 
 def test_timestamps_serialize_as_utc_z():
     assert _result().to_dict()["started_at"] == "2026-12-05T01:00:00Z"
+
+
+def test_safety_tier_and_classification_round_trip_and_are_omitted_when_unset():
+    plain = _result()
+    assert "safety_tier" not in plain.to_dict() and "classification" not in plain.to_dict()
+    tagged = _result(safety_tier="S2", classification="internal")
+    again = ExecutionResult.from_json(tagged.to_json())
+    assert (again.safety_tier, again.classification) == ("S2", "internal")
+
+
+def test_unknown_safety_tier_is_rejected():
+    with pytest.raises(ContractError):
+        _result(safety_tier="S9")
+
+
+def test_target_user_round_trips():
+    result = _result(target=Target(platform="oracle", user="debox_reader"))
+    assert ExecutionResult.from_json(result.to_json()).target.user == "debox_reader"
