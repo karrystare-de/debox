@@ -10,6 +10,9 @@ dependencies = []
 oracle = [
     "oracledb>=3.0",
 ]
+data = [
+    "pyarrow>=17",
+]
 
 [project.scripts]
 debox = "debox.cli:main"
