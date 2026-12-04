@@ -11,9 +11,14 @@ operations are available from Python:
 import debox
 
 with debox.session() as d:  # handlers are shut down when the block exits
-    out = d.dispatch("oracle.permissions", {"dsn": "localhost:1521/FREEPDB1",
-                                            "user": "debox_reader",
-                                            "tables": ["debox_owner.customers"]})
+    out = d.dispatch(
+        "oracle.permissions",
+        {
+            "dsn": "localhost:1521/FREEPDB1",
+            "user": "debox_reader",
+            "tables": ["debox_owner.customers"],
+        },
+    )
 print(out.result.status, out.report["proposed_grants"])
 ```
 
