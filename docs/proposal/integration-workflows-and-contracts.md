@@ -85,8 +85,15 @@ Store profiles in a separate vault, ordinary control state in SQLite, analytical
 ├── cache/
 ├── artifacts/
 ├── logs/
-├── templates/
-└── backups/
+├── templates/      # copied from the pristine templates in the source tree by `debox init`
+├── queries/        # saved query revisions
+├── recipes/
+├── mappings/       # mapping projects and revisions
+└── assets/         # asset records and notes
+
+~/.debox-backups/   # dedicated local backup store, outside the state directory and any Git worktree
+├── objects/        # content-addressed by SHA-256
+└── <backup-id>/manifest.json
 ```
 
 ## Composable workflows

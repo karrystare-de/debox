@@ -2,7 +2,7 @@
 
 A portable data engineering toolbox: small, independently useful CLI tools and Python
 libraries that share versioned, machine-readable contracts. Design docs live in
-[`docs/`](docs/design-proposal.md).
+[`docs/proposal/`](docs/proposal/design-proposal.md).
 
 ## Setup
 
@@ -36,13 +36,16 @@ unless selected. See [`connections/oracle/`](connections/oracle/README.md) for t
 | `connections/oracle/` | Oracle setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
-| `docs/` | Proposal, design notes and decisions |
+| `docs/proposal/` | Proposal, design notes and decisions |
+| `docs/plans/` | Implementation plans |
 
 Other directories from the design proposal (`tools/`, `components/`,
 `apps/`, `notebooks/`) are added as the first assets land.
 
 Local state (profiles, registries, DuckDB files, extracts, logs) lives in a workspace
-outside the repository, by default `~/.debox/`. Never commit credentials or private data.
+outside the repository, by default `~/.debox/`, and is protected by the local backup flow
+(`debox backup`), not by Git. Git holds fresh source only: never commit credentials, private
+data or anything `debox init` or day-to-day use creates.
 
 ## Handlers and dispatch
 

@@ -42,7 +42,7 @@ Build a portable collection of engineering utilities that can be run independent
 | 1. Personal infrastructure | Look up connections and shared settings | SQLite connection profiles and secret references, namespaced configuration, query and snippet registry |
 | 2. Reusable toolbox | Perform individual engineering tasks from the command line or a script | Connection tests, metadata collection, capability checks, extracts, validation, profiling and reconciliation |
 | 3. Engineering applications | Combine tools into repeatable workflows | Dataset registry, extraction manager, DuckDB and JupyterLab workbench |
-| 4. Engineering workspace | Capture, discover, relate and develop engineering assets | Searchable registry, idea inbox, design documents, component library, Git history and IDE integration |
+| 4. Engineering workspace | Capture, discover, relate and develop engineering assets | Searchable registry, idea inbox, design documents, component library, history of referenced source repositories and IDE integration |
 
 The toolbox should run without the workspace UI. An individual connector should document its prerequisites, authentication, minimum setup, a sample invocation, expected output, and common errors. Shared contracts make it possible to combine tools while retaining vendor-specific metadata where it matters.
 
@@ -89,26 +89,28 @@ Use portable files such as Parquet for snapshots, DuckDB for local SQL, and SQLi
 
 ## Project layout
 
-Keep the proposal in `docs/`. Introduce directories as the first assets land.
+Keep the proposal and its source pages in `docs/proposal/` and implementation plans in `docs/plans/`. Introduce directories as the first assets land.
 
 | Path | Contents |
 | --- | --- |
-| `docs/` | Proposal, design notes and decisions |
+| `docs/proposal/` | Proposal, design notes, decisions and source pages |
+| `docs/plans/` | Implementation plans |
 | `connections/<engine>/` | Standalone scripts, setup instructions and example configuration |
 | `tools/` | Reusable metadata, validation, extraction and reconciliation utilities |
 | `components/` | Reusable libraries and code intended for integration |
 | `apps/` | Vault, workbench and workspace application code |
-| `notebooks/` | Shareable examples and reproducible analyses |
+| `notebooks/` | Shareable examples and reproducible analyses, committed without outputs |
 
-Keep credentials, local vault files, private datasets and generated outputs outside versioned source.
+Git stores only fresh source: code, tests, synthetic fixtures, documentation and pristine templates, exactly as a new checkout needs them. Nothing that `debox init` or day-to-day use creates is committed. That includes profiles, registries, saved queries, recipes, mapping projects, workspaces, notebooks with outputs, datasets, catalog snapshots, asset records, logs and backups. All of it lives in the local state directory and is protected by a dedicated local backup flow, not by Git. See [State, backup and source control](architecture.md#state-backup-and-source-control).
 
 ## Delivery plan
 
 1. **Standalone Oracle tools.** Document setup and deliver a connection test, account capability report, metadata snapshot and bounded extract. Verify each tool using an authorized account or a disposable fixture.
 2. **Integrated analytical workflow.** Add SQLite profiles, keyring resolution, dataset manifests and one JupyterLab notebook that transforms an extract with DuckDB.
-3. **Portability and reuse.** Add a second engine, compare normalized metadata across engines and add dataset reconciliation. Extract shared library code where the two implementations establish reusable behavior.
-4. **Engineering workspace.** Add the file-backed asset registry, search, lifecycle and relationship tracking. Link assets to their source, notebooks and IDE entry points.
+3. **Portability, reuse and mapping.** Add a second engine, compare normalized metadata across engines, add dataset reconciliation and the manual mapping studio with its approval gate. Extract shared library code where the two implementations establish reusable behavior.
+4. **State protection.** Add the dedicated local backup flow (create, verify by restore, list, prune) for every stateful item, before user-authored assets accumulate.
+5. **Engineering workspace.** Add the file-backed asset registry, search, lifecycle and relationship tracking. Link assets to their source, notebooks and IDE entry points.
 
 ## Design checks
 
-The integrated workflow should produce a reusable, traceable extract without putting credentials in persisted artifacts. Database inspection should use scoped identities and report unsupported or unverified capabilities explicitly. Cost controls should be available before running large profiles or extracts. Native DDL and type details should remain available alongside the normalized representation. The early milestones should remain useful on their own if the workspace UI is deferred.
+The integrated workflow should produce a reusable, traceable extract without putting credentials in persisted artifacts. Database inspection should use scoped identities and report unsupported or unverified capabilities explicitly. Cost controls should be available before running large profiles or extracts. Native DDL and type details should remain available alongside the normalized representation. A fresh checkout should contain no initialized state, and every stateful item should be recoverable from a verified local backup. The early milestones should remain useful on their own if the workspace UI is deferred.

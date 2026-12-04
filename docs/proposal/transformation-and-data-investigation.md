@@ -88,6 +88,8 @@ Show a bounded preview, schema and descriptive statistics together. Carry the in
 
 For a customer migration, map CLIENT_NO to customer_id directly, trim CLIENT_NM into full_name, parse DOB into birth_date and review the lookup from BRANCH_CD to branch_id. Keep CUSTOMER_GRP visible as unmapped until a decision is recorded.
 
+The mapping studio is delivered in milestone 3 with reconciliation, so migrations have an approval gate from the start. Mapping projects and revisions are local state, backed up with the dedicated backup flow.
+
 Proposed review model. Version field rules and value lookups together. Import spreadsheet review as a draft, report conflicts and unmapped values, and generate executable SQL or Python from an approved revision.
 
 | Utility | Description |

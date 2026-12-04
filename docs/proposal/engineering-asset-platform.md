@@ -4,7 +4,7 @@
 
 **Source material:** [Page 3](Pages/Page%203.md)
 
-Treat the engineering workspace as a file-backed project catalog. Use SQLite as a rebuildable index and Git for changes to source and documents. Keep execution optional for each asset.
+Treat the engineering workspace as a file-backed project catalog. Asset records and notes are local state under the debox state directory and are protected by the dedicated backup flow. Source code of components and projects stays in its own repositories and is registered by reference, so Git history comes from those repositories. Use SQLite as a rebuildable index. Keep execution optional for each asset.
 
 ## Asset layout and manifest
 
@@ -70,9 +70,9 @@ Proposed import behavior. Validate paths and asset ID uniqueness while indexing.
 
 | Content | Recommended storage |
 | --- | --- |
-| Asset metadata | YAML + SQLite index |
-| Source code | Files + Git |
-| Ideas and knowledge | Markdown |
+| Asset metadata | YAML in local state + rebuildable SQLite index (backed up locally) |
+| Source code | Its own Git repository, referenced by path |
+| Ideas and knowledge | Markdown in local state (backed up locally) |
 | Architecture diagrams | Mermaid, PlantUML, SVG |
 | Development notebooks | Jupyter notebook files |
 | Relationships | SQLite, optionally mirrored in asset manifests |

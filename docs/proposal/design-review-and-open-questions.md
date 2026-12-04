@@ -179,6 +179,10 @@ Keep failures and unsupported observations discoverable. Verify visible coverage
 
 - An exported notebook or context bundle excludes secrets and links to reproducible input versions.
 
+- A verified backup restored into an empty state directory recovers profiles, registries, mapping projects, workspaces and asset records. Profiles report that secrets must be re-bound.
+
+- A fresh checkout contains no initialized state, and CI fails if a state file is committed.
+
 ## Decisions to revisit
 
 Compare a VS Code extension and local portal after observing actual search workflows. Validate the second connector against the hardest observed type and catalog differences. Revisit scheduler ownership after CLI cancellation, retry and run history have consistent contracts.

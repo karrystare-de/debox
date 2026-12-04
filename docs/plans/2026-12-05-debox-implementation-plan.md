@@ -1,0 +1,768 @@
+# debox Implementation Plan
+
+> **For agentic workers:** execute task by task. Each task is red → green → commit. Checkboxes (`- [ ]`) track progress; `- [x]` is already on `main`. Do not start a phase until the previous phase's acceptance check passes. Follow `CLAUDE.md`: every operation is a `Handler` run through the `Dispatcher`, and engine code lives behind `DatabaseAdapter`.
+
+**Goal:** Build debox across all four layers of the [design proposal](../proposal/design-proposal.md): personal infrastructure, reusable toolbox, engineering applications and the engineering workspace. A dedicated local backup flow protects all state. Git holds fresh source only.
+
+**Baseline:** `main` at `f9a9af8` (fetched 2026-12-05). This revision is rebased on that code. Earlier drafts assumed a different module layout, different exit codes and a different fixture schema.
+
+**Architecture (as built on main):**
+- `debox.contracts`: versioned `ExecutionResult`, `DatasetManifest` (`to_json`, `write(dir)`, `load`, `verify(dir) -> list[str]`), `ManifestFile.from_path` (hashes the file), `CatalogSnapshot`, `ErrorCategory`, `ExitCode`. Exit codes: 0 ok/partial, 1 execution, 2 invalid input, 3 permission, 4 unsupported, 5 quality.
+- `debox.runtime`: `Handler` lifecycle (`on_init` / `on_handle` / `on_shutdown`, state machine) and the `Dispatcher` (tracks active runs, turns failures into results, reports unexpected exceptions by type name only).
+- `debox.handlers.build_dispatcher(settings, adapters=...)` registers everything. Dependencies are injected through constructors.
+- `debox.modules.database`: `DatabaseAdapter` plus capability components (`connection_probe`, `permissions`, `catalog`), engine-neutral `db.*` handlers, the `debox db …` CLI, and `SnapshotWriter` (atomic staging → `os.replace`).
+- `debox.modules.database.types.oracle`: settings (`DEBOX_ORACLE_PASSWORD` / prompt), error diagnosis, connection test, permissions, catalog.
+- `connections/oracle/`: Docker fixture (`debox_owner` schema with `customers`, `accounts`, `transactions`, `daily_balances`, the `customer_balances` view; `debox_reader` through `debox_read_role`; `debox_minimal`). CI runs unit tests on Linux, macOS and Windows, plus an Oracle service-container job.
+
+**New code follows the same shape:** each area is a package `src/debox/<area>/` with core functions, `handlers.py` (`register(dispatcher, …)`, called from `build_dispatcher`) and `cli.py` (`register(subparsers)`). Areas: `state`, `vault`, `registry`, `datasets`, `workbench`, `mapping`, `backup`, `workspace`. Handler names are `<area>.<operation>`.
+
+---
+
+## 0. Ground rules
+
+### 0.1 Git holds fresh source only
+
+The repository contains only what a fresh checkout needs: code, tests, synthetic fixtures, docs, CI and **pristine** templates. It never contains anything that `debox init` or day-to-day use creates.
+
+| Never committed (lives in `DEBOX_HOME`) | Committed |
+| --- | --- |
+| profiles, registries, lookups, saved queries and revisions, recipes, mapping projects, workspaces and their notebooks, datasets, catalog snapshots, exports, asset records and notes, logs, backups, `settings.toml` | `src/`, `tests/` (including `tests/fixtures/` synthetic data), `connections/<engine>/` fixtures, `docs/`, `src/debox/templates/` (pristine: `settings.example.toml`, a notebook template with no outputs, asset README skeletons) |
+
+Enforcement (Tasks 1.1, 2.1, 3B.6):
+- `debox init` copies pristine templates from package data into `DEBOX_HOME`. Tools never write into the source tree at runtime.
+- `state.guard.ensure_outside_worktree(path)` refuses `DEBOX_HOME`, the backup dir, asset roots and any `--output`/`--to` inside a Git worktree (`INVALID_INPUT` / `PATH_IN_SOURCE_TREE`).
+- A repository hygiene test in CI fails if a tracked file looks like state.
+
+### 0.2 Every stateful item has a class, and primary state is backed up locally
+
+| Class | Items | Protection |
+| --- | --- | --- |
+| **primary** | `vault/credentials.sqlite`, `state/registry.sqlite`, `templates/`, `queries/`, `recipes/`, `mappings/`, `workspaces/*/{workspace.toml,notebooks,queries}`, `assets/`, `config/settings.toml` | `debox backup create` (default tier) |
+| **data** | `datasets/*/*` published versions, `artifacts/catalog/*` snapshots, `workspaces/*/exports` | `--tier data` (deduplicated by SHA-256) |
+| **rebuildable** | `state/assets.sqlite`, `workspaces/*/workspace.duckdb`, `datasets/.staging`, `datasets/*/.claims`, `cache/`, `logs/` | Never backed up; rebuilt by `rebuild` commands |
+| **external** | keyring secrets | Never backed up; restored profiles report `REBIND REQUIRED` |
+
+Each area declares its items in `STATE_ITEMS` (Task 2.1), so the backup flow (Phase 3B), `doctor` and the hygiene test share one inventory. A new stateful file without a declared class fails a unit test.
+
+### 0.3 Data mapping is in milestone 3
+
+The manual mapping studio and its approval gate are in Phase 3 (Tasks 3.7–3.10). The docs' acceptance scenario *"imported mapping rows with ambiguous keys enter review and cannot generate an approved migration"* is part of milestone 3 acceptance.
+
+## 1. Layer coverage
+
+| Layer | Scope | Phase | Tasks |
+| --- | --- | --- | --- |
+| **1. Personal infrastructure** | `debox init`, settings, connection vault, keyring secrets, lookup registry, query registry | P2, P3 | 2.1–2.6, 3.6 |
+| **2. Reusable toolbox** | connection test ✓, permissions ✓, catalog ✓, extract, DDL, Postgres, profiling, quality, reconciliation, catalog diff | P1, P3 | 1.1–1.5, 3.1–3.5 |
+| **3. Engineering applications** | dataset publication and registry, run history, extraction cache, DuckDB workbench, notebook, recipes, **mapping studio** | P1, P2, P3 | 1.2, 2.7–2.14, 3.7–3.10 |
+| **4. Engineering workspace** | assets in local state, FTS search, inbox, lifecycle, relationships, pages, IDE links, knowledge notes, context bundle | P4 | 4.1–4.8 |
+| **State protection** | inventory, backup create/verify/restore/list/prune, repo hygiene | P3B | 3B.1–3B.6 |
+| Cross-cutting | contracts ✓, dispatcher ✓, doctor, scanning, retention | P1, P5 | 1.1, 5.1–5.4 |
+
+Delivery order: P1 → P2 → P3 → **P3B** → P4 → P5. Backup lands before the workspace because user-authored assets are the first state that cannot be recreated by re-running something.
+
+## 2. Decisions
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| Module layout | Keep main's layout; new top-level areas under `src/debox/<area>/` | Matches `CLAUDE.md`. Database engines stay under `modules/database/types/` |
+| Exit codes, result, manifest | Use main's `debox.contracts`; changes are additive only | Readers ignore unknown fields and reject other schema versions |
+| Cancellation status | No new `Status` value. Ctrl-C → `failed` with code `CANCELLED` | A new enum value would break the contract (`schema_version` bump) |
+| Catalog format | Keep JSONL snapshots as built | Already tested. DuckDB reads JSONL directly for diffs |
+| Extract format | Parquet through a new `data` extra (`pyarrow`, `duckdb`) | Core install stays dependency-free, as on main |
+| Oracle driver | `oracledb>=3.4` in the `oracle` extra (main pins `>=3.0`) | 3.4 adds per-call `fetch_decimals` / `requested_schema` (verified, §R) |
+| Secrets | OS keyring; explicit env/prompt mode stays (`DEBOX_ORACLE_PASSWORD`) | As in the docs; external providers wait for a trigger (§6) |
+| Asset storage | `DEBOX_HOME/assets/` (primary state, backed up). Component source stays in its own repos, referenced by path | Rule 0.1; the docs were updated to match |
+| Backup store | `~/.debox-backups` (setting `backup.dir`), content-addressed, outside `DEBOX_HOME` and outside any worktree | Dedicated, local, separate backup flow |
+| Knowledge store | Folded into assets (types `knowledge`, `runbook`, `decision`) | One file + FTS index instead of two stores |
+| UI | CLI + JupyterLab + editor links | The docs defer the portal / extension choice |
+
+## 3. Runtime layout and settings
+
+```text
+~/.debox/                         # DEBOX_HOME, 0700, never inside a git worktree
+├── config/settings.toml          # from templates/settings.example.toml on init      [primary]
+├── vault/credentials.sqlite      # profiles + secret refs (no secret values)          [primary]
+├── state/registry.sqlite         # lookups, queries, runs, datasets, mappings index   [primary]
+├── state/assets.sqlite           # asset FTS/edge index                               [rebuildable]
+├── templates/                    # copied pristine templates (user may customize)     [primary]
+├── queries/<engine>/<name>.<rev>.sql                                                  [primary]
+├── recipes/<name>.toml                                                                [primary]
+├── mappings/<project>/{project.toml, revisions/rNNNN.json}                            [primary]
+├── assets/<type>/<id>/{asset.yaml, README.md, …}                                      [primary]
+├── workspaces/<name>/{workspace.toml, notebooks/, queries/}                           [primary]
+├── workspaces/<name>/workspace.duckdb                                                 [rebuildable]
+├── workspaces/<name>/exports/                                                         [data]
+├── datasets/<name>/<version_id>/{part-*.parquet, manifest.json}                       [data]
+├── datasets/.staging/  datasets/<name>/.claims/                                       [rebuildable]
+├── artifacts/catalog/<run_id>/   # db.catalog snapshots (main's default)              [data]
+├── cache/  logs/                                                                      [rebuildable]
+~/.debox-backups/                 # backup.dir, 0700, outside DEBOX_HOME and worktrees
+├── objects/<aa>/<sha256>
+└── <backup_id>/{manifest.json, verified.json}
+```
+
+`src/debox/templates/settings.example.toml` (pristine, committed):
+
+```toml
+[defaults]
+max_rows = 100_000
+max_bytes = "1GiB"
+batch_size = 10_000
+timeout_s = 30
+[extract]
+number_scale = 10                       # unconstrained NUMBER / numeric
+[workspace]
+editor = "code"
+asset_roots = []                        # extra roots outside any worktree; DEBOX_HOME/assets is always included
+[backup]
+dir = "~/.debox-backups"
+keep_last = 10
+[retention]
+staging_hours = 24
+default_days = 90
+[classification]
+by_environment = { prod = "confidential", uat = "internal", dev = "internal" }
+```
+
+Precedence: CLI flags > project `debox.toml` (a git-root file, **read-only**; debox never writes it) > `settings.toml` > built-ins. `state.settings.load()` rejects unknown keys (`BAD_SETTING`). The CLI passes the merged mapping as `Dispatcher(settings)`, where `home` already exists on main.
+
+---
+
+## Phase 1 — Milestone 1: standalone Oracle tools (finish)
+
+### Already on main
+
+- [x] Scaffold: uv, Python 3.12, ruff, pytest markers, CI matrix (Linux/macOS/Windows) plus an Oracle integration job.
+- [x] Disposable Oracle fixture in `connections/oracle/` with scoped accounts.
+- [x] Contracts: `ExecutionResult`, `DatasetManifest`, `CatalogSnapshot`, error categories, exit codes.
+- [x] `Handler` lifecycle and `Dispatcher`; `debox.run` / `debox.session`; `system.operations`.
+- [x] `db.connection_test`, `db.permissions`, `db.catalog` (normalized JSONL with `native`, coverage, collection errors, atomic publish).
+- [x] Redaction: handler errors carry no credentials, and unexpected exceptions are reported by type name.
+
+### Task 1.1: Additive contract fields and the source-tree guard
+
+**Files:** modify `src/debox/contracts/result.py`, `src/debox/modules/database/handlers.py`, `src/debox/cli.py`; create `src/debox/state/guard.py`; tests
+
+- [ ] `Target` gains optional `user` (the authorization identity) and `ExecutionResult` gains optional `safety_tier` (`S0`–`S5`) and `classification`. Both are omitted from JSON when `None`. Test: a round trip, plus `tests/fixtures/contracts/result_partial.json` still loads.
+- [ ] Each `db.*` handler declares `safety_tier: ClassVar[str]` (`connection_test`, `permissions`, `catalog`: S1). The dispatcher copies it into the result, and `system.operations` lists tiers.
+- [ ] `guard.ensure_outside_worktree(path)` walks up from the resolved path looking for a `.git` dir or file. If one is found it raises `HandlerError(INVALID_INPUT, "PATH_IN_SOURCE_TREE", …)` naming only the worktree root.
+- [ ] Apply it in `CatalogHandler._destination` for an explicit `output`. Tests: an output inside a temporary `git init` dir is refused; the default `DEBOX_HOME` path is accepted.
+- [ ] Ctrl-C: the existing `KeyboardInterrupt` branch in `cli.py` emits a `failed` result with issue code `CANCELLED` (category `execution`, exit 1) when `--json` is set. Test with a fake handler that raises `KeyboardInterrupt`.
+- [ ] Commit: `feat: safety tier, auth identity and source-tree guard`.
+
+### Task 1.2: Dataset publication writer (Layer 3 core)
+
+**Files:** create `src/debox/datasets/publish.py`, `tests/unit/test_dataset_publish.py`; `pyproject.toml` extra `data = ["pyarrow>=17", "duckdb>=1.1"]`
+
+This follows the `SnapshotWriter` pattern. `DatasetManifest.version` is an int, so versions are claimed atomically without needing a registry:
+
+```python
+NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
+
+class DatasetWriter:
+    """Stage files, then publish one immutable version. Mirrors SnapshotWriter."""
+    def __init__(self, home: Path, dataset: str, run_id: str):
+        if not NAME.match(dataset):
+            raise HandlerError(ErrorCategory.INVALID_INPUT, "BAD_DATASET_NAME",
+                               "dataset names are lowercase [a-z0-9_.-]")
+        self.root, self.dataset, self.run_id = home / "datasets", dataset, run_id
+        self.staging = self.root / ".staging" / f"{dataset}--{run_id}"
+        self.staging.mkdir(parents=True)
+
+    def _claim_version(self) -> int:
+        claims = self.root / self.dataset / ".claims"
+        claims.mkdir(parents=True, exist_ok=True)
+        n = 1 + max((int(p.name) for p in claims.iterdir() if p.name.isdigit()), default=0)
+        while True:
+            try:
+                (claims / str(n)).mkdir()      # atomic exclusive claim on every OS
+                return n
+            except FileExistsError:
+                n += 1
+
+    def publish(self, *, row_count: int, columns, source, fmt="parquet", tool, tool_version) -> DatasetManifest:
+        import pyarrow.parquet as pq           # lazy: core install has no pyarrow
+        files = sorted(p.relative_to(self.staging).as_posix()
+                       for p in self.staging.rglob("*") if p.is_file())
+        if fmt == "parquet":
+            rows = sum(pq.ParquetFile(self.staging / f).metadata.num_rows for f in files)
+            if rows != row_count:
+                raise HandlerError(ErrorCategory.EXECUTION, "ROW_COUNT_MISMATCH", f"{rows} != {row_count}")
+        version = self._claim_version()
+        manifest = DatasetManifest(
+            dataset=self.dataset, dataset_id=self.dataset, version=version,
+            version_id=f"{self.dataset}-v{version}-{self.run_id[:8]}", run_id=self.run_id,
+            format=fmt, files=tuple(ManifestFile.from_path(self.staging, f) for f in files),
+            row_count=row_count, columns=tuple(columns), extracted_at=now_utc(),
+            source=source, tool=tool, tool_version=tool_version)
+        manifest.write(self.staging)
+        _fsync_tree(self.staging)              # files + manifest durable before visible
+        final = self.root / self.dataset / manifest.version_id
+        os.rename(self.staging, final)         # same filesystem; fails if final exists
+        _fsync_dir(final.parent)               # no-op on Windows (directories cannot be opened)
+        return manifest
+
+    def discard(self) -> None:
+        shutil.rmtree(self.staging, ignore_errors=True)
+```
+
+- [ ] Tests: publish → `DatasetManifest.load(...).verify(dir) == []`; a row mismatch leaves no version; two writers for the same dataset get versions 1 and 2 (thread test); invalid names are refused; `discard` removes staging; a crashed claim (a claim dir with no version) leaves a gap and is never reused.
+- [ ] Commit: `feat: atomic dataset publication with claimed versions`.
+
+### Task 1.3: `extract` capability and Oracle batch reader
+
+**Files:** modify `src/debox/modules/database/adapter.py` (`EXTRACT = "extract"`, `BatchReader` protocol, `DatabaseAdapter.extract: BatchReader | None`); create `src/debox/modules/database/types/oracle/extract.py`; tests
+
+```python
+class BatchReader(Protocol):
+    def describe(self, connection, sql: str, binds: Mapping[str, Any]) -> ExtractSchema: ...
+        # arrow schema + columns [{name, type, native_type}] + warnings; parse only, no fetch
+    def batches(self, connection, sql: str, binds, size: int, schema) -> Iterator["pa.Table"]: ...
+    def table_sql(self, connection, owner: str, table: str, columns: list[str] | None,
+                  where: str | None, limit: int) -> str: ...   # validated, quoted identifiers
+    def cancel(self, connection) -> None: ...
+```
+
+- [ ] Oracle type policy, built from `cursor.parse()` + `cursor.description` and passed to `fetch_df_batches(..., fetch_decimals=True, requested_schema=schema)`. Each decision lands in the manifest `columns` (`type`, `native_type`):
+
+  | Oracle | Driver default | debox requests | Note |
+  | --- | --- | --- | --- |
+  | `NUMBER(p,s)` s>0 | DOUBLE | `decimal128(p,s)` | exact |
+  | `NUMBER(p,0)` p≤18 / p>18 | INT64 / DOUBLE | `int64` / `decimal128(p,0)` | exact |
+  | `NUMBER` unconstrained, expressions | DOUBLE | `decimal128(38, number_scale)` | warn `UNCONSTRAINED_NUMBER`; `--number-as double` |
+  | `DATE` | timestamp[s] | same | wall clock, no tz |
+  | `TIMESTAMP WITH [LOCAL] TIME ZONE` | timestamp, **offset dropped** | table mode: `SYS_EXTRACT_UTC(col)` → `timestamp(unit,"UTC")` | query mode warns `TZ_OFFSET_DROPPED` |
+  | `VARCHAR2`/`NVARCHAR2`/`CLOB`/`NCLOB` | large_string | same | LOB ≤ 1 GB |
+  | `BLOB`/`RAW` | large_binary | same | |
+  | others (XMLTYPE, SDO_GEOMETRY, object types) | exception | — | refused up front: `UNSUPPORTED_COLUMN_TYPE` with the column names; `--exclude-columns` |
+
+- [ ] `table_sql` validates owner, table and columns against `all_tab_columns`, quotes identifiers, and uses `FETCH FIRST :limit ROWS ONLY` with `limit = max_rows + 1`, so truncation can be detected (Oracle 12c+; add to the support matrix). `--where` is trusted operator input; values still go through binds.
+- [ ] Unit tests: a fake cursor description for every row of the table; the unsupported-type refusal.
+- [ ] Bump `oracle = ["oracledb>=3.4"]` and refresh `uv.lock`.
+- [ ] Commit: `feat: Oracle batch reader with exact type policy`.
+
+### Task 1.4: `db.extract` handler (Layer 2 → Layer 3)
+
+**Files:** modify `src/debox/modules/database/handlers.py`, `cli.py`, `contracts/manifest.py` (additive `SourceReference.bind_hashes`); tests in `tests/unit/test_database_handlers.py` (fake adapter) and `tests/integration/oracle/test_extract.py`
+
+- [ ] `ExtractHandler(DatabaseHandler)`: `name = "db.extract"`, `capability = EXTRACT`, `safety_tier = "S2"`. `extra_params`: `dataset`, `table` | `sql`, `where`, `binds`, `columns`, `exclude_columns`, `max_rows`, `max_bytes`, `batch_size`, `dry_run`, `number_as`.
+- [ ] Flow:
+  1. Validate params, then check the disk budget (`shutil.disk_usage(home/"datasets").free >= 2*max_bytes`, else `DISK_BUDGET`).
+  2. `describe`. With `dry_run`, return the SQL, bind **names**, limits, schema and destination without fetching.
+  3. Create a `DatasetWriter` and loop over `batches`: `tbl.cast(schema)` (on failure `SCHEMA_DRIFT`), slice at `max_rows`, stop past `max_bytes`, and report `context.progress` when available (Task 2.7).
+  4. Close the generator in `finally`. With zero rows, write `schema.empty_table()`.
+  5. `publish`, and return `Outcome(report={dataset, version, version_id, truncated, type_warnings})` with the artifact `{type: dataset, format: parquet, path: datasets/<name>/<version_id>}`.
+- [ ] `SourceReference`: `connection` = profile name or `None`, `query_hash` = sha256 of the SQL, `run_date` when given, and the additive `bind_hashes: {name: sha256}` (omitted when empty). Bind values are never stored.
+- [ ] Handled failures call `writer.discard()`. A hard crash leaves staging for `dataset.clean_staging` (Task 2.12). Test: the fake adapter raises after 2 batches → no version dir, `failed`, staging gone.
+- [ ] CLI: `debox db extract --platform oracle (--table OWNER.T | --sql-file F) --dataset NAME [--where … --bind k=v …] [--max-rows N] [--dry-run]`.
+- [ ] Integration (fixture, `debox_reader`): extract `DEBOX_OWNER.CUSTOMERS`; `test_decimal_roundtrip`, `test_timezone_roundtrip`, `test_unicode_roundtrip`, `test_null_roundtrip` (add NVARCHAR2/TSTZ/NULL/DST-boundary rows to `connections/oracle/fixture/setup.sql` in the same commit if missing); `test_resource_cleanup` (after a `max_rows` break, a second extract on the same handler works); `test_query_cancellation` (cartesian query, 2 s `call_timeout` → `TIMEOUT`, and the connection is still usable).
+- [ ] Commit: `feat: db.extract with bounded, exact-typed Parquet publication`.
+
+### Task 1.5: `ddl` capability and `db.ddl` handler
+
+**Files:** `adapter.py` (`DDL = "ddl"`), `types/oracle/ddl.py`, `handlers.py`, `cli.py`, tests
+
+- [ ] Oracle: `DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE)`, then `GET_DDL(type, name, owner)` per object. Objects come from a given catalog snapshot (`--snapshot DIR`) or an `ALL_OBJECTS` listing. Order with `graphlib.TopologicalSorter` over snapshot `dependencies`; cycles become warnings.
+- [ ] Output: a `DatasetWriter` version with `format="sql"`, files `ddl/<owner>/<type>/<name>.sql` + `order.txt`, and `row_count` = object count. Denied objects (`ORA-31603`) → `partial`.
+- [ ] Integration: `debox_reader` → partial with denials; the owner → full, tables before views.
+- [ ] Commit: `feat: db.ddl export in dependency order`.
+
+**Phase 1 acceptance (milestone 1):** CI's Oracle job passes `uv run pytest -m oracle` including extract, DDL and round trips. A clean checkout plus the fixture produces a catalog snapshot and an extract as `debox_reader`, with machine-readable results and no credentials in any output.
+
+---
+
+## Phase 2 — Milestone 2: personal infrastructure + local analytical workflow
+
+### Task 2.1: `debox init`, settings, state inventory
+
+**Files:** create `src/debox/state/{__init__,paths,settings,inventory,init,handlers,cli}.py`, `src/debox/templates/{settings.example.toml,notebook/reconciliation.ipynb,assets/*.md}` (package data in the wheel), tests
+
+- [ ] `paths.home(settings)` uses `settings["home"]`, then `DEBOX_HOME`, then `~/.debox`, through `guard.ensure_outside_worktree`, and creates the dir `0700` (POSIX).
+- [ ] `inventory.StateItem(glob, cls, kind)` with `cls ∈ {primary, data, rebuildable, external}` and `kind ∈ {sqlite, file, dir}`. Each area module exposes `STATE_ITEMS`. `inventory.all_items()` collects them, and `inventory.classify(path)` returns the single matching item.
+- [ ] Handler `state.init` (CLI `debox init`): creates the layout, copies templates without overwriting, writes `settings.toml` from the example if missing, and reports what it created. It is idempotent.
+- [ ] Tests: init twice → the second run creates nothing; init into a worktree is refused; **inventory completeness**: after a smoke scenario (init + fake extract + lookup set + workspace create), every file under `DEBOX_HOME` classifies to exactly one item.
+- [ ] Commit: `feat: debox init with pristine templates and state inventory`.
+
+### Task 2.2: SQLite helper with migrations
+
+**Files:** `src/debox/state/sqlite.py`, tests
+
+```python
+def open_db(path: Path, migrations: list[str]) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    for pragma in ("foreign_keys = ON", "journal_mode = WAL", "busy_timeout = 5000"):
+        con.execute(f"PRAGMA {pragma}")
+    v = con.execute("PRAGMA user_version").fetchone()[0]
+    if v > len(migrations):
+        raise HandlerError(ErrorCategory.UNSUPPORTED, "STATE_TOO_NEW",
+                           f"{path.name} schema v{v} is newer than this debox (v{len(migrations)})")
+    for i, sql in enumerate(migrations[v:], start=v + 1):
+        con.executescript(f"BEGIN; {sql}; PRAGMA user_version = {i}; COMMIT;")
+    return con
+```
+
+- [ ] One shared `fts_query(text)` helper quotes each whitespace token as an FTS5 phrase. Test inputs: `ORA-01031`, `a:b`, `NEAR`, an unbalanced `"`.
+- [ ] Tests: idempotent migrations, `STATE_TOO_NEW`, file mode `0600` on POSIX, two concurrent writers under `busy_timeout`.
+- [ ] Commit: `feat: sqlite migrations helper`.
+
+### Task 2.3: Connection vault (`vault.*`)
+
+**Files:** `src/debox/vault/{profiles,handlers,cli}.py`, tests. DB `vault/credentials.sqlite` (primary).
+
+```sql
+CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, platform TEXT NOT NULL,
+  environment TEXT, params_json TEXT NOT NULL,   -- adapter connection_params only, never secrets
+  secret_ref TEXT, classification TEXT NOT NULL DEFAULT 'internal',
+  tags_json TEXT NOT NULL DEFAULT '[]', archived_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE profile_aliases (alias TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES profiles(id));
+CREATE TABLE connection_tests (run_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES profiles(id),
+  status TEXT NOT NULL, error_code TEXT, at TEXT NOT NULL);
+CREATE TABLE access_history (profile_id TEXT NOT NULL, operation TEXT NOT NULL, run_id TEXT, at TEXT NOT NULL);
+```
+
+- [ ] Handlers: `vault.add`, `vault.list`, `vault.show`, `vault.search`, `vault.edit`, `vault.rename` (keeps the id), `vault.clone`, `vault.archive`. `params_json` is validated against `adapter.connection_params` through the injected `AdapterRegistry`. `password`/`pwd`/`secret*` keys are refused (`SECRET_IN_SETTINGS`). The classification default comes from `settings.classification.by_environment`.
+- [ ] **Profile resolution for `db.*`:** inject a `ProfileResolver` into the database handlers (`build_dispatcher(..., profiles=…)`), the same constructor-injection pattern as adapters. When params contain `profile`, `DatabaseHandler._settings` merges the stored params under the explicit ones (explicit wins) and asks the resolver for the secret. Without the vault (resolver `None`), explicit params plus env/prompt keep working, so tools stay usable on their own. Every use writes `access_history` and fills `Target.profile` / `Target.user`.
+- [ ] Tests (fake adapter): rename keeps the id; alias/name/id resolution; secret keys refused; `db.connection_test` with `profile=` reaches the fake adapter with the merged params.
+- [ ] Commit: `feat: connection vault and profile resolution`.
+
+### Task 2.4: Keyring secrets (`vault.bind`, `vault.rotate`, `vault.test`)
+
+- [ ] `bind` uses `getpass` (or `--stdin`) and stores the value with `keyring.set_password("debox", profile_id, value)`, setting `secret_ref = "keyring:debox/<id>"`. `resolve` raises `SECRET_UNAVAILABLE` with a re-bind hint when the ref is missing, the keyring is locked or there is no backend.
+- [ ] `rotate` stores the new value under `<id>:next`, runs the adapter's connection probe, and promotes it only on success (`ROTATION_FAILED` otherwise).
+- [ ] `vault.test [NAME | --tag | --env] [--jobs 4]` runs a bounded `ThreadPoolExecutor` over probes, writes `connection_tests`, and isolates failures per profile.
+- [ ] README notes: macOS Keychain ACLs are tied to the Python binary (recreating `.venv` triggers a prompt); headless Linux needs Secret Service or the env-var mode.
+- [ ] Tests use an in-memory fake keyring backend; no secret appears in any result JSON or log.
+- [ ] Add the `vault = ["keyring>=25"]` extra, imported lazily.
+- [ ] Commit: `feat: keyring secret binding, rotation and group tests`.
+
+### Task 2.5: Profile import/export
+
+- [ ] `vault.export` is metadata-only (`secret_ref: null, rebind_required: true`), written to a path checked by `ensure_outside_worktree`. `vault.import` computes conflicts first; with conflicts and no `on_conflict` it writes nothing (`IMPORT_CONFLICTS`); otherwise it applies `skip|rename|replace` in one transaction.
+- [ ] Commit: `feat: metadata-only profile import/export`.
+
+### Task 2.6: Lookup registry (`registry.*`)
+
+**DB:** `state/registry.sqlite` migration 1.
+
+```sql
+CREATE TABLE lookups (namespace TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]', description TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (namespace, key));
+CREATE TABLE lookup_history (namespace TEXT, key TEXT, value_json TEXT, changed_at TEXT, op TEXT);
+CREATE VIRTUAL TABLE lookups_fts USING fts5(namespace, key, description, tags);  -- content-storing: contentless cannot DELETE
+```
+
+- [ ] Handlers `registry.set/get/list/search/delete/history/export/import/diff`. Import previews by default. History and FTS rows are written in the same transaction. The `defaults` namespace joins precedence under `settings.toml`.
+- [ ] Test, the docs' example: `debox.run("registry.set", {"namespace": "mappings", "key": "currency", "value": {"704": "VND", "840": "USD"}})`, then get.
+- [ ] Commit: `feat: lookup registry`.
+
+### Task 2.7: Run history (dispatcher hook)
+
+**Files:** `src/debox/runtime/dispatcher.py` (optional `run_store` injection), `src/debox/runtime/handler.py` (optional `HandlerContext.progress`), `src/debox/state/runs.py`, tests. Registry migration 2.
+
+```sql
+CREATE TABLE runs (run_id TEXT PRIMARY KEY, operation TEXT NOT NULL,
+  status TEXT NOT NULL,                     -- running | success | partial | failed | abandoned
+  attempt_of TEXT REFERENCES runs(run_id), params_json TEXT NOT NULL,   -- sanitized
+  pid INTEGER, heartbeat_at TEXT, safety_tier TEXT, started_at TEXT NOT NULL,
+  duration_ms INTEGER, error_code TEXT, result_json TEXT);
+CREATE TABLE run_events (run_id TEXT NOT NULL REFERENCES runs(run_id), at TEXT NOT NULL,
+  kind TEXT NOT NULL, detail_json TEXT);    -- phase | progress | timeout | cancel
+```
+
+- [ ] `Dispatcher(…, run_store=None)` calls `run_store.started(request)` before `handle` and `run_store.finished(result)` after. With no store, behaviour is unchanged and existing tests are untouched. `HandlerContext.progress(**counters)` defaults to a no-op and is throttled to 10 s. Events also go to `logs/<run_id>.jsonl`.
+- [ ] Sanitizing: values under `binds`, `password`, `secret*` and `vault.*` `value` keys are replaced by sha256.
+- [ ] Handlers `runs.list [--failed]`, `runs.show`, `runs.retry RUN_ID` (re-dispatches the stored params with `attempt_of`; refused if hashed values are not supplied again).
+- [ ] Tests: crash → `running` → `abandoned` once the pid is gone; retry linkage; `db.extract` progress events.
+- [ ] Commit: `feat: persistent run history and retries`.
+
+### Task 2.8: Dataset registry (`dataset.*`)
+
+Registry migration 3:
+
+```sql
+CREATE TABLE datasets (name TEXT PRIMARY KEY, tags_json TEXT NOT NULL DEFAULT '[]', purpose TEXT,
+  classification TEXT NOT NULL DEFAULT 'internal', retention_days INTEGER);
+CREATE TABLE dataset_versions (version_id TEXT PRIMARY KEY, dataset TEXT NOT NULL REFERENCES datasets(name),
+  version INTEGER NOT NULL, run_id TEXT, format TEXT, path TEXT NOT NULL UNIQUE, row_count INTEGER, bytes INTEGER,
+  manifest_sha256 TEXT NOT NULL, extracted_at TEXT NOT NULL, expired_at TEXT, cache_key TEXT, classification TEXT,
+  UNIQUE (dataset, version));
+CREATE TABLE dataset_inputs (version_id TEXT NOT NULL, input_version_id TEXT NOT NULL,
+  evidence TEXT NOT NULL DEFAULT 'declared', PRIMARY KEY (version_id, input_version_id));
+CREATE TABLE artifacts (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEGER, run_id TEXT,
+  source_version_id TEXT, kind TEXT, classification TEXT, created_at TEXT NOT NULL, retention_days INTEGER);
+```
+
+- [ ] `index(dir)` is idempotent and runs in one transaction. `db.extract` calls it after publish when a registry is injected. An indexing failure leaves the version on disk, and `dataset.rebuild` (scanning `datasets/*/*/manifest.json`, skipping `.staging` and `.claims`) recovers it.
+- [ ] Handlers `dataset.list/search/show/preview/validate/annotate/rebuild/expire`. `resolve("name" | "name@3" | version_id)`. `validate` = `DatasetManifest.verify()`.
+- [ ] Docs acceptance test: publish → delete `registry.sqlite` → rebuild → the version is found with the same `version`.
+- [ ] Commit: `feat: dataset registry with manifest rebuild`.
+
+### Task 2.9: DuckDB workbench (`ws.*`)
+
+- [ ] `ws.create` writes `workspaces/<n>/workspace.toml` (with `tomli-w`; inputs pinned as `name = "version_id"`), plus `notebooks/` and `queries/`.
+- [ ] `ws.attach` creates views over `read_parquet`, with the path literal's quotes doubled. Test under a dir containing `Công Việc` and an apostrophe.
+- [ ] `ws.sql` opens `read_only=True`. A writer lock conflict is mapped to `WORKSPACE_BUSY`.
+- [ ] `ws.materialize` runs `COPY (sql) TO staging` → `DatasetWriter`, with `source.input_version_ids` = the referenced pinned versions, then attaches the result.
+- [ ] `ws.load_file` handles csv/parquet/json/xlsx (xlsx via `openpyxl` in the `data` extra when the DuckDB excel extension is unavailable offline).
+- [ ] `ws.export` writes to `exports/`, checks classification (`confidential`/`restricted` need `--allow-classification`), records an `artifacts` row, and writes `.types.json` next to CSV/JSON.
+- [ ] Test: delete `workspace.duckdb` → `ws.attach --all` from `workspace.toml` → same results.
+- [ ] Commit: `feat: DuckDB workbench`.
+
+### Task 2.10: Python facade over the Dispatcher
+
+- [ ] `debox.Workspace(name)` methods (`extract`, `load_file`, `materialize`, `sql`, `export`) dispatch `ws.*` / `db.extract` through `debox.session(...)`, never core functions (`CLAUDE.md` rule). The test is the docs' worked example with a fake adapter.
+- [ ] Commit: `feat: Workspace facade`.
+
+### Task 2.11: Notebook template and recipes
+
+- [ ] The pristine template (no outputs, `execution_count: null`) lives in `src/debox/templates/notebook/`. `ws.notebook NAME` copies it into the workspace (user state) and starts JupyterLab (`notebook` extra).
+- [ ] `recipe.save NAME --from DATASET@N` writes `recipes/NAME.toml` (primary state): inputs `pinned:<version_id>|latest`, an ordered SQL list, params, outputs, and an optional quality rules file. `recipe.run` executes headless through `ws.materialize` and records the additive manifest field `recipe = {name, sha256}`.
+- [ ] `nb.reproduce PATH` runs `nbconvert --execute` with a fresh kernel.
+- [ ] Commit: `feat: notebook template and recipes`.
+
+### Task 2.12: Staging cleanup
+
+- [ ] `dataset.clean_staging [--older-than 24h] [--dry-run]` only touches `.staging`. Claims without versions are left alone (gaps are fine).
+- [ ] Commit: `feat: staging cleanup`.
+
+### Task 2.13: Explainable extraction cache
+
+- [ ] Cache components are stored in the additive manifest field `source.cache`: `profile_id`, `user`, `classification`, `platform`, `extractor` (debox + driver version), `query_hash` or `{table, columns, where}`, `bind_hashes`, limits, type-policy options. `cache_key` = sha256 of the canonical JSON.
+- [ ] `db.extract --reuse [--ttl 24h] [--freshness-sql F]` takes the newest version with the same key that is not expired, is inside the TTL, and passes a quick validate (`--verify` re-hashes). The current `describe` schema must equal the manifest columns, and a freshness probe value must equal the stored one.
+- [ ] A miss names its first reason: `PARAMS_CHANGED:<bind>`, `AUTH_SCOPE_CHANGED`, `CLASSIFICATION_CHANGED`, `SCHEMA_CHANGED:<col>`, `SOURCE_CHANGED`, `EXPIRED`, `INTEGRITY_FAILED`, `EXTRACTOR_CHANGED`. It is reported in `report.cache`.
+- [ ] Commit: `feat: explainable extraction cache`.
+
+### Task 2.14: Phase 2 acceptance (milestone 2)
+
+- [ ] Integration (`oracle` + `notebook` extra): init → profile + fake-keyring bind → extract `DEBOX_OWNER.CUSTOMERS` → workspace → notebook. Then **unset the keyring and password env** and run `nb.reproduce`; it succeeds offline.
+- [ ] Interrupted extract → no version; `clean_staging` cleans up; the cache tests pass.
+- [ ] `grep -r debox_reader_pw "$DEBOX_HOME"` finds nothing.
+- [ ] Commit: `test: milestone 2 acceptance`.
+
+---
+
+## Phase 3 — Milestone 3: cross-engine toolbox, query registry and mapping studio
+
+### Task 3.1: PostgreSQL adapter
+
+**Files:** `src/debox/modules/database/types/postgres/{adapter,settings,errors,connection_test,permissions,catalog,extract}.py`, `connections/postgres/{README.md,docker-compose.yml,fixture/setup.sql}`, CI job `postgres` (service container `postgres:17`), extra `postgres = ["psycopg[binary]>=3.2"]`
+
+- [ ] The fixture mirrors the Oracle model (`debox_owner` schema, the same tables and view, `debox_read_role` → `debox_reader`, `debox_minimal`).
+- [ ] Error diagnosis by SQLSTATE: `28P01` auth, `42501` permission, `42P01` invisible, `08*` transport, `42601` invalid, `57014` timeout/cancel.
+- [ ] Batch reader: a server-side cursor with `fetchmany`, then `pa.Table.from_pylist(rows, schema=schema)` with an explicit schema from catalog types. Unconstrained `numeric` follows the Oracle `NUMBER` policy; `timestamptz` becomes UTC.
+- [ ] `ddl`: only when `pg_dump` is on PATH. Otherwise the capability is absent and the dispatcher reports `unsupported` (exit 4).
+- [ ] Register in `default_adapters()`.
+- [ ] Commit: `feat: PostgreSQL adapter`.
+
+### Task 3.2: Adapter contract suite
+
+- [ ] `tests/integration/test_adapter_contract.py`, parameterized over the available platforms, runs the same assertions on `db.connection_test`, `db.permissions` (the reader sees `customers`, not `transactions`), `db.catalog` coverage, `db.extract` row counts and exact decimal/tz/unicode/null round trips, and the result schema keys.
+- [ ] Commit: `test: cross-adapter contract suite`.
+
+### Task 3.3: Catalog diff (`db.catalog_diff`, S0)
+
+- [ ] Two snapshot dirs (`CatalogSnapshot.load` + `verify`), read with DuckDB `read_json`. Match on `(schema, name, object_type)` case-insensitively and show the native case. Statuses: `added|removed|changed|uncertain_removal`. A removal is uncertain when the newer snapshot's coverage for that dataset is `partial`/`denied` or its visibility is `accessible`.
+- [ ] A cross-engine diff compares normalized types and lists native pairs as documented differences.
+- [ ] Output: a `DatasetWriter` version named `catalog-diff.<a>.<b>`.
+- [ ] Commit: `feat: coverage-aware catalog diff`.
+
+### Task 3.4: Profiling and quality (`dataset.profile`, `dataset.check`)
+
+- [ ] Profiling runs in DuckDB over a published version (S0). Source-side modes are `metadata` (S1) and `sampled` (S2); `exact` (S3) needs `--allow-tier S3`. Every report records its mode, filters, sample and coverage.
+- [ ] YAML rules (`not_null`, `unique`, `accepted_values`, `range`, `relationship`, `freshness`, `sql`) compile to DuckDB violation queries with samples bounded to 20 rows. Any failure → `failed`, category `quality`, exit 5.
+- [ ] Commit: `feat: profiling modes and quality rules`.
+
+### Task 3.5: Reconciliation (`dataset.reconcile`, S0)
+
+- [ ] Steps: counts; duplicate keys per side (reported and excluded); key coverage; a canonical row hash (NULL marker ≠ `''`, decimals at the wider scale, UTC ISO timestamps, NFC strings; floats compared by tolerance only); a column-level mismatch extract; **financial groups** with `--group-by branch,currency --measure balance` and exact `decimal(38,s)` sums at tolerance 0.
+- [ ] Output: a `report` version (`summary`, `mismatches`, `groups` Parquet) whose inputs are both versions.
+- [ ] Tests: `test_canonical_hash`; a one-cent change is localized to its key, column and group. Integration: Oracle vs Postgres `customers` → full match; change one Postgres balance → exactly one mismatch.
+- [ ] Commit: `feat: canonical and grouped reconciliation`.
+
+### Task 3.6: Query registry (`query.*`)
+
+Registry migration 4: `queries`, `query_revisions` (revision = sha256), `query_links`, `queries_fts`.
+
+- [ ] `query.save` copies the text to `DEBOX_HOME/queries/<engine>/<name>.<rev12>.sql` (immutable, **primary state**, backed up, never in git). Bind names are parsed with a regex (`shortcut:` it also matches `:x` inside string literals; upgrade to SQLGlot if that bites).
+- [ ] `query.run NAME --profile P --bind k=v` checks that the binds equal the declared names, then dispatches `db.extract` (or `--preview` for 20 rows).
+- [ ] `test_parameter_binding`: the value `x' OR '1'='1` returns 0 rows and no error.
+- [ ] Commit: `feat: query registry`.
+
+### Task 3.7: Mapping model and state (`mapping.*`)
+
+**Files:** `src/debox/mapping/{model,store,dsl,handlers,cli}.py`, `src/debox/contracts/mapping.py`, tests. State: `DEBOX_HOME/mappings/<project>/` (primary). Registry migration 5.
+
+```sql
+CREATE TABLE mapping_projects (name TEXT PRIMARY KEY, source_ref TEXT NOT NULL, target_ref TEXT NOT NULL,
+  created_at TEXT NOT NULL);           -- refs: dataset@version or catalog snapshot + object
+CREATE TABLE mapping_revisions (project TEXT NOT NULL REFERENCES mapping_projects(name), rev INTEGER NOT NULL,
+  sha256 TEXT NOT NULL, parent INTEGER, status TEXT NOT NULL,   -- draft | in_review | approved | rejected | superseded
+  note TEXT, created_at TEXT NOT NULL, decided_at TEXT, PRIMARY KEY (project, rev));
+```
+
+A revision (`mappings/<project>/revisions/r0003.json`, contract `schema_version: 1`) is immutable once written. Edits create a new draft with `parent`:
+
+```json
+{
+  "schema_version": 1, "project": "customer-migration", "rev": 3, "parent": 2,
+  "source": {"ref": "legacy_clients@4"}, "target": {"ref": "catalog:<snapshot_id>/DEBOX_OWNER.CUSTOMERS"},
+  "fields": [
+    {"target": "customer_id", "kind": "direct",     "source": ["CLIENT_NO"]},
+    {"target": "full_name",   "kind": "expression", "source": ["CLIENT_NM"], "expr": "trim(CLIENT_NM)"},
+    {"target": "birth_date",  "kind": "expression", "source": ["DOB"], "expr": "parse_date(DOB, '%Y%m%d')"},
+    {"target": "branch_id",   "kind": "lookup",     "source": ["BRANCH_CD"], "lookup": "branch"}
+  ],
+  "lookups": {"branch": {"key": ["BRANCH_CD"], "on_missing": "error",
+              "entries": [{"source": ["001"], "target": 10}, {"source": ["002"], "target": 20}]}},
+  "unmapped": [{"source": "CUSTOMER_GRP", "decision": "pending", "note": ""}]
+}
+```
+
+- [ ] `dsl.py` is a whitelisted expression language parsed with `ast`. Allowed calls: `trim, upper, lower, substr, concat, coalesce, cast(x, 'type'), parse_date(x, fmt), nullif, round`. Names must be declared source columns, and only literals are allowed. It compiles to **DuckDB SQL** and to **Python**. There is no `eval` and no attribute access. Test: `__import__('os')` and `CLIENT_NM.__class__` are rejected.
+- [ ] Handlers: `mapping.create` (refs must resolve), `mapping.show`, `mapping.edit` (new draft from patch JSON), `mapping.compare r1 r2`.
+- [ ] Commit: `feat: mapping projects, revisions and expression DSL`.
+
+### Task 3.8: Validation and the approval gate
+
+- [ ] `mapping.validate PROJECT@rev` produces findings `{level: error|warning, code, where}`:
+  - `CONFLICTING_RULES`: two rules for one target column. **error**
+  - `AMBIGUOUS_KEY`: one lookup source key maps to different targets. **error**
+  - `DUPLICATE_KEY`: same key and same target. warning
+  - `UNKNOWN_SOURCE_COLUMN` / `UNKNOWN_TARGET_COLUMN`: checked against the source dataset columns and the target catalog snapshot. **error**
+  - `TYPE_INCOMPATIBLE`: by normalized types (for example string → decimal without `cast`). **error**
+  - `UNMAPPED_REQUIRED_TARGET`: a NOT NULL target without a rule. **error**
+  - `UNMAPPED_SOURCE`: a source column with no rule and decision `pending`. Warning in a draft, **error** at approval.
+  - `UNMAPPED_VALUES`: observed distinct source values (DuckDB over the pinned source version) missing from a lookup whose `on_missing = error`, with a bounded sample. **error**
+- [ ] `mapping.submit` moves draft → in_review. `mapping.approve` re-runs validation and **refuses on any error** (`failed`, category `quality`, exit 5, findings in the report). Approval records `decided_at`, and the revision file stays byte-identical (sha check). `mapping.reject` takes a note.
+- [ ] Tests: each finding code; approve refused with `AMBIGUOUS_KEY`; approve refused while `CUSTOMER_GRP` is `pending`; approve passes after the decision `ignore` with a note.
+- [ ] Commit: `feat: mapping validation and approval gate`.
+
+### Task 3.9: Spreadsheet review round trip
+
+- [ ] `mapping.export_review PROJECT@rev --to FILE.xlsx|csv` writes sheets `fields`, `lookups`, `unmapped`, `findings`, plus a `meta` sheet with the revision sha. The path is checked by `ensure_outside_worktree`.
+- [ ] `mapping.import_review FILE` always creates a **new draft** whose `parent` is the revision named in meta. It reports conflicts and unmapped values immediately and never approves. Importing from a stale parent warns `STALE_PARENT`.
+- [ ] Docs acceptance test: import a sheet with `BRANCH_CD 001 → 10` and `001 → 11` → the draft has `AMBIGUOUS_KEY` → `mapping.approve` exits 5 → `mapping.generate` refuses with `NOT_APPROVED`.
+- [ ] Commit: `feat: mapping spreadsheet review import/export`.
+
+### Task 3.10: Suggestions, generation, apply and report
+
+- [ ] `mapping.suggest_columns`: `difflib` name similarity over normalized tokens, plus synonyms from the `mappings` namespace of the lookup registry (e.g. `CLIENT` ~ `customer`), plus type compatibility. It writes ranked suggestions into a draft flagged `suggested`. `mapping.suggest_values`: exact / case-insensitive / trimmed matches between source distinct values and target reference values.
+- [ ] `mapping.generate PROJECT@rev --format sql|python` runs **only on approved** revisions (`NOT_APPROVED`, exit 5 otherwise). It emits DuckDB SQL (`SELECT … FROM src LEFT JOIN lookup …`) or a Python function, with a header naming the project, rev and sha. Output goes to stdout or `--to` outside the worktree.
+- [ ] `mapping.apply PROJECT@rev --input legacy_clients@4 --dataset customers_migrated` runs the generated SQL in a workbench and publishes a derived version whose `input_version_ids` include the source version, with the additive manifest field `mapping: {project, rev, sha256}`.
+- [ ] `mapping.report` gives coverage (% target columns mapped, % source values covered), findings and decisions.
+- [ ] Milestone 3 acceptance adds: apply the approved docs example (CLIENT_NO, CLIENT_NM, DOB, BRANCH_CD, CUSTOMER_GRP ignored) to a synthetic legacy dataset (`tests/fixtures/mapping/legacy_clients.csv`), then `dataset.reconcile` against the expected fixture with zero mismatches.
+- [ ] Commit: `feat: mapping generation and apply (milestone 3)`.
+
+---
+
+## Phase 3B — State protection: dedicated local backup flow and repo hygiene
+
+### Task 3B.1: Backup contract
+
+**Files:** `src/debox/contracts/backup.py`, `tests/fixtures/contracts/backup_v1/manifest.json`, tests
+
+```json
+{
+  "schema_version": 1, "backup_id": "20261205T010000Z-3fa2c1d0", "created_at": "2026-12-05T01:00:00Z",
+  "tool_version": "0.x", "tier": "primary", "note": null,
+  "items": [{"path": "vault/credentials.sqlite", "class": "primary", "kind": "sqlite",
+             "sha256": "…", "bytes": 32768}],
+  "excluded": {"rebuildable": 14, "external": "keyring secrets are not backed up; restored profiles need re-binding"}
+}
+```
+
+- [ ] Reader/writer in the `DatasetManifest` style: relative POSIX paths, readers ignore unknown fields, and `verify(store) -> list[str]`.
+- [ ] Commit: `feat: backup manifest contract`.
+
+### Task 3B.2: `backup.create`
+
+**Files:** `src/debox/backup/{store,create,handlers,cli}.py`
+
+- [ ] The backup dir comes from `settings.backup.dir`. It must be outside `DEBOX_HOME` and outside any worktree (`BACKUP_DIR_INVALID`), and is created `0700`.
+- [ ] A single-run lock is an `O_CREAT|O_EXCL` lock file in the backup dir (`BACKUP_RUNNING`).
+- [ ] For each `inventory.all_items()` item in the tier (`primary` by default; `--tier data` = primary + data):
+  - `sqlite`: `sqlite3.connect(src).backup(tmp_con)`, using the online backup API for a consistent snapshot while debox is in use, then hash `tmp`.
+  - `file`: stream hash.
+  - Store at `objects/<sha[:2]>/<sha>` only when absent (tmp → `os.replace`), so repeated backups copy only changes.
+- [ ] Write `<backup_id>/manifest.json` in a staging dir and rename it into place; a backup is visible only when complete.
+- [ ] Options: `--if-older-than 24h` (a no-op when a recent verified backup exists; meant for a shell profile or a cron/launchd line documented in the README, with no daemon) and `--note`.
+- [ ] Tests: unchanged state → the second backup adds 0 objects; rebuildable/external items are never listed; a planted keyring value never appears in any object; a backup dir inside a worktree or inside `DEBOX_HOME` is refused.
+- [ ] Commit: `feat: content-addressed local backup`.
+
+### Task 3B.3: `backup.verify`
+
+- [ ] Re-hash every referenced object, restore into a scratch dir (`tempfile.mkdtemp`, removed afterwards), and run per-kind checks: `PRAGMA integrity_check` + a known `user_version` for SQLite; `DatasetManifest.verify` / `CatalogSnapshot.verify` for data; TOML/JSON/YAML parse for files; mapping revision sha equals the file sha.
+- [ ] On success, write `<backup_id>/verified.json` (`verified_at`, debox version). The manifest stays immutable. `backup.list` marks a backup **good only if verified**.
+- [ ] Tests: a flipped byte in an object → `CORRUPT_OBJECT`; a truncated SQLite → `INTEGRITY_FAILED`.
+- [ ] Commit: `feat: backup verification by scratch restore`.
+
+### Task 3B.4: `backup.restore`
+
+- [ ] `backup.restore ID --to DIR` needs an empty or absent target (`TARGET_NOT_EMPTY`) outside any worktree.
+- [ ] `--replace-home` first takes an automatic backup of the current home, restores into a sibling staging dir, then swaps it in with renames (`home` → `home.replaced-<ts>`, `staging` → `home`). The old home is kept until the user deletes it.
+- [ ] After a restore: run `dataset.rebuild` and `asset.rebuild` (rebuildable indexes), and list profiles whose secret ref does not resolve as `REBIND REQUIRED`.
+- [ ] Tests: a round trip of profiles, lookups, queries, recipes, mapping revisions, workspace definitions, notebooks and asset records; `--replace-home` keeps the old home; restoring an unverified backup warns.
+- [ ] Commit: `feat: backup restore`.
+
+### Task 3B.5: `backup.list` and `backup.prune`
+
+- [ ] `prune --keep-last N` (default from settings) always keeps the newest **verified** backup. A mark-and-sweep deletes objects no remaining manifest references. `--dry-run` shows the bytes it would free.
+- [ ] Commit: `feat: backup listing and pruning`.
+
+### Task 3B.6: Repository hygiene (git = fresh source only)
+
+**Files:** `tests/unit/test_repo_hygiene.py`; `.gitignore`
+
+- [ ] The test runs `git ls-files -z` (skipped when not in a checkout) and fails on:
+  - `*.sqlite*`, `*.duckdb*`, `*.parquet`, `manifest.json`, `snapshot.json`, `asset.yaml`, `workspace.toml`, `recipes/*.toml`, `mappings/**`, `*.log` outside `tests/fixtures/`;
+  - any `.ipynb` with non-empty `outputs` or a non-null `execution_count` (including `src/debox/templates/`);
+  - `settings.toml` anywhere (only `settings.example.toml` is allowed);
+  - paths under `.debox/` or `.debox-backups/`.
+- [ ] `.gitignore` adds `settings.toml`, `.ipynb_checkpoints/`, `.debox-backups/`, `*.log`.
+- [ ] CI already runs unit tests, so the check runs on every push.
+- [ ] Phase 3B acceptance: from a fresh clone, `debox init` → a scripted smoke that creates state in every area → `backup.create` → `backup.verify` → wipe home → `backup.restore` → every area's list command matches the pre-wipe output, and profiles show `REBIND REQUIRED` until re-bound. `git status --porcelain` stays empty throughout.
+- [ ] Commit: `test: repo hygiene and backup acceptance`.
+
+---
+
+## Phase 4 — Milestone 4: engineering workspace (assets in local state)
+
+### Task 4.1: Asset manifest model
+
+- [ ] `asset.yaml` follows [engineering-asset-platform.md](../proposal/engineering-asset-platform.md), plus `source: {repo: <path>, ref?: <branch/commit>}` for components and projects whose code lives in its own repository (registered by reference, never copied).
+- [ ] Enums: `TYPES` (the docs' types including `knowledge`, `runbook`, `decision`), `STATUSES`, `MATURITY` (design/implementation/integration axes), and `RELATIONSHIPS` (the 14-term vocabulary).
+- [ ] `yaml.safe_load` only. Problems are returned, not raised.
+- [ ] Commit: `feat: asset manifest model`.
+
+### Task 4.2: Asset index (`asset.rebuild`, `asset.search`)
+
+- [ ] Roots are `DEBOX_HOME/assets` plus `settings.workspace.asset_roots`, each checked by `ensure_outside_worktree`.
+- [ ] `state/assets.sqlite` (rebuildable) holds `assets`, `edges(resolved)`, `index_problems` and `assets_fts` (unicode61). It is built in a temp file and swapped in through the SQLite backup API.
+- [ ] Search goes through `fts_query`. Indexing **never executes** manifest commands (test with a `touch` canary).
+- [ ] For `source.repo`, record `repo_exists`.
+- [ ] Commit: `feat: rebuildable asset index`.
+
+### Task 4.3: Idea inbox and scaffolding
+
+- [ ] `asset.idea "title" [--problem] [--tag] [--link]` creates `assets/idea/<slug>/{asset.yaml,README.md}` from the skeletons in `DEBOX_HOME/templates/assets/`. Also `asset.new TYPE NAME` and `asset.inbox`.
+- [ ] Commit: `feat: idea inbox`.
+
+### Task 4.4: Lifecycle and relationships
+
+- [ ] `asset.link` (writes with `ruamel.yaml` round-trip, keeping comments), `asset.promote` (`derived_from`, status changes), `asset.status` (work status vs three maturity axes), `asset.rename` (the id is stable).
+- [ ] Milestone 4 acceptance: capture an idea → promote it to a design → a component `implements` the design → move the component dir → rebuild → edges resolve; delete the design → an unresolved edge is reported.
+- [ ] Commit: `feat: asset lifecycle and relationships`.
+
+### Task 4.5: Asset page
+
+- [ ] `asset.show ID [--json]` shows:
+  - a header, with a staleness warning past 180 days since `verified_at`;
+  - files;
+  - incoming and outgoing edges;
+  - linked datasets, queries and mappings;
+  - `git -C <source.repo> log -n 5` when a repo is referenced.
+- [ ] Commit: `feat: asset page`.
+
+### Task 4.6: Development links
+
+- [ ] `asset.open ID [--editor] [--notebook]` opens `source.repo` (or the asset dir).
+- [ ] `asset.task ID build|test` prints the manifest command and requires `--approve` before running `subprocess.run(shlex.split(cmd), cwd=source.repo)`. Approvals are recorded in runs, and a working dir that escapes its root is refused.
+- [ ] Commit: `feat: IDE links and approved tasks`.
+
+### Task 4.7: Knowledge and error notes
+
+- [ ] `asset.note --type knowledge|runbook|decision|benchmark`; `asset.note_error "ORA-01031 …" --cause --fix`; `asset.find_error "<pasted text>"`, which extracts `[A-Z]{2,5}-\d{3,5}` codes and SQLSTATEs first.
+- [ ] Commit: `feat: knowledge notes`.
+
+### Task 4.8: AI context bundle
+
+- [ ] `asset.context ID [--depth 1] --to FILE` (outside the worktree) bundles the manifest, docs, related summaries and pinned dataset/query/mapping references. The secret scan (Task 5.2) blocks output on any finding, and employer-scoped assets are excluded by default.
+- [ ] Commit: `feat: sanitized context bundle (milestone 4)`.
+
+---
+
+## Phase 5 — Hardening
+
+### Task 5.1: `debox doctor`
+
+- [ ] Sections:
+  - **state**: unclassified files vs `STATE_ITEMS`, permissions, home and backup dirs outside worktrees;
+  - **vault**: integrity, unresolved secret refs, leftover `:next` entries;
+  - **registry**: integrity, versions missing on disk, manifests not indexed, stale staging, abandoned runs;
+  - **datasets**: `--deep` re-hash;
+  - **workspaces**: pinned inputs missing or expired, with the lineage needed to regenerate them;
+  - **mappings**: approved revisions whose sha drifted;
+  - **assets**: unresolved edges, duplicate ids, stale verification;
+  - **backup**: age of the newest *verified* backup, with a warning after 7 days;
+  - **adapters**: driver import and version per extra.
+- [ ] Commit: `feat: doctor`.
+
+### Task 5.2: Secret and sensitive-content scanning
+
+- [ ] `scan.paths PATH…` looks for credential URLs, `password\s*[:=]`, key headers and cloud key shapes. It also compares against the actual bound keyring values in memory, never printing them, and covers notebook outputs. `nb.strip FILE` removes outputs.
+- [ ] Used by the context bundle, `ws.export` and the hygiene test (for tracked text files).
+- [ ] Commit: `feat: secret scanning`.
+
+### Task 5.3: Retention and safe purge
+
+- [ ] `dataset.expire` / `dataset.purge [--dry-run]` delete files only when a version is expired, not pinned by a workspace or recipe, not an input of an unexpired derived version, and not referenced by an approved mapping apply. Index rows remain. Backup objects are removed only by `backup.prune`.
+- [ ] Commit: `feat: retention and purge`.
+
+### Task 5.4: Documentation
+
+- [ ] The README walkthrough covers init → profile → extract → workspace → mapping → backup → idea. An operation reference is generated from `system.operations --json` (name, safety tier, platforms/capabilities). Each `connections/<engine>/README.md` gets privileges, the type policy and the tested matrix.
+- [ ] Commit: `docs: walkthrough and generated operation reference`.
+
+---
+
+## 6. Triggered follow-ups (separate plans)
+
+| Item | Trigger |
+| --- | --- |
+| Incremental extracts (committed vs candidate watermark, tie-breaker, checkpoint after publish) | The same table is extracted on a schedule more than twice |
+| External secret providers / portable encrypted vault | A managed environment forbids the keyring, or the vault must move between machines |
+| Encrypted backup objects | Backups leave the local disk, or include `confidential` data tiers |
+| Third adapter | Real work needs it; it must pass Task 3.2 |
+| Files/HTTP/object-storage sources (`modules/files`, `modules/http`) | First non-database source |
+| Migration execution (`execute_table_migration`, cutover gate) | First real migration after the mapping studio |
+| Scheduler (cron/launchd wrapper) | Run history, cancellation and retry are stable |
+| UI (VS Code extension vs portal) | Observed search and development usage |
+
+## 7. Traceability (selected)
+
+| Requirement | Task |
+| --- | --- |
+| Credentials never persisted or printed | main ✓, 1.4, 2.4, 2.14, 3B.2, 5.2 |
+| No partial version visible; concurrent publishes never collide | 1.2, 1.4 |
+| Registries rebuildable from files | 2.8, 4.2, 3B.4 |
+| Cache invalidation is explained | 2.13 |
+| Ambiguous mapping keys cannot be approved or generated | 3.8, 3.9, 3.10 |
+| Verified restore of all primary state; secrets re-bound | 3B.3, 3B.4, 3B.6 |
+| Git holds fresh source only | 0.1, 1.1, 2.1, 3B.6 |
+| Tools usable without vault or workspace | main ✓, 2.3 (resolver optional) |
+| Indexing never runs project commands | 4.2, 4.6 |
+
+## R. Review log
+
+**Verified upstream (python-oracledb docs, gvenzl README)**
+- `fetch_df_*` exist since oracledb 3.0. Per-call `fetch_decimals` and `requested_schema` arrived in **3.4**. Unconstrained `NUMBER` → DOUBLE, `NUMBER(p,0)` p≤18 → INT64, other `NUMBER(p,s)` → DOUBLE unless `fetch_decimals`. `TIMESTAMP WITH TIME ZONE` → a timestamp **without** tz. Types outside the mapping table raise.
+- gvenzl init `.sql` runs as SYS in the CDB root (main's fixture already handles this). Multi-arch images from 23.5.
+
+**Verified on main:** `DatasetManifest.to_json/write/load/verify`, and `ManifestFile.from_path` hashes the file (used in Task 1.2).
+
+**Rebased on main (2026-12-05)**
+- The draft's own result, exit-code, adapter and CLI design were replaced by main's contracts, Dispatcher and `DatabaseAdapter` capability components. Exit codes follow main (1 execution, 5 quality). Ctrl-C is `failed` + `CANCELLED`, avoiding a contract-breaking status.
+- Catalog stays JSONL. Dataset versions use the manifest's int `version`, claimed with an atomic `mkdir`.
+- The fixture schema follows main (`DEBOX_OWNER.CUSTOMERS`, …).
+- Cross-platform: CI runs on Windows, so the directory fsync is POSIX-only and claims use `mkdir` (atomic everywhere).
+
+**Decisions applied in this revision**
+- Mapping studio moved into milestone 3 (Tasks 3.7–3.10).
+- All stateful items are classified. Primary state is protected by a dedicated local, content-addressed, verify-by-restore backup flow (Phase 3B). Queries, recipes, mappings and assets are not mirrored to git.
+- Git holds fresh, non-initialized source only: pristine templates ship as package data, `debox init` materializes them, a source-tree guard refuses state paths in worktrees, and a CI hygiene test enforces it.
+- Design docs live in `docs/proposal/`; plans stay in `docs/plans/`.
+
+**Still unverified:** `pyarrow.table(odf)` via PyCapsule on oracledb 3.4 (fallback `pa.Table.from_arrays(odf.column_arrays(), names=odf.column_names())`); `cursor.parse()` filling `description` in thin mode for every statement; the DuckDB excel extension offline. I did not run main's test suite locally (no `uv` on this machine).

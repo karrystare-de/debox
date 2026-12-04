@@ -17,7 +17,7 @@ Treat profile record and credential provider operations as separate failure doma
 ## Lookup and snippet registries
 
 - Store non-secret values by namespace and key with a type, tags and optional validation schema. Support search, history, import preview and export.
-- Give snippets and queries an ID, revision, engine, parameter schema, description and source file. Save reproducible revisions in Git. Resolve bound parameter values at execution and retain references or safe summaries in history.
+- Give snippets and queries an ID, revision, engine, parameter schema, description and source file. Keep immutable revisions in the local state directory, protected by the local backup flow rather than Git. Resolve bound parameter values at execution and retain references or safe summaries in history.
 - Link query templates to compatible profiles and datasets. Provide preview and explicitly distinguish a saved query from a recorded run.
 - Export registry entries independently so settings and templates can move between machines without moving credentials or analytical data.
 
