@@ -95,7 +95,7 @@ class Handler(ABC):
     """Base class for every operation.
 
     ``name`` is the stable operation name (``<area>.<operation>``, e.g.
-    ``oracle.connection_test``); the dispatcher registers handlers under it.
+    ``db.connection_test``); the dispatcher registers handlers under it.
     """
 
     name: ClassVar[str]

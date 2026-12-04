@@ -14,52 +14,14 @@ import socket
 import ssl
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+
+from debox.contracts import Issue
+from debox.databases.reports import FAILED, PASSED, SKIPPED, ConnectionReport, Stage
 
 from . import errors
 from .settings import OracleSettings
 
-PASSED = "passed"
-FAILED = "failed"
-SKIPPED = "skipped"
-
 UNICODE_PROBE = "debox ✓ Tiếng Việt · 日本語 · Ελληνικά · 🚀"
-
-
-@dataclass
-class Stage:
-    name: str
-    status: str
-    duration_ms: float = 0.0
-    details: dict = field(default_factory=dict)
-    error: errors.Diagnosis | None = None
-    reason: str | None = None
-
-    def as_dict(self) -> dict:
-        out = {"name": self.name, "status": self.status, "duration_ms": round(self.duration_ms, 2)}
-        if self.details:
-            out["details"] = self.details
-        if self.reason:
-            out["reason"] = self.reason
-        if self.error:
-            out["error"] = self.error.as_dict()
-        return out
-
-
-@dataclass
-class ConnectionReport:
-    stages: list[Stage]
-
-    @property
-    def ok(self) -> bool:
-        return all(s.status != FAILED for s in self.stages)
-
-    @property
-    def failure(self) -> Stage | None:
-        return next((s for s in self.stages if s.status == FAILED), None)
-
-    def stage(self, name: str) -> Stage:
-        return next(s for s in self.stages if s.name == name)
 
 
 def _timed(name: str, fn: Callable[[], dict], password: str | None) -> Stage:
@@ -219,7 +181,24 @@ def run_connection_test(
     finally:
         with contextlib.suppress(Exception):
             connection.close()
-    return ConnectionReport(stages)
+    return ConnectionReport(stages, warnings=_warnings(stages))
+
+
+def _warnings(stages: list[Stage]) -> list[Issue]:
+    unicode_stage = next((s for s in stages if s.name == "unicode"), None)
+    if (
+        unicode_stage is None
+        or unicode_stage.status != PASSED
+        or unicode_stage.details.get("varchar_round_trip")
+    ):
+        return []
+    charset = unicode_stage.details.get("database_character_set")
+    return [
+        Issue(
+            "VARCHAR_UNICODE_LOSSY",
+            f"Database character set {charset} cannot hold the Unicode probe in VARCHAR2.",
+        )
+    ]
 
 
 def _driver_mode(oracledb) -> str:

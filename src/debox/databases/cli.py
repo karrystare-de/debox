@@ -1,7 +1,8 @@
-"""`debox oracle ...` subcommands.
+"""`debox db ...` subcommands.
 
 They only map arguments to an operation name and params; the Dispatcher runs
-the handlers in ``debox.oracle.handlers``.
+the handlers in ``debox.databases.handlers``, which pick the adapter named by
+``--platform``.
 """
 
 from __future__ import annotations
@@ -9,21 +10,21 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from .settings import DEFAULT_PASSWORD_ENV
-
 
 def register(subparsers: argparse._SubParsersAction) -> None:
-    oracle = subparsers.add_parser("oracle", help="Oracle connection test and permissions report")
-    commands = oracle.add_subparsers(dest="oracle_command", metavar="COMMAND")
+    db = subparsers.add_parser(
+        "db", help="database connection test and permissions report (any supported platform)"
+    )
+    commands = db.add_subparsers(dest="db_command", metavar="COMMAND")
 
     test = commands.add_parser(
         "test-connection",
         allow_abbrev=False,  # so "--password" is never read as "--password-env"
         help="test DNS, TCP, TLS, login and session setup stage by stage",
-        description="Test an Oracle connection stage by stage. Read-only.",
+        description="Test a database connection stage by stage. Read-only.",
     )
     _connection_arguments(test)
-    test.set_defaults(build=lambda args: ("oracle.connection_test", _connection_params(args)))
+    test.set_defaults(build=lambda args: ("db.connection_test", _connection_params(args)))
 
     perms = commands.add_parser(
         "permissions",
@@ -62,7 +63,7 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     )
     perms.set_defaults(
         build=lambda args: (
-            "oracle.permissions",
+            "db.permissions",
             {
                 **_connection_params(args),
                 "tables": args.tables,
@@ -75,6 +76,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
 def _connection_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("connection")
+    group.add_argument(
+        "--platform",
+        required=True,
+        help="database platform, e.g. oracle (see `debox operations`)",
+    )
     group.add_argument("--dsn", help="Easy Connect string, TNS alias or descriptor")
     group.add_argument("--host", help="database host (with --service)")
     group.add_argument("--port", type=int, help="listener port (default 1521)")
@@ -82,10 +88,9 @@ def _connection_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--user", help="database user")
     group.add_argument(
         "--password-env",
-        default=DEFAULT_PASSWORD_ENV,
         metavar="VAR",
-        help=f"environment variable holding the password (default {DEFAULT_PASSWORD_ENV}); "
-        "without it, you are prompted on a terminal",
+        help="environment variable holding the password (Oracle default "
+        "DEBOX_ORACLE_PASSWORD); without it, you are prompted on a terminal",
     )
     group.add_argument(
         "--timeout", type=float, default=10.0, help="connect timeout in seconds (default 10)"
@@ -102,6 +107,7 @@ def _connection_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _connection_params(args: argparse.Namespace) -> dict[str, Any]:
     params = {
+        "platform": args.platform,
         "dsn": args.dsn,
         "host": args.host,
         "port": args.port,
