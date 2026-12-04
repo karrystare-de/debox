@@ -25,7 +25,10 @@ lands; tests that need them are marked `integration` and are skipped unless sele
 | --- | --- |
 | `src/debox/` | Package source |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
-| `src/debox/cli.py` | `debox` command entry point |
+| `src/debox/runtime/` | Handler base class (lifecycle and state) and the Dispatcher |
+| `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
+| `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
+| `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
 | `docs/` | Proposal, design notes and decisions |
@@ -35,6 +38,23 @@ Other directories from the design proposal (`connections/`, `tools/`, `component
 
 Local state (profiles, registries, DuckDB files, extracts, logs) lives in a workspace
 outside the repository, by default `~/.debox/`. Never commit credentials or private data.
+
+## Handlers and dispatch
+
+Every operation is a handler, and every call (CLI, notebook or script) runs through the
+Dispatcher, which initializes handlers on first use, tracks active handlers and runs, turns
+failures into a structured result, and shuts everything down at the end, including on
+Ctrl-C. See [`CLAUDE.md`](CLAUDE.md) for the rules.
+
+```sh
+uv run debox operations          # report on stdout, status on stderr
+uv run debox --json operations   # structured execution result on stdout
+```
+
+```python
+import debox
+out = debox.run("system.operations")   # out.result (ExecutionResult), out.report
+```
 
 ## Contracts
 

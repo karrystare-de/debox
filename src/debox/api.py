@@ -1,0 +1,38 @@
+"""Library entry points for notebooks and scripts.
+
+Every operation runs through a handler and the Dispatcher, also when called from
+Python, so lifecycle (init, shutdown, state tracking) is automatic. Do not
+instantiate handlers directly outside unit tests.
+
+    import debox
+    out = debox.run("system.operations")          # one-shot: init, run, shutdown
+
+    with debox.session(settings) as d:            # reuse handlers across calls
+        d.dispatch("oracle.connection_test", {"profile": "dev"})
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from debox.contracts import Target
+from debox.handlers import build_dispatcher
+from debox.runtime import Dispatcher, DispatchResult
+
+
+def session(settings: Mapping[str, Any] | None = None) -> Dispatcher:
+    """A dispatcher with every built-in operation registered. Use it in a ``with`` block."""
+    return build_dispatcher(settings)
+
+
+def run(
+    operation: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    target: Target | None = None,
+    settings: Mapping[str, Any] | None = None,
+) -> DispatchResult:
+    """Run one operation with a fresh dispatcher and shut it down afterwards."""
+    with build_dispatcher(settings) as dispatcher:
+        return dispatcher.dispatch(operation, params, target=target)
