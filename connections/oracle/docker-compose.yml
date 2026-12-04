@@ -1,0 +1,17 @@
+# Disposable Oracle Database Free for local development and tests.
+# Never point debox tests at a shared or production database.
+services:
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    container_name: debox-oracle
+    ports:
+      - "${DEBOX_ORACLE_PORT:-1521}:1521"
+    environment:
+      # Throwaway password for the disposable container only.
+      ORACLE_PASSWORD: "${DEBOX_ORACLE_SYSTEM_PASSWORD:-debox_system}"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
