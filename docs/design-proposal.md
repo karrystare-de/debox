@@ -6,6 +6,19 @@
 
 **Source:** [Data Engineering Toolbox Scope](https://chatgpt.com/c/6b130871-4cb8-83ec-ac0e-3cb41745ceab)
 
+## Detailed proposals
+
+| Design area | What it covers |
+| --- | --- |
+| [Architecture and shared contracts](architecture.md) | Approach trade-offs, module boundaries, storage ownership and compatibility |
+| [Connection vault and lookup registries](vault-and-registries.md) | Profiles, secret providers, portability, lookup values and query templates |
+| [Toolbox and connector catalog](toolbox-and-connectors.md) | Database and non-database utilities, adapter support, profiling and reconciliation |
+| [Extraction and analytical workbench](analytical-workbench.md) | Dataset manifests, publication, recovery, incremental extracts and notebooks |
+| [Engineering workspace and component library](engineering-workspace.md) | Asset model, lifecycle, relationships, discovery and development tools |
+| [Operations, delivery and design review](operations-and-roadmap.md) | Diagnostics, retention, acceptance criteria, failure modes and open decisions |
+
+The detailed proposals assume a single-user, local-first workspace. They record proposed design choices for review, including Python as the initial integration language, Oracle as the first adapter and PostgreSQL as a candidate second adapter.
+
 ## Goal
 
 Build a portable collection of engineering utilities that can be run independently and combined into larger workflows. Use the same workspace to capture ideas, develop designs, and maintain reusable components that need a host application. The first integrated workflow should take a dataset from a configured source through extraction and into DuckDB for manual analysis and transformation.
