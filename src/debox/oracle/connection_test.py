@@ -277,10 +277,7 @@ def _round_trip(connection, samples: int = 3) -> dict:
 
 def _timezone(connection) -> dict:
     with connection.cursor() as cur:
-        cur.execute(
-            "SELECT DBTIMEZONE, SESSIONTIMEZONE, "
-            "SYS_EXTRACT_UTC(SYSTIMESTAMP) FROM dual"
-        )
+        cur.execute("SELECT DBTIMEZONE, SESSIONTIMEZONE, SYS_EXTRACT_UTC(SYSTIMESTAMP) FROM dual")
         db_tz, session_tz, server_utc = cur.fetchone()
     client_utc = dt.datetime.now(dt.UTC).replace(tzinfo=None)
     skew = (server_utc - client_utc).total_seconds()
