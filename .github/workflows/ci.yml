@@ -40,7 +40,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install pinned environment
-        run: uv sync --locked
+        run: uv sync --locked --all-extras
       - name: Lint
         run: |
           uv run ruff check .
@@ -49,3 +49,45 @@ jobs:
         run: uv run pytest -m "not integration"
       - name: CLI smoke test
         run: uv run debox --version
+
+  oracle:
+    name: Oracle integration
+    runs-on: ubuntu-latest
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          # Throwaway password for the disposable service container.
+          ORACLE_PASSWORD: debox_system
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # See the test job: actions/checkout cannot fetch a SHA-256 repository.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install pinned environment
+        run: uv sync --locked --extra oracle
+      - name: Oracle tests against the disposable database
+        env:
+          DEBOX_TEST_ORACLE_DSN: localhost:1521/FREEPDB1
+          DEBOX_TEST_ORACLE_SYSTEM_PASSWORD: debox_system
+        run: uv run pytest -m oracle

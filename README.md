@@ -16,8 +16,9 @@ uv run pytest      # unit tests
 uv run ruff check . && uv run ruff format --check .
 ```
 
-Database drivers and disposable test databases are installed separately as each adapter
-lands; tests that need them are marked `integration` and are skipped unless selected.
+Database drivers are optional extras (`uv sync --extra oracle`) and disposable test
+databases run in Docker; tests that need them are marked `integration` and are skipped
+unless selected. See [`connections/oracle/`](connections/oracle/README.md) for the Oracle tools.
 
 ## Layout
 
@@ -29,11 +30,13 @@ lands; tests that need them are marked `integration` and are skipped unless sele
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
+| `src/debox/oracle/` | Oracle connection test and permissions report handlers (`debox oracle ...`) |
+| `connections/oracle/` | Oracle setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
 | `docs/` | Proposal, design notes and decisions |
 
-Other directories from the design proposal (`connections/`, `tools/`, `components/`,
+Other directories from the design proposal (`tools/`, `components/`,
 `apps/`, `notebooks/`) are added as the first assets land.
 
 Local state (profiles, registries, DuckDB files, extracts, logs) lives in a workspace

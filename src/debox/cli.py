@@ -22,6 +22,7 @@ from typing import Any
 from debox import __version__
 from debox.contracts import ExitCode
 from debox.handlers import build_dispatcher
+from debox.oracle import cli as oracle_cli
 from debox.runtime import Dispatcher, DispatchResult
 
 # A subcommand turns parsed args into (operation name, params).
@@ -39,6 +40,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     ops = sub.add_parser("operations", help="list supported operations")
     ops.set_defaults(build=lambda args: ("system.operations", {}))
+
+    oracle_cli.register(sub)
 
     return parser
 
