@@ -20,8 +20,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from debox.contracts import Target
-from debox.databases import AdapterRegistry
 from debox.handlers import build_dispatcher
+from debox.modules.database import AdapterRegistry
 from debox.runtime import Dispatcher, DispatchResult
 
 

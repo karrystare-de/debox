@@ -16,8 +16,8 @@ import pytest
 
 oracledb = pytest.importorskip("oracledb")
 
-from debox.oracle.fixture import apply_script  # noqa: E402
-from debox.oracle.settings import OracleSettings  # noqa: E402
+from debox.modules.database.types.oracle.fixture import apply_script  # noqa: E402
+from debox.modules.database.types.oracle.settings import OracleSettings  # noqa: E402
 
 FIXTURE_SQL = Path(__file__).parents[3] / "connections" / "oracle" / "fixture" / "setup.sql"
 

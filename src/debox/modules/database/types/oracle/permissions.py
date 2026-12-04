@@ -19,7 +19,7 @@ import re
 from dataclasses import dataclass
 
 from debox.contracts import Issue
-from debox.databases.reports import (
+from debox.modules.database.reports import (
     DENIED,
     SUPPORTED,
     UNVERIFIED,

@@ -1,4 +1,5 @@
-"""Engine-neutral database handlers: ``db.connection_test`` and ``db.permissions``.
+"""Engine-neutral database handlers: ``db.connection_test``, ``db.permissions`` and
+``db.catalog``.
 
 Every call runs through the Dispatcher (see CLAUDE.md). Handlers receive the
 ``AdapterRegistry`` by constructor injection and pick the adapter named by the
@@ -9,6 +10,10 @@ Request params: ``platform`` (required) plus the adapter's connection params
 (for Oracle: ``dsn``, ``host``, ``port``, ``service_name``, ``user``,
 ``password_env``, ``timeout``, ``profile``). ``db.permissions`` also takes
 ``tables``, ``routines`` and ``required_privileges`` (lists of strings).
+``db.catalog`` takes ``schemas`` (list of strings; default every visible user
+schema) and ``output`` (snapshot directory; default
+``$DEBOX_HOME/artifacts/catalog/<run_id>``, with ``DEBOX_HOME`` defaulting to
+``~/.debox``).
 
 Passwords are never params: adapters read them from an environment variable or a
 terminal prompt.
@@ -17,14 +22,19 @@ terminal prompt.
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from debox.contracts import ErrorCategory, Issue, Status
+from debox.contracts import Artifact, ErrorCategory, Issue, Status
+from debox.contracts.catalog import COLLECTED, DENIED, SNAPSHOT_FILENAME, UNSUPPORTED
 from debox.runtime import Handler, HandlerContext, HandlerError, Outcome, Request
 
-from .adapter import CONNECTION_TEST, PERMISSIONS, AdapterRegistry, DatabaseAdapter
+from .adapter import CATALOG, CONNECTION_TEST, PERMISSIONS, AdapterRegistry, DatabaseAdapter
+from .catalog import OutputExistsError, SnapshotWriter
 from .reports import FAILED, PASSED, SKIPPED
 
 if TYPE_CHECKING:
@@ -34,6 +44,7 @@ if TYPE_CHECKING:
 def register(dispatcher: Dispatcher, adapters: AdapterRegistry) -> None:
     dispatcher.register(ConnectionTestHandler.name, lambda: ConnectionTestHandler(adapters))
     dispatcher.register(PermissionsHandler.name, lambda: PermissionsHandler(adapters))
+    dispatcher.register(CatalogHandler.name, lambda: CatalogHandler(adapters))
 
 
 class DatabaseHandler(Handler):
@@ -232,6 +243,143 @@ class PermissionsHandler(DatabaseHandler):
             errors=errs,
             report={"connection": settings.target(), **report.as_dict()},
         )
+
+
+class CatalogHandler(DatabaseHandler):
+    """Collect a normalized catalog snapshot.
+
+    Besides connections, it tracks the snapshot being written: an interrupted run's
+    staging directory is removed on shutdown, so no partial snapshot is left behind.
+    """
+
+    name = "db.catalog"
+    capability = CATALOG
+    extra_params = frozenset({"schemas", "output"})
+
+    def __init__(self, adapters: AdapterRegistry) -> None:
+        super().__init__(adapters)
+        self._writer: SnapshotWriter | None = None
+
+    def on_shutdown(self) -> None:
+        super().on_shutdown()
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.discard()
+
+    def on_handle(self, request: Request) -> Outcome:
+        params = request.params
+        adapter, collector = self._adapter(params)
+        try:
+            schemas = collector.parse_schemas(_strings(params, "schemas"))
+        except ValueError as exc:
+            raise HandlerError(ErrorCategory.INVALID_INPUT, "INVALID_SCHEMA", str(exc)) from exc
+        destination = self._destination(params.get("output"), request.run_id)
+        writer = SnapshotWriter(destination)
+        try:
+            writer.check_destination()
+        except OutputExistsError as exc:
+            raise HandlerError(ErrorCategory.INVALID_INPUT, "OUTPUT_EXISTS", str(exc)) from exc
+        settings = self._settings(adapter, params)
+        target = settings.result_target()
+        collected_at = datetime.now(UTC)
+
+        try:
+            connection = self._connect(adapter, settings)
+        except Exception as exc:  # noqa: BLE001 - classified by the adapter
+            diagnosis = adapter.diagnose(exc, settings)
+            return Outcome(
+                status=Status.FAILED,
+                target=target,
+                errors=(diagnosis.to_issue("LOGIN_FAILED", prefix="login failed: "),),
+            )
+        try:
+            collection = collector.collect(connection, schemas)
+        except Exception as exc:  # noqa: BLE001
+            diagnosis = adapter.diagnose(exc, settings)
+            return Outcome(
+                status=Status.FAILED,
+                target=target,
+                errors=(diagnosis.to_issue("COLLECTION_FAILED"),),
+            )
+        finally:
+            self._release(connection)
+
+        self._writer = writer
+        try:
+            snapshot = writer.write(
+                collection,
+                run_id=request.run_id,
+                tool=self.name,
+                tool_version=self.version,
+                target=target,
+                collected_at=collected_at,
+            )
+        except OSError as exc:
+            writer.discard()
+            raise HandlerError(
+                ErrorCategory.EXECUTION,
+                "OUTPUT_FAILED",
+                f"Could not write the snapshot: {type(exc).__name__}",
+            ) from exc
+        finally:
+            self._writer = None
+
+        metrics: dict[str, int | float] = {f"{d.name}_rows": d.rows for d in snapshot.datasets}
+        metrics["schemas"] = len(collection.scope.get("schemas", []))
+        metrics["collection_errors"] = len(collection.collection_errors)
+        warnings = tuple(
+            Issue("COLLECTION_ERROR", f"{e['dataset']}: {e['source']}: {e['message']}")
+            for e in collection.collection_errors
+        ) + tuple(collection.warnings)
+
+        objects = snapshot.coverage_of("objects")
+        if objects is None or objects.status == DENIED:
+            status = Status.FAILED
+            errs: tuple[Issue, ...] = (
+                Issue(
+                    "CATALOG_UNAVAILABLE",
+                    "The object inventory could not be read; see collection errors.",
+                    ErrorCategory.PERMISSION,
+                ),
+            )
+        else:
+            errs = ()
+            incomplete = any(
+                c.status != COLLECTED for c in snapshot.coverage if c.status != UNSUPPORTED
+            )
+            status = Status.PARTIAL if incomplete else Status.SUCCESS
+
+        artifacts = (Artifact("catalog_snapshot", "json", SNAPSHOT_FILENAME),) + tuple(
+            Artifact("catalog_dataset", snapshot.format, d.file.path) for d in snapshot.datasets
+        )
+        return Outcome(
+            status=status,
+            target=target,
+            metrics=metrics,
+            warnings=warnings,
+            errors=errs,
+            artifacts=artifacts,
+            report={
+                "connection": settings.target(),
+                "output": str(destination),
+                "snapshot_id": snapshot.snapshot_id,
+                "scope": snapshot.scope,
+                "system": snapshot.system,
+                "datasets": {d.name: d.rows for d in snapshot.datasets},
+                "coverage": [c.to_dict() for c in snapshot.coverage],
+                "collection_errors": list(snapshot.collection_errors),
+            },
+        )
+
+    def _destination(self, output: Any, run_id: str) -> Path:
+        if output is not None:
+            if not isinstance(output, str | os.PathLike) or not str(output):
+                raise HandlerError(
+                    ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "output must be a path"
+                )
+            return Path(output).expanduser().resolve()
+        home = self.context.settings.get("home") or os.environ.get("DEBOX_HOME") or "~/.debox"
+        return (Path(home).expanduser() / "artifacts" / "catalog" / run_id).resolve()
 
 
 def _strings(params: Mapping[str, Any], key: str) -> list[str]:

@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable
 
 from debox.contracts import Issue
-from debox.databases.reports import FAILED, PASSED, SKIPPED, ConnectionReport, Stage
+from debox.modules.database.reports import FAILED, PASSED, SKIPPED, ConnectionReport, Stage
 
 from . import errors
 from .settings import OracleSettings

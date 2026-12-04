@@ -30,8 +30,9 @@ unless selected. See [`connections/oracle/`](connections/oracle/README.md) for t
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
-| `src/debox/databases/` | Database adapter interface, adapter registry, engine-neutral `db.*` handlers and `debox db ...` CLI |
-| `src/debox/oracle/` | Oracle adapter: settings, error diagnosis, connection test and permissions probes |
+| `src/debox/modules/` | Feature modules, one per kind of source (`database` now; files, APIs and others later) |
+| `src/debox/modules/database/` | Database adapter interface, adapter registry, engine-neutral `db.*` handlers, catalog snapshot writer and `debox db ...` CLI |
+| `src/debox/modules/database/types/oracle/` | Oracle adapter: settings, error diagnosis, connection test, permissions probes and catalog collector |
 | `connections/oracle/` | Oracle setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
@@ -63,8 +64,8 @@ out = debox.run("system.operations")  # out.result (ExecutionResult), out.report
 
 ## Database adapters
 
-Database operations (`db.connection_test`, `db.permissions`) are engine-neutral handlers.
-Each engine implements `debox.databases.DatabaseAdapter` (driver check, settings,
+Database operations (`db.connection_test`, `db.permissions`, `db.catalog`) are engine-neutral handlers.
+Each engine implements `debox.modules.database.DatabaseAdapter` (driver check, settings,
 connect, error diagnosis, plus optional capability components) and the adapters are
 injected into the handlers through an `AdapterRegistry`. Requests name the engine with
 the `platform` param (`--platform` on the CLI); a platform without a capability reports
@@ -72,14 +73,14 @@ the `platform` param (`--platform` on the CLI); a platform without a capability 
 
 ```python
 import debox
-from debox.databases import AdapterRegistry
-from debox.oracle.adapter import OracleAdapter
+from debox.modules.database import AdapterRegistry
+from debox.modules.database.types.oracle.adapter import OracleAdapter
 
 with debox.session(adapters=AdapterRegistry([OracleAdapter()])) as d:
     out = d.dispatch("db.connection_test", {"platform": "oracle", "dsn": "...", "user": "..."})
 ```
 
-To add an engine, subclass `DatabaseAdapter` in its own package and add it to
+To add an engine, subclass `DatabaseAdapter` in `src/debox/modules/database/types/<platform>/` and add it to
 `debox.handlers.default_adapters()`. Unit tests inject fake adapters the same way.
 
 ## Contracts
@@ -100,6 +101,18 @@ bytes, SHA-256). `DatasetManifest.verify()` checks files against it. See
 [`tests/fixtures/contracts/dataset_v3/`](tests/fixtures/contracts/dataset_v3/).
 
 Readers ignore unknown fields within the same `schema_version` and reject other versions.
+
+**Catalog snapshot** (`debox.contracts.CatalogSnapshot`): a directory written by
+`db.catalog` with one JSON Lines file per normalized dataset (`schemas`, `objects`,
+`columns`, `constraints`, `constraint_columns`, `indexes`, `index_columns`,
+`partitions`, `statistics`, `source_code`, `dependencies`) and a `snapshot.json` index:
+`schema_version`, `snapshot_id`, `run_id`, `tool`, `collected_at`, `target`, `scope`,
+`system`, `datasets` (path, rows, bytes, SHA-256) and `coverage`. Coverage records, per
+dataset, the sources read, a status (`collected` / `partial` / `denied` /
+`unsupported`), the visibility (`all`, or `accessible` when only what the account can access is visible) and
+notes, so a consumer can tell a missing object from an unobserved one. Rows keep
+normalized fields and put engine attributes under `native`. Snapshots are published
+atomically and `CatalogSnapshot.verify()` checks files and row counts.
 
 **Exit codes**: 0 ok (including partial results), 1 execution failure, 2 invalid input,
 3 permission failure, 4 unsupported operation, 5 quality-rule failure.

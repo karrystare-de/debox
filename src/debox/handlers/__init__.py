@@ -10,15 +10,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from debox.databases import AdapterRegistry
-from debox.databases import handlers as databases
 from debox.handlers.system import ListOperations
+from debox.modules.database import AdapterRegistry
+from debox.modules.database import handlers as database_handlers
 from debox.runtime import Dispatcher
 
 
 def default_adapters() -> AdapterRegistry:
     """Every built-in database adapter. Drivers are only imported when used."""
-    from debox.oracle.adapter import OracleAdapter
+    from debox.modules.database.types.oracle.adapter import OracleAdapter
 
     return AdapterRegistry([OracleAdapter()])
 
@@ -31,7 +31,7 @@ def build_dispatcher(
     registry = adapters if adapters is not None else default_adapters()
     dispatcher = Dispatcher(settings)
     dispatcher.register(ListOperations.name, lambda: ListOperations(dispatcher, registry))
-    databases.register(dispatcher, registry)
+    database_handlers.register(dispatcher, registry)
     return dispatcher
 
 

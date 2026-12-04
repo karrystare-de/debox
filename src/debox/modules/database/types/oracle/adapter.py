@@ -10,12 +10,17 @@ from collections.abc import Mapping
 from typing import Any
 
 from debox.contracts import ErrorCategory
-from debox.databases.adapter import DatabaseAdapter
-from debox.databases.diagnostics import Diagnosis
-from debox.databases.reports import ConnectionReport, PermissionRequirements, PermissionsReport
+from debox.modules.database.adapter import DatabaseAdapter
+from debox.modules.database.diagnostics import Diagnosis
+from debox.modules.database.reports import (
+    ConnectionReport,
+    PermissionRequirements,
+    PermissionsReport,
+)
 from debox.runtime import HandlerError
 
 from . import errors
+from .catalog import OracleCatalogCollector
 from .settings import DEFAULT_PASSWORD_ENV, OracleSettings, SettingsError, resolve_settings
 
 
@@ -59,6 +64,7 @@ class OracleAdapter(DatabaseAdapter):
     def __init__(self) -> None:
         self.connection_probe = OracleConnectionProbe()
         self.permissions = OraclePermissionsInspector()
+        self.catalog = OracleCatalogCollector()
 
     def check_driver(self) -> None:
         try:

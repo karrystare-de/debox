@@ -7,6 +7,7 @@ and look up the adapter for a request's platform. Each engine (Oracle first) shi
 
 * ``connection_probe``: staged connection test (``ConnectionProbe``).
 * ``permissions``: roles, grants and read-only capability probes (``PermissionsInspector``).
+* ``catalog``: normalized metadata collection with coverage (``CatalogCollector``).
 
 A capability an engine does not provide is ``None``; operations that need it report
 ``UNSUPPORTED`` (exit code 4). Adapters are stateless: connections are opened and
@@ -22,13 +23,15 @@ from typing import Any, ClassVar, Protocol
 from debox.contracts import ErrorCategory, Target
 from debox.runtime import HandlerError
 
+from .catalog import CatalogCollection
 from .diagnostics import Diagnosis
 from .reports import ConnectionReport, PermissionRequirements, PermissionsReport
 
 # Capability names, used in operation names (``db.<capability>``) and messages.
 CONNECTION_TEST = "connection_test"
 PERMISSIONS = "permissions"
-CAPABILITIES = (CONNECTION_TEST, PERMISSIONS)
+CATALOG = "catalog"
+CAPABILITIES = (CONNECTION_TEST, PERMISSIONS, CATALOG)
 
 
 class ConnectionSettings(Protocol):
@@ -64,6 +67,20 @@ class PermissionsInspector(Protocol):
     ) -> PermissionsReport: ...
 
 
+class CatalogCollector(Protocol):
+    def parse_schemas(self, schemas: list[str]) -> tuple[str, ...]:
+        """Validate and normalize schema names. Raise ``ValueError`` with a safe message."""
+        ...
+
+    def collect(self, connection: Any, schemas: tuple[str, ...]) -> CatalogCollection:
+        """Collect read-only metadata for ``schemas`` (empty: every visible user schema).
+
+        Each dataset is collected on its own, so a denied source is recorded in
+        coverage and collection errors without hiding the other datasets.
+        """
+        ...
+
+
 class DatabaseAdapter(ABC):
     """One database engine. Subclasses set ``platform`` and the capability components."""
 
@@ -73,6 +90,7 @@ class DatabaseAdapter(ABC):
 
     connection_probe: ConnectionProbe | None = None
     permissions: PermissionsInspector | None = None
+    catalog: CatalogCollector | None = None
 
     @abstractmethod
     def check_driver(self) -> None:
@@ -94,7 +112,11 @@ class DatabaseAdapter(ABC):
         """Classify a driver error, scrubbing any secret held by ``settings``."""
 
     def capability(self, name: str) -> Any | None:
-        return {CONNECTION_TEST: self.connection_probe, PERMISSIONS: self.permissions}.get(name)
+        return {
+            CONNECTION_TEST: self.connection_probe,
+            PERMISSIONS: self.permissions,
+            CATALOG: self.catalog,
+        }.get(name)
 
 
 class AdapterRegistry:

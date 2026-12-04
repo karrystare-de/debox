@@ -1,12 +1,12 @@
 # Oracle standalone tools
 
-Milestone 1 tools for Oracle: a staged **connection test** and an account
-**permissions report**, provided by the Oracle database adapter
-(`debox.oracle.adapter.OracleAdapter`). Both are read-only, use the thin
+Milestone 1 tools for Oracle: a staged **connection test**, an account
+**permissions report** and a **catalog snapshot**, provided by the Oracle database adapter
+(`debox.modules.database.types.oracle.adapter.OracleAdapter`). Both are read-only, use the thin
 [python-oracledb](https://python-oracledb.readthedocs.io/) driver (no Oracle
 Client install). Like every debox command they run as handlers through the
-Dispatcher as the engine-neutral operations `db.connection_test` and
-`db.permissions` with `platform` set to `oracle`, so the same operations are
+Dispatcher as the engine-neutral operations `db.connection_test`,
+`db.permissions` and `db.catalog` with `platform` set to `oracle`, so the same operations are
 available from Python:
 
 ```python
@@ -110,6 +110,41 @@ is missing is listed under `missing`, with `proposed_grants` for review. The
 tool never runs a grant. When something required is missing the command exits
 with the permission exit code.
 
+## Catalog snapshot
+
+```sh
+debox db catalog --platform oracle --dsn localhost:1521/FREEPDB1 --user debox_reader \
+    --schema debox_owner --output ./catalog-dev
+```
+
+Reads only dictionary views and writes a snapshot directory (see the catalog
+snapshot contract in the main README). Without `--schema`, every non-Oracle-maintained
+schema that owns a visible object is collected. Without `--output`, the snapshot goes
+to `$DEBOX_HOME/artifacts/catalog/<run id>` (`DEBOX_HOME` defaults to `~/.debox`). An
+existing non-empty output directory is refused.
+
+| Dataset | Oracle sources |
+| --- | --- |
+| `schemas` | `ALL_USERS` |
+| `objects` | `ALL_OBJECTS`, `ALL_TAB_COMMENTS` (partitions, LOB segments and recycle-bin objects left out) |
+| `columns` | `ALL_TAB_COLS` (visible columns), `ALL_COL_COMMENTS`; DDL type spelling plus a logical type |
+| `constraints`, `constraint_columns` | `ALL_CONSTRAINTS`, `ALL_CONS_COLUMNS`; `NOT NULL` checks are typed `not_null` |
+| `indexes`, `index_columns` | `ALL_INDEXES`, `ALL_IND_COLUMNS`, `ALL_IND_EXPRESSIONS` (descending keys resolved to their column) |
+| `partitions` | `ALL_PART_TABLES`, `ALL_PART_KEY_COLUMNS`, `ALL_TAB_PARTITIONS` |
+| `statistics` | `ALL_TAB_STATISTICS`; sizes from `DBA_SEGMENTS`, or `USER_SEGMENTS` for the account's own schema |
+| `source_code` | `ALL_VIEWS`, `ALL_MVIEWS`, `ALL_SOURCE`, with a SHA-256 per object |
+| `dependencies` | `ALL_DEPENDENCIES` |
+
+`ALL_*` views show only what the account can access, so coverage marks visibility
+as `accessible` unless the session holds `SELECT ANY DICTIONARY` or
+`SELECT_CATALOG_ROLE`. Package bodies owned by another schema are not visible to
+an account that only has EXECUTE. When the catalog covers other schemas with
+limited visibility the result carries a `LIMITED_CATALOG_VISIBILITY` warning. A
+denied view is recorded in `collection_errors` and its dataset's coverage, and the
+result is `partial`; if the object inventory itself cannot be read the run fails
+with the permission exit code. `DATE` and `TIMESTAMP` values without a time zone
+are written as they are stored, with no offset.
+
 ## Disposable test database
 
 `docker-compose.yml` runs Oracle Database Free and `fixture/setup.sql` creates
@@ -117,7 +152,7 @@ a small synthetic banking schema and three accounts:
 
 | Account | Access |
 | --- | --- |
-| `DEBOX_OWNER` | Owns `CUSTOMERS`, `ACCOUNTS`, `TRANSACTIONS`, a view and a package; can create tables, views and procedures |
+| `DEBOX_OWNER` | Owns `CUSTOMERS`, `ACCOUNTS`, `TRANSACTIONS`, a range-partitioned `DAILY_BALANCES`, a view, a package, a sequence, a trigger and extra indexes and constraints, with gathered statistics; can create tables, views and procedures |
 | `DEBOX_READER` | `CREATE SESSION` plus `DEBOX_READ_ROLE`: SELECT on `CUSTOMERS`, `ACCOUNTS` and the view, EXECUTE on the package, and deliberately no access to `TRANSACTIONS` |
 | `DEBOX_MINIMAL` | `CREATE SESSION` only |
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from debox.databases.diagnostics import (
+from debox.modules.database.diagnostics import (
     AUTHENTICATION,
     CONFIGURATION,
     EXECUTION,

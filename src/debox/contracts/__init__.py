@@ -4,6 +4,12 @@ See docs/integration-workflows-and-contracts.md (structured execution result) an
 docs/analytical-workbench.md (dataset version manifest).
 """
 
+from debox.contracts.catalog import (
+    CATALOG_SCHEMA_VERSION,
+    CatalogSnapshot,
+    Coverage,
+    SnapshotDataset,
+)
 from debox.contracts.errors import ContractError, ErrorCategory, ExitCode
 from debox.contracts.manifest import (
     MANIFEST_SCHEMA_VERSION,
@@ -22,6 +28,10 @@ from debox.contracts.result import (
 )
 
 __all__ = [
+    "CATALOG_SCHEMA_VERSION",
+    "CatalogSnapshot",
+    "Coverage",
+    "SnapshotDataset",
     "MANIFEST_SCHEMA_VERSION",
     "RESULT_SCHEMA_VERSION",
     "Artifact",

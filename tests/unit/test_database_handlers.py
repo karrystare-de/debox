@@ -9,8 +9,17 @@ from dataclasses import dataclass, field
 
 import pytest
 
-from debox.contracts import ErrorCategory, ExitCode, Issue, Status, Target
-from debox.databases import (
+from debox.contracts import (
+    CatalogSnapshot,
+    Coverage,
+    ErrorCategory,
+    ExitCode,
+    Issue,
+    Status,
+    Target,
+)
+from debox.handlers import build_dispatcher
+from debox.modules.database import (
     AdapterRegistry,
     ConnectionReport,
     DatabaseAdapter,
@@ -20,8 +29,12 @@ from debox.databases import (
     PermissionsReport,
     Stage,
 )
-from debox.databases.handlers import ConnectionTestHandler, PermissionsHandler
-from debox.handlers import build_dispatcher
+from debox.modules.database.catalog import CatalogCollection, SnapshotWriter
+from debox.modules.database.handlers import (
+    CatalogHandler,
+    ConnectionTestHandler,
+    PermissionsHandler,
+)
 from debox.runtime import HandlerContext, HandlerError, HandlerState, Request
 
 
@@ -328,3 +341,127 @@ def test_dispatcher_uses_injected_adapters():
     assert out.result.tool == "db.connection_test"
     assert unknown.result.exit_code is ExitCode.UNSUPPORTED
     assert listed.report["platforms"] == {"fake": ["connection_test", "permissions"]}
+    assert "db.catalog" in listed.report["operations"]
+
+
+# -- catalog -------------------------------------------------------------------------
+
+
+class FakeCollector:
+    def __init__(self, coverage_status="collected", error=None):
+        self.coverage_status = coverage_status
+        self.error = error
+
+    def parse_schemas(self, schemas):
+        if any(not s.isidentifier() for s in schemas):
+            raise ValueError("bad schema")
+        return tuple(s.upper() for s in schemas)
+
+    def collect(self, connection, schemas):
+        if self.error:
+            raise self.error
+        coverage = [Coverage("objects", self.coverage_status, ("CAT",))]
+        errors = []
+        if self.coverage_status != "collected":
+            errors.append({"dataset": "objects", "source": "CAT", "message": "denied"})
+        return CatalogCollection(
+            scope={"schemas": list(schemas) or ["APP"]},
+            rows={"objects": [{"schema": "APP", "name": "T", "object_type": "table"}]},
+            coverage=coverage,
+            collection_errors=errors,
+            warnings=[Issue("LIMITED_CATALOG_VISIBILITY", "limited")],
+        )
+
+
+def catalog_handler(collector=None, **adapter_kwargs):
+    adapter = FakeAdapter(**adapter_kwargs)
+    adapter.catalog = collector or FakeCollector()
+    return started(CatalogHandler(AdapterRegistry([adapter]))), adapter
+
+
+def test_catalog_writes_a_snapshot_and_reports_coverage(tmp_path):
+    handler, adapter = catalog_handler()
+    out = tmp_path / "snap"
+    outcome = handler.handle(
+        request("db.catalog", platform="fake", user="u", schemas=["app"], output=str(out))
+    )
+    assert outcome.status is Status.SUCCESS
+    assert outcome.metrics["objects_rows"] == 1
+    assert outcome.metrics["schemas"] == 1
+    assert outcome.report["output"] == str(out.resolve())
+    assert outcome.report["scope"] == {"schemas": ["APP"]}
+    assert [w.code for w in outcome.warnings] == ["LIMITED_CATALOG_VISIBILITY"]
+    assert outcome.artifacts[0].path == "snapshot.json"
+    snapshot = CatalogSnapshot.load(out)
+    assert snapshot.verify(out) == []
+    assert snapshot.snapshot_id == "r1"
+    assert adapter.connections[0].closed and handler.open_connections == 0
+    handler.shutdown()
+
+
+def test_catalog_partial_coverage_is_a_partial_result(tmp_path):
+    handler, _ = catalog_handler(FakeCollector("partial"))
+    outcome = handler.handle(
+        request("db.catalog", platform="fake", user="u", output=str(tmp_path / "s"))
+    )
+    assert outcome.status is Status.PARTIAL
+    assert outcome.warnings[0].code == "COLLECTION_ERROR"
+
+
+def test_catalog_without_an_object_inventory_fails_with_permission(tmp_path):
+    handler, _ = catalog_handler(FakeCollector("denied"))
+    outcome = handler.handle(
+        request("db.catalog", platform="fake", user="u", output=str(tmp_path / "s"))
+    )
+    assert outcome.status is Status.FAILED
+    assert outcome.errors[0].code == "CATALOG_UNAVAILABLE"
+    assert outcome.errors[0].category is ErrorCategory.PERMISSION
+    # The snapshot is still written, so coverage and errors can be inspected.
+    assert (tmp_path / "s" / "snapshot.json").exists()
+
+
+def test_catalog_refuses_a_non_empty_output_before_connecting(tmp_path):
+    (tmp_path / "s").mkdir()
+    (tmp_path / "s" / "x").write_text("x")
+    handler, adapter = catalog_handler()
+    with pytest.raises(HandlerError) as exc:
+        handler.handle(request("db.catalog", platform="fake", user="u", output=str(tmp_path / "s")))
+    assert exc.value.code == "OUTPUT_EXISTS"
+    assert adapter.connections == []
+
+
+def test_catalog_rejects_bad_schema_names(tmp_path):
+    handler, _ = catalog_handler()
+    with pytest.raises(HandlerError) as exc:
+        handler.handle(request("db.catalog", platform="fake", user="u", schemas=["a;b"]))
+    assert exc.value.code == "INVALID_SCHEMA"
+
+
+def test_catalog_default_output_is_under_debox_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEBOX_HOME", str(tmp_path))
+    handler, _ = catalog_handler()
+    outcome = handler.handle(request("db.catalog", platform="fake", user="u"))
+    expected = tmp_path / "artifacts" / "catalog" / "r1"
+    assert outcome.report["output"] == str(expected.resolve())
+    assert (expected / "snapshot.json").exists()
+
+
+def test_catalog_collect_failure_writes_nothing(tmp_path):
+    handler, adapter = catalog_handler(FakeCollector(error=RuntimeError("boom")))
+    outcome = handler.handle(
+        request("db.catalog", platform="fake", user="u", output=str(tmp_path / "s"))
+    )
+    assert outcome.status is Status.FAILED
+    assert not (tmp_path / "s").exists()
+    assert adapter.connections[0].closed
+
+
+def test_catalog_shutdown_discards_an_interrupted_snapshot(tmp_path):
+    handler, _ = catalog_handler()
+    writer = SnapshotWriter(tmp_path / "s")
+    writer.staging = tmp_path / ".s.r1.partial"
+    writer.staging.mkdir()
+    handler._writer = writer  # as if interrupted while writing
+    handler.shutdown()
+    assert list(tmp_path.iterdir()) == []
+    assert handler.state is HandlerState.STOPPED

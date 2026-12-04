@@ -1,6 +1,6 @@
 """Engine-neutral report models produced by adapter capabilities.
 
-Adapters fill these in; the generic handlers in ``debox.databases.handlers`` turn
+Adapters fill these in; the generic handlers in ``debox.modules.database.handlers`` turn
 them into metrics, warnings, errors and the operation report. Fields named
 ``warnings`` hold adapter-specific notes for the execution result and are not part
 of the report payload.

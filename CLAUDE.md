@@ -21,11 +21,13 @@ Design docs are in `docs/` (start at `docs/design-proposal.md`). Setup and layou
   (created, initializing, ready, busy, stopping, stopped, failed).
 - Register handlers in `debox.handlers.build_dispatcher` (or a `register(dispatcher)` function
   that it calls). Add a CLI subcommand that maps arguments to an operation name and params.
-- **Databases sit behind `debox.databases.DatabaseAdapter`.** Handlers are engine-neutral
+- **Databases sit behind `debox.modules.database.DatabaseAdapter`.** Handlers are engine-neutral
   (`db.<operation>`, engine chosen by the `platform` param) and receive adapters by
   constructor injection from `build_dispatcher(adapters=...)`. Never import a driver or an
   engine package from a handler; put engine code in the adapter and its capability
   components. Tests inject fake adapters.
+- **Layout:** each kind of source is a module under `src/debox/modules/` (`database` today).
+  Database engines live in `src/debox/modules/database/types/<platform>/`.
 - Error messages in `HandlerError` and results must be safe to persist: no credentials,
   connection strings or bind values. Unexpected exceptions are reported by type name only.
 - Machine-readable outputs follow the versioned contracts in `debox.contracts`. Readers ignore

@@ -5,9 +5,9 @@ import builtins
 import pytest
 
 from debox.contracts import ErrorCategory, Status
-from debox.databases import AdapterRegistry
-from debox.databases.handlers import ConnectionTestHandler, PermissionsHandler
-from debox.oracle.adapter import OracleAdapter
+from debox.modules.database import AdapterRegistry
+from debox.modules.database.handlers import ConnectionTestHandler, PermissionsHandler
+from debox.modules.database.types.oracle.adapter import OracleAdapter
 from debox.runtime import HandlerContext, HandlerError, Request
 
 

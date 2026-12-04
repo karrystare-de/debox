@@ -1,6 +1,10 @@
 import pytest
 
-from debox.oracle.permissions import ObjectRef, RequirementError, normalize_privilege
+from debox.modules.database.types.oracle.permissions import (
+    ObjectRef,
+    RequirementError,
+    normalize_privilege,
+)
 
 
 def test_object_names_are_uppercased_unless_quoted():
