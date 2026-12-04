@@ -3,7 +3,26 @@
 Milestone 1 tools for Oracle: a staged **connection test** and an account
 **permissions report**. Both are read-only, use the thin
 [python-oracledb](https://python-oracledb.readthedocs.io/) driver (no Oracle
-Client install), and print a structured result with `--json`.
+Client install). Like every debox command they run as handlers through the
+Dispatcher (`oracle.connection_test` and `oracle.permissions`), so the same
+operations are available from Python:
+
+```python
+import debox
+
+with debox.session() as d:  # handlers are shut down when the block exits
+    out = d.dispatch("oracle.permissions", {"dsn": "localhost:1521/FREEPDB1",
+                                            "user": "debox_reader",
+                                            "tables": ["debox_owner.customers"]})
+print(out.result.status, out.report["proposed_grants"])
+```
+
+On the command line, stdout gets the operation's report as JSON and stderr
+gets warnings, errors and a one-line status. With `--json` (before or after
+the subcommand), stdout gets the structured execution result instead. The
+exit code follows the shared contract: 2 for invalid settings, 3 for a
+rejected login or missing privileges, 4 when the driver is missing, and 1 for
+network and other failures.
 
 ## Setup
 
