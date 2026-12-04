@@ -246,18 +246,20 @@ class BatchReader(Protocol):
 
 **Files:** modify `src/debox/modules/database/handlers.py`, `cli.py`, `contracts/manifest.py` (additive `SourceReference.bind_hashes`); tests in `tests/unit/test_database_handlers.py` (fake adapter) and `tests/integration/oracle/test_extract.py`
 
-- [ ] `ExtractHandler(DatabaseHandler)`: `name = "db.extract"`, `capability = EXTRACT`, `safety_tier = "S2"`. `extra_params`: `dataset`, `table` | `sql`, `where`, `binds`, `columns`, `exclude_columns`, `max_rows`, `max_bytes`, `batch_size`, `dry_run`, `number_as`.
-- [ ] Flow:
+- [x] `ExtractHandler(DatabaseHandler)`: `name = "db.extract"`, `capability = EXTRACT`, `safety_tier = "S2"`. `extra_params`: `dataset`, `table` | `sql`, `where`, `binds`, `columns`, `exclude_columns`, `max_rows`, `max_bytes`, `batch_size`, `dry_run`, `number_as`.
+- [x] Flow:
   1. Validate params, then check the disk budget (`shutil.disk_usage(home/"datasets").free >= 2*max_bytes`, else `DISK_BUDGET`).
   2. `describe`. With `dry_run`, return the SQL, bind **names**, limits, schema and destination without fetching.
   3. Create a `DatasetWriter` and loop over `batches`: `tbl.cast(schema)` (on failure `SCHEMA_DRIFT`), slice at `max_rows`, stop past `max_bytes`, and report `context.progress` when available (Task 2.7).
   4. Close the generator in `finally`. With zero rows, write `schema.empty_table()`.
   5. `publish`, and return `Outcome(report={dataset, version, version_id, truncated, type_warnings})` with the artifact `{type: dataset, format: parquet, path: datasets/<name>/<version_id>}`.
-- [ ] `SourceReference`: `connection` = profile name or `None`, `query_hash` = sha256 of the SQL, `run_date` when given, and the additive `bind_hashes: {name: sha256}` (omitted when empty). Bind values are never stored.
-- [ ] Handled failures call `writer.discard()`. A hard crash leaves staging for `dataset.clean_staging` (Task 2.12). Test: the fake adapter raises after 2 batches → no version dir, `failed`, staging gone.
-- [ ] CLI: `debox db extract --platform oracle (--table OWNER.T | --sql-file F) --dataset NAME [--where … --bind k=v …] [--max-rows N] [--dry-run]`.
-- [ ] Integration (fixture, `debox_reader`): extract `DEBOX_OWNER.CUSTOMERS`; `test_decimal_roundtrip`, `test_timezone_roundtrip`, `test_unicode_roundtrip`, `test_null_roundtrip` (add NVARCHAR2/TSTZ/NULL/DST-boundary rows to `connections/oracle/fixture/setup.sql` in the same commit if missing); `test_resource_cleanup` (after a `max_rows` break, a second extract on the same handler works); `test_query_cancellation` (cartesian query, 2 s `call_timeout` → `TIMEOUT`, and the connection is still usable).
-- [ ] Commit: `feat: db.extract with bounded, exact-typed Parquet publication`.
+- [x] `SourceReference`: `connection` = profile name or `None`, `query_hash` = sha256 of the SQL, `run_date` when given. Bind values are never stored. **Changed in review:** `bind_hashes` was dropped, because an unsalted hash of a short value (a currency code, a customer id) can be reversed by guessing. Dry runs and reports list bind *names* only.
+- [x] Handled failures call `writer.discard()`. A hard crash leaves staging for `dataset.clean_staging` (Task 2.12). Test: the fake adapter raises after 2 batches → no version dir, `failed`, staging gone.
+- [x] CLI: `debox db extract --platform oracle (--table OWNER.T | --sql-file F) --dataset NAME [--where … --bind k=v …] [--max-rows N] [--dry-run]`.
+- [x] Integration (fixture, `debox_reader`): extract `DEBOX_OWNER.CUSTOMERS`; `test_decimal_roundtrip`, `test_timezone_roundtrip`, `test_unicode_roundtrip`, `test_null_roundtrip` (add NVARCHAR2/TSTZ/NULL/DST-boundary rows to `connections/oracle/fixture/setup.sql` in the same commit if missing); `test_resource_cleanup` (after a `max_rows` break, a second extract on the same handler works); `test_query_cancellation` (cartesian query, 2 s `call_timeout` → `TIMEOUT`, and the connection is still usable).
+- [x] Commit: `feat: db.extract with bounded, exact-typed Parquet publication`.
+
+  *As built:* progress reporting waits for Task 2.7. Timeouts use the `call_timeout` param (seconds) and are reported as `DPY-4024`. Cancels are reported as `ORA-01013`. On shutdown, a running fetch is cancelled before its connection closes. Limits that cut the result short give `partial` with the warning `TRUNCATED`.
 
 ### Task 1.5: `ddl` capability and `db.ddl` handler
 

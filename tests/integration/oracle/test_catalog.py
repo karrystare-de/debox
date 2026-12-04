@@ -94,7 +94,7 @@ def test_owner_catalog_is_complete(monkeypatch, tmp_path, dsn):
     assert "2024-07-01" in partitions[0]["bound"]
 
     stats = by(rows(out, "statistics"), "table")
-    assert stats["CUSTOMERS"]["row_estimate"] == 2
+    assert stats["CUSTOMERS"]["row_estimate"] == 4
     assert stats["CUSTOMERS"]["size_bytes"] > 0
 
     source = by(rows(out, "source_code"), "name", "object_type")
