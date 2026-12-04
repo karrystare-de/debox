@@ -6,6 +6,8 @@
 
 **Source:** [Data Engineering Toolbox Scope](https://chatgpt.com/c/6b130871-4cb8-83ec-ac0e-3cb41745ceab)
 
+**Pasted source material:** [Toolbox scope](Pages/Page%201.md), [Local workbench](Pages/Page%202.md), and [Engineering workspace](Pages/Page%203.md)
+
 ## Detailed proposals
 
 | Design area | What it covers |
@@ -16,8 +18,18 @@
 | [Extraction and analytical workbench](analytical-workbench.md) | Dataset manifests, publication, recovery, incremental extracts and notebooks |
 | [Engineering workspace and component library](engineering-workspace.md) | Asset model, lifecycle, relationships, discovery and development tools |
 | [Operations, delivery and design review](operations-and-roadmap.md) | Diagnostics, retention, acceptance criteria, failure modes and open decisions |
+| [Data movement, reconciliation and migration](data-movement-and-reconciliation.md) | ETL, incremental loading, lineage, migration and financial reconciliation |
+| [Storage, platform and integration catalog](platform-and-integration-catalog.md) | Technology tiers, file formats, object storage, lakehouse, messaging and APIs |
+| [Transformation, data exploration and mapping](transformation-and-data-investigation.md) | Extraction cache, reusable recipes, data explorer, mapping review and artifacts |
+| [Execution, operations and governance](execution-and-platform-operations.md) | Performance, jobs, observability, scheduling, infrastructure and governance |
+| [Engineering laboratory and capacity planning](engineering-lab-and-capacity.md) | Synthetic data, simulators, technology labs, benchmarking and sizing |
+| [Asset storage, search and interactive development](engineering-asset-platform.md) | Asset manifest, indexing, interactive tools and AI development context |
+| [Integration workflows and execution contracts](integration-workflows-and-contracts.md) | Result and catalog schemas, local storage and cross-tool workflows |
+| [Design review and failure scenarios](design-review-and-open-questions.md) | Delivery alternatives, source review and proposed acceptance scenarios |
 
 The detailed proposals assume a single-user, local-first workspace. They record proposed design choices for review, including Python as the initial integration language, Oracle as the first adapter and PostgreSQL as a candidate second adapter.
+
+The linked documents also contain the original discussion's detailed inventories. Start with the [prioritized database scripts](toolbox-and-connectors.md#script-inventory-from-the-scope-discussion), [cross-cutting tools](architecture.md#cross-cutting-capability-map-from-the-scope-discussion), [vault and registry operations](vault-and-registries.md#vault-and-registry-inventory-from-the-scope-discussion), [worked reconciliation example](analytical-workbench.md#worked-example-from-the-scope-discussion), or [engineering workspace features](engineering-workspace.md#workspace-feature-inventory-from-the-scope-discussion).
 
 ## Goal
 

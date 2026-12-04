@@ -14,6 +14,8 @@ Proposed direction is the local CLI and libraries. Use Python as the initial int
 
 ## Boundaries and ownership
 
+The [integration workflows and contracts](integration-workflows-and-contracts.md) include the structured execution result, normalized catalog datasets and local storage layout.
+
 | Boundary | Owns | Contract |
 | --- | --- | --- |
 | Connector adapter | Driver setup, authentication, native queries, type mapping | Profile reference, supported capabilities, tabular batches, normalized and native metadata |
@@ -32,3 +34,35 @@ Use the directories in the proposal as features land. Put fixture configurations
 ## Compatibility and execution
 
 Adapters declare supported operations and database/driver combinations. Batch readers deliver schema, rows and counters without materializing entire results in memory. Commands distinguish invalid input, permission failure, unsupported operation, execution failure and quality-rule failure. Design the CLI so a caller can discover supported operations, preview intended execution and inspect a previous run. Additive fields should be tolerated by readers of the same manifest version.
+
+
+## Cross-cutting capability map from the scope discussion
+
+The database script inventory covers source systems. The following inventory covers the persistent infrastructure, local tools and applications that connect those scripts to day-to-day engineering workflows.
+
+| Category | Main responsibility | Form |
+|--------|--------|--------|
+| Connection vault | Persistent connection profiles and credentials | Tool + library |
+| Configuration registry | Reusable application and environment settings | Library |
+| Personal knowledge store | Searchable technical information | Tool |
+| SQL workspace | Saved queries, parameters and templates | Tool |
+| Local analytical workspace | DuckDB-driven data processing | Application |
+| Dataset registry | Discover and reuse previously extracted data | Library |
+| Artifact management | Manage generated files and execution outputs | Library |
+| Extraction manager | Reusable data acquisition and caching | Tool |
+| Transformation workbench | Interactive manual data transformation | Application |
+| File explorer | Explore and inspect unfamiliar files | Tool |
+| Reconciliation workbench | Interactive dataset comparison | Application |
+| API workbench | Test, explore and extract API data | Tool |
+| Data mapping studio | Map heterogeneous data structures | Application |
+| Execution manager | Run, track and replay engineering tasks | Library + tool |
+| Local scheduler | Automate recurring personal engineering tasks | Tool |
+| Notification toolkit | Email, Teams, Slack and webhook utilities | Library |
+| Network diagnostics | Diagnose enterprise connectivity issues | Scripts |
+| Environment manager | Portable runtimes and dependencies | Scripts |
+| Synthetic data laboratory | Generate test datasets and scenarios | Tool |
+| Service simulator | Simulate databases, APIs and message sources | Tool |
+| Pipeline laboratory | Build reproducible integration environments | Application |
+| Code generation toolkit | Generate repetitive engineering code | Scripts |
+| Engineering calculator | Capacity, performance and planning calculations | Tool |
+| Engineering dashboard | Discover and launch toolbox capabilities | Optional application |

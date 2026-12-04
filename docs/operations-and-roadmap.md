@@ -10,6 +10,8 @@ Use synthetic fixtures for integration tests and benchmark scenarios. Compare CL
 
 ## Delivery milestones
 
+The [design review](design-review-and-open-questions.md) compares connector-first and workspace-first delivery. The current roadmap keeps the connector as the first implementation slice. Workspace foundations can begin with asset files, a manifest and local indexing before an asset browser or dashboard is required. IDE shortcuts, build and test tasks, interactive simulations and AI context assembly follow validated asset discovery and development workflows.
+
 | Milestone | Scope | Acceptance evidence |
 | --- | --- | --- |
 | 1. Oracle standalone tools | Driver setup, disposable fixture, connection, capability report, catalog and bounded extract | A clean checkout can produce a catalog and extract with a scoped test account and machine-readable diagnostics |
