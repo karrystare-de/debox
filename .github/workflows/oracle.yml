@@ -1,36 +1,24 @@
 name: Oracle integration
 
-# Runs only when triggered by hand (Actions -> Oracle integration -> Run workflow,
-# or `gh workflow run oracle.yml --ref <branch>`), or when a change touches code
-# that the Oracle tests exercise. Docs-only and unrelated changes skip it.
+# Runs automatically only when Oracle-specific files change (the Oracle adapter, its
+# fixture, its integration tests or this workflow). For changes to shared code that
+# Oracle relies on (contracts, runtime, database handlers, dependencies), start it by
+# hand: Actions -> Oracle integration -> Run workflow, or
+# `gh workflow run oracle.yml --ref <branch>`.
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - "src/debox/modules/database/**"
-      - "src/debox/contracts/**"
-      - "src/debox/runtime/**"
-      - "src/debox/handlers/**"
-      - "src/debox/cli.py"
-      - "src/debox/api.py"
+      - "src/debox/modules/database/types/oracle/**"
       - "connections/oracle/**"
       - "tests/integration/oracle/**"
-      - "pyproject.toml"
-      - "uv.lock"
       - ".github/workflows/oracle.yml"
   pull_request:
     paths:
-      - "src/debox/modules/database/**"
-      - "src/debox/contracts/**"
-      - "src/debox/runtime/**"
-      - "src/debox/handlers/**"
-      - "src/debox/cli.py"
-      - "src/debox/api.py"
+      - "src/debox/modules/database/types/oracle/**"
       - "connections/oracle/**"
       - "tests/integration/oracle/**"
-      - "pyproject.toml"
-      - "uv.lock"
       - ".github/workflows/oracle.yml"
 
 permissions:
