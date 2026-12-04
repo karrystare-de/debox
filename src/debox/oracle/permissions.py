@@ -16,15 +16,19 @@ Observation statuses follow the design docs:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+
+from debox.contracts import Issue
+from debox.databases.reports import (
+    DENIED,
+    SUPPORTED,
+    UNVERIFIED,
+    Observation,
+    PermissionsReport,
+)
 
 from . import errors
 from .connection_test import session_identity
-
-SUPPORTED = "supported"
-DENIED = "denied"
-UNVERIFIED = "unverified"
-UNSUPPORTED = "unsupported"
 
 # Catalog views an engineering account commonly needs, grouped by purpose.
 METADATA_VIEWS = (
@@ -118,61 +122,6 @@ def normalize_privilege(text: str) -> str:
     if not _PRIVILEGE.match(priv):
         raise RequirementError(f"Not a valid system privilege: {text!r}.")
     return priv
-
-
-@dataclass
-class Observation:
-    capability: str
-    status: str
-    target: str | None = None
-    method: str = "probe"
-    evidence: str | None = None
-    error: errors.Diagnosis | None = None
-
-    def as_dict(self) -> dict:
-        out = {"capability": self.capability, "status": self.status, "method": self.method}
-        if self.target:
-            out["target"] = self.target
-        if self.evidence:
-            out["evidence"] = self.evidence
-        if self.error:
-            out["error"] = self.error.as_dict()
-        return out
-
-
-@dataclass
-class PermissionsReport:
-    identity: dict
-    roles: list[dict]
-    session_roles: list[str]
-    system_privileges: list[dict]
-    session_privileges: list[str]
-    object_privileges: list[dict]
-    observations: list[Observation]
-    missing: list[dict] = field(default_factory=list)
-    proposed_grants: list[str] = field(default_factory=list)
-    collection_errors: list[dict] = field(default_factory=list)
-
-    def counts(self) -> dict:
-        totals = {SUPPORTED: 0, DENIED: 0, UNVERIFIED: 0, UNSUPPORTED: 0}
-        for obs in self.observations:
-            totals[obs.status] += 1
-        return totals
-
-    def as_dict(self) -> dict:
-        return {
-            "identity": self.identity,
-            "roles": self.roles,
-            "session_roles": self.session_roles,
-            "system_privileges": self.system_privileges,
-            "session_privileges": self.session_privileges,
-            "object_privileges": self.object_privileges,
-            "capabilities": [o.as_dict() for o in self.observations],
-            "summary": self.counts(),
-            "missing": self.missing,
-            "proposed_grants": self.proposed_grants,
-            "collection_errors": self.collection_errors,
-        }
 
 
 def collect_permissions(
@@ -291,7 +240,22 @@ def collect_permissions(
             missing.append({"type": "system", "privilege": priv})
             proposed.append(f"GRANT {priv} TO {_quote(session_user)};")
 
+    warnings: list[Issue] = []
+    if any(
+        o.capability == "metadata_view"
+        and o.status == DENIED
+        and (o.target or "").startswith("DBA_")
+        for o in observations
+    ):
+        warnings.append(
+            Issue(
+                "LIMITED_CATALOG_VISIBILITY",
+                "DBA_* views are not accessible; catalog collection is limited to ALL_* views.",
+            )
+        )
+
     return PermissionsReport(
+        warnings=warnings,
         identity=identity,
         roles=roles,
         session_roles=session_roles,

@@ -17,7 +17,7 @@ from debox.contracts import (
 
 def _result(**overrides):
     base = dict(
-        tool="oracle.connection_test",
+        tool="db.connection_test",
         tool_version="0.1.0",
         run_id="r1",
         status=Status.SUCCESS,

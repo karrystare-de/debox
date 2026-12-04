@@ -30,7 +30,8 @@ unless selected. See [`connections/oracle/`](connections/oracle/README.md) for t
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
-| `src/debox/oracle/` | Oracle connection test and permissions report handlers (`debox oracle ...`) |
+| `src/debox/databases/` | Database adapter interface, adapter registry, engine-neutral `db.*` handlers and `debox db ...` CLI |
+| `src/debox/oracle/` | Oracle adapter: settings, error diagnosis, connection test and permissions probes |
 | `connections/oracle/` | Oracle setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
@@ -59,6 +60,27 @@ import debox
 
 out = debox.run("system.operations")  # out.result (ExecutionResult), out.report
 ```
+
+## Database adapters
+
+Database operations (`db.connection_test`, `db.permissions`) are engine-neutral handlers.
+Each engine implements `debox.databases.DatabaseAdapter` (driver check, settings,
+connect, error diagnosis, plus optional capability components) and the adapters are
+injected into the handlers through an `AdapterRegistry`. Requests name the engine with
+the `platform` param (`--platform` on the CLI); a platform without a capability reports
+`unsupported` (exit 4). `debox operations` lists the platforms and their capabilities.
+
+```python
+import debox
+from debox.databases import AdapterRegistry
+from debox.oracle.adapter import OracleAdapter
+
+with debox.session(adapters=AdapterRegistry([OracleAdapter()])) as d:
+    out = d.dispatch("db.connection_test", {"platform": "oracle", "dsn": "...", "user": "..."})
+```
+
+To add an engine, subclass `DatabaseAdapter` in its own package and add it to
+`debox.handlers.default_adapters()`. Unit tests inject fake adapters the same way.
 
 ## Contracts
 

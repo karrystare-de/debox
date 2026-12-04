@@ -1,19 +1,22 @@
 # Oracle standalone tools
 
 Milestone 1 tools for Oracle: a staged **connection test** and an account
-**permissions report**. Both are read-only, use the thin
+**permissions report**, provided by the Oracle database adapter
+(`debox.oracle.adapter.OracleAdapter`). Both are read-only, use the thin
 [python-oracledb](https://python-oracledb.readthedocs.io/) driver (no Oracle
 Client install). Like every debox command they run as handlers through the
-Dispatcher (`oracle.connection_test` and `oracle.permissions`), so the same
-operations are available from Python:
+Dispatcher as the engine-neutral operations `db.connection_test` and
+`db.permissions` with `platform` set to `oracle`, so the same operations are
+available from Python:
 
 ```python
 import debox
 
 with debox.session() as d:  # handlers are shut down when the block exits
     out = d.dispatch(
-        "oracle.permissions",
+        "db.permissions",
         {
+            "platform": "oracle",
             "dsn": "localhost:1521/FREEPDB1",
             "user": "debox_reader",
             "tables": ["debox_owner.customers"],
@@ -53,7 +56,7 @@ from driver error messages.
 ## Connection test
 
 ```sh
-debox oracle test-connection --dsn localhost:1521/FREEPDB1 --user debox_reader
+debox db test-connection --platform oracle --dsn localhost:1521/FREEPDB1 --user debox_reader
 ```
 
 Stages run in order and later stages are skipped once one fails, so the
@@ -79,7 +82,7 @@ Oracle error code and a hint.
 ## Permissions report
 
 ```sh
-debox oracle permissions --dsn localhost:1521/FREEPDB1 --user debox_reader \
+debox db permissions --platform oracle --dsn localhost:1521/FREEPDB1 --user debox_reader \
     --table debox_owner.customers --table debox_owner.transactions \
     --routine debox_owner.banking_api \
     --require-privilege "CREATE TABLE"

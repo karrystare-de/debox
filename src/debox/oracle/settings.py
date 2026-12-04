@@ -13,6 +13,8 @@ import re
 import sys
 from dataclasses import dataclass, field
 
+from debox.contracts import Target
+
 DEFAULT_PORT = 1521
 DEFAULT_PASSWORD_ENV = "DEBOX_ORACLE_PASSWORD"
 DSN_ENV = "DEBOX_ORACLE_DSN"
@@ -63,6 +65,16 @@ class OracleSettings:
             "dsn": self.dsn,
             "tcp_connect_timeout": self.connect_timeout,
         }
+
+    def result_target(self) -> Target:
+        """The execution result's target: profile, service and user schema."""
+        endpoint = self.endpoint
+        return Target(
+            platform="oracle",
+            profile=self.profile,
+            catalog=endpoint.service_name if endpoint else None,
+            schema=self.user.upper(),
+        )
 
     def target(self) -> dict:
         """Description of the target that is safe to persist.

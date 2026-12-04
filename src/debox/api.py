@@ -8,7 +8,10 @@ instantiate handlers directly outside unit tests.
     out = debox.run("system.operations")          # one-shot: init, run, shutdown
 
     with debox.session(settings) as d:            # reuse handlers across calls
-        d.dispatch("oracle.connection_test", {"profile": "dev"})
+        d.dispatch("db.connection_test", {"platform": "oracle", "profile": "dev"})
+
+Database adapters are injected: pass ``adapters=AdapterRegistry([...])`` to use your
+own (or a fake in tests) instead of the built-in ones.
 """
 
 from __future__ import annotations
@@ -17,13 +20,16 @@ from collections.abc import Mapping
 from typing import Any
 
 from debox.contracts import Target
+from debox.databases import AdapterRegistry
 from debox.handlers import build_dispatcher
 from debox.runtime import Dispatcher, DispatchResult
 
 
-def session(settings: Mapping[str, Any] | None = None) -> Dispatcher:
+def session(
+    settings: Mapping[str, Any] | None = None, *, adapters: AdapterRegistry | None = None
+) -> Dispatcher:
     """A dispatcher with every built-in operation registered. Use it in a ``with`` block."""
-    return build_dispatcher(settings)
+    return build_dispatcher(settings, adapters=adapters)
 
 
 def run(
@@ -32,7 +38,8 @@ def run(
     *,
     target: Target | None = None,
     settings: Mapping[str, Any] | None = None,
+    adapters: AdapterRegistry | None = None,
 ) -> DispatchResult:
     """Run one operation with a fresh dispatcher and shut it down afterwards."""
-    with build_dispatcher(settings) as dispatcher:
+    with build_dispatcher(settings, adapters=adapters) as dispatcher:
         return dispatcher.dispatch(operation, params, target=target)

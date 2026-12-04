@@ -1,0 +1,137 @@
+"""The database adapter interface and the registry that injects adapters into handlers.
+
+Handlers never import a driver or an engine module. They receive an
+``AdapterRegistry`` through their constructor (see ``debox.handlers.build_dispatcher``)
+and look up the adapter for a request's platform. Each engine (Oracle first) ships one
+``DatabaseAdapter`` subclass plus capability components:
+
+* ``connection_probe``: staged connection test (``ConnectionProbe``).
+* ``permissions``: roles, grants and read-only capability probes (``PermissionsInspector``).
+
+A capability an engine does not provide is ``None``; operations that need it report
+``UNSUPPORTED`` (exit code 4). Adapters are stateless: connections are opened and
+tracked by the handler that uses them, so the handler's lifecycle closes them.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any, ClassVar, Protocol
+
+from debox.contracts import ErrorCategory, Target
+from debox.runtime import HandlerError
+
+from .diagnostics import Diagnosis
+from .reports import ConnectionReport, PermissionRequirements, PermissionsReport
+
+# Capability names, used in operation names (``db.<capability>``) and messages.
+CONNECTION_TEST = "connection_test"
+PERMISSIONS = "permissions"
+CAPABILITIES = (CONNECTION_TEST, PERMISSIONS)
+
+
+class ConnectionSettings(Protocol):
+    """Resolved settings for one engine. Holds the secret but never exposes it in output."""
+
+    user: str
+    profile: str | None
+
+    def target(self) -> dict:
+        """A description of the target that is safe to persist (no secrets or raw DSNs)."""
+        ...
+
+    def result_target(self) -> Target:
+        """The execution result's target reference."""
+        ...
+
+
+class ConnectionProbe(Protocol):
+    def run(self, settings: Any) -> ConnectionReport:
+        """Run every stage. Database errors become failed stages, never exceptions."""
+        ...
+
+
+class PermissionsInspector(Protocol):
+    def parse_requirements(
+        self, tables: list[str], routines: list[str], privileges: list[str]
+    ) -> PermissionRequirements:
+        """Validate engine-specific names. Raise ``ValueError`` with a safe message."""
+        ...
+
+    def collect(
+        self, connection: Any, requirements: PermissionRequirements
+    ) -> PermissionsReport: ...
+
+
+class DatabaseAdapter(ABC):
+    """One database engine. Subclasses set ``platform`` and the capability components."""
+
+    platform: ClassVar[str]
+    # Request params the adapter understands for connecting (besides ``platform``).
+    connection_params: ClassVar[frozenset[str]]
+
+    connection_probe: ConnectionProbe | None = None
+    permissions: PermissionsInspector | None = None
+
+    @abstractmethod
+    def check_driver(self) -> None:
+        """Raise ``HandlerError(UNSUPPORTED, "DRIVER_MISSING", ...)`` if the driver is absent."""
+
+    @abstractmethod
+    def resolve_settings(self, params: Mapping[str, Any]) -> ConnectionSettings:
+        """Build settings from request params and the environment.
+
+        Raise ``HandlerError`` with ``INVALID_INPUT`` for bad or missing settings.
+        """
+
+    @abstractmethod
+    def connect(self, settings: Any) -> Any:
+        """Open a DB-API style connection. The caller closes it."""
+
+    @abstractmethod
+    def diagnose(self, exc: BaseException, settings: Any | None = None) -> Diagnosis:
+        """Classify a driver error, scrubbing any secret held by ``settings``."""
+
+    def capability(self, name: str) -> Any | None:
+        return {CONNECTION_TEST: self.connection_probe, PERMISSIONS: self.permissions}.get(name)
+
+
+class AdapterRegistry:
+    """Adapters by platform name. Injected into handlers by ``build_dispatcher``."""
+
+    def __init__(self, adapters: Iterable[DatabaseAdapter] = ()) -> None:
+        self._adapters: dict[str, DatabaseAdapter] = {}
+        for adapter in adapters:
+            self.add(adapter)
+
+    def add(self, adapter: DatabaseAdapter) -> None:
+        if adapter.platform in self._adapters:
+            raise ValueError(f"adapter already registered for platform {adapter.platform!r}")
+        self._adapters[adapter.platform] = adapter
+
+    def get(self, platform: str | None) -> DatabaseAdapter:
+        if not platform:
+            raise HandlerError(
+                ErrorCategory.INVALID_INPUT,
+                "PLATFORM_REQUIRED",
+                f"No platform given. Use one of: {', '.join(self.platforms()) or 'none'}.",
+            )
+        adapter = self._adapters.get(platform)
+        if adapter is None:
+            raise HandlerError(
+                ErrorCategory.UNSUPPORTED,
+                "UNKNOWN_PLATFORM",
+                f"No adapter for platform {platform!r}. "
+                f"Available: {', '.join(self.platforms()) or 'none'}.",
+            )
+        return adapter
+
+    def platforms(self) -> list[str]:
+        return sorted(self._adapters)
+
+    def __iter__(self) -> Iterator[DatabaseAdapter]:
+        return iter(self._adapters[p] for p in self.platforms())
+
+    def __len__(self) -> int:
+        return len(self._adapters)

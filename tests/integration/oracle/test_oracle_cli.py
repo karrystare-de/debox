@@ -20,8 +20,10 @@ def test_test_connection_json_is_a_valid_result(capsys, monkeypatch, oracle_fixt
         monkeypatch,
         "debox_reader_pw",
         "--json",
-        "oracle",
+        "db",
         "test-connection",
+        "--platform",
+        "oracle",
         "--dsn",
         oracle_fixture,
         "--user",
@@ -29,7 +31,7 @@ def test_test_connection_json_is_a_valid_result(capsys, monkeypatch, oracle_fixt
     )
     assert code == 0
     result = ExecutionResult.from_json(out)
-    assert result.tool == "oracle.connection_test"
+    assert result.tool == "db.connection_test"
     assert result.status.value == "success"
     assert result.target.catalog == "FREEPDB1"
     assert "debox_reader_pw" not in out
@@ -40,8 +42,10 @@ def test_test_connection_report_lists_stages(capsys, monkeypatch, oracle_fixture
         capsys,
         monkeypatch,
         "debox_reader_pw",
-        "oracle",
+        "db",
         "test-connection",
+        "--platform",
+        "oracle",
         "--dsn",
         oracle_fixture,
         "--user",
@@ -50,7 +54,7 @@ def test_test_connection_report_lists_stages(capsys, monkeypatch, oracle_fixture
     assert code == 0
     report = json.loads(out)
     assert [s["name"] for s in report["stages"]][:3] == ["configuration", "dns", "tcp"]
-    assert "oracle.connection_test: success" in err
+    assert "db.connection_test: success" in err
 
 
 def test_test_connection_wrong_password_exits_with_permission(capsys, monkeypatch, oracle_fixture):
@@ -58,8 +62,10 @@ def test_test_connection_wrong_password_exits_with_permission(capsys, monkeypatc
         capsys,
         monkeypatch,
         "wrong-pw-123",
-        "oracle",
+        "db",
         "test-connection",
+        "--platform",
+        "oracle",
         "--dsn",
         oracle_fixture,
         "--user",
@@ -75,8 +81,10 @@ def test_permissions_missing_grant_fails_and_proposes_it(capsys, monkeypatch, or
         capsys,
         monkeypatch,
         "debox_reader_pw",
-        "oracle",
+        "db",
         "permissions",
+        "--platform",
+        "oracle",
         "--dsn",
         oracle_fixture,
         "--user",
@@ -97,12 +105,12 @@ def test_permissions_missing_grant_fails_and_proposes_it(capsys, monkeypatch, or
 
 def test_library_session_reuses_handlers_and_shuts_them_down(monkeypatch, oracle_fixture):
     monkeypatch.setenv("DEBOX_ORACLE_PASSWORD", "debox_reader_pw")
-    params = {"dsn": oracle_fixture, "user": "debox_reader"}
+    params = {"platform": "oracle", "dsn": oracle_fixture, "user": "debox_reader"}
     with debox.session() as dispatcher:
-        first = dispatcher.dispatch("oracle.permissions", params)
-        second = dispatcher.dispatch("oracle.permissions", params)
+        first = dispatcher.dispatch("db.permissions", params)
+        second = dispatcher.dispatch("db.permissions", params)
         states = {h.name: h.state.value for h in dispatcher.handlers()}
     assert first.result.status.value == second.result.status.value == "success"
     assert first.report["session_roles"] == ["DEBOX_READ_ROLE"]
-    assert states == {"oracle.permissions": "ready"}
+    assert states == {"db.permissions": "ready"}
     assert {h.state.value for h in dispatcher.handlers()} == {"stopped"}

@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+
+from debox.databases.diagnostics import (
+    AUTHENTICATION,
+    CONFIGURATION,
+    EXECUTION,
+    NETWORK,
+    PERMISSION,
+    UNSUPPORTED,
+    Diagnosis,
+)
+
+__all__ = [
+    "AUTHENTICATION",
+    "CONFIGURATION",
+    "EXECUTION",
+    "NETWORK",
+    "PERMISSION",
+    "UNSUPPORTED",
+    "Diagnosis",
+    "diagnose",
+    "error_codes",
+    "first_line",
+    "is_permission_error",
+]
 
 _CODE = re.compile(r"\b(ORA|DPY|TNS)-(\d+)")
-
-# Category names follow the debox execution contract.
-NETWORK = "network"
-AUTHENTICATION = "authentication"
-PERMISSION = "permission"
-CONFIGURATION = "invalid_input"
-UNSUPPORTED = "unsupported"
-EXECUTION = "execution"
 
 _RULES: dict[str, tuple[str, str]] = {
     "ORA-01017": (AUTHENTICATION, "The user name or password was rejected."),
@@ -50,17 +65,6 @@ _RULES: dict[str, tuple[str, str]] = {
     "DPY-6000": (NETWORK, "The listener refused the connection."),
     "DPY-4011": (NETWORK, "The database or network closed the connection."),
 }
-
-
-@dataclass(frozen=True)
-class Diagnosis:
-    code: str | None
-    category: str
-    message: str
-    hint: str | None
-
-    def as_dict(self) -> dict:
-        return {k: v for k, v in vars(self).items() if v is not None}
 
 
 def error_codes(exc: BaseException) -> list[str]:
