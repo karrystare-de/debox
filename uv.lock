@@ -113,7 +113,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "oracledb", marker = "extra == 'oracle'", specifier = ">=3.0" },
+    { name = "oracledb", marker = "extra == 'oracle'", specifier = ">=3.4" },
     { name = "pyarrow", marker = "extra == 'data'", specifier = ">=17" },
 ]
 provides-extras = ["oracle", "data"]

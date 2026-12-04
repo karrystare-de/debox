@@ -16,7 +16,12 @@ def test_operations_lists_database_handlers_and_platforms(capsys):
     report = json.loads(capsys.readouterr().out)
     assert {"db.connection_test", "db.permissions"} <= set(report["operations"])
     assert not any(op.startswith("oracle.") for op in report["operations"])
-    assert report["platforms"]["oracle"] == ["connection_test", "permissions", "catalog"]
+    assert report["platforms"]["oracle"] == [
+        "connection_test",
+        "permissions",
+        "catalog",
+        "extract",
+    ]
 
 
 def test_missing_settings_is_invalid_input_with_structured_result(capsys):

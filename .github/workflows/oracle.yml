@@ -64,7 +64,7 @@ jobs:
         with:
           enable-cache: true
       - name: Install pinned environment
-        run: uv sync --locked --extra oracle
+        run: uv sync --locked --extra oracle --extra data
       - name: Oracle tests against the disposable database
         env:
           DEBOX_TEST_ORACLE_DSN: localhost:1521/FREEPDB1
