@@ -134,7 +134,8 @@ def _parquet_rows(staging: Path, files: list[str]) -> int:
 def _fsync_tree(root: Path) -> None:
     for path in root.rglob("*"):
         if path.is_file():
-            with path.open("rb") as fh:
+            # r+b: Windows fsync (FlushFileBuffers) needs a writable handle; nothing is written.
+            with path.open("r+b") as fh:
                 os.fsync(fh.fileno())
     _fsync_dir(root)
 
