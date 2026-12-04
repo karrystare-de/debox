@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from debox.databases.adapter import CAPABILITIES
+from debox.modules.database.adapter import CAPABILITIES
 from debox.runtime import Handler, Outcome, Request
 
 if TYPE_CHECKING:
-    from debox.databases import AdapterRegistry
+    from debox.modules.database import AdapterRegistry
     from debox.runtime import Dispatcher
 
 

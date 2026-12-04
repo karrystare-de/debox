@@ -1,4 +1,10 @@
-from debox.oracle.connection_test import FAILED, PASSED, SKIPPED, UNICODE_PROBE, run_connection_test
+from debox.modules.database.types.oracle.connection_test import (
+    FAILED,
+    PASSED,
+    SKIPPED,
+    UNICODE_PROBE,
+    run_connection_test,
+)
 
 
 def test_scoped_account_passes_every_stage(account):

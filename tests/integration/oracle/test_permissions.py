@@ -1,4 +1,4 @@
-from debox.oracle.permissions import (
+from debox.modules.database.types.oracle.permissions import (
     DENIED,
     SUPPORTED,
     UNVERIFIED,

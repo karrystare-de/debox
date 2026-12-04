@@ -1,4 +1,4 @@
-from debox.oracle import errors
+from debox.modules.database.types.oracle import errors
 
 
 class FakeDatabaseError(Exception):

@@ -1,7 +1,7 @@
 import pytest
 
-from debox.oracle.connection_test import FAILED, SKIPPED, run_connection_test
-from debox.oracle.settings import OracleSettings
+from debox.modules.database.types.oracle.connection_test import FAILED, SKIPPED, run_connection_test
+from debox.modules.database.types.oracle.settings import OracleSettings
 
 pytest.importorskip("oracledb")
 

@@ -21,8 +21,8 @@ from typing import Any
 
 from debox import __version__
 from debox.contracts import ExitCode
-from debox.databases import cli as db_cli
 from debox.handlers import build_dispatcher
+from debox.modules.database import cli as db_cli
 from debox.runtime import Dispatcher, DispatchResult
 
 # A subcommand turns parsed args into (operation name, params).

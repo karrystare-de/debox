@@ -1,7 +1,7 @@
 """`debox db ...` subcommands.
 
 They only map arguments to an operation name and params; the Dispatcher runs
-the handlers in ``debox.databases.handlers``, which pick the adapter named by
+the handlers in ``debox.modules.database.handlers``, which pick the adapter named by
 ``--platform``.
 """
 
@@ -13,7 +13,7 @@ from typing import Any
 
 def register(subparsers: argparse._SubParsersAction) -> None:
     db = subparsers.add_parser(
-        "db", help="database connection test and permissions report (any supported platform)"
+        "db", help="database connection test, permissions report and catalog (any platform)"
     )
     commands = db.add_subparsers(dest="db_command", metavar="COMMAND")
 
@@ -69,6 +69,42 @@ def register(subparsers: argparse._SubParsersAction) -> None:
                 "tables": args.tables,
                 "routines": args.routines,
                 "required_privileges": args.required_privileges,
+            },
+        )
+    )
+
+    catalog = commands.add_parser(
+        "catalog",
+        allow_abbrev=False,
+        help="collect a normalized catalog snapshot with coverage",
+        description=(
+            "Collect schemas, objects, columns, constraints, indexes, partitions, statistics, "
+            "source code and dependencies into a catalog snapshot directory (JSON Lines plus "
+            "snapshot.json). Read-only."
+        ),
+    )
+    _connection_arguments(catalog)
+    catalog.add_argument(
+        "--schema",
+        dest="schemas",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="schema to collect (repeatable; default: every visible user schema)",
+    )
+    catalog.add_argument(
+        "--output",
+        metavar="DIR",
+        help="snapshot directory, which must not exist or be empty "
+        "(default: $DEBOX_HOME/artifacts/catalog/<run id>, DEBOX_HOME defaults to ~/.debox)",
+    )
+    catalog.set_defaults(
+        build=lambda args: (
+            "db.catalog",
+            {
+                **_connection_params(args),
+                "schemas": args.schemas,
+                **({"output": args.output} if args.output else {}),
             },
         )
     )

@@ -1,6 +1,11 @@
 import pytest
 
-from debox.oracle.settings import Endpoint, SettingsError, parse_endpoint, resolve_settings
+from debox.modules.database.types.oracle.settings import (
+    Endpoint,
+    SettingsError,
+    parse_endpoint,
+    resolve_settings,
+)
 
 
 @pytest.mark.parametrize(

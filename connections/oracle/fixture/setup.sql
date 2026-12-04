@@ -50,6 +50,36 @@ CREATE TABLE debox_owner.transactions (
   memo           NVARCHAR2(200)
 )
 /
+COMMENT ON COLUMN debox_owner.accounts.balance IS 'Current balance in the account currency'
+/
+ALTER TABLE debox_owner.accounts ADD CONSTRAINT accounts_currency_ck
+  CHECK (currency = UPPER(currency))
+/
+CREATE INDEX debox_owner.accounts_customer_ix ON debox_owner.accounts (customer_id, opened_on DESC)
+/
+CREATE INDEX debox_owner.customers_name_ix ON debox_owner.customers (UPPER(full_name))
+/
+-- Range-partitioned daily balances for catalog and partition fixtures.
+CREATE TABLE debox_owner.daily_balances (
+  account_id  NUMBER(12)    NOT NULL,
+  as_of       DATE          NOT NULL,
+  balance     NUMBER(18, 2) NOT NULL,
+  CONSTRAINT daily_balances_pk PRIMARY KEY (account_id, as_of)
+)
+PARTITION BY RANGE (as_of) (
+  PARTITION p2024h1 VALUES LESS THAN (DATE '2024-07-01'),
+  PARTITION p2024h2 VALUES LESS THAN (DATE '2025-01-01')
+)
+/
+CREATE SEQUENCE debox_owner.transaction_seq START WITH 1000
+/
+CREATE OR REPLACE TRIGGER debox_owner.transactions_bi
+  BEFORE INSERT ON debox_owner.transactions FOR EACH ROW
+  WHEN (new.transaction_id IS NULL)
+BEGIN
+  :new.transaction_id := debox_owner.transaction_seq.NEXTVAL;
+END;
+/
 CREATE VIEW debox_owner.customer_balances AS
   SELECT c.customer_id, c.full_name, SUM(a.balance) AS total_balance
   FROM debox_owner.customers c
@@ -84,7 +114,15 @@ INSERT INTO debox_owner.transactions VALUES (1, 100, 500000, TIMESTAMP '2024-02-
 /
 INSERT INTO debox_owner.transactions VALUES (2, 101, -40.25, TIMESTAMP '2024-03-05 14:00:00', N'Card payment')
 /
+INSERT INTO debox_owner.daily_balances VALUES (100, DATE '2024-03-31', 2500000)
+/
+INSERT INTO debox_owner.daily_balances VALUES (101, DATE '2024-09-30', 1200.50)
+/
 COMMIT
+/
+BEGIN
+  DBMS_STATS.GATHER_SCHEMA_STATS('DEBOX_OWNER');
+END;
 /
 
 -- Read role: customers, accounts and the view, plus execute on the package.

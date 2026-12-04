@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from debox.oracle.fixture import split_script
+from debox.modules.database.types.oracle.fixture import split_script
 
 FIXTURE = Path(__file__).parents[3] / "connections" / "oracle" / "fixture" / "setup.sql"
 
