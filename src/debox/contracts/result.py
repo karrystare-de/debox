@@ -25,6 +25,10 @@ from debox.contracts.errors import ContractError, ErrorCategory, ExitCode
 
 RESULT_SCHEMA_VERSION = 1
 
+# Execution safety tiers (docs/proposal/design-review-and-open-questions.md): S0 local only,
+# S1 metadata read, S2 bounded data read, S3 expensive read, S4 state change, S5 destructive.
+SAFETY_TIERS = frozenset({"S0", "S1", "S2", "S3", "S4", "S5"})
+
 
 class Status(StrEnum):
     SUCCESS = "success"
@@ -42,6 +46,7 @@ class Target:
     schema: str | None = None
     name: str | None = None
     object_type: str | None = None
+    user: str | None = None  # the authorization identity the operation ran as
 
     def to_dict(self) -> dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if v is not None}
@@ -54,7 +59,7 @@ class Target:
             platform=require(data, "platform", str, where),
             **{
                 key: optional(data, key, str, where)
-                for key in ("profile", "catalog", "schema", "name", "object_type")
+                for key in ("profile", "catalog", "schema", "name", "object_type", "user")
             },
         )
 
@@ -125,9 +130,13 @@ class ExecutionResult:
     warnings: tuple[Issue, ...] = ()
     errors: tuple[Issue, ...] = ()
     artifacts: tuple[Artifact, ...] = ()
+    safety_tier: str | None = None
+    classification: str | None = None
     schema_version: int = RESULT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        if self.safety_tier is not None and self.safety_tier not in SAFETY_TIERS:
+            raise ContractError(f"safety_tier must be one of S0..S5, got {self.safety_tier!r}")
         if self.duration_ms < 0:
             raise ContractError("duration_ms must be >= 0")
         if self.status is Status.FAILED and not self.errors:
@@ -157,6 +166,11 @@ class ExecutionResult:
         }
         if self.target is not None:
             out["target"] = self.target.to_dict()
+        # Additive fields: omitted when unset so older readers and fixtures are unaffected.
+        if self.safety_tier is not None:
+            out["safety_tier"] = self.safety_tier
+        if self.classification is not None:
+            out["classification"] = self.classification
         out["metrics"] = dict(self.metrics)
         out["warnings"] = [w.to_dict() for w in self.warnings]
         out["errors"] = [e.to_dict() for e in self.errors]
@@ -201,6 +215,8 @@ class ExecutionResult:
                 Artifact.from_dict(a, f"{where}.artifacts[{i}]")
                 for i, a in enumerate(optional(data, "artifacts", list, where, default=[]))
             ),
+            safety_tier=optional(data, "safety_tier", str, where),
+            classification=optional(data, "classification", str, where),
         )
 
     @classmethod

@@ -27,6 +27,7 @@ class ListOperations(Handler):
             report={
                 "operations": operations,
                 "handlers": {h.name: h.state.value for h in self._dispatcher.handlers()},
+                "safety_tiers": {op: self._dispatcher.safety_tier(op) for op in operations},
                 # Database platforms and the capabilities each adapter provides.
                 "platforms": {
                     adapter.platform: [c for c in CAPABILITIES if adapter.capability(c)]

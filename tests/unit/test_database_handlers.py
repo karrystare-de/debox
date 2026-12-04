@@ -465,3 +465,23 @@ def test_catalog_shutdown_discards_an_interrupted_snapshot(tmp_path):
     handler.shutdown()
     assert list(tmp_path.iterdir()) == []
     assert handler.state is HandlerState.STOPPED
+
+
+def test_catalog_refuses_an_output_inside_a_git_worktree(tmp_path):
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    handler, adapter = catalog_handler()
+    with pytest.raises(HandlerError) as exc:
+        handler.handle(
+            request("db.catalog", platform="fake", user="u", output=str(tmp_path / "repo" / "s"))
+        )
+    assert exc.value.code == "PATH_IN_SOURCE_TREE"
+    assert adapter.connections == []
+
+
+def test_database_operations_declare_and_report_safety_tiers():
+    dispatcher = build_dispatcher(adapters=AdapterRegistry([FakeAdapter()]))
+    with dispatcher:
+        out = dispatcher.dispatch("system.operations")
+    tiers = out.report["safety_tiers"]
+    assert tiers["db.connection_test"] == tiers["db.permissions"] == tiers["db.catalog"] == "S1"
+    assert out.result.safety_tier is None  # system.operations is local introspection only

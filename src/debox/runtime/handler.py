@@ -100,6 +100,8 @@ class Handler(ABC):
 
     name: ClassVar[str]
     version: ClassVar[str] = __version__
+    # Execution safety tier S0-S5 (debox.contracts.SAFETY_TIERS); copied into each result.
+    safety_tier: ClassVar[str | None] = None
 
     def __init__(self) -> None:
         self._state = HandlerState.CREATED

@@ -74,6 +74,7 @@ class OracleSettings:
             profile=self.profile,
             catalog=endpoint.service_name if endpoint else None,
             schema=self.user.upper(),
+            user=self.user,
         )
 
     def target(self) -> dict:

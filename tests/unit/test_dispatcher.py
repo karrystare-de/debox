@@ -191,3 +191,13 @@ def test_settings_reach_handlers():
     d.register_handler(make_handler("t.a", on_init=grab))
     d.dispatch("t.a")
     assert got == {"workspace": "/tmp/w"}
+
+
+def test_declared_safety_tier_is_copied_into_the_result():
+    handler_cls = make_handler("t.read")
+    handler_cls.safety_tier = "S2"
+    d = Dispatcher()
+    d.register_handler(handler_cls)
+    assert d.safety_tier("t.read") == "S2"
+    with d:
+        assert d.dispatch("t.read").result.safety_tier == "S2"
