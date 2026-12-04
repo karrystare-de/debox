@@ -68,3 +68,21 @@ def test_invalid_input(kwargs, message):
 def test_missing_password_without_terminal():
     with pytest.raises(SettingsError, match="DEBOX_ORACLE_PASSWORD"):
         resolve_settings(dsn="db/svc", user="u", environ={}, prompt=False)
+
+
+def test_target_never_holds_a_connection_string():
+    env = {"DEBOX_ORACLE_PASSWORD": "pw"}
+    easy = resolve_settings(dsn="db:1521/svc?wallet_location=/secret", user="u", environ=env)
+    assert easy.target() == {
+        "platform": "oracle",
+        "user": "u",
+        "host": "db",
+        "port": 1521,
+        "service_name": "svc",
+        "protocol": "tcp",
+    }
+    alias = resolve_settings(dsn="PROD_DW", user="u", environ=env)
+    assert alias.target()["tns_alias"] == "PROD_DW"
+    descriptor = resolve_settings(dsn="(DESCRIPTION=(ADDRESS=(HOST=h)))", user="u", environ=env)
+    assert descriptor.target()["dsn_form"] == "descriptor"
+    assert "HOST" not in str(descriptor.target())

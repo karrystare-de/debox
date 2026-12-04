@@ -65,10 +65,21 @@ class OracleSettings:
         }
 
     def target(self) -> dict:
-        """Credential-free description of the target, safe to persist."""
+        """Description of the target that is safe to persist.
+
+        It never holds the password or the raw connection string: an Easy Connect
+        string becomes host, port and service, a TNS alias is kept by name, and a
+        full descriptor is recorded only as ``descriptor``.
+        """
         endpoint = self.endpoint
-        target = {"platform": "oracle", "profile": self.profile, "user": self.user, "dsn": self.dsn}
-        if endpoint:
+        target = {"platform": "oracle", "profile": self.profile, "user": self.user}
+        if endpoint is None:
+            dsn = self.dsn.strip()
+            is_alias = re.fullmatch(r"[A-Za-z][\w.$#-]*", dsn) is not None
+            target["dsn_form"] = "tns_alias" if is_alias else "descriptor"
+            if is_alias:
+                target["tns_alias"] = dsn
+        else:
             target.update(
                 host=endpoint.host,
                 port=endpoint.port,
