@@ -1,6 +1,6 @@
 # debox
 
-Design docs are in `docs/` (start at `docs/design-proposal.md`). Setup and layout are in `README.md`.
+Design docs are in `docs/proposal/` (start at `docs/proposal/design-proposal.md`); implementation plans are in `docs/plans/`. Setup and layout are in `README.md`.
 
 ## Rules
 
@@ -30,6 +30,10 @@ Design docs are in `docs/` (start at `docs/design-proposal.md`). Setup and layou
   Database engines live in `src/debox/modules/database/types/<platform>/`.
 - Error messages in `HandlerError` and results must be safe to persist: no credentials,
   connection strings or bind values. Unexpected exceptions are reported by type name only.
+- **Git holds fresh source only.** Code, tests, synthetic fixtures, docs and pristine templates. Never
+  commit state that `debox init` or use creates (profiles, registries, queries, recipes, mappings,
+  workspaces, datasets, snapshots, asset records, logs, backups). It lives in `DEBOX_HOME` and is
+  protected by `debox backup`. Tools must not write into the source tree at runtime.
 - Machine-readable outputs follow the versioned contracts in `debox.contracts`. Readers ignore
   unknown fields and reject other schema versions.
 

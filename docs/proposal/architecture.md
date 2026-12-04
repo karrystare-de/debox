@@ -23,13 +23,29 @@ The [integration workflows and contracts](integration-workflows-and-contracts.md
 | SQLite registries | Profile references, lookup values, searchable run and asset indexes | Stable identifiers and schema migrations |
 | Dataset store | Completed immutable files and manifests | Versioned manifest and checksums |
 | Analytical workbench | Local SQL, notebooks and derived datasets | Published dataset version IDs and paths |
-| Git and asset files | Source, design, templates and versioned metadata | Relative paths and asset IDs |
+| Git | Fresh source only: code, tests, synthetic fixtures, docs and pristine templates | A clean checkout runs without any initialized state |
+| Local state directory | Profiles, registries, saved queries, recipes, mapping projects, workspaces, datasets, snapshots and asset records | Stable IDs, versioned manifests and schema migrations |
+| Backup store | Verified, content-addressed copies of local state, kept outside the state directory and outside any Git worktree | Backup manifest with per-file SHA-256 |
 
 Use explicit flags over project defaults, and project defaults over user defaults. Include a schema version and operation ID in durable machine-readable outputs. Identify an engine object by source profile, catalog, schema, name and object type, retaining its native casing. Treat capability support and execute permission as separate observations.
 
 ## Repository and runtime layout
 
 Use the directories in the proposal as features land. Put fixture configurations and synthetic data under version control alongside the utilities they exercise. Keep profile databases, DuckDB files, extracts, logs and private notebooks in a configurable workspace outside tracked source. The initial CLI should work from a fresh checkout with one pinned environment and document any separately installed driver or disposable database.
+
+## State, backup and source control
+
+Git holds fresh, non-initialized source only. Shipped templates (for example a notebook template or an example settings file) are committed in their pristine form, and `debox init` copies them into the local state directory before use. Tools never write into the source tree at runtime. They refuse a state directory, backup directory, output path or asset root inside a Git worktree, and a repository check fails CI when a tracked file looks like state (SQLite or DuckDB files, dataset manifests or asset records outside test fixtures, notebooks with outputs).
+
+Every stateful item belongs to one of three classes:
+
+| Class | Examples | Protection |
+| --- | --- | --- |
+| Primary state | Vault profiles, lookup values, saved queries and revisions, recipes, mapping projects, workspace definitions and notebooks, asset records and notes, settings | Dedicated local backup (default tier) |
+| Immutable data | Published dataset versions, catalog snapshots, exports | Optional backup tier, deduplicated by checksum |
+| Rebuildable | Search and dataset indexes, DuckDB workspace files, staging, cache, logs | Not backed up. Rebuilt from manifests and files |
+
+Secrets are never backed up. The OS keyring or external provider owns them, and a restored profile reports that it needs a secret re-bound. Backups go to a local directory separate from the state directory. Each backup is a manifest of relative paths and SHA-256 values over a content-addressed object store, so repeated backups only copy changed files. SQLite files are copied through the SQLite backup API for a consistent snapshot. A backup counts as good only after it has been verified by restoring into a scratch location and running the health checks.
 
 ## Compatibility and execution
 

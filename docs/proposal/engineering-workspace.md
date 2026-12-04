@@ -130,7 +130,7 @@ An idea can start as a question about whether an ETL scheduler should prioritize
 | Design review checklist | Evaluate correctness, security and operability. |
 | Design-to-code linking | Link design components to implementation files. |
 
-Keep Mermaid or PlantUML diagrams with related source and architecture decisions so Git can retain their history.
+Keep Mermaid or PlantUML diagrams next to the asset they describe. Diagrams for a component's code live in that component's own repository, where Git retains their history. Diagrams in asset notes are covered by the local backup flow.
 
 ### Reusable component management
 
