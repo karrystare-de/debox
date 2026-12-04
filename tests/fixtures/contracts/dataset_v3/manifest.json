@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "dataset": "source_customers",
+  "dataset_id": "ds-source-customers",
+  "version": 3,
+  "version_id": "dsv-source-customers-3",
+  "run_id": "example-run-id",
+  "tool": "oracle.extract_query",
+  "tool_version": "0.1.0",
+  "source": {
+    "connection": "oracle-dw-dev",
+    "query_hash": "example-query-hash",
+    "run_date": "2026-12-04"
+  },
+  "format": "csv",
+  "row_count": 2,
+  "size_bytes": 23,
+  "extracted_at": "2026-12-05T01:00:00Z",
+  "columns": [
+    {"name": "id", "type": "int64", "native_type": "NUMBER(10,0)", "nullable": false},
+    {"name": "name", "type": "string", "native_type": "VARCHAR2(100)", "nullable": true}
+  ],
+  "files": [
+    {"path": "part-0000.csv", "bytes": 23, "sha256": "2ede6e2d8f9358b0519ca943518e3c48025d787b9c65a98cfb22283cfdf01223"}
+  ]
+}

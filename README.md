@@ -1,0 +1,59 @@
+# debox
+
+A portable data engineering toolbox: small, independently useful CLI tools and Python
+libraries that share versioned, machine-readable contracts. Design docs live in
+[`docs/`](docs/design-proposal.md).
+
+## Setup
+
+Requires [uv](https://docs.astral.sh/uv/). Python is pinned to 3.12 (`.python-version`)
+and dependencies are locked in `uv.lock`.
+
+```sh
+uv sync            # create .venv with the pinned interpreter and dev tools
+uv run debox --version
+uv run pytest      # unit tests
+uv run ruff check . && uv run ruff format --check .
+```
+
+Database drivers and disposable test databases are installed separately as each adapter
+lands; tests that need them are marked `integration` and are skipped unless selected.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/debox/` | Package source |
+| `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
+| `src/debox/cli.py` | `debox` command entry point |
+| `tests/unit/` | Fast tests with no external services |
+| `tests/fixtures/` | Synthetic, version-controlled fixtures |
+| `docs/` | Proposal, design notes and decisions |
+
+Other directories from the design proposal (`connections/`, `tools/`, `components/`,
+`apps/`, `notebooks/`) are added as the first assets land.
+
+Local state (profiles, registries, DuckDB files, extracts, logs) lives in a workspace
+outside the repository, by default `~/.debox/`. Never commit credentials or private data.
+
+## Contracts
+
+**Execution result** (`debox.contracts.ExecutionResult`): emitted by every tool on request.
+Fields: `schema_version`, `tool`, `tool_version`, `run_id`, `status`
+(`success` / `partial` / `failed`), `started_at` (UTC), `duration_ms`, `target`
+(platform plus a profile reference, never credentials), `metrics`, `warnings`, `errors`,
+`artifacts` (relative paths). See
+[`tests/fixtures/contracts/result_partial.json`](tests/fixtures/contracts/result_partial.json).
+
+**Dataset manifest** (`debox.contracts.DatasetManifest`): written as `manifest.json`
+beside each published dataset version so registries can be rebuilt from disk. Fields:
+`schema_version`, `dataset`, `dataset_id`, `version`, `version_id`, `run_id`, `source`
+(profile name, query hash, run date, input version IDs), `format`, `row_count`,
+`size_bytes`, `extracted_at`, `columns` (mapped and native types), `files` (relative path,
+bytes, SHA-256). `DatasetManifest.verify()` checks files against it. See
+[`tests/fixtures/contracts/dataset_v3/`](tests/fixtures/contracts/dataset_v3/).
+
+Readers ignore unknown fields within the same `schema_version` and reject other versions.
+
+**Exit codes**: 0 ok (including partial results), 1 execution failure, 2 invalid input,
+3 permission failure, 4 unsupported operation, 5 quality-rule failure.
