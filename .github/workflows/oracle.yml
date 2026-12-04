@@ -1,0 +1,84 @@
+name: Oracle integration
+
+# Runs only when triggered by hand (Actions -> Oracle integration -> Run workflow,
+# or `gh workflow run oracle.yml --ref <branch>`), or when a change touches code
+# that the Oracle tests exercise. Docs-only and unrelated changes skip it.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/debox/modules/database/**"
+      - "src/debox/contracts/**"
+      - "src/debox/runtime/**"
+      - "src/debox/handlers/**"
+      - "src/debox/cli.py"
+      - "src/debox/api.py"
+      - "connections/oracle/**"
+      - "tests/integration/oracle/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/oracle.yml"
+  pull_request:
+    paths:
+      - "src/debox/modules/database/**"
+      - "src/debox/contracts/**"
+      - "src/debox/runtime/**"
+      - "src/debox/handlers/**"
+      - "src/debox/cli.py"
+      - "src/debox/api.py"
+      - "connections/oracle/**"
+      - "tests/integration/oracle/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/oracle.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oracle:
+    name: Oracle integration
+    runs-on: ubuntu-latest
+    services:
+      oracle:
+        image: gvenzl/oracle-free:23-slim-faststart
+        env:
+          # Throwaway password for the disposable service container.
+          ORACLE_PASSWORD: debox_system
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd healthcheck.sh
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # See the test job: actions/checkout cannot fetch a SHA-256 repository.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install pinned environment
+        run: uv sync --locked --extra oracle
+      - name: Oracle tests against the disposable database
+        env:
+          DEBOX_TEST_ORACLE_DSN: localhost:1521/FREEPDB1
+          DEBOX_TEST_ORACLE_SYSTEM_PASSWORD: debox_system
+        run: uv run pytest -m oracle
