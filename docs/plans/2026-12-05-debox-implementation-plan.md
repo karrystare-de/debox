@@ -224,23 +224,23 @@ class BatchReader(Protocol):
     def cancel(self, connection) -> None: ...
 ```
 
-- [ ] Oracle type policy, built from `cursor.parse()` + `cursor.description` and passed to `fetch_df_batches(..., fetch_decimals=True, requested_schema=schema)`. Each decision lands in the manifest `columns` (`type`, `native_type`):
+- [x] Oracle type policy, built from `cursor.parse()` + `cursor.description` and passed to `fetch_df_batches(..., fetch_decimals=True, requested_schema=schema)`. Each decision lands in the manifest `columns` (`type`, `native_type`):
 
   | Oracle | Driver default | debox requests | Note |
   | --- | --- | --- | --- |
   | `NUMBER(p,s)` s>0 | DOUBLE | `decimal128(p,s)` | exact |
   | `NUMBER(p,0)` p≤18 / p>18 | INT64 / DOUBLE | `int64` / `decimal128(p,0)` | exact |
-  | `NUMBER` unconstrained, expressions | DOUBLE | `decimal128(38, number_scale)` | warn `UNCONSTRAINED_NUMBER`; `--number-as double` |
+  | `NUMBER` unconstrained, expressions (described with scale `None` or `-127`; verified against the fixture) | DOUBLE | `decimal128(38, number_scale)` | warn `UNCONSTRAINED_NUMBER`; `--number-as double` |
   | `DATE` | timestamp[s] | same | wall clock, no tz |
   | `TIMESTAMP WITH [LOCAL] TIME ZONE` | timestamp, **offset dropped** | table mode: `SYS_EXTRACT_UTC(col)` → `timestamp(unit,"UTC")` | query mode warns `TZ_OFFSET_DROPPED` |
   | `VARCHAR2`/`NVARCHAR2`/`CLOB`/`NCLOB` | large_string | same | LOB ≤ 1 GB |
   | `BLOB`/`RAW` | large_binary | same | |
   | others (XMLTYPE, SDO_GEOMETRY, object types) | exception | — | refused up front: `UNSUPPORTED_COLUMN_TYPE` with the column names; `--exclude-columns` |
 
-- [ ] `table_sql` validates owner, table and columns against `all_tab_columns`, quotes identifiers, and uses `FETCH FIRST :limit ROWS ONLY` with `limit = max_rows + 1`, so truncation can be detected (Oracle 12c+; add to the support matrix). `--where` is trusted operator input; values still go through binds.
-- [ ] Unit tests: a fake cursor description for every row of the table; the unsupported-type refusal.
-- [ ] Bump `oracle = ["oracledb>=3.4"]` and refresh `uv.lock`.
-- [ ] Commit: `feat: Oracle batch reader with exact type policy`.
+- [x] `table_sql` validates owner, table and columns against `all_tab_columns`, quotes identifiers, and uses `FETCH FIRST :limit ROWS ONLY` with `limit = max_rows + 1`, so truncation can be detected (Oracle 12c+; add to the support matrix). `--where` is trusted operator input; values still go through binds.
+- [x] Unit tests: a fake cursor description for every row of the table; the unsupported-type refusal.
+- [x] Bump `oracle = ["oracledb>=3.4"]` and refresh `uv.lock`.
+- [x] Commit: `feat: Oracle batch reader with exact type policy`.
 
 ### Task 1.4: `db.extract` handler (Layer 2 → Layer 3)
 

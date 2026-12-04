@@ -8,6 +8,7 @@ and look up the adapter for a request's platform. Each engine (Oracle first) shi
 * ``connection_probe``: staged connection test (``ConnectionProbe``).
 * ``permissions``: roles, grants and read-only capability probes (``PermissionsInspector``).
 * ``catalog``: normalized metadata collection with coverage (``CatalogCollector``).
+* ``extract``: bounded, exact-typed reads as Arrow batches (``BatchReader``).
 
 A capability an engine does not provide is ``None``; operations that need it report
 ``UNSUPPORTED`` (exit code 4). Adapters are stateless: connections are opened and
@@ -18,9 +19,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any, ClassVar, Protocol
 
-from debox.contracts import ErrorCategory, Target
+from debox.contracts import ColumnSchema, ErrorCategory, Issue, Target
 from debox.runtime import HandlerError
 
 from .catalog import CatalogCollection
@@ -31,7 +33,8 @@ from .reports import ConnectionReport, PermissionRequirements, PermissionsReport
 CONNECTION_TEST = "connection_test"
 PERMISSIONS = "permissions"
 CATALOG = "catalog"
-CAPABILITIES = (CONNECTION_TEST, PERMISSIONS, CATALOG)
+EXTRACT = "extract"
+CAPABILITIES = (CONNECTION_TEST, PERMISSIONS, CATALOG, EXTRACT)
 
 
 class ConnectionSettings(Protocol):
@@ -81,6 +84,67 @@ class CatalogCollector(Protocol):
         ...
 
 
+class UnsupportedColumnsError(ValueError):
+    """Columns whose engine type cannot be extracted. The message is safe to persist."""
+
+    def __init__(self, columns: dict[str, str]) -> None:
+        self.columns = columns
+        listed = ", ".join(f"{name} ({native})" for name, native in columns.items())
+        super().__init__(f"Unsupported column types: {listed}. Exclude them to extract the rest.")
+
+
+@dataclass(frozen=True)
+class ExtractPlan:
+    """What an extract will run, decided before any row is fetched.
+
+    ``columns`` record the mapped and native type of every column (they go into the
+    dataset manifest). ``schema`` is the Arrow schema of every batch the reader yields.
+    """
+
+    sql: str
+    binds: Mapping[str, Any]
+    columns: tuple[ColumnSchema, ...]
+    schema: Any  # pyarrow.Schema
+    fetch_schema: Any = None  # what the driver is asked for, when it differs from schema
+    warnings: tuple[Issue, ...] = ()
+    limit_pushed_down: bool = False
+
+
+class BatchReader(Protocol):
+    def plan_table(
+        self,
+        connection: Any,
+        table: str,
+        *,
+        columns: list[str] | None,
+        exclude: list[str],
+        where: str | None,
+        binds: Mapping[str, Any],
+        limit: int,
+        options: Mapping[str, Any],
+    ) -> ExtractPlan:
+        """Plan a table extract with the row limit pushed down to the database.
+
+        Raise ``ValueError`` (safe message) for bad names, and
+        ``UnsupportedColumnsError`` for columns that cannot be extracted.
+        """
+        ...
+
+    def plan_query(
+        self, connection: Any, sql: str, *, binds: Mapping[str, Any], options: Mapping[str, Any]
+    ) -> ExtractPlan:
+        """Plan an arbitrary query. The caller enforces limits on the client side."""
+        ...
+
+    def batches(self, connection: Any, plan: ExtractPlan, size: int) -> Iterator[Any]:
+        """Yield ``pyarrow.Table`` batches matching ``plan.schema``. Close it to stop early."""
+        ...
+
+    def cancel(self, connection: Any) -> None:
+        """Interrupt a running statement on ``connection`` (best effort)."""
+        ...
+
+
 class DatabaseAdapter(ABC):
     """One database engine. Subclasses set ``platform`` and the capability components."""
 
@@ -91,6 +155,7 @@ class DatabaseAdapter(ABC):
     connection_probe: ConnectionProbe | None = None
     permissions: PermissionsInspector | None = None
     catalog: CatalogCollector | None = None
+    extract: BatchReader | None = None
 
     @abstractmethod
     def check_driver(self) -> None:
@@ -116,6 +181,7 @@ class DatabaseAdapter(ABC):
             CONNECTION_TEST: self.connection_probe,
             PERMISSIONS: self.permissions,
             CATALOG: self.catalog,
+            EXTRACT: self.extract,
         }.get(name)
 
 

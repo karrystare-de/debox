@@ -8,10 +8,11 @@ dependencies = []
 
 [project.optional-dependencies]
 oracle = [
-    "oracledb>=3.0",
+    "oracledb>=3.4",  # per-call fetch_decimals / requested_schema for exact types
 ]
 data = [
     "pyarrow>=17",
+    "tzdata; sys_platform == 'win32'",  # Windows has no system time zone database
 ]
 
 [project.scripts]
