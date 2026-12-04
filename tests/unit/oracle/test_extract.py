@@ -18,6 +18,8 @@ TABLE = [
     col("BALANCE", oracledb.DB_TYPE_NUMBER, 18, 2),
     col("BIG_ID", oracledb.DB_TYPE_NUMBER, 30, 0),
     col("SCORE", oracledb.DB_TYPE_NUMBER, 0, -127),
+    col("TOTAL", oracledb.DB_TYPE_NUMBER, None, None),  # how SUM(x) and a * b describe
+    col("WIDTH", oracledb.DB_TYPE_NUMBER, 126, -127),  # FLOAT
     col("ROUNDED", oracledb.DB_TYPE_NUMBER, 5, -2),
     col("OPENED_ON", oracledb.DB_TYPE_DATE),
     col("CREATED_AT", oracledb.DB_TYPE_TIMESTAMP_TZ, 0, 6),
@@ -27,6 +29,8 @@ TABLE = [
     col("PHOTO", oracledb.DB_TYPE_BLOB),
     col("RATE", oracledb.DB_TYPE_BINARY_DOUBLE),
 ]
+
+BY_NAME = {d[0]: d for d in TABLE}
 
 
 class FakeCursor:
@@ -87,6 +91,8 @@ def test_type_policy_is_exact_and_recorded_with_native_types():
         "BALANCE": "decimal128(18, 2)",
         "BIG_ID": "decimal128(30, 0)",
         "SCORE": "decimal128(38, 10)",
+        "TOTAL": "decimal128(38, 10)",
+        "WIDTH": "decimal128(38, 10)",
         "ROUNDED": "decimal128(7, 0)",
         "OPENED_ON": "timestamp[s]",
         "CREATED_AT": "timestamp[us, tz=UTC]",
@@ -98,10 +104,10 @@ def test_type_policy_is_exact_and_recorded_with_native_types():
     }
     natives = {c.name: c.native_type for c in plan.columns}
     assert natives["BALANCE"] == "NUMBER(18,2)"
-    assert natives["SCORE"] == "NUMBER"
+    assert natives["SCORE"] == natives["TOTAL"] == natives["WIDTH"] == "NUMBER"
     assert natives["CREATED_AT"] == "TIMESTAMP_TZ(6)"
     assert [c.nullable for c in plan.columns][:2] == [False, True]
-    assert [w.code for w in plan.warnings] == ["UNCONSTRAINED_NUMBER"]
+    assert [w.code for w in plan.warnings] == ["UNCONSTRAINED_NUMBER"] * 3
 
 
 def test_table_sql_pushes_the_limit_and_normalizes_zoned_timestamps_to_utc():
@@ -168,11 +174,11 @@ def test_reserved_bind_and_bad_options_are_refused():
 def test_number_as_double_is_an_explicit_lossy_choice():
     plan = plan_table(FakeConnection(TABLE), options={"number_as": "double"})
     assert {c.name: c.type for c in plan.columns}["SCORE"] == "double"
-    assert [w.code for w in plan.warnings] == ["NUMBER_AS_DOUBLE"]
+    assert {w.code for w in plan.warnings} == {"NUMBER_AS_DOUBLE"}
 
 
 def test_query_mode_keeps_sql_and_warns_about_zoned_timestamps():
-    described = [TABLE[1], TABLE[6]]
+    described = [BY_NAME["BALANCE"], BY_NAME["CREATED_AT"]]
     plan = OracleBatchReader().plan_query(
         FakeConnection(described), "SELECT balance, created_at FROM t", binds={"x": 1}, options={}
     )
@@ -186,7 +192,7 @@ def test_batches_request_the_planned_schema_and_cast_to_utc():
     from datetime import datetime
     from decimal import Decimal
 
-    described = [TABLE[1], TABLE[6]]
+    described = [BY_NAME["BALANCE"], BY_NAME["CREATED_AT"]]
     frame = pa.table(
         {
             "BALANCE": pa.array([Decimal("12.34")], pa.decimal128(18, 2)),

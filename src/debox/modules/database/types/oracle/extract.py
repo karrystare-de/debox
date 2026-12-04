@@ -20,7 +20,9 @@ from debox.runtime import HandlerError
 from .permissions import ObjectRef, RequirementError
 
 LIMIT_BIND = "debox_limit"
-UNCONSTRAINED_SCALE = -127  # how Oracle describes NUMBER without precision, and FLOAT
+# Oracle describes CAST(x AS NUMBER) and FLOAT with scale -127, and expressions such as
+# SUM(x) or a * b with no precision or scale at all (None). Both are unconstrained.
+UNCONSTRAINED_SCALE = -127
 DEFAULT_NUMBER_SCALE = 10
 NUMBER_AS = frozenset({"decimal", "double"})
 
@@ -142,7 +144,7 @@ def _map(pa, d, number_as: str, number_scale: int):
 
     type_code, precision, scale = d[1], d[4] or 0, d[5]
     if type_code is oracledb.DB_TYPE_NUMBER:
-        if scale == UNCONSTRAINED_SCALE:
+        if scale is None or scale == UNCONSTRAINED_SCALE:
             if number_as == "double":
                 return pa.float64(), pa.float64(), "NUMBER_AS_DOUBLE"
             t = pa.decimal128(38, number_scale)
@@ -210,7 +212,7 @@ def _unit(fractional_digits: int | None) -> str:
 def _native(d) -> str:
     name = getattr(d[1], "name", str(d[1])).removeprefix("DB_TYPE_")
     precision, scale = d[4], d[5]
-    if name == "NUMBER" and scale != UNCONSTRAINED_SCALE and precision:
+    if name == "NUMBER" and scale not in (None, UNCONSTRAINED_SCALE) and precision:
         return f"NUMBER({precision},{scale or 0})"
     if name.startswith("TIMESTAMP") and scale is not None:
         return f"{name}({scale})"
