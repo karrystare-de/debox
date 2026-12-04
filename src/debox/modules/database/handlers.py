@@ -1,5 +1,5 @@
 """Engine-neutral database handlers: ``db.connection_test``, ``db.permissions``,
-``db.catalog`` and ``db.extract``.
+``db.catalog``, ``db.extract`` and ``db.ddl``.
 
 Every call runs through the Dispatcher (see CLAUDE.md). Handlers receive the
 ``AdapterRegistry`` by constructor injection and pick the adapter named by the
@@ -41,6 +41,7 @@ from debox.state.guard import ensure_outside_worktree
 from .adapter import (
     CATALOG,
     CONNECTION_TEST,
+    DDL,
     EXTRACT,
     PERMISSIONS,
     AdapterRegistry,
@@ -49,6 +50,7 @@ from .adapter import (
     UnsupportedColumnsError,
 )
 from .catalog import OutputExistsError, SnapshotWriter
+from .ddl import ddl_path, order_objects
 from .reports import FAILED, PASSED, SKIPPED
 
 if TYPE_CHECKING:
@@ -56,7 +58,13 @@ if TYPE_CHECKING:
 
 
 def register(dispatcher: Dispatcher, adapters: AdapterRegistry) -> None:
-    for cls in (ConnectionTestHandler, PermissionsHandler, CatalogHandler, ExtractHandler):
+    for cls in (
+        ConnectionTestHandler,
+        PermissionsHandler,
+        CatalogHandler,
+        ExtractHandler,
+        DdlHandler,
+    ):
         dispatcher.register(cls.name, lambda cls=cls: cls(adapters), safety_tier=cls.safety_tier)
 
 
@@ -616,6 +624,163 @@ class ExtractHandler(DatabaseHandler):
                 "columns": [c.to_dict() for c in plan.columns],
             },
         )
+
+
+class DdlHandler(DatabaseHandler):
+    """Export object DDL, in dependency order, as a ``sql`` dataset version.
+
+    Params: ``schemas`` (default every visible user schema) and ``dataset`` (default
+    ``ddl``). Files are ``ddl/<schema>/<type>/<name>.sql`` plus ``order.txt``, which
+    lists them in an order that creates every dependency first. Objects whose DDL
+    cannot be read are reported and skipped (``partial``).
+    """
+
+    name = "db.ddl"
+    safety_tier = "S1"  # metadata reads only
+    capability = DDL
+    extra_params = frozenset({"schemas", "dataset"})
+
+    def __init__(self, adapters: AdapterRegistry) -> None:
+        super().__init__(adapters)
+        self._writer: DatasetWriter | None = None
+
+    def on_shutdown(self) -> None:
+        super().on_shutdown()
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.discard()
+
+    def on_handle(self, request: Request) -> Outcome:
+        params = request.params
+        adapter, exporter = self._adapter(params)
+        try:
+            schemas = exporter.parse_schemas(_strings(params, "schemas"))
+        except ValueError as exc:
+            raise HandlerError(ErrorCategory.INVALID_INPUT, "INVALID_SCHEMA", str(exc)) from exc
+        dataset = params.get("dataset", "ddl")
+        if not isinstance(dataset, str):
+            raise HandlerError(
+                ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "dataset must be a string"
+            )
+        check_dataset_name(dataset)
+        home = ensure_outside_worktree(self._home())
+        settings = self._settings(adapter, params)
+        target = settings.result_target()
+
+        try:
+            connection = self._connect(adapter, settings)
+        except Exception as exc:  # noqa: BLE001 - classified by the adapter
+            diagnosis = adapter.diagnose(exc, settings)
+            return Outcome(
+                status=Status.FAILED,
+                target=target,
+                errors=(diagnosis.to_issue("LOGIN_FAILED", prefix="login failed: "),),
+            )
+        failed: list[tuple[Any, Issue]] = []
+        try:
+            try:
+                objects, edges = exporter.list_objects(connection, schemas)
+            except Exception as exc:  # noqa: BLE001
+                diagnosis = adapter.diagnose(exc, settings)
+                return Outcome(
+                    status=Status.FAILED,
+                    target=target,
+                    errors=(diagnosis.to_issue("LISTING_FAILED"),),
+                )
+            ordered, cycles = order_objects(objects, edges)
+            writer = DatasetWriter(home, dataset, request.run_id)
+            self._writer = writer
+            written: list[str] = []
+            for obj in ordered:
+                try:
+                    text = exporter.ddl(connection, obj)
+                except Exception as exc:  # noqa: BLE001
+                    failed.append((obj, adapter.diagnose(exc, settings).to_issue("DDL_FAILED")))
+                    continue
+                path = writer.staging / ddl_path(obj)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+                written.append(ddl_path(obj))
+        except OSError as exc:
+            self._discard()
+            raise HandlerError(
+                ErrorCategory.EXECUTION,
+                "OUTPUT_FAILED",
+                f"Could not write the DDL: {type(exc).__name__}",
+            ) from exc
+        finally:
+            self._release(connection)
+
+        warnings = tuple(
+            Issue(issue.code, f"{obj}: {issue.message}", issue.category) for obj, issue in failed
+        ) + tuple(
+            Issue("DEPENDENCY_CYCLE", "Cycle, ordered by type and name: " + ", ".join(map(str, c)))
+            for c in cycles
+        )
+        if failed and not written:
+            self._discard()
+            categories = {issue.category for _, issue in failed}
+            return Outcome(
+                status=Status.FAILED,
+                target=target,
+                warnings=warnings,
+                errors=(
+                    Issue(
+                        "DDL_UNAVAILABLE",
+                        f"None of the {len(failed)} objects' DDL could be read; see warnings.",
+                        categories.pop() if len(categories) == 1 else ErrorCategory.EXECUTION,
+                    ),
+                ),
+            )
+        try:
+            (writer.staging / "order.txt").write_text(
+                "".join(f"{p}\n" for p in written), encoding="utf-8"
+            )
+            manifest, final = writer.publish(
+                row_count=len(written),
+                columns=(),
+                fmt="sql",
+                tool=self.name,
+                tool_version=self.version,
+            )
+        except OSError as exc:
+            self._discard()
+            raise HandlerError(
+                ErrorCategory.EXECUTION,
+                "OUTPUT_FAILED",
+                f"Could not publish the DDL: {type(exc).__name__}",
+            ) from exc
+        finally:
+            self._writer = None
+
+        by_type: dict[str, int] = {}
+        for path in written:
+            kind = path.split("/")[2]
+            by_type[kind] = by_type.get(kind, 0) + 1
+        return Outcome(
+            status=Status.PARTIAL if failed else Status.SUCCESS,
+            target=target,
+            metrics={"objects": len(written), "failed": len(failed), "cycles": len(cycles)},
+            warnings=warnings,
+            artifacts=(
+                Artifact("ddl", "sql", f"datasets/{manifest.dataset}/{manifest.version_id}"),
+            ),
+            report={
+                "dataset": manifest.dataset,
+                "version": manifest.version,
+                "version_id": manifest.version_id,
+                "path": str(final),
+                "objects": len(written),
+                "by_type": by_type,
+                "failed": [{"object": str(o), "code": i.code} for o, i in failed],
+                "order_file": "order.txt",
+            },
+        )
+
+    def _discard(self) -> None:
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            writer.discard()
 
 
 def _strings(params: Mapping[str, Any], key: str) -> list[str]:

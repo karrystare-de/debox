@@ -9,6 +9,7 @@ and look up the adapter for a request's platform. Each engine (Oracle first) shi
 * ``permissions``: roles, grants and read-only capability probes (``PermissionsInspector``).
 * ``catalog``: normalized metadata collection with coverage (``CatalogCollector``).
 * ``extract``: bounded, exact-typed reads as Arrow batches (``BatchReader``).
+* ``ddl``: object definitions as runnable SQL (``DdlExporter``).
 
 A capability an engine does not provide is ``None``; operations that need it report
 ``UNSUPPORTED`` (exit code 4). Adapters are stateless: connections are opened and
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol
 
 from debox.contracts import ColumnSchema, ErrorCategory, Issue, Target
@@ -34,7 +35,8 @@ CONNECTION_TEST = "connection_test"
 PERMISSIONS = "permissions"
 CATALOG = "catalog"
 EXTRACT = "extract"
-CAPABILITIES = (CONNECTION_TEST, PERMISSIONS, CATALOG, EXTRACT)
+DDL = "ddl"
+CAPABILITIES = (CONNECTION_TEST, PERMISSIONS, CATALOG, EXTRACT, DDL)
 
 
 class ConnectionSettings(Protocol):
@@ -145,6 +147,36 @@ class BatchReader(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class DdlObject:
+    """One exportable object. ``rank`` orders objects that have no dependency between them."""
+
+    schema: str
+    object_type: str
+    name: str
+    rank: int = field(default=0, compare=False)
+
+    def __str__(self) -> str:
+        return f"{self.schema}.{self.name} ({self.object_type})"
+
+
+class DdlExporter(Protocol):
+    def parse_schemas(self, schemas: list[str]) -> tuple[str, ...]:
+        """Normalize schema names; raise ``ValueError`` (safe message) for bad ones."""
+        ...
+
+    def list_objects(
+        self, connection: Any, schemas: tuple[str, ...]
+    ) -> tuple[list[DdlObject], list[tuple[DdlObject, DdlObject]]]:
+        """Objects to export (every visible user schema when ``schemas`` is empty) and
+        ``(dependent, referenced)`` pairs between them."""
+        ...
+
+    def ddl(self, connection: Any, obj: DdlObject) -> str:
+        """The object's DDL as runnable SQL, with statement terminators."""
+        ...
+
+
 class DatabaseAdapter(ABC):
     """One database engine. Subclasses set ``platform`` and the capability components."""
 
@@ -156,6 +188,7 @@ class DatabaseAdapter(ABC):
     permissions: PermissionsInspector | None = None
     catalog: CatalogCollector | None = None
     extract: BatchReader | None = None
+    ddl: DdlExporter | None = None
 
     @abstractmethod
     def check_driver(self) -> None:
@@ -182,6 +215,7 @@ class DatabaseAdapter(ABC):
             PERMISSIONS: self.permissions,
             CATALOG: self.catalog,
             EXTRACT: self.extract,
+            DDL: self.ddl,
         }.get(name)
 
 

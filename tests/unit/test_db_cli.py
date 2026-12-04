@@ -21,6 +21,7 @@ def test_operations_lists_database_handlers_and_platforms(capsys):
         "permissions",
         "catalog",
         "extract",
+        "ddl",
     ]
 
 

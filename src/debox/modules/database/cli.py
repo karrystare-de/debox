@@ -15,7 +15,7 @@ from typing import Any
 def register(subparsers: argparse._SubParsersAction) -> None:
     db = subparsers.add_parser(
         "db",
-        help="database connection test, permissions report, catalog and extract (any platform)",
+        help="database connection test, permissions, catalog, extract and DDL (any platform)",
     )
     commands = db.add_subparsers(dest="db_command", metavar="COMMAND")
 
@@ -164,6 +164,33 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         "--dry-run", action="store_true", help="show the plan and column types; fetch nothing"
     )
     extract.set_defaults(build=_extract_request)
+
+    ddl = commands.add_parser(
+        "ddl",
+        allow_abbrev=False,
+        help="export object DDL in dependency order as a dataset version",
+        description=(
+            "Export the DDL of tables, views, indexes, sequences, code and triggers into "
+            "$DEBOX_HOME/datasets/<dataset>/, one file per object plus order.txt, which "
+            "creates every dependency first. Read-only."
+        ),
+    )
+    _connection_arguments(ddl)
+    ddl.add_argument(
+        "--schema",
+        dest="schemas",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="schema to export (repeatable; default: every visible user schema)",
+    )
+    ddl.add_argument("--dataset", default="ddl", help="dataset name (default: ddl)")
+    ddl.set_defaults(
+        build=lambda args: (
+            "db.ddl",
+            {**_connection_params(args), "schemas": args.schemas, "dataset": args.dataset},
+        )
+    )
 
 
 def _extract_request(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:

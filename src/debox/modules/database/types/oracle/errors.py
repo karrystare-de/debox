@@ -50,7 +50,8 @@ _RULES: dict[str, tuple[str, str]] = {
     ),
     "ORA-31603": (
         PERMISSION,
-        "DBMS_METADATA could not find the object or the account cannot see it.",
+        "DBMS_METADATA could not find the object or the account cannot see it; "
+        "other schemas' DDL needs SELECT_CATALOG_ROLE.",
     ),
     "ORA-12514": (CONFIGURATION, "The listener does not know the requested service name."),
     "ORA-12505": (CONFIGURATION, "The listener does not know the requested SID."),

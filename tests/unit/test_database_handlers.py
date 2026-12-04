@@ -33,6 +33,7 @@ from debox.modules.database.catalog import CatalogCollection, SnapshotWriter
 from debox.modules.database.handlers import (
     CatalogHandler,
     ConnectionTestHandler,
+    DdlHandler,
     ExtractHandler,
     PermissionsHandler,
 )
@@ -726,3 +727,88 @@ def test_extract_cli_maps_arguments(tmp_path, monkeypatch):
     assert params["binds"] == {"a": "1", "b": "x=y"}
     assert params["max_rows"] == 5 and params["dry_run"] is True
     assert "table" not in params
+
+
+# -- ddl -----------------------------------------------------------------------------
+
+
+class FakeExporter:
+    def __init__(self, denied=(), list_error=None):
+        from debox.modules.database import DdlObject
+
+        self.table = DdlObject("APP", "TABLE", "T", 1)
+        self.view = DdlObject("APP", "VIEW", "V", 2)
+        self.denied = set(denied)
+        self.list_error = list_error
+
+    def parse_schemas(self, schemas):
+        if any(not s.isidentifier() for s in schemas):
+            raise ValueError("bad schema")
+        return tuple(s.upper() for s in schemas)
+
+    def list_objects(self, connection, schemas):
+        if self.list_error:
+            raise self.list_error
+        return [self.view, self.table], [(self.view, self.table)]
+
+    def ddl(self, connection, obj):
+        if obj.name in self.denied:
+            raise PermissionError("ORA-31603 not found")
+        return f"CREATE {obj.object_type} {obj.name};\n"
+
+
+def ddl_handler(tmp_path, monkeypatch, exporter=None):
+    monkeypatch.setenv("DEBOX_HOME", str(tmp_path / "home"))
+    adapter = FakeAdapter()
+    adapter.ddl = exporter or FakeExporter()
+    return started(DdlHandler(AdapterRegistry([adapter]))), adapter
+
+
+def test_ddl_writes_files_in_dependency_order(tmp_path, monkeypatch):
+    from debox.contracts import DatasetManifest
+
+    handler, adapter = ddl_handler(tmp_path, monkeypatch)
+    outcome = handler.handle(request("db.ddl", platform="fake", user="u", schemas=["app"]))
+    assert outcome.status is Status.SUCCESS
+    final = tmp_path / "home" / "datasets" / "ddl" / outcome.report["version_id"]
+    assert (final / "order.txt").read_text().splitlines() == [
+        "ddl/APP/TABLE/T.sql",
+        "ddl/APP/VIEW/V.sql",
+    ]
+    assert (final / "ddl/APP/VIEW/V.sql").read_text() == "CREATE VIEW V;\n"
+    manifest = DatasetManifest.load(final / "manifest.json")
+    assert manifest.verify(final) == [] and manifest.format == "sql" and manifest.row_count == 2
+    assert outcome.report["by_type"] == {"TABLE": 1, "VIEW": 1}
+    assert adapter.connections[0].closed
+
+
+def test_ddl_denied_objects_make_a_partial_result(tmp_path, monkeypatch):
+    handler, _ = ddl_handler(tmp_path, monkeypatch, FakeExporter(denied={"V"}))
+    outcome = handler.handle(request("db.ddl", platform="fake", user="u", dataset="app.ddl"))
+    assert outcome.status is Status.PARTIAL
+    assert outcome.report["failed"] == [{"object": "APP.V (VIEW)", "code": "FAKE-1"}]
+    assert outcome.warnings[0].message.startswith("APP.V (VIEW): ")
+
+
+def test_ddl_with_nothing_readable_fails_and_publishes_nothing(tmp_path, monkeypatch):
+    handler, _ = ddl_handler(tmp_path, monkeypatch, FakeExporter(denied={"T", "V"}))
+    outcome = handler.handle(request("db.ddl", platform="fake", user="u"))
+    assert outcome.status is Status.FAILED
+    assert outcome.errors[0].code == "DDL_UNAVAILABLE"
+    assert outcome.errors[0].category is ErrorCategory.PERMISSION
+    datasets = tmp_path / "home" / "datasets"
+    assert not (datasets / "ddl").exists() and list((datasets / ".staging").iterdir()) == []
+
+
+def test_ddl_rejects_bad_input_and_reports_listing_failures(tmp_path, monkeypatch):
+    handler, adapter = ddl_handler(tmp_path, monkeypatch)
+    for params, code in [
+        ({"schemas": ["a;b"]}, "INVALID_SCHEMA"),
+        ({"dataset": "Bad"}, "BAD_DATASET_NAME"),
+    ]:
+        with pytest.raises(HandlerError) as exc:
+            handler.handle(request("db.ddl", platform="fake", user="u", **params))
+        assert exc.value.code == code
+    assert adapter.connections == []
+    handler, _ = ddl_handler(tmp_path, monkeypatch, FakeExporter(list_error=RuntimeError("x")))
+    assert handler.handle(request("db.ddl", platform="fake", user="u")).errors[0].code == "FAKE-1"
