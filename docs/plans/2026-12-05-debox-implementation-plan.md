@@ -265,12 +265,20 @@ class BatchReader(Protocol):
 
 **Files:** `adapter.py` (`DDL = "ddl"`), `types/oracle/ddl.py`, `handlers.py`, `cli.py`, tests
 
-- [ ] Oracle: `DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE)`, then `GET_DDL(type, name, owner)` per object. Objects come from a given catalog snapshot (`--snapshot DIR`) or an `ALL_OBJECTS` listing. Order with `graphlib.TopologicalSorter` over snapshot `dependencies`; cycles become warnings.
-- [ ] Output: a `DatasetWriter` version with `format="sql"`, files `ddl/<owner>/<type>/<name>.sql` + `order.txt`, and `row_count` = object count. Denied objects (`ORA-31603`) → `partial`.
-- [ ] Integration: `debox_reader` → partial with denials; the owner → full, tables before views.
-- [ ] Commit: `feat: db.ddl export in dependency order`.
+- [x] Oracle: `DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE)`, then `GET_DDL(type, name, owner)` per object. Objects come from a given catalog snapshot (`--snapshot DIR`) or an `ALL_OBJECTS` listing. Order with `graphlib.TopologicalSorter` over snapshot `dependencies`; cycles become warnings.
+- [x] Output: a `DatasetWriter` version with `format="sql"`, files `ddl/<owner>/<type>/<name>.sql` + `order.txt`, and `row_count` = object count. Denied objects (`ORA-31603`) → `partial`.
+- [x] Integration: `debox_reader` → partial with denials; the owner → full, tables before views.
+- [x] Commit: `feat: db.ddl export in dependency order`.
 
-**Phase 1 acceptance (milestone 1):** CI's Oracle job passes `uv run pytest -m oracle` including extract, DDL and round trips. A clean checkout plus the fixture produces a catalog snapshot and an extract as `debox_reader`, with machine-readable results and no credentials in any output.
+  *As built:*
+  - **Objects come from a live `ALL_OBJECTS` listing.** The `--snapshot DIR` input is deferred until a workflow needs offline ordering.
+  - **Ordering:** edges come from `ALL_DEPENDENCIES`, plus index → table, plus foreign key → parent table. `ALL_DEPENDENCIES` does not record foreign keys; the fixture showed `ACCOUNTS` ordered before `CUSTOMERS` without them.
+  - **Packages and types** are exported as `PACKAGE_SPEC`/`PACKAGE_BODY` and `TYPE_SPEC`/`TYPE_BODY`, because `GET_DDL('PACKAGE')` returns the body too.
+  - **Skipped objects:** indexes behind constraints, generated objects, recycle-bin objects and materialized-view container tables.
+  - **Files:** `ddl/<schema>/<type>/<name>.sql` (unsafe characters %-escaped) plus `order.txt`.
+  - **Reader result changed:** `debox_reader` sees the objects but gets `ORA-31603` for every one, because `DBMS_METADATA` needs `SELECT_CATALOG_ROLE` for another schema. The result is therefore `failed` with `DDL_UNAVAILABLE` (permission, exit 3), not `partial`. `partial` applies when only some objects are denied.
+
+**Phase 1 acceptance (milestone 1):** ✅ met 2026-12-05 (CI Oracle job, plus a manual CLI run as `debox_reader`: catalog → success, extract → `accounts-v1`, ddl → exit 3, no password in any output). CI's Oracle job passes `uv run pytest -m oracle` including extract, DDL and round trips. A clean checkout plus the fixture produces a catalog snapshot and an extract as `debox_reader`, with machine-readable results and no credentials in any output.
 
 ---
 

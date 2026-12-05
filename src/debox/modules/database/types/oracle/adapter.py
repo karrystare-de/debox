@@ -21,6 +21,7 @@ from debox.runtime import HandlerError
 
 from . import errors
 from .catalog import OracleCatalogCollector
+from .ddl import OracleDdlExporter
 from .extract import OracleBatchReader
 from .settings import DEFAULT_PASSWORD_ENV, OracleSettings, SettingsError, resolve_settings
 
@@ -67,6 +68,7 @@ class OracleAdapter(DatabaseAdapter):
         self.permissions = OraclePermissionsInspector()
         self.catalog = OracleCatalogCollector()
         self.extract = OracleBatchReader()
+        self.ddl = OracleDdlExporter()
 
     def check_driver(self) -> None:
         try:
