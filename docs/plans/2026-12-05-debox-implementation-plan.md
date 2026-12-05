@@ -288,11 +288,17 @@ class BatchReader(Protocol):
 
 **Files:** create `src/debox/state/{__init__,paths,settings,inventory,init,handlers,cli}.py`, `src/debox/templates/{settings.example.toml,notebook/reconciliation.ipynb,assets/*.md}` (package data in the wheel), tests
 
-- [ ] `paths.home(settings)` uses `settings["home"]`, then `DEBOX_HOME`, then `~/.debox`, through `guard.ensure_outside_worktree`, and creates the dir `0700` (POSIX).
-- [ ] `inventory.StateItem(glob, cls, kind)` with `cls ∈ {primary, data, rebuildable, external}` and `kind ∈ {sqlite, file, dir}`. Each area module exposes `STATE_ITEMS`. `inventory.all_items()` collects them, and `inventory.classify(path)` returns the single matching item.
-- [ ] Handler `state.init` (CLI `debox init`): creates the layout, copies templates without overwriting, writes `settings.toml` from the example if missing, and reports what it created. It is idempotent.
-- [ ] Tests: init twice → the second run creates nothing; init into a worktree is refused; **inventory completeness**: after a smoke scenario (init + fake extract + lookup set + workspace create), every file under `DEBOX_HOME` classifies to exactly one item.
-- [ ] Commit: `feat: debox init with pristine templates and state inventory`.
+- [x] `paths.home(settings)` uses `settings["home"]`, then `DEBOX_HOME`, then `~/.debox`, through `guard.ensure_outside_worktree`, and creates the dir `0700` (POSIX).
+- [x] `inventory.StateItem(glob, cls, kind)` with `cls ∈ {primary, data, rebuildable, external}` and `kind ∈ {sqlite, file, dir}`. Each area module exposes `STATE_ITEMS`. `inventory.all_items()` collects them, and `inventory.classify(path)` returns the single matching item.
+- [x] Handler `state.init` (CLI `debox init`): creates the layout, copies templates without overwriting, writes `settings.toml` from the example if missing, and reports what it created. It is idempotent.
+- [x] Tests: init twice → the second run creates nothing; init into a worktree is refused; **inventory completeness**: after a smoke scenario (init + fake extract + lookup set + workspace create), every file under `DEBOX_HOME` classifies to exactly one item.
+- [x] Commit: `feat: debox init with pristine templates and state inventory`.
+
+  *As built:*
+  - **Inventory scope:** items are declared for the areas that exist today: settings, templates, datasets (versions, staging, claims) and catalog snapshots. Vault, registry, workspaces, assets, cache and logs add theirs in their own tasks, so the completeness test grows with them. An item of kind `dir` covers its contents. `*` does not match dot names, so staging and claims never count as dataset versions.
+  - **Templates:** only `settings.example.toml` ships now. The notebook template comes with Task 2.11 and the asset skeletons with Phase 4.
+  - **Settings:** `state.settings.load()` validates against the pristine example. Unknown keys and wrong types give `BAD_SETTING`, and `classification.by_environment` accepts the user's own environment names. `init` reports a bad file as a warning and never rewrites it. The CLI does not load `settings.toml` into the Dispatcher yet, and project `debox.toml` precedence is not built: no handler reads these settings until the vault and registry tasks.
+  - **Home lookup:** database handlers now find the home through `state.paths.home`, so the default catalog location is also refused inside a worktree.
 
 ### Task 2.2: SQLite helper with migrations
 

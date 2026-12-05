@@ -36,6 +36,7 @@ from debox.contracts import Artifact, ErrorCategory, Issue, SourceReference, Sta
 from debox.contracts.catalog import COLLECTED, DENIED, SNAPSHOT_FILENAME, UNSUPPORTED
 from debox.datasets.publish import DatasetWriter, check_dataset_name, parquet_module
 from debox.runtime import Handler, HandlerContext, HandlerError, Outcome, Request
+from debox.state import paths
 from debox.state.guard import ensure_outside_worktree
 
 from .adapter import (
@@ -142,8 +143,7 @@ class DatabaseHandler(Handler):
         return connection
 
     def _home(self) -> Path:
-        home = self.context.settings.get("home") or os.environ.get("DEBOX_HOME") or "~/.debox"
-        return Path(home).expanduser().resolve()
+        return paths.home(self.context.settings)
 
     def _release(self, connection: Any) -> None:
         with self._connections_lock:

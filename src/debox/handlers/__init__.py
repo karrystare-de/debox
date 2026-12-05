@@ -14,6 +14,7 @@ from debox.handlers.system import ListOperations
 from debox.modules.database import AdapterRegistry
 from debox.modules.database import handlers as database_handlers
 from debox.runtime import Dispatcher
+from debox.state import init as state_init
 
 
 def default_adapters() -> AdapterRegistry:
@@ -32,6 +33,7 @@ def build_dispatcher(
     dispatcher = Dispatcher(settings)
     dispatcher.register(ListOperations.name, lambda: ListOperations(dispatcher, registry))
     database_handlers.register(dispatcher, registry)
+    state_init.register(dispatcher)
     return dispatcher
 
 

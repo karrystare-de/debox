@@ -26,6 +26,13 @@ from debox.contracts import (
 )
 from debox.runtime import HandlerError
 from debox.state.guard import ensure_outside_worktree
+from debox.state.inventory import DATA, REBUILDABLE, StateItem
+
+STATE_ITEMS = (
+    StateItem("datasets/*/*", DATA, "dir", "published dataset versions"),
+    StateItem("datasets/.staging", REBUILDABLE, "dir", "unpublished staging; discarded"),
+    StateItem("datasets/*/.claims/*", REBUILDABLE, "dir", "version number claims"),
+)
 
 DATASET_NAME = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
 STAGING_DIR = ".staging"
