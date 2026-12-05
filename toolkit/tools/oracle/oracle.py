@@ -21,7 +21,7 @@ import re
 import socket
 import sys
 from collections.abc import Mapping, MutableMapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal
@@ -99,9 +99,15 @@ KNOWN_ERRORS: dict[str, tuple[int, str, str]] = {
     "DPI-1047": (
         4,
         "Oracle Client libraries were not found.",
-        "Set ORACLE_CLIENT_LIB_DIR to the Instant Client folder.",
+        "Set ORACLE_CLIENT_LIB_DIR to the Instant Client folder. On Linux the folder must also "
+        "be on LD_LIBRARY_PATH before Python starts (run.sh does this for a bundled client).",
     ),
 }
+
+LIBAIO_HINT = (
+    "Install the system library libaio (package libaio1, or libaio1t64 on Ubuntu 24.04 and "
+    "then link libaio.so.1t64 to libaio.so.1). Thick mode on Linux needs it."
+)
 
 PRIVILEGES = ("SYSDBA", "SYSOPER", "SYSBACKUP", "SYSDG", "SYSKM", "SYSRAC", "SYSASM")
 
@@ -246,8 +252,11 @@ def _easy_connect_endpoint(dsn: str) -> tuple[str | None, int | None]:
     return match.group("host"), int(match.group("port") or 1521)
 
 
+MIN_SCRUB_LENGTH = 3  # shorter "passwords" would blank out ordinary letters
+
+
 def _scrub(text: str, password: str | None) -> str:
-    if password:
+    if password and len(password) >= MIN_SCRUB_LENGTH:
         text = text.replace(password, "***")
     return text
 
@@ -260,10 +269,16 @@ def classify(exc: BaseException, password: str | None) -> CheckError:
         code = f"{prefix}-{number}"
         if code in KNOWN_ERRORS:
             exit_code, message, hint = KNOWN_ERRORS[code]
-            return CheckError(code, exit_code, f"{code}: {message} ({first})", hint)
+            if code == "DPI-1047" and "libaio" in text:
+                hint = LIBAIO_HINT
+            detail = re.sub(rf"^{code}:\s*", "", first)
+            return CheckError(code, exit_code, f"{message} Driver says: {detail}", hint)
     codes = _CODE.findall(text)
     code = f"{codes[0][0]}-{codes[0][1]}" if codes else "UNEXPECTED"
-    message = first if codes else f"{type(exc).__name__}: {first}" if first else type(exc).__name__
+    if codes:
+        message = re.sub(rf"^{code}:\s*", "", first)
+    else:
+        message = f"{type(exc).__name__}: {first}" if first else type(exc).__name__
     return CheckError(code, 1, message)
 
 
@@ -336,7 +351,21 @@ def check_tcp(host: str, port: int, timeout: float) -> None:
         ) from None
 
 
+def _local_path(value: str | None) -> str | None:
+    """Relative folders in .env are relative to this script, not the current directory."""
+    if not value:
+        return value
+    path = Path(value).expanduser()
+    return str(path if path.is_absolute() else (Path(__file__).resolve().parent / path))
+
+
 def connect(settings: Settings, driver: ModuleType) -> Any:
+    settings = replace(
+        settings,
+        client_lib_dir=_local_path(settings.client_lib_dir),
+        config_dir=_local_path(settings.config_dir),
+        wallet_dir=_local_path(settings.wallet_dir),
+    )
     if settings.mode == "thick":
         init: dict[str, str] = {}
         if settings.client_lib_dir:

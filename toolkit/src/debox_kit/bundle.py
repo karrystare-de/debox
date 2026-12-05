@@ -1,8 +1,15 @@
 """Build a tool's zip for a mode and target.
 
 * ``slim``: the tool's three files.
-* ``box``: plus the uv binary for the target and run wrappers (Task 6).
-* ``package``: plus a standalone Python and the dependency wheels, offline (Task 6).
+* ``box``: plus the uv binary for the target and ``run.sh`` / ``run.cmd``. uv downloads its own
+  Python and the packages on first run.
+* ``package``: plus a uv-managed standalone Python and the dependency wheels, with uv set to
+  offline. The venv is created on first run from those files, without network. Optionally
+  Oracle Instant Client for thick mode.
+
+Symlinks inside bundled runtimes: Linux bundles keep links that point inside the tree, as
+relative links (``unzip`` restores them). Windows bundles store the linked file instead. Links
+to directories outside the tree and broken links are dropped.
 
 Everything is validated before anything is written, and the zip is written to a temporary
 file and moved into place, so a failed build never leaves a half-written zip behind.
@@ -23,6 +30,7 @@ from typing import TYPE_CHECKING, Literal
 from debox_kit import __version__
 from debox_kit.catalog import Tool, env_entries, is_placeholder
 from debox_kit.errors import InvalidInput
+from debox_kit.runtimes import PYTHON_VERSION
 
 if TYPE_CHECKING:
     from debox_kit.runtimes import RuntimeProvider
@@ -34,6 +42,20 @@ TARGETS: tuple[str, ...] = ("linux", "windows")
 
 FILE_MODE = 0o644
 EXEC_MODE = 0o755
+LINK_MODE = 0o120777
+# uv bookkeeping in a managed-Python folder that must not travel.
+RUNTIME_SKIP = frozenset({".lock", ".temp", ".gitignore"})
+PACKAGE_UV_SETTINGS = (
+    ("offline", "true"),
+    ("no-index", "true"),
+    ("find-links", '["wheels"]'),
+    ("python-downloads", '"never"'),
+)
+CLIENT_ENV_BLOCK = (
+    "\n# Bundled Oracle Instant Client (thick mode). Uncomment both lines to use it:\n"
+    "# ORACLE_MODE=thick\n"
+    "# ORACLE_CLIENT_LIB_DIR=./instantclient\n"
+)
 
 
 @dataclass(frozen=True)
@@ -110,6 +132,7 @@ class _ZipWriter:
     def add_bytes(self, rel: str, data: bytes, *, executable: bool = False) -> None:
         info = zipfile.ZipInfo(f"{self.root}/{rel}", date_time=(1980, 1, 1, 0, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 3  # Unix, so unzip honours the mode bits
         info.external_attr = ((EXEC_MODE if executable else FILE_MODE) | 0o100000) << 16
         self.archive.writestr(info, data)
         self.files += 1
@@ -117,17 +140,105 @@ class _ZipWriter:
     def add_file(self, rel: str, source: Path, *, executable: bool = False) -> None:
         self.add_bytes(rel, source.read_bytes(), executable=executable)
 
-    def add_tree(self, rel: str, source: Path) -> None:
-        """Add a directory, storing symlinks as the files they point to."""
-        for path in sorted(source.rglob("*")):
-            if path.is_dir():
-                continue
-            mode = path.stat().st_mode  # follows symlinks
-            self.add_file(
-                f"{rel}/{path.relative_to(source).as_posix()}",
-                path,
-                executable=bool(mode & 0o111),
-            )
+    def add_link(self, rel: str, target: str) -> None:
+        info = zipfile.ZipInfo(f"{self.root}/{rel}", date_time=(1980, 1, 1, 0, 0, 0))
+        info.create_system = 3  # Unix, so unzip honours the mode bits
+        info.external_attr = LINK_MODE << 16
+        self.archive.writestr(info, target)
+        self.files += 1
+
+    def add_tree(
+        self, rel: str, source: Path, *, keep_links: bool, skip: frozenset[str] = frozenset()
+    ) -> None:
+        """Add a directory tree. See the module docstring for how symlinks are handled."""
+        top = source.resolve()
+        for dirpath, dirnames, filenames in os.walk(source):
+            here = Path(dirpath)
+            if here == source:
+                dirnames[:] = [d for d in dirnames if d not in skip]
+                filenames = [f for f in filenames if f not in skip]
+            for name in sorted(dirnames):
+                if (here / name).is_symlink():
+                    self._add_symlink(rel, source, top, here / name, keep_links)
+            dirnames[:] = sorted(d for d in dirnames if not (here / d).is_symlink())
+            for name in sorted(filenames):
+                path = here / name
+                if path.is_symlink():
+                    self._add_symlink(rel, source, top, path, keep_links)
+                    continue
+                self.add_file(
+                    f"{rel}/{path.relative_to(source).as_posix()}",
+                    path,
+                    executable=bool(path.stat().st_mode & 0o111),
+                )
+
+    def _add_symlink(self, rel: str, source: Path, top: Path, path: Path, keep: bool) -> None:
+        resolved = path.resolve()
+        if not resolved.exists():
+            return  # broken link
+        inside = resolved == top or top in resolved.parents
+        name = f"{rel}/{path.relative_to(source).as_posix()}"
+        if keep and inside:
+            self.add_link(name, Path(os.path.relpath(resolved, path.parent.resolve())).as_posix())
+        elif resolved.is_file():
+            self.add_file(name, resolved, executable=bool(resolved.stat().st_mode & 0o111))
+
+
+def package_pyproject(text: str) -> str:
+    """The tool's pyproject with uv told to install offline from ``wheels/`` only."""
+    lines = text.splitlines()
+    header = next((i for i, line in enumerate(lines) if line.strip() == "[tool.uv]"), None)
+    if header is None:
+        lines += ["", "[tool.uv]"]
+        header = len(lines) - 1
+    end = next(
+        (i for i in range(header + 1, len(lines)) if lines[i].lstrip().startswith("[")),
+        len(lines),
+    )
+    present = {lines[i].split("=", 1)[0].strip() for i in range(header + 1, end) if "=" in lines[i]}
+    added = [f"{key} = {value}" for key, value in PACKAGE_UV_SETTINGS if key not in present]
+    insert_at = end
+    while insert_at > header + 1 and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    lines[insert_at:insert_at] = added
+    return "\n".join(lines) + "\n"
+
+
+def wrapper_sh(script: str, mode: Mode) -> str:
+    python_dir = "python" if mode == "package" else ".python"
+    offline = "export UV_PYTHON_DOWNLOADS=never UV_OFFLINE=1\n" if mode == "package" else ""
+    return (
+        "#!/bin/sh\n"
+        "# Runs the tool with the uv bundled next to this file.\n"
+        "set -e\n"
+        'here="$(cd "$(dirname "$0")" && pwd)"\n'
+        f'export UV_PYTHON_INSTALL_DIR="$here/{python_dir}"\n'
+        'export UV_CACHE_DIR="$here/.uv-cache"\n'
+        f"export UV_PYTHON_PREFERENCE=only-managed UV_PYTHON={PYTHON_VERSION}\n"
+        f"{offline}"
+        'if [ -d "$here/instantclient" ]; then\n'
+        '  export LD_LIBRARY_PATH="$here/instantclient${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+        "fi\n"
+        'cd "$here"\n'
+        f'exec "$here/uv" run "$here/{script}" "$@"\n'
+    )
+
+
+def wrapper_cmd(script: str, mode: Mode) -> str:
+    python_dir = "python" if mode == "package" else ".python"
+    lines = [
+        "@echo off",
+        "rem Runs the tool with the uv bundled next to this file.",
+        "setlocal",
+        f'set "UV_PYTHON_INSTALL_DIR=%~dp0{python_dir}"',
+        'set "UV_CACHE_DIR=%~dp0.uv-cache"',
+        'set "UV_PYTHON_PREFERENCE=only-managed"',
+        f'set "UV_PYTHON={PYTHON_VERSION}"',
+    ]
+    if mode == "package":
+        lines += ['set "UV_PYTHON_DOWNLOADS=never"', 'set "UV_OFFLINE=1"']
+    lines += ['cd /d "%~dp0"', f'"%~dp0uv.exe" run "%~dp0{script}" %*', "exit /b %ERRORLEVEL%"]
+    return "\r\n".join(lines) + "\r\n"
 
 
 def _validate(
@@ -181,8 +292,23 @@ def build(
     path = out_dir / zip_name(tool.name, mode, target)
     if path.exists() and not force:
         raise InvalidInput("EXISTS", f"{path} already exists; use --force to replace it")
+    say = progress or (lambda message: None)
+    uv = python = wheels = client = None
     if mode != "slim":
-        raise InvalidInput("UNSUPPORTED_MODE", f"{mode} bundles are not available yet")
+        if runtimes is None:
+            from debox_kit.runtimes import DownloadingRuntimes
+
+            runtimes = DownloadingRuntimes()
+        say(f"getting uv for {target}")
+        uv = runtimes.uv_binary(target)
+        if mode == "package":
+            say(f"getting Python for {target}")
+            python = runtimes.python_dir(target)
+            say(f"getting wheels for {target}")
+            wheels = runtimes.wheels(tool, target)
+            if with_client:
+                say(f"getting Oracle Instant Client for {target}")
+                client = runtimes.instant_client(target)
 
     commit, dirty = git_state(tool.path)
     warnings: list[str] = []
@@ -194,8 +320,30 @@ def build(
     try:
         with zipfile.ZipFile(tmp, "w") as archive:
             writer = _ZipWriter(archive, tool.name)
-            for name in (".env", tool.script, "pyproject.toml"):
-                writer.add_file(name, tool.path / name)
+            env = (tool.path / ".env").read_bytes()
+            if client is not None:
+                env = env.rstrip(b"\n") + b"\n" + CLIENT_ENV_BLOCK.encode()
+            writer.add_bytes(".env", env)
+            writer.add_file(tool.script, tool.path / tool.script)
+            pyproject = (tool.path / "pyproject.toml").read_text(encoding="utf-8")
+            if mode == "package":
+                pyproject = package_pyproject(pyproject)
+            writer.add_bytes("pyproject.toml", pyproject.encode())
+            if uv is not None:
+                writer.add_file(uv.name, uv, executable=True)
+                if target == "windows":
+                    writer.add_bytes("run.cmd", wrapper_cmd(tool.script, mode).encode())
+                else:
+                    writer.add_bytes(
+                        "run.sh", wrapper_sh(tool.script, mode).encode(), executable=True
+                    )
+            keep_links = target == "linux"
+            if python is not None:
+                writer.add_tree("python", python, keep_links=keep_links, skip=RUNTIME_SKIP)
+            if wheels is not None:
+                writer.add_tree("wheels", wheels, keep_links=False)
+            if client is not None:
+                writer.add_tree("instantclient", client, keep_links=keep_links)
             archive.comment = (
                 f"kit:{tool.name} mode={mode} target={target or '-'} commit={commit or '-'} "
                 f"dirty={str(dirty).lower()} kit={__version__}"

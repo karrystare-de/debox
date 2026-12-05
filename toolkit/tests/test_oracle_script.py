@@ -328,3 +328,29 @@ def test_json_error_shape(fake_driver, env, capsys):
     assert oracle.main(["--json"], driver=fake_driver, environ=env) == 3
     data = json.loads(capsys.readouterr().out)
     assert data["ok"] is False and data["error"]["code"] == "ORA-28000" and data["error"]["hint"]
+
+
+def test_error_line_shows_the_code_once(fake_driver, env, capsys):
+    fake_driver.connect_error = Exception("ORA-12541: TNS:no listener")
+    oracle.main([], driver=fake_driver, environ=env)
+    assert capsys.readouterr().err.count("ORA-12541") == 1
+
+
+def test_classify_libaio_hint():
+    err = oracle.classify(
+        Exception('DPI-1047: Cannot locate ... "libaio.so.1: cannot open shared object file"'),
+        None,
+    )
+    assert err.exit_code == 4 and "libaio" in err.hint
+
+
+def test_classify_short_password_does_not_mangle_text():
+    err = oracle.classify(Exception("ORA-12541: TNS:no listener at path"), password="p")
+    assert "path" in err.message
+
+
+def test_relative_client_dir_resolves_next_to_script(fake_driver, env):
+    env |= {"ORACLE_MODE": "thick", "ORACLE_CLIENT_LIB_DIR": "./instantclient"}
+    oracle.main([], driver=fake_driver, environ=env)
+    lib_dir = fake_driver.init_calls[0]["lib_dir"]
+    assert Path(lib_dir).is_absolute() and Path(lib_dir).parent == Path(oracle.__file__).parent
