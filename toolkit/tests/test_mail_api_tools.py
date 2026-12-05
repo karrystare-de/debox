@@ -171,8 +171,12 @@ def test_smtp_settings(env, code, monkeypatch, tmp_path):
     assert (data["error"]["code"], got) == (code, 2), data
 
 
-def test_smtp_plaintext_warns(monkeypatch, tmp_path):
-    got, data = run(smtp, SMTP_ENV | {"SMTP_TLS": "none"}, smtp_lib(), monkeypatch, tmp_path)
+def test_smtp_plaintext_refused_unless_allowed(monkeypatch, tmp_path):
+    env = SMTP_ENV | {"SMTP_TLS": "none"}
+    got, data = run(smtp, env, smtp_lib(), monkeypatch, tmp_path)
+    assert got == 2 and data["error"]["code"] == "PLAIN_PASSWORD"
+    env |= {"SMTP_ALLOW_PLAIN": "1"}
+    got, data = run(smtp, env, smtp_lib(), monkeypatch, tmp_path)
     assert got == 0 and any("unencrypted" in w for w in data["warnings"])
 
 
@@ -273,6 +277,17 @@ def test_imap_needs_password_or_token(monkeypatch, tmp_path):
     env = {k: v for k, v in IMAP_ENV.items() if k != "IMAP_PASSWORD"}
     got, data = run(imap, env, imap_lib(), monkeypatch, tmp_path)
     assert (data["error"]["code"], got) == ("MISSING_SETTING", 2)
+
+
+def test_imap_plaintext_refused_unless_allowed(monkeypatch, tmp_path):
+    env = IMAP_ENV | {"IMAP_TLS": "none"}
+    got, data = run(imap, env, imap_lib(), monkeypatch, tmp_path)
+    assert got == 2 and data["error"]["code"] == "PLAIN_PASSWORD"
+    env |= {"IMAP_ALLOW_PLAIN": "1"}
+    lib = imap_lib()
+    got, data = run(imap, env, lib, monkeypatch, tmp_path)
+    assert got == 0 and any("unencrypted" in w for w in data["warnings"]), data
+    assert ("connect", "IMAP4", 143) in lib.calls
 
 
 # -- LDAP ------------------------------------------------------------------------------
@@ -382,8 +397,11 @@ def test_ldap_ntlm_and_starttls(monkeypatch, tmp_path):
     assert any("sAMAccountName=svc" in c[2] for c in driver.calls if c[0] == "search")
 
 
-def test_ldap_simple_bind_over_plain_ldap_warns(monkeypatch, tmp_path):
+def test_ldap_simple_bind_over_plain_ldap_refused_unless_allowed(monkeypatch, tmp_path):
     env = LDAP_ENV | {"LDAP_URL": "ldap://dc1.example.com"}
+    got, data = run(ldap, env, ldap_driver(), monkeypatch, tmp_path)
+    assert got == 2 and data["error"]["code"] == "PLAIN_PASSWORD"
+    env |= {"LDAP_ALLOW_PLAIN": "1"}
     got, data = run(ldap, env, ldap_driver(), monkeypatch, tmp_path)
     assert got == 0 and any("unencrypted" in w for w in data["warnings"])
 
