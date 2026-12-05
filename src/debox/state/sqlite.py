@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -29,13 +30,28 @@ def open_db(path: Path, migrations: Sequence[str]) -> sqlite3.Connection:
         con.row_factory = sqlite3.Row
         con.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         con.execute("PRAGMA foreign_keys = ON")
-        con.execute("PRAGMA journal_mode = WAL")
+        _enable_wal(con)
         while _migrate_one(con, path, migrations):
             pass
     except BaseException:
         con.close()
         raise
     return con
+
+
+def _enable_wal(con: sqlite3.Connection) -> None:
+    # Switching a fresh file to WAL fails at once with SQLITE_BUSY while another
+    # connection holds it: the busy timeout does not cover it. The mode is persistent,
+    # so retrying until the first opener has switched it is enough.
+    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            con.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() > deadline:
+                raise
+            time.sleep(0.01)
 
 
 def _migrate_one(con: sqlite3.Connection, path: Path, migrations: Sequence[str]) -> bool:
