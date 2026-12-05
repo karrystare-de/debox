@@ -10,12 +10,12 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from debox.contracts import ErrorCategory, Issue, Status
+from debox.contracts import Artifact, ErrorCategory, Issue, Status
 from debox.runtime import Handler, HandlerError, Outcome, Request
 from debox.state import paths
 from debox.state import settings as settings_file
 
-from . import secrets
+from . import portable, secrets
 from .profiles import Profile, ProfileStore, check_params
 
 if TYPE_CHECKING:
@@ -43,7 +43,17 @@ class VaultHandler(Handler):
         missing = self.requires - set(params)
         if missing:
             raise _invalid("MISSING_PARAMS", f"{self.name} needs: {_names(missing)}")
-        for key in ("name", "new_name", "platform", "environment", "classification", "text", "tag"):
+        for key in (
+            "name",
+            "new_name",
+            "platform",
+            "environment",
+            "classification",
+            "text",
+            "tag",
+            "path",
+            "on_conflict",
+        ):
             if key in params and not isinstance(params[key], str):
                 raise _invalid("INVALID_PARAMS", f"{key} must be a string")
         if "value" in params and not isinstance(params["value"], str):
@@ -299,6 +309,72 @@ def _test_one(adapters: AdapterRegistry, profile: Profile) -> tuple[str, str | N
     return "failed", issue.code, issue
 
 
+class ExportHandler(VaultHandler):
+    """Write profiles (never secrets) to a new JSON file outside any Git worktree."""
+
+    name = "vault.export"
+    requires = frozenset({"path"})
+    accepts = frozenset({"names", "tag", "environment", "include_archived"})
+
+    def run(self, store, params):
+        names = params.get("names")
+        if names is not None and not _is_strings(names):
+            raise _invalid("INVALID_PARAMS", "names must be a list of strings")
+        if names:
+            profiles = [store.get(n) for n in names]
+        else:
+            profiles = store.find(
+                include_archived=bool(params.get("include_archived")),
+                environment=params.get("environment"),
+                tag=params.get("tag"),
+            )
+        if not profiles:
+            raise _invalid("NO_PROFILES", "No profile matches.")
+        document = portable.export_profiles(store, profiles)
+        path = portable.write_new(params["path"], document)
+        rebind = [p["name"] for p in document["profiles"] if p["rebind_required"]]
+        return Outcome(
+            metrics={"profiles": len(profiles)},
+            artifacts=(Artifact("profiles", "json", str(path)),),
+            report={
+                "path": str(path),
+                "profiles": [p.name for p in profiles],
+                "rebind_required": rebind,
+            },
+        )
+
+
+class ImportHandler(VaultHandler):
+    """Import an export file. Conflicts without ``on_conflict`` write nothing."""
+
+    name = "vault.import"
+    requires = frozenset({"path"})
+    accepts = frozenset({"on_conflict"})
+
+    def run(self, store, params):
+        entries = portable.read_export(params["path"])
+        report = portable.import_profiles(
+            store,
+            entries,
+            on_conflict=params.get("on_conflict"),
+            check_params=self._params,
+        )
+        warnings = ()
+        if report["rebind_required"]:
+            warnings = (
+                Issue(
+                    "REBIND_REQUIRED",
+                    "Bind secrets with `debox vault bind NAME` for: "
+                    + ", ".join(report["rebind_required"]),
+                ),
+            )
+        return Outcome(
+            metrics={k: len(report[k]) for k in ("added", "replaced", "renamed", "skipped")},
+            warnings=warnings,
+            report=report,
+        )
+
+
 HANDLERS = (
     AddHandler,
     ListHandler,
@@ -311,6 +387,8 @@ HANDLERS = (
     BindHandler,
     RotateHandler,
     ConnectionTestsHandler,
+    ExportHandler,
+    ImportHandler,
 )
 
 

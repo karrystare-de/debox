@@ -390,8 +390,15 @@ CREATE TABLE access_history (profile_id TEXT NOT NULL, operation TEXT NOT NULL, 
 
 ### Task 2.5: Profile import/export
 
-- [ ] `vault.export` is metadata-only (`secret_ref: null, rebind_required: true`), written to a path checked by `ensure_outside_worktree`. `vault.import` computes conflicts first; with conflicts and no `on_conflict` it writes nothing (`IMPORT_CONFLICTS`); otherwise it applies `skip|rename|replace` in one transaction.
-- [ ] Commit: `feat: metadata-only profile import/export`.
+- [x] `vault.export` is metadata-only (`secret_ref: null, rebind_required: true`), written to a path checked by `ensure_outside_worktree`. `vault.import` computes conflicts first; with conflicts and no `on_conflict` it writes nothing (`IMPORT_CONFLICTS`); otherwise it applies `skip|rename|replace` in one transaction.
+- [x] Commit: `feat: metadata-only profile import/export`.
+
+  *As built:*
+  - **File:** JSON `{format: "debox.vault.profiles", schema_version: 1, profiles: [...]}` with id, name, platform, params, environment, classification, tags, aliases and archived_at. `secret_ref` is always null; `rebind_required` is true only for profiles that had a secret. Written mode `0600`, never over an existing file (`FILE_EXISTS`).
+  - **Import is all or nothing:** every entry's params are checked against the adapter (secret keys, unknown platform or param) and the file's shape (other `format` or `schema_version`, a non-null `secret_ref`, duplicate or invalid names → `BAD_IMPORT`) before any write.
+  - **Conflicts** match by name or alias first, then id. `skip` leaves the existing profile; `rename` adds `<name>-imported[-N]` with a new id; `replace` updates the existing profile in place, keeping its id, aliases and history, and keeps its secret binding unless the platform changed.
+  - New profiles keep the exported id, so a machine move keeps ids; aliases come along when free (`aliases_skipped` otherwise). A `REBIND_REQUIRED` warning lists the profiles to `vault bind`.
+  - The export path takes a free path checked by `ensure_outside_worktree`; it moves to a storage scope default with Task 2.6A.
 
 ### Task 2.6: Lookup registry (`registry.*`)
 

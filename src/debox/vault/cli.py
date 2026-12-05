@@ -82,6 +82,36 @@ def register(subparsers: argparse._SubParsersAction) -> None:
             )
         )
 
+    export = _command(commands, "export", "write profiles, without secrets, to a new JSON file")
+    export.add_argument("path")
+    export.add_argument("--name", action="append", dest="names", help="only this profile")
+    export.add_argument("--tag", help="only profiles with this tag")
+    export.add_argument("--env", dest="environment", help="only this environment")
+    export.add_argument("--all", action="store_true", help="include archived profiles")
+    export.set_defaults(
+        build=lambda a: (
+            "vault.export",
+            _drop_none(
+                path=a.path,
+                names=a.names,
+                tag=a.tag,
+                environment=a.environment,
+                include_archived=a.all or None,
+            ),
+        )
+    )
+
+    imp = _command(commands, "import", "import profiles from an export file")
+    imp.add_argument("path")
+    imp.add_argument(
+        "--on-conflict",
+        choices=("skip", "rename", "replace"),
+        help="what to do with existing names; without it, conflicts import nothing",
+    )
+    imp.set_defaults(
+        build=lambda a: ("vault.import", _drop_none(path=a.path, on_conflict=a.on_conflict))
+    )
+
     test = _command(commands, "test", "connection-test one profile or a group, in parallel")
     test.add_argument("name", nargs="?")
     test.add_argument("--tag", help="every profile with this tag")
