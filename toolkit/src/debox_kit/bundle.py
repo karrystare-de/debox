@@ -140,6 +140,12 @@ class _ZipWriter:
     def add_file(self, rel: str, source: Path, *, executable: bool = False) -> None:
         self.add_bytes(rel, source.read_bytes(), executable=executable)
 
+    def add_dir(self, rel: str) -> None:
+        info = zipfile.ZipInfo(f"{self.root}/{rel}/", date_time=(1980, 1, 1, 0, 0, 0))
+        info.create_system = 3
+        info.external_attr = (0o40755 << 16) | 0x10  # Unix directory, plus the MS-DOS flag
+        self.archive.writestr(info, b"")
+
     def add_link(self, rel: str, target: str) -> None:
         info = zipfile.ZipInfo(f"{self.root}/{rel}", date_time=(1980, 1, 1, 0, 0, 0))
         info.create_system = 3  # Unix, so unzip honours the mode bits
@@ -184,7 +190,15 @@ class _ZipWriter:
             self.add_file(name, resolved, executable=bool(resolved.stat().st_mode & 0o111))
 
 
-def package_pyproject(text: str) -> str:
+# uv resolves a project for every platform unless told otherwise, and the bundled wheels cover
+# only the target, so a dependency with a platform marker (tzdata on Windows) would not resolve.
+TARGET_ENVIRONMENTS: dict[str, str] = {
+    "linux": "sys_platform == 'linux'",
+    "windows": "sys_platform == 'win32'",
+}
+
+
+def package_pyproject(text: str, target: str | None = None) -> str:
     """The tool's pyproject with uv told to install offline from ``wheels/`` only."""
     lines = text.splitlines()
     header = next((i for i, line in enumerate(lines) if line.strip() == "[tool.uv]"), None)
@@ -197,6 +211,8 @@ def package_pyproject(text: str) -> str:
     )
     present = {lines[i].split("=", 1)[0].strip() for i in range(header + 1, end) if "=" in lines[i]}
     added = [f"{key} = {value}" for key, value in PACKAGE_UV_SETTINGS if key not in present]
+    if target is not None and "environments" not in present:
+        added.append(f'environments = ["{TARGET_ENVIRONMENTS[target]}"]')
     insert_at = end
     while insert_at > header + 1 and not lines[insert_at - 1].strip():
         insert_at -= 1
@@ -327,7 +343,7 @@ def build(
             writer.add_file(tool.script, tool.path / tool.script)
             pyproject = (tool.path / "pyproject.toml").read_text(encoding="utf-8")
             if mode == "package":
-                pyproject = package_pyproject(pyproject)
+                pyproject = package_pyproject(pyproject, target)
             writer.add_bytes("pyproject.toml", pyproject.encode())
             if uv is not None:
                 writer.add_file(uv.name, uv, executable=True)
@@ -341,6 +357,8 @@ def build(
             if python is not None:
                 writer.add_tree("python", python, keep_links=keep_links, skip=RUNTIME_SKIP)
             if wheels is not None:
+                # A tool with no dependencies still needs the folder: uv reads find-links.
+                writer.add_dir("wheels")
                 writer.add_tree("wheels", wheels, keep_links=False)
             if client is not None:
                 writer.add_tree("instantclient", client, keep_links=keep_links)
