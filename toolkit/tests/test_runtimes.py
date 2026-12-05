@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from debox_kit.errors import ExecutionFailed
+from debox_kit.runtimes import DownloadingRuntimes, default_cache_dir
+
+
+def _uv_archive(url: str) -> bytes:
+    if url.endswith(".zip"):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("uv.exe", b"MZ fake uv")
+        return buf.getvalue()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        data = b"#!/bin/sh\necho fake uv\n"
+        info = tarfile.TarInfo("uv-x86_64-unknown-linux-gnu/uv")
+        info.size, info.mode = len(data), 0o755
+        t.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+class FakeFetch:
+    def __init__(self, valid: bool = True, payloads: dict[str, bytes] | None = None):
+        self.valid = valid
+        self.payloads = payloads or {}
+        self.calls: list[str] = []
+
+    def __call__(self, url: str, dest: Path) -> None:
+        self.calls.append(url)
+        if url in self.payloads:
+            dest.write_bytes(self.payloads[url])
+        elif url.endswith(".sha256"):
+            digest = hashlib.sha256(_uv_archive(url[: -len(".sha256")])).hexdigest()
+            if not self.valid:
+                digest = "0" * 64
+            dest.write_text(f"{digest}  {url.rsplit('/', 1)[-1][: -len('.sha256')]}\n")
+        else:
+            dest.write_bytes(_uv_archive(url))
+
+
+class RecordRun:
+    def __init__(self):
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd: list[str]) -> None:
+        self.calls.append([str(c) for c in cmd])
+        if "--install-dir" in cmd:
+            d = Path(cmd[cmd.index("--install-dir") + 1]) / "cpython-3.12.13-fake"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "python").write_text("fake")
+        if "-d" in cmd:
+            d = Path(cmd[cmd.index("-d") + 1])
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "oracledb-3.4.0-cp312-cp312-manylinux2014_x86_64.whl").write_bytes(b"whl")
+
+
+def no_fetch(url, dest):  # pragma: no cover - must not be called
+    raise AssertionError(f"unexpected download: {url}")
+
+
+def test_cache_dir_env_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEBOX_KIT_CACHE", str(tmp_path))
+    assert default_cache_dir() == tmp_path
+
+
+def test_uv_binary_downloads_once_and_verifies_checksum(tmp_path):
+    fetch = FakeFetch()
+    rt = DownloadingRuntimes(tmp_path, fetch=fetch, run=RecordRun())
+    p1 = rt.uv_binary("linux")
+    p2 = rt.uv_binary("linux")
+    assert p1 == p2 and p1.name == "uv" and p1.read_bytes().startswith(b"#!/bin/sh")
+    assert len(fetch.calls) == 2  # archive + .sha256, once
+
+
+def test_uv_binary_windows_is_exe(tmp_path):
+    rt = DownloadingRuntimes(tmp_path, fetch=FakeFetch(), run=RecordRun())
+    assert rt.uv_binary("windows").name == "uv.exe"
+
+
+def test_uv_binary_checksum_mismatch(tmp_path):
+    rt = DownloadingRuntimes(tmp_path, fetch=FakeFetch(valid=False), run=RecordRun())
+    with pytest.raises(ExecutionFailed) as e:
+        rt.uv_binary("windows")
+    assert e.value.code == "CHECKSUM_MISMATCH"
+    assert not any(tmp_path.rglob("uv.exe"))
+
+
+def test_python_dir_uses_uv_python_install(tmp_path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/uv")
+    run = RecordRun()
+    rt = DownloadingRuntimes(tmp_path, fetch=no_fetch, run=run)
+    d = rt.python_dir("windows")
+    assert run.calls[0][1:4] == ["python", "install", "cpython-3.12-windows-x86_64-none"]
+    assert "--install-dir" in run.calls[0] and any(d.iterdir())
+    rt.python_dir("windows")
+    assert len(run.calls) == 1  # cached
+
+
+def test_wheels_resolve_for_target_platform(tmp_path, oracle_tool, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    run = RecordRun()
+    rt = DownloadingRuntimes(tmp_path, fetch=no_fetch, run=run)
+    d = rt.wheels(oracle_tool, "linux")
+    flat = " ".join(" ".join(c) for c in run.calls)
+    assert "--python-platform x86_64-manylinux2014" in flat
+    assert "--platform manylinux2014_x86_64" in flat and "--only-binary=:all:" in flat
+    assert [p.suffix for p in d.iterdir()] == [".whl"]
+
+
+def test_instant_client_licence_notice_shown_once(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("META-INF/MANIFEST.MF", "x")
+        z.writestr("instantclient_23_9/libclntsh.so", "lib")
+        z.writestr("instantclient_23_9/BASIC_LITE_LICENSE", "licence")
+    payload = buf.getvalue()
+    url = "https://example.invalid/ic-linux.zip"
+    notes: list[str] = []
+    rt = DownloadingRuntimes(
+        tmp_path,
+        fetch=FakeFetch(payloads={url: payload}),
+        run=RecordRun(),
+        notice=notes.append,
+        instant_client_sources={"linux": (url, hashlib.sha256(payload).hexdigest())},
+    )
+    d1 = rt.instant_client("linux")
+    d2 = rt.instant_client("linux")
+    assert d1 == d2 and (d1 / "libclntsh.so").is_file() and not (d1 / "META-INF").exists()
+    assert len(notes) == 1 and "licen" in notes[0].lower()
+
+
+def test_instant_client_keeps_symlinks_and_exec_bits(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        real = zipfile.ZipInfo("ic/libclntsh.so.23.1")
+        real.external_attr = 0o100755 << 16
+        z.writestr(real, "lib")
+        link = zipfile.ZipInfo("ic/libclntsh.so")
+        link.external_attr = 0o120777 << 16
+        z.writestr(link, "libclntsh.so.23.1")
+    payload = buf.getvalue()
+    url = "https://example.invalid/ic.zip"
+    rt = DownloadingRuntimes(
+        tmp_path,
+        fetch=FakeFetch(payloads={url: payload}),
+        run=RecordRun(),
+        notice=lambda m: None,
+        instant_client_sources={"linux": (url, hashlib.sha256(payload).hexdigest())},
+    )
+    d = rt.instant_client("linux")
+    assert (d / "libclntsh.so").is_symlink() and (d / "libclntsh.so").read_text() == "lib"
+    assert (d / "libclntsh.so.23.1").stat().st_mode & 0o111
+
+
+def test_archive_with_escaping_entry_is_refused(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("../evil.txt", "x")
+    payload = buf.getvalue()
+    url = "https://example.invalid/bad.zip"
+    rt = DownloadingRuntimes(
+        tmp_path / "cache",
+        fetch=FakeFetch(payloads={url: payload}),
+        run=RecordRun(),
+        notice=lambda m: None,
+        instant_client_sources={"linux": (url, hashlib.sha256(payload).hexdigest())},
+    )
+    with pytest.raises(ExecutionFailed) as e:
+        rt.instant_client("linux")
+    assert e.value.code == "UNSAFE_ARCHIVE" and not (tmp_path / "evil.txt").exists()
