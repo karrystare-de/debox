@@ -29,7 +29,7 @@ from debox.runtime import HandlerError
 from .scope import PROJECTS_DIR, SKIP_DIRS, Scope
 
 GIT_TIMEOUT = 10
-TEMPLATE_GITIGNORE = "inputs/\noutputs/\n.venv/\n__pycache__/\n.ipynb_checkpoints/\n"
+INITIAL_COMMIT = "New project from debox"
 
 
 def state_dir(scope: Scope) -> Path:
@@ -63,13 +63,15 @@ def git(root: Path, *args: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def git_init(root: Path) -> None:
+def git_init(root: Path) -> bool:
+    """``git init`` unless the folder is a repo already; True when debox made the repo."""
     if (root / ".git").exists():
-        return
+        return False
     if shutil.which("git") is None:
         raise HandlerError(ErrorCategory.UNSUPPORTED, "GIT_MISSING", "git is not installed.")
     if git(root, "init", "-q") is None:
         raise HandlerError(ErrorCategory.EXECUTION, "GIT_INIT_FAILED", "git init failed.")
+    return True
 
 
 def git_info(root: Path) -> dict[str, Any] | None:
@@ -171,30 +173,40 @@ def fill_purpose(root: Path) -> str | None:
     return None
 
 
-def write_template(root: Path, name: str, purpose: str | None) -> list[str]:
-    """A minimal uv project; existing files are left alone. Returns what was written."""
-    files = {
-        "pyproject.toml": (
-            f'[project]\nname = {json.dumps(name.replace(".", "-"))}\nversion = "0.1.0"\n'
-            f"description = {json.dumps(' '.join((purpose or '').split()))}\n"  # a TOML string
-            'requires-python = ">=3.12"\ndependencies = []\n'
-        ),
-        ".gitignore": TEMPLATE_GITIGNORE,
-        "README.md": f"# {name}\n\n{purpose or 'What this project is for.'}\n",
-    }
-    written = []
+def scaffold(root: Path, files: Mapping[str, str]) -> tuple[list[str], list[str]]:
+    """Write the files that don't exist yet; returns (written, kept)."""
+    written, kept = [], []
     for relative, text in files.items():
         path = root / relative
-        if not path.exists():
-            path.write_text(text, encoding="utf-8")
-            written.append(relative)
-    return written
+        if path.exists():
+            kept.append(relative)
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+        written.append(relative)
+    return written, kept
 
 
-# -- delete guard -----------------------------------------------------------------------
+def initial_commit(root: Path, files: list[str]) -> str | None:
+    """Commit the files debox wrote in the repo it just made, so a new project has nothing
+    unsaved. The user's git identity is used when set; otherwise a debox one. Returns the
+    commit, which ``unsaved_work`` recognises by its id (never by its message)."""
+    if not files:
+        return None
+    identity = [] if git(root, "config", "user.email") else [
+        "-c", "user.name=debox", "-c", "user.email=debox@localhost"
+    ]  # fmt: skip
+    if git(root, "add", "--", *files) is None:
+        return None
+    signing = ["-c", "commit.gpgsign=false"]
+    if git(root, *identity, *signing, "commit", "-q", "-m", INITIAL_COMMIT) is None:
+        return None
+    return (git(root, "rev-parse", "HEAD") or "").strip() or None
 
 
-def unsaved_work(root: Path) -> dict[str, Any]:
+def unsaved_work(root: Path, scaffold: str | None = None) -> dict[str, Any]:
     """What deleting the project would lose that exists nowhere else.
 
     When git can't answer (missing, failing, no ``.git``), ``git_unknown`` is set: the
@@ -213,11 +225,23 @@ def unsaved_work(root: Path) -> dict[str, Any]:
         or (has_commit and unpushed is None)
     ):
         return {"git_unknown": True}
+    # every branch still at the commit debox made (``scaffold``): nothing debox can't redo
+    # (HEAD, every ref: branches, tags, stash, notes, and every linked worktree's HEAD)
+    refs = (git(root, "for-each-ref", "--format=%(objectname)") or "").split()
+    head = (git(root, "rev-parse", "HEAD") or "").split()
+    worktrees = [
+        line.split()[1]
+        for line in (git(root, "worktree", "list", "--porcelain") or "").splitlines()
+        if line.startswith("HEAD ")
+    ]
+    only_scaffold = bool(scaffold) and has_commit and set(refs + head + worktrees) == {scaffold}
     found = {
         "dirty": info["dirty"],
-        "unpushed": int(unpushed.strip() or 0) if has_commit and unpushed else 0,
+        "unpushed": int(unpushed.strip() or 0)
+        if has_commit and unpushed and not only_scaffold
+        else 0,
         "stashes": len(stashes.splitlines()),
-        "no_remote": has_commit and not info.get("remote"),
+        "no_remote": has_commit and not only_scaffold and not info.get("remote"),
         "ignored_files": len(ignored(root)),
     }
     return {k: v for k, v in found.items() if v}
@@ -446,6 +470,23 @@ def save_snapshot(scope: Scope, files: Mapping[str, tuple[int, int]]) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(files), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def save_state(scope: Scope, name: str, data: Any) -> None:
+    """A small JSON file in debox's own state for the project (never in the project tree,
+    which the project's code can change)."""
+    path = state_dir(scope) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_state(scope: Scope, name: str) -> Any:
+    try:
+        return json.loads((state_dir(scope) / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def load_snapshot(scope: Scope) -> dict[str, list[int]] | None:
