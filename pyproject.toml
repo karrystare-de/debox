@@ -21,6 +21,9 @@ data = [
 vault = [
     "keyring>=25",  # OS keyring for profile secrets
 ]
+toolkit = [
+    "debox-kit",  # instant toolkit: `debox toolkit list|show|fetch` (toolkit/)
+]
 notebook = [
     "jupyterlab>=4",  # ws.notebook
     "nbconvert>=7",   # nb.reproduce
@@ -29,6 +32,9 @@ notebook = [
 
 [project.scripts]
 debox = "debox.cli:main"
+
+[tool.uv.sources]
+debox-kit = { path = "toolkit", editable = true }
 
 [dependency-groups]
 dev = [

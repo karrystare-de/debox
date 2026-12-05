@@ -93,6 +93,15 @@ JupyterLab (`notebook` extra). `debox recipe save NAME --from DATASET` turns a m
 result into steps; `debox recipe run NAME --param run_date=2026-12-04` re-runs them
 headless. `debox nb reproduce PATH` re-runs a notebook in a fresh kernel.
 
+## Instant toolkit
+
+`toolkit/` holds self-contained check scripts (Oracle first). Each one is a folder with exactly
+`.env`, a script and `pyproject.toml`, runnable with `uv run`. Fetch one as a ready-to-copy zip
+with the standalone CLI, `uv run --project toolkit kit fetch oracle`, or through debox with
+`uv sync --extra toolkit` and `debox toolkit fetch oracle`. Both write `./dist/oracle-slim.zip`.
+Box and package modes add uv, Python and the wheels for offline machines. See
+[toolkit/README.md](toolkit/README.md).
+
 ## Layout
 
 | Path | Contents |

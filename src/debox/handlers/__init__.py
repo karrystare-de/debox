@@ -22,6 +22,7 @@ from debox.runtime import Dispatcher
 from debox.state import init as state_init
 from debox.storage import StorageProvider
 from debox.storage import handlers as storage_handlers
+from debox.toolkit import handlers as toolkit_handlers
 from debox.vault import handlers as vault_handlers
 from debox.vault.profiles import VaultResolver
 from debox.workbench import handlers as workbench_handlers
@@ -63,6 +64,7 @@ def build_dispatcher(
     registry_handlers.register(dispatcher)
     runs_handlers.register(dispatcher, run_store)
     storage_handlers.register(dispatcher, storage if storage is not None else StorageProvider())
+    toolkit_handlers.register(dispatcher)
     return dispatcher
 
 

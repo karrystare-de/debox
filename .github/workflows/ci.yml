@@ -49,3 +49,68 @@ jobs:
         run: uv run pytest -m "not integration"
       - name: CLI smoke test
         run: uv run debox --version
+      - name: Toolkit tests
+        working-directory: toolkit
+        run: |
+          uv sync --locked
+          uv run pytest -m "not integration"
+
+  # Builds real package bundles (uv, Python and wheels downloaded) and runs them as a user would.
+  # The package must create its venv without network; the run then stops at the placeholder
+  # .env with exit code 2, which proves the bundled runtime works.
+  toolkit-bundles:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux
+          - os: windows-latest
+            target: windows
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # See the test job: actions/checkout cannot fetch a SHA-256 repository.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Build the package bundle
+        run: |
+          uv run --locked --project toolkit kit fetch oracle --mode package \
+            --target ${{ matrix.target }} --out "$RUNNER_TEMP/kit"
+      - name: Run it offline (Linux, network namespace without interfaces)
+        if: matrix.target == 'linux'
+        run: |
+          cd "$RUNNER_TEMP" && unzip -q kit/oracle-package-linux.zip -d pkg
+          set +e
+          sudo unshare --net -- "$RUNNER_TEMP/pkg/oracle/run.sh" 2> err.txt
+          code=$?
+          set -e
+          cat err.txt
+          test "$code" -eq 2 && grep -q PLACEHOLDER_SETTING err.txt
+      - name: Run it (Windows, offline settings)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          # Native stderr must not stop the step; the exit code is checked below.
+          $ErrorActionPreference = 'Continue'
+          Expand-Archive "$env:RUNNER_TEMP\kit\oracle-package-windows.zip" "$env:RUNNER_TEMP\pkg"
+          & cmd.exe /d /c "$env:RUNNER_TEMP\pkg\oracle\run.cmd 2>$env:RUNNER_TEMP\err.txt"
+          $code = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\err.txt"
+          Write-Output "run.cmd exit code: $code"
+          $placeholder = Select-String -Quiet -Path "$env:RUNNER_TEMP\err.txt" -Pattern PLACEHOLDER_SETTING
+          if ($code -ne 2 -or -not $placeholder) { exit 1 }
+          exit 0

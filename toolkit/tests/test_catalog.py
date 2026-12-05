@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from debox_kit.catalog import (
+    EnvEntry,
+    ToolsSource,
+    env_entries,
+    find_tools_dir,
+    get_tool,
+    is_placeholder,
+    list_tools,
+)
+from debox_kit.errors import InvalidInput
+
+
+def test_list_tools_reads_tool_kit_metadata(make_tool, tmp_path):
+    make_tool(
+        kit={"title": "Demo", "summary": "S", "engine": "demo", "script": "demo.py", "tags": ["x"]}
+    )
+    tools = list_tools(ToolsSource(tmp_path / "tools", "override"))
+    assert [(t.name, t.title, t.script, t.tags) for t in tools] == [
+        ("demo", "Demo", "demo.py", ("x",))
+    ]
+
+
+def test_get_tool_unknown_raises_invalid_input(tmp_path):
+    with pytest.raises(InvalidInput) as e:
+        get_tool(ToolsSource(tmp_path, "override"), "nope")
+    assert e.value.code == "UNKNOWN_TOOL" and e.value.exit_code == 2
+
+
+def test_tool_with_extra_file_is_rejected(make_tool, tmp_path):
+    make_tool(files={"notes.txt": "x"})
+    with pytest.raises(InvalidInput) as e:
+        list_tools(ToolsSource(tmp_path / "tools", "override"))
+    assert e.value.code == "BAD_TOOL" and "notes.txt" in e.value.message
+
+
+def test_ignored_dirs_do_not_count(make_tool, tmp_path):
+    p = make_tool()
+    (p / "__pycache__").mkdir()
+    (p / ".venv").mkdir()
+    assert len(list_tools(ToolsSource(tmp_path / "tools", "override"))) == 1
+
+
+def test_env_entries_keep_comments(make_tool, tmp_path):
+    make_tool(files={".env": "# Database user\n# (case-sensitive)\nDB_USER=<user>\nEMPTY=\n"})
+    t = get_tool(ToolsSource(tmp_path / "tools", "override"), "demo")
+    assert env_entries(t) == [
+        EnvEntry("DB_USER", "<user>", "Database user (case-sensitive)"),
+        EnvEntry("EMPTY", "", ""),
+    ]
+
+
+@pytest.mark.parametrize(
+    "value,ok",
+    [
+        ("", True),
+        ("<user>", True),
+        ("<a b>", True),
+        ("scott", False),
+        ("<a<b>", False),
+        ("tiger>", False),
+    ],
+)
+def test_is_placeholder(value, ok):
+    assert is_placeholder(value) is ok
+
+
+def test_find_tools_dir_prefers_override_then_checkout(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "toolkit" / "tools").mkdir(parents=True)
+    (repo / "toolkit" / "pyproject.toml").write_text('[project]\nname = "debox-kit"\n')
+    assert find_tools_dir(cwd=repo / "toolkit" / "tools").origin == "checkout"
+    assert find_tools_dir(override=tmp_path, cwd=repo).origin == "override"
+
+
+def test_find_tools_dir_falls_back_to_installed(tmp_path):
+    src = find_tools_dir(cwd=tmp_path)
+    assert src.origin == "installed" and (src.path / "oracle").is_dir()
+
+
+def test_committed_tools_have_placeholder_env_only():
+    src = find_tools_dir(cwd=Path(__file__).parent)
+    for tool in list_tools(src):
+        bad = [e.key for e in env_entries(tool) if not is_placeholder(e.value)]
+        assert bad == [], f"{tool.name}: real values in .env for {bad}"
+
+
+def test_tool_run_in_place_still_lists(make_tool, tmp_path):
+    p = make_tool()
+    (p / "uv.lock").write_text("version = 1\n")  # `uv run` in place creates it
+    assert [t.name for t in list_tools(ToolsSource(tmp_path / "tools", "override"))] == ["demo"]
+
+
+def test_one_bad_tool_does_not_hide_the_others(make_tool, tmp_path):
+    make_tool(name="good")
+    make_tool(name="bad", files={"notes.txt": "x"})
+    problems: list = []
+    tools = list_tools(ToolsSource(tmp_path / "tools", "override"), problems=problems)
+    assert [t.name for t in tools] == ["good"]
+    assert [p.code for p in problems] == ["BAD_TOOL"] and "notes.txt" in problems[0].message

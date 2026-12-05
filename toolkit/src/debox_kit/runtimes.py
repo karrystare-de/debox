@@ -1,0 +1,340 @@
+"""Download and cache what box and package bundles carry: uv, Python, wheels, Instant Client.
+
+Every download is checked against a SHA-256 before it is moved into the cache, and nothing is
+downloaded twice. Tests inject ``fetch`` and ``run`` so they never touch the network.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+from debox_kit.errors import ExecutionFailed
+
+if TYPE_CHECKING:
+    from debox_kit.bundle import Target
+    from debox_kit.catalog import Tool
+
+UV_VERSION = "0.11.32"
+PYTHON_VERSION = "3.12"
+TRIPLES: dict[str, str] = {
+    "linux": "x86_64-unknown-linux-gnu",
+    "windows": "x86_64-pc-windows-msvc",
+}
+PYTHON_KEYS: dict[str, str] = {
+    "linux": "cpython-3.12-linux-x86_64-gnu",
+    "windows": "cpython-3.12-windows-x86_64-none",
+}
+UV_PYTHON_PLATFORMS: dict[str, str] = {
+    "linux": "x86_64-manylinux2014",
+    "windows": "x86_64-pc-windows-msvc",
+}
+WHEEL_PLATFORMS: dict[str, str] = {"linux": "manylinux2014_x86_64", "windows": "win_amd64"}
+# Oracle Instant Client Basic Light 23.9, pinned with the SHA-256 of each archive.
+INSTANT_CLIENT: dict[str, tuple[str, str]] = {
+    "linux": (
+        "https://download.oracle.com/otn_software/linux/instantclient/2390000/"
+        "instantclient-basiclite-linux.x64-23.9.0.25.07.zip",
+        "664a88e52f04ca787184a78b90ce09d34b1af919830be6973688219550e079b3",
+    ),
+    "windows": (
+        "https://download.oracle.com/otn_software/nt/instantclient/2390000/"
+        "instantclient-basiclite-windows.x64-23.9.0.25.07.zip",
+        "d4f055ba2e31b04981d7c4478466db6f205035a9d03d2b136d235c691297c360",
+    ),
+}
+INSTANT_CLIENT_NOTICE = (
+    "Oracle Instant Client is distributed under Oracle's own licence (see BASIC_LITE_LICENSE "
+    "inside the bundle). By bundling it you accept those terms."
+)
+
+
+class RuntimeProvider(Protocol):
+    def uv_binary(self, target: Target) -> Path: ...
+
+    def python_dir(self, target: Target) -> Path: ...
+
+    def wheels(self, tool: Tool, target: Target) -> Path: ...
+
+    def instant_client(self, target: Target) -> Path: ...
+
+
+def default_cache_dir() -> Path:
+    if override := os.environ.get("DEBOX_KIT_CACHE"):
+        return Path(override)
+    if sys.platform == "win32" and (local := os.environ.get("LOCALAPPDATA")):
+        return Path(local) / "debox-kit" / "cache"
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "debox-kit"
+
+
+def http_fetch(url: str, dest: Path) -> None:
+    """Download ``url`` to ``dest``. Honours HTTPS_PROXY and friends."""
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, dest.open("wb") as out:
+            shutil.copyfileobj(response, out)
+    except OSError as exc:
+        raise ExecutionFailed(
+            "DOWNLOAD_FAILED", f"could not download {url} ({type(exc).__name__})"
+        ) from None
+
+
+def run_checked(cmd: list[str]) -> None:
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise ExecutionFailed("COMMAND_MISSING", f"{cmd[0]} is not installed") from None
+    except subprocess.CalledProcessError as exc:
+        tail = (exc.stderr or exc.stdout or "").strip().splitlines()[-3:]
+        raise ExecutionFailed(
+            "COMMAND_FAILED", f"{Path(cmd[0]).name} {cmd[1]} failed: {' | '.join(tail)}"
+        ) from None
+
+
+def print_to_stderr(message: str) -> None:
+    print(message, file=sys.stderr)
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def extract_zip(archive: Path, dest: Path, *, skip_prefixes: tuple[str, ...] = ()) -> None:
+    """Extract keeping Unix modes and symlink entries (Python's extractall drops both)."""
+    root = dest.resolve()
+    with zipfile.ZipFile(archive) as z:
+        for info in z.infolist():
+            if info.filename.startswith(skip_prefixes):
+                continue
+            target = (dest / info.filename).resolve()
+            if root != target and root not in target.parents:
+                raise ExecutionFailed("UNSAFE_ARCHIVE", f"{archive.name}: entry escapes the folder")
+            mode = info.external_attr >> 16
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if (mode & 0o170000) == 0o120000:
+                link = z.read(info).decode()
+                if os.path.isabs(link) or ".." in Path(link).parts:
+                    raise ExecutionFailed(
+                        "UNSAFE_ARCHIVE", f"{archive.name}: link {info.filename} escapes"
+                    )
+                target.symlink_to(link)
+                continue
+            target.write_bytes(z.read(info))
+            if mode & 0o777:
+                target.chmod(mode & 0o777)
+
+
+def _has_python(path: Path) -> bool:
+    return path.is_dir() and any(
+        p.name.startswith("cpython-") and p.is_dir() and not p.is_symlink() for p in path.iterdir()
+    )
+
+
+def _relink_top_level(folder: Path) -> None:
+    """uv's minor-version links are absolute; make them relative so the folder can move."""
+    for path in folder.iterdir():
+        if path.is_symlink():
+            target = Path(os.readlink(path))
+            if target.is_absolute() and target.parent == folder:
+                path.unlink()
+                path.symlink_to(target.name)
+
+
+def _filled(path: Path) -> bool:
+    return path.is_dir() and any(path.iterdir())
+
+
+class DownloadingRuntimes:
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        *,
+        fetch: Callable[[str, Path], None] = http_fetch,
+        run: Callable[[list[str]], None] = run_checked,
+        notice: Callable[[str], None] = print_to_stderr,
+        instant_client_sources: Mapping[str, tuple[str, str]] = INSTANT_CLIENT,
+    ) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+        self._fetch = fetch
+        self._run = run
+        self._notice = notice
+        self._ic_sources = instant_client_sources
+
+    # -- helpers -----------------------------------------------------------------------
+
+    def _download_verified(self, url: str, sha256: str, folder: Path) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / url.rsplit("/", 1)[-1]
+        tmp = dest.with_name(dest.name + ".part")
+        try:
+            self._fetch(url, tmp)
+            if _sha256(tmp) != sha256.lower():
+                raise ExecutionFailed("CHECKSUM_MISMATCH", f"checksum mismatch for {url}")
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return dest
+
+    def _host_uv(self) -> str:
+        if found := shutil.which("uv"):
+            return found
+        from debox_kit.bundle import default_target
+
+        host = default_target()
+        if host is None:
+            raise ExecutionFailed("UV_MISSING", "uv is not installed on this machine")
+        return str(self.uv_binary(host))
+
+    # -- RuntimeProvider ---------------------------------------------------------------
+
+    def uv_binary(self, target: Target) -> Path:
+        folder = self.cache_dir / "uv" / UV_VERSION / target
+        exe = folder / ("uv.exe" if target == "windows" else "uv")
+        if exe.is_file():
+            return exe
+        ext = "zip" if target == "windows" else "tar.gz"
+        url = (
+            f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/"
+            f"uv-{TRIPLES[target]}.{ext}"
+        )
+        with tempfile.TemporaryDirectory(prefix="debox-kit-") as scratch:
+            sums = Path(scratch) / "sha256"
+            self._fetch(url + ".sha256", sums)
+            expected = sums.read_text().split()[0]
+            archive = self._download_verified(url, expected, Path(scratch) / "dl")
+            folder.mkdir(parents=True, exist_ok=True)
+            data = self._extract_member(archive, exe.name)
+        tmp = exe.with_name(exe.name + ".part")
+        tmp.write_bytes(data)
+        tmp.chmod(0o755)
+        os.replace(tmp, exe)
+        return exe
+
+    @staticmethod
+    def _extract_member(archive: Path, name: str) -> bytes:
+        if archive.suffix == ".zip":
+            with zipfile.ZipFile(archive) as z:
+                member = next(n for n in z.namelist() if n.rsplit("/", 1)[-1] == name)
+                return z.read(member)
+        with tarfile.open(archive) as t:
+            member = next(m for m in t.getmembers() if m.name.rsplit("/", 1)[-1] == name)
+            extracted = t.extractfile(member)
+            assert extracted is not None
+            return extracted.read()
+
+    def python_dir(self, target: Target) -> Path:
+        folder = self.cache_dir / "python" / target
+        if _has_python(folder):
+            return folder
+        # Install next to the cache entry and move it into place only when uv succeeded, so
+        # a failed or interrupted install never looks like a usable Python.
+        staging = folder.with_name(f"{target}.part-{os.getpid()}")
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        try:
+            self._run(
+                [
+                    self._host_uv(),
+                    "python",
+                    "install",
+                    PYTHON_KEYS[target],
+                    "--install-dir",
+                    str(staging),
+                ]
+            )
+            if not _has_python(staging):
+                raise ExecutionFailed("PYTHON_MISSING", f"uv installed no Python for {target}")
+            _relink_top_level(staging)
+            shutil.rmtree(folder, ignore_errors=True)
+            os.replace(staging, folder)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return folder
+
+    def wheels(self, tool: Tool, target: Target) -> Path:
+        key = hashlib.sha256((tool.path / "pyproject.toml").read_bytes()).hexdigest()[:16]
+        folder = self.cache_dir / "wheels" / f"{tool.name}-{key}" / target
+        if _filled(folder):
+            return folder
+        with tempfile.TemporaryDirectory(prefix="debox-kit-") as scratch:
+            reqs = Path(scratch) / "requirements.txt"
+            uv = self._host_uv()
+            self._run(
+                [
+                    uv,
+                    "pip",
+                    "compile",
+                    str(tool.path / "pyproject.toml"),
+                    "--python-platform",
+                    UV_PYTHON_PLATFORMS[target],
+                    "--python-version",
+                    PYTHON_VERSION,
+                    "--quiet",
+                    "-o",
+                    str(reqs),
+                ]
+            )
+            staging = Path(scratch) / "wheels"
+            self._run(
+                [
+                    uv,
+                    "tool",
+                    "run",
+                    "pip",
+                    "download",
+                    "-r",
+                    str(reqs),
+                    "--only-binary=:all:",
+                    "--platform",
+                    WHEEL_PLATFORMS[target],
+                    "--python-version",
+                    PYTHON_VERSION,
+                    "--implementation",
+                    "cp",
+                    "--quiet",
+                    "-d",
+                    str(staging),
+                ]
+            )
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(folder, ignore_errors=True)
+            shutil.copytree(staging, folder)
+        return folder
+
+    def instant_client(self, target: Target) -> Path:
+        root = self.cache_dir / "instantclient"
+        marker = root / ".licence-shown"
+        if not marker.exists():
+            self._notice(INSTANT_CLIENT_NOTICE)
+            root.mkdir(parents=True, exist_ok=True)
+            marker.write_text("shown\n")
+        folder = root / target
+        if _filled(folder):
+            return folder
+        url, sha256 = self._ic_sources[target]
+        with tempfile.TemporaryDirectory(prefix="debox-kit-") as scratch:
+            archive = self._download_verified(url, sha256, Path(scratch))
+            staging = Path(scratch) / "out"
+            extract_zip(archive, staging, skip_prefixes=("META-INF/",))
+            tops = [p for p in staging.iterdir() if p.is_dir()]
+            inner = tops[0] if len(tops) == 1 else staging
+            shutil.rmtree(folder, ignore_errors=True)
+            shutil.copytree(inner, folder, symlinks=True)
+        return folder
