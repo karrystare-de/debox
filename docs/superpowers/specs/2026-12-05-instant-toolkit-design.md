@@ -276,6 +276,23 @@ whatever `main` looks like then.
   Linux and checks a package zip runs offline (network disabled with `unshare -n` or an
   equivalent).
 
+## Calls made after the builder check (marked as Claude's calls)
+
+- **`.env` safety.** The committed `.env` holds placeholders only: empty values or `<...>`.
+  `bundle.build` checks every value and refuses to build if any value is not a placeholder, so a
+  filled-in `.env` can never ship. A unit test checks the committed files the same way. Try a
+  tool by fetching and unzipping it, not by editing the repo copy.
+- **Freshness.** Fetch zips the tool folder as it is on disk. When the folder is inside a Git
+  checkout, the zip's archive comment records the commit and a `dirty` flag (no extra file), and
+  `kit fetch` warns when the tool has uncommitted changes. An installed `kit` uses its bundled
+  copy of `tools/`, but if the current directory is inside a debox checkout it prefers that
+  checkout's `toolkit/tools/` (override with `--tools-dir`). `kit show` says which source it used.
+- **Proxies and mirrors in box mode.** uv already honours `HTTPS_PROXY`, `UV_INDEX_URL`,
+  `UV_PYTHON_INSTALL_MIRROR`, `SSL_CERT_FILE` and `UV_NATIVE_TLS` from the environment, and the
+  wrappers pass the environment through. The tool README documents them. No extra hooks.
+- **Linux baseline.** glibc builds (`x86_64-unknown-linux-gnu`), glibc 2.17 or newer (RHEL 7
+  era), wheels resolved for `manylinux2014_x86_64`. Alpine/musl is out of scope.
+
 ## Left to the builder
 
 - Exact pinned uv and Python patch versions, and the cache directory helper (no extra deps).
