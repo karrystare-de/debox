@@ -131,16 +131,24 @@ def _unquote(raw: str) -> str:
 
 
 def load_env(path: Path, environ: MutableMapping[str, str]) -> None:
-    """Read KEY=VALUE lines into ``environ``; variables already set win."""
+    """Read KEY=VALUE lines into ``environ``.
+
+    Variables already set in the environment win. Within the file, a later line for the same
+    key replaces an earlier one, so uncommenting a line at the end of .env takes effect.
+    """
     if not path.is_file():
         return
+    values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         match = _ENV_LINE.match(stripped)
-        if match and match.group(1) not in environ:
-            environ[match.group(1)] = _unquote(match.group(2))
+        if match:
+            values[match.group(1)] = _unquote(match.group(2))
+    for key, value in values.items():
+        if key not in environ:
+            environ[key] = value
 
 
 @dataclass(frozen=True)

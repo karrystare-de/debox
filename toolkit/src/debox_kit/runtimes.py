@@ -141,6 +141,22 @@ def extract_zip(archive: Path, dest: Path, *, skip_prefixes: tuple[str, ...] = (
                 target.chmod(mode & 0o777)
 
 
+def _has_python(path: Path) -> bool:
+    return path.is_dir() and any(
+        p.name.startswith("cpython-") and p.is_dir() and not p.is_symlink() for p in path.iterdir()
+    )
+
+
+def _relink_top_level(folder: Path) -> None:
+    """uv's minor-version links are absolute; make them relative so the folder can move."""
+    for path in folder.iterdir():
+        if path.is_symlink():
+            target = Path(os.readlink(path))
+            if target.is_absolute() and target.parent == folder:
+                path.unlink()
+                path.symlink_to(target.name)
+
+
 def _filled(path: Path) -> bool:
     return path.is_dir() and any(path.iterdir())
 
@@ -225,19 +241,31 @@ class DownloadingRuntimes:
 
     def python_dir(self, target: Target) -> Path:
         folder = self.cache_dir / "python" / target
-        if _filled(folder):
+        if _has_python(folder):
             return folder
-        folder.mkdir(parents=True, exist_ok=True)
-        self._run(
-            [
-                self._host_uv(),
-                "python",
-                "install",
-                PYTHON_KEYS[target],
-                "--install-dir",
-                str(folder),
-            ]
-        )
+        # Install next to the cache entry and move it into place only when uv succeeded, so
+        # a failed or interrupted install never looks like a usable Python.
+        staging = folder.with_name(f"{target}.part-{os.getpid()}")
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        try:
+            self._run(
+                [
+                    self._host_uv(),
+                    "python",
+                    "install",
+                    PYTHON_KEYS[target],
+                    "--install-dir",
+                    str(staging),
+                ]
+            )
+            if not _has_python(staging):
+                raise ExecutionFailed("PYTHON_MISSING", f"uv installed no Python for {target}")
+            _relink_top_level(staging)
+            shutil.rmtree(folder, ignore_errors=True)
+            os.replace(staging, folder)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
         return folder
 
     def wheels(self, tool: Tool, target: Target) -> Path:

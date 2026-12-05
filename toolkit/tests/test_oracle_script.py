@@ -252,10 +252,11 @@ def test_main_ok_prints_steps_and_exit_0(fake_driver, env, capsys):
     assert "select 1 from dual" in out.lower() and env["ORACLE_PASSWORD"] not in out
 
 
-def test_main_thick_mode_inits_client(fake_driver, env):
-    env |= {"ORACLE_MODE": "thick", "ORACLE_CLIENT_LIB_DIR": "/opt/ic"}
+def test_main_thick_mode_inits_client(fake_driver, env, tmp_path):
+    lib_dir = str(tmp_path / "ic")  # absolute on every OS
+    env |= {"ORACLE_MODE": "thick", "ORACLE_CLIENT_LIB_DIR": lib_dir}
     oracle.main([], driver=fake_driver, environ=env)
-    assert fake_driver.init_calls == [{"lib_dir": "/opt/ic"}]
+    assert fake_driver.init_calls == [{"lib_dir": lib_dir}]
 
 
 def test_main_sysdba_privilege_sets_mode(fake_driver, env):
@@ -354,3 +355,14 @@ def test_relative_client_dir_resolves_next_to_script(fake_driver, env):
     oracle.main([], driver=fake_driver, environ=env)
     lib_dir = fake_driver.init_calls[0]["lib_dir"]
     assert Path(lib_dir).is_absolute() and Path(lib_dir).parent == Path(oracle.__file__).parent
+
+
+def test_load_env_later_lines_override_earlier_ones(tmp_path):
+    p = tmp_path / ".env"
+    p.write_text("ORACLE_MODE=\nORACLE_MODE=thick\n")
+    env = {}
+    oracle.load_env(p, env)
+    assert env == {"ORACLE_MODE": "thick"}
+    env = {"ORACLE_MODE": "thin"}
+    oracle.load_env(p, env)
+    assert env == {"ORACLE_MODE": "thin"}  # the real environment still wins

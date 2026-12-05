@@ -104,3 +104,14 @@ def test_installed_entry_point_runs():
         check=True,
     )
     assert json.loads(out.stdout)["tools"]
+
+
+def test_list_reports_broken_tools_without_failing(make_tool, tmp_path, capsys):
+    make_tool(name="good")
+    make_tool(name="bad", files={"notes.txt": "x"})
+    assert main(["--json", "--tools-dir", str(tmp_path / "tools"), "list"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [t["name"] for t in data["tools"]] == ["good"]
+    assert data["problems"][0]["code"] == "BAD_TOOL"
+    assert main(["--tools-dir", str(tmp_path / "tools"), "list"]) == 0
+    assert "warning: BAD_TOOL" in capsys.readouterr().err

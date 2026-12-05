@@ -17,6 +17,8 @@ from debox_kit.errors import InvalidInput
 
 # Folders a tool may contain after it has been run in place; they never count as files.
 IGNORED_DIRS = frozenset({"__pycache__", ".venv", ".python", ".uv-cache"})
+# Files that running a tool in place creates; never bundled either.
+IGNORED_FILES = frozenset({"uv.lock"})
 _PLACEHOLDER = re.compile(r"^<[^<>]+>$")
 _ENV_LINE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
@@ -100,7 +102,11 @@ def _load_tool(path: Path) -> Tool:
         raise InvalidInput("BAD_TOOL", f"{path.name}: pyproject.toml has no [tool.kit] script")
     script = str(kit["script"])
     expected = {".env", script, "pyproject.toml"}
-    present = {p.name for p in path.iterdir() if not (p.is_dir() and p.name in IGNORED_DIRS)}
+    present = {
+        p.name
+        for p in path.iterdir()
+        if not (p.is_dir() and p.name in IGNORED_DIRS) and p.name not in IGNORED_FILES
+    }
     if present != expected:
         extra = sorted(present - expected)
         missing = sorted(expected - present)
@@ -129,14 +135,21 @@ def _load_tool(path: Path) -> Tool:
     )
 
 
-def list_tools(source: ToolsSource) -> list[Tool]:
+def list_tools(source: ToolsSource, *, problems: list[InvalidInput] | None = None) -> list[Tool]:
+    """Every valid tool. With ``problems``, broken tools are collected there instead of raising."""
     if not source.path.is_dir():
         return []
-    return [
-        _load_tool(p)
-        for p in sorted(source.path.iterdir())
-        if p.is_dir() and not p.name.startswith((".", "_"))
-    ]
+    tools = []
+    for path in sorted(source.path.iterdir()):
+        if not path.is_dir() or path.name.startswith((".", "_")):
+            continue
+        try:
+            tools.append(_load_tool(path))
+        except InvalidInput as exc:
+            if problems is None:
+                raise
+            problems.append(exc)
+    return tools
 
 
 def get_tool(source: ToolsSource, name: str) -> Tool:

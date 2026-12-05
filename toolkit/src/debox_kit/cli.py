@@ -49,6 +49,8 @@ def _print_list(data: dict[str, Any]) -> None:
         print(f"{tool['name']:<{width}}  {tool['engine']:<8}  {tool['summary']}")
     if not tools:
         print("no tools found")
+    for problem in data.get("problems", []):
+        print(f"warning: {problem['code']}: {problem['message']}", file=sys.stderr)
     print(f"(from {data['source']['path']}, {data['source']['origin']})", file=sys.stderr)
 
 

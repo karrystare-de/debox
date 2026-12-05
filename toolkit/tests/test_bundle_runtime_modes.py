@@ -232,3 +232,29 @@ def test_failed_runtime_leaves_no_zip(oracle_tool, tmp_path, fake_runtimes):
     with pytest.raises(RuntimeError):
         build(oracle_tool, mode="package", target="linux", out_dir=tmp_path, runtimes=fake_runtimes)
     assert os.listdir(tmp_path) == [] or not any(tmp_path.glob("*.zip*"))
+
+
+def test_uncommented_client_block_turns_on_thick_mode(oracle_tool, tmp_path, fake_runtimes):
+    import importlib.util
+
+    r = build(
+        oracle_tool,
+        mode="package",
+        target="linux",
+        out_dir=tmp_path,
+        runtimes=fake_runtimes,
+        with_client=True,
+    )
+    env_text = zipfile.ZipFile(r.path).read("oracle/.env").decode()
+    env_text = env_text.replace("# ORACLE_MODE=thick", "ORACLE_MODE=thick").replace(
+        "# ORACLE_CLIENT_LIB_DIR=", "ORACLE_CLIENT_LIB_DIR="
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text(env_text)
+    spec = importlib.util.spec_from_file_location("oracle_tool_b", oracle_tool.path / "oracle.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["oracle_tool_b"] = module  # dataclasses look the module up while loading
+    spec.loader.exec_module(module)
+    env: dict[str, str] = {}
+    module.load_env(env_file, env)
+    assert env["ORACLE_MODE"] == "thick" and env["ORACLE_CLIENT_LIB_DIR"] == "./instantclient"

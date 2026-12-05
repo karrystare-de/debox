@@ -104,8 +104,13 @@ jobs:
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
+          # Native stderr must not stop the step; the exit code is checked below.
+          $ErrorActionPreference = 'Continue'
           Expand-Archive "$env:RUNNER_TEMP\kit\oracle-package-windows.zip" "$env:RUNNER_TEMP\pkg"
-          $err = & "$env:RUNNER_TEMP\pkg\oracle\run.cmd" 2>&1 | Out-String
+          & cmd.exe /d /c "$env:RUNNER_TEMP\pkg\oracle\run.cmd 2>$env:RUNNER_TEMP\err.txt"
           $code = $LASTEXITCODE
-          Write-Output $err
-          if ($code -ne 2 -or $err -notmatch "PLACEHOLDER_SETTING") { exit 1 }
+          Get-Content "$env:RUNNER_TEMP\err.txt"
+          Write-Output "run.cmd exit code: $code"
+          $placeholder = Select-String -Quiet -Path "$env:RUNNER_TEMP\err.txt" -Pattern PLACEHOLDER_SETTING
+          if ($code -ne 2 -or -not $placeholder) { exit 1 }
+          exit 0

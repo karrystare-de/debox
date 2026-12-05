@@ -88,3 +88,18 @@ def test_committed_tools_have_placeholder_env_only():
     for tool in list_tools(src):
         bad = [e.key for e in env_entries(tool) if not is_placeholder(e.value)]
         assert bad == [], f"{tool.name}: real values in .env for {bad}"
+
+
+def test_tool_run_in_place_still_lists(make_tool, tmp_path):
+    p = make_tool()
+    (p / "uv.lock").write_text("version = 1\n")  # `uv run` in place creates it
+    assert [t.name for t in list_tools(ToolsSource(tmp_path / "tools", "override"))] == ["demo"]
+
+
+def test_one_bad_tool_does_not_hide_the_others(make_tool, tmp_path):
+    make_tool(name="good")
+    make_tool(name="bad", files={"notes.txt": "x"})
+    problems: list = []
+    tools = list_tools(ToolsSource(tmp_path / "tools", "override"), problems=problems)
+    assert [t.name for t in tools] == ["good"]
+    assert [p.code for p in problems] == ["BAD_TOOL"] and "notes.txt" in problems[0].message

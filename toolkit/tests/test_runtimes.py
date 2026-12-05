@@ -182,3 +182,22 @@ def test_archive_with_escaping_entry_is_refused(tmp_path):
     with pytest.raises(ExecutionFailed) as e:
         rt.instant_client("linux")
     assert e.value.code == "UNSAFE_ARCHIVE" and not (tmp_path / "evil.txt").exists()
+
+
+def test_failed_python_install_does_not_poison_the_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/uv")
+
+    def failing(cmd):
+        d = Path(cmd[cmd.index("--install-dir") + 1])
+        d.mkdir(parents=True, exist_ok=True)
+        (d / ".lock").write_text("")  # what a failed uv install leaves behind
+        (d / ".temp").mkdir()
+        raise ExecutionFailed("COMMAND_FAILED", "uv python install failed")
+
+    rt = DownloadingRuntimes(tmp_path, fetch=no_fetch, run=failing)
+    with pytest.raises(ExecutionFailed):
+        rt.python_dir("linux")
+    run = RecordRun()
+    rt = DownloadingRuntimes(tmp_path, fetch=no_fetch, run=run)
+    d = rt.python_dir("linux")
+    assert len(run.calls) == 1 and any(p.name.startswith("cpython-") for p in d.iterdir())

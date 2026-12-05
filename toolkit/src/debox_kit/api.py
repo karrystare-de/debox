@@ -42,7 +42,13 @@ def _summary(tool: Tool) -> dict[str, Any]:
 
 def list_tools(*, tools_dir: Path | None = None, cwd: Path | None = None) -> dict[str, Any]:
     source = _source(tools_dir, cwd)
-    return {"source": _source_dict(source), "tools": [_summary(t) for t in _list_tools(source)]}
+    problems: list[InvalidInput] = []
+    tools = _list_tools(source, problems=problems)
+    return {
+        "source": _source_dict(source),
+        "tools": [_summary(t) for t in tools],
+        "problems": [{"code": p.code, "message": p.message} for p in problems],
+    }
 
 
 def show_tool(
