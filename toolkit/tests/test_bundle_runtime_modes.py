@@ -13,6 +13,10 @@ from debox_kit.errors import InvalidInput
 
 S_IFLNK = 0o120000
 
+NEEDS_SYMLINKS = pytest.mark.skipif(
+    sys.platform == "win32", reason="creating symlinks needs extra rights on Windows"
+)
+
 
 class FakeRuntimes:
     def __init__(self, root: Path, symlinks: bool = False):
@@ -172,6 +176,7 @@ def test_wrappers_quote_paths():
     assert 'set "UV_PYTHON_PREFERENCE=only-managed"' in wrapper_cmd("oracle.py", "box")
 
 
+@NEEDS_SYMLINKS
 def test_linux_package_keeps_relative_links_only(oracle_tool, tmp_path, fake_runtimes_with_symlink):
     r = build(
         oracle_tool,
@@ -192,6 +197,7 @@ def test_linux_package_keeps_relative_links_only(oracle_tool, tmp_path, fake_run
     }
 
 
+@NEEDS_SYMLINKS
 def test_windows_package_has_no_link_entries(oracle_tool, tmp_path, fake_runtimes_with_symlink):
     r = build(
         oracle_tool,

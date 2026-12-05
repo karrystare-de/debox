@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -10,6 +11,10 @@ import pytest
 
 from debox_kit.errors import ExecutionFailed
 from debox_kit.runtimes import DownloadingRuntimes, default_cache_dir
+
+NEEDS_SYMLINKS = pytest.mark.skipif(
+    sys.platform == "win32", reason="creating symlinks needs extra rights on Windows"
+)
 
 
 def _uv_archive(url: str) -> bytes:
@@ -137,6 +142,7 @@ def test_instant_client_licence_notice_shown_once(tmp_path):
     assert len(notes) == 1 and "licen" in notes[0].lower()
 
 
+@NEEDS_SYMLINKS
 def test_instant_client_keeps_symlinks_and_exec_bits(tmp_path):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:

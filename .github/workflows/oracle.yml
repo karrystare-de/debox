@@ -13,12 +13,14 @@ on:
       - "src/debox/modules/database/types/oracle/**"
       - "connections/oracle/**"
       - "tests/integration/oracle/**"
+      - "toolkit/tools/oracle/**"
       - ".github/workflows/oracle.yml"
   pull_request:
     paths:
       - "src/debox/modules/database/types/oracle/**"
       - "connections/oracle/**"
       - "tests/integration/oracle/**"
+      - "toolkit/tools/oracle/**"
       - ".github/workflows/oracle.yml"
 
 permissions:
