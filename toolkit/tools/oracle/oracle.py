@@ -13,11 +13,20 @@ problem, 4 driver problem or a feature that needs thick mode.
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import json
+import os
 import re
+import socket
+import sys
 from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Literal
+from types import ModuleType
+from typing import Any, Literal
+
+DEFAULT_ENV = Path(__file__).with_name(".env")
 
 _ENV_LINE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 _PLACEHOLDER = re.compile(r"^<[^<>]+>$")
@@ -256,3 +265,278 @@ def classify(exc: BaseException, password: str | None) -> CheckError:
     code = f"{codes[0][0]}-{codes[0][1]}" if codes else "UNEXPECTED"
     message = first if codes else f"{type(exc).__name__}: {first}" if first else type(exc).__name__
     return CheckError(code, 1, message)
+
+
+# -- checks --------------------------------------------------------------------------
+
+NOT_VISIBLE_CODES = ("ORA-00942", "ORA-01031", "ORA-04043")
+OBJECT_PRIVILEGE_ROWS = 20
+
+INFO_QUERIES: tuple[tuple[str, str], ...] = (
+    ("user", "select user from dual"),
+    ("session_user", "select sys_context('USERENV', 'SESSION_USER') from dual"),
+    ("current_schema", "select sys_context('USERENV', 'CURRENT_SCHEMA') from dual"),
+    ("container", "select sys_context('USERENV', 'CON_NAME') from dual"),
+    ("service", "select sys_context('USERENV', 'SERVICE_NAME') from dual"),
+    ("instance", "select sys_context('USERENV', 'INSTANCE_NAME') from dual"),
+    (
+        "character_set",
+        "select value from nls_database_parameters where parameter = 'NLS_CHARACTERSET'",
+    ),
+    ("account_status", "select account_status from user_users"),
+    ("expiry_date", "select expiry_date from user_users"),
+    ("default_tablespace", "select default_tablespace from user_users"),
+)
+
+PERMISSION_QUERIES: tuple[tuple[str, str], ...] = (
+    ("session_roles", "select role from session_roles order by role"),
+    ("granted_roles", "select * from user_role_privs order by granted_role"),
+    ("system_privileges", "select privilege from user_sys_privs order by privilege"),
+    ("object_privilege_count", "select count(*) from user_tab_privs"),
+    (
+        "object_privileges",
+        "select owner, table_name, privilege from user_tab_privs "
+        f"order by owner, table_name, privilege fetch first {OBJECT_PRIVILEGE_ROWS} rows only",
+    ),
+    ("tablespace_quotas", "select tablespace_name, bytes, max_bytes from user_ts_quotas"),
+)
+
+
+@dataclass
+class Item:
+    name: str
+    value: Any
+    status: Literal["ok", "not visible", "error"] = "ok"
+
+
+@dataclass
+class Report:
+    steps: list[dict[str, str]] = field(default_factory=list)
+    info: list[Item] = field(default_factory=list)
+    permissions: list[Item] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    error: CheckError | None = None
+
+    def step(self, name: str, detail: str = "", status: str = "ok") -> None:
+        self.steps.append({"name": name, "status": status, "detail": detail})
+
+
+def check_tcp(host: str, port: int, timeout: float) -> None:
+    """Open and close a TCP connection, so network problems show before the login."""
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+    except TimeoutError:
+        raise CheckError("TCP_TIMEOUT", 1, f"No answer from {host}:{port}.", NETWORK_HINT) from None
+    except OSError as exc:
+        raise CheckError(
+            "TCP_FAILED",
+            1,
+            f"Cannot reach {host}:{port} ({type(exc).__name__}).",
+            NETWORK_HINT,
+        ) from None
+
+
+def connect(settings: Settings, driver: ModuleType) -> Any:
+    if settings.mode == "thick":
+        init: dict[str, str] = {}
+        if settings.client_lib_dir:
+            init["lib_dir"] = settings.client_lib_dir
+        if settings.config_dir:
+            init["config_dir"] = settings.config_dir
+        driver.init_oracle_client(**init)
+    params: dict[str, Any] = {
+        "user": settings.user,
+        "password": settings.password,
+        "dsn": settings.dsn,
+        "tcp_connect_timeout": settings.timeout,
+    }
+    if settings.config_dir and settings.mode == "thin":
+        params["config_dir"] = settings.config_dir
+    if settings.wallet_dir:
+        params["wallet_location"] = settings.wallet_dir
+    if settings.wallet_password:
+        params["wallet_password"] = settings.wallet_password
+    if settings.privilege:
+        params["mode"] = getattr(driver, f"AUTH_MODE_{settings.privilege}")
+    return driver.connect(**params)
+
+
+def _rows_value(rows: list[tuple]) -> Any:
+    if len(rows) == 1 and len(rows[0]) == 1:
+        return rows[0][0]
+    if rows and all(len(r) == 1 for r in rows):
+        return [r[0] for r in rows]
+    return [list(r) for r in rows]
+
+
+def _query(conn: Any, sql: str) -> list[tuple]:
+    cursor = conn.cursor()
+    try:
+        cursor.execute(sql)
+        return list(cursor.fetchall())
+    finally:
+        cursor.close()
+
+
+def basic_check(conn: Any) -> list[Item]:
+    return [
+        Item("select 1 from dual", _rows_value(_query(conn, "select 1 from dual"))),
+        Item("server_version", getattr(conn, "version", None)),
+    ]
+
+
+def _run_items(conn: Any, queries: tuple[tuple[str, str], ...], password: str) -> list[Item]:
+    items = []
+    for name, sql in queries:
+        try:
+            items.append(Item(name, _rows_value(_query(conn, sql))))
+        except Exception as exc:  # noqa: BLE001 - each probe stands alone
+            err = classify(exc, password)
+            if any(code in str(exc) for code in NOT_VISIBLE_CODES):
+                items.append(Item(name, None, "not visible"))
+            else:
+                items.append(Item(name, err.message, "error"))
+    return items
+
+
+def account_info(conn: Any, password: str = "") -> list[Item]:
+    return _run_items(conn, INFO_QUERIES, password)
+
+
+def permissions(conn: Any, password: str = "") -> list[Item]:
+    return _run_items(conn, PERMISSION_QUERIES, password)
+
+
+# -- output --------------------------------------------------------------------------
+
+
+def _format_value(value: Any) -> str:
+    if isinstance(value, list):
+        if not value:
+            return "(none)"
+        return "\n      " + "\n      ".join(
+            ", ".join(map(str, v)) if isinstance(v, list) else str(v) for v in value
+        )
+    return str(value)
+
+
+def _print_human(report: Report) -> None:
+    for step in report.steps:
+        detail = f": {step['detail']}" if step["detail"] else ""
+        print(f"[{step['status']}] {step['name']}{detail}")
+    for title, items in (("Account info", report.info), ("Permissions", report.permissions)):
+        if not items:
+            continue
+        print(f"\n{title}")
+        for item in items:
+            shown = item.status if item.status != "ok" else _format_value(item.value)
+            if item.status == "error":
+                shown = f"error: {item.value}"
+            print(f"  {item.name}: {shown}")
+    for warning in report.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    if report.error:
+        print(f"error: {report.error.code}: {report.error.message}", file=sys.stderr)
+        if report.error.hint:
+            print(f"hint: {report.error.hint}", file=sys.stderr)
+
+
+def _print_json(report: Report, exit_code: int) -> None:
+    error = report.error
+    data = {
+        "ok": error is None,
+        "exit_code": exit_code,
+        "steps": report.steps,
+        "info": [asdict(i) for i in report.info],
+        "permissions": [asdict(i) for i in report.permissions],
+        "warnings": report.warnings,
+        "error": (
+            {"code": error.code, "message": error.message, "hint": error.hint} if error else None
+        ),
+    }
+    print(json.dumps(data, indent=2, default=str))
+
+
+# -- entry point ---------------------------------------------------------------------
+
+
+def _flag(environ: Mapping[str, str], key: str) -> bool:
+    return (environ.get(key) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    driver: ModuleType | None = None,
+    environ: MutableMapping[str, str] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(description="Oracle connection check.")
+    parser.add_argument("--info", action="store_true", help="print account and session info")
+    parser.add_argument("--perms", action="store_true", help="print roles and privileges")
+    parser.add_argument("--all", action="store_true", help="same as --info --perms")
+    parser.add_argument("--json", action="store_true", help="print JSON on stdout")
+    parser.add_argument(
+        "--env", type=Path, help="settings file (default: .env next to this script)"
+    )
+    args = parser.parse_args(argv)
+    environ = os.environ if environ is None else environ
+    load_env(args.env or DEFAULT_ENV, environ)
+    show_info = args.info or args.all or _flag(environ, "SHOW_INFO")
+    show_perms = args.perms or args.all or _flag(environ, "SHOW_PERMISSIONS")
+
+    report = Report()
+    password = environ.get("ORACLE_PASSWORD")
+    conn = None
+    try:
+        settings = read_settings(environ)
+        target = f"{settings.host}:{settings.port}" if settings.host else "TNS alias/descriptor"
+        report.step("settings", f"{settings.user} @ {target}, {settings.mode} mode")
+        if settings.host and settings.port:
+            check_tcp(settings.host, settings.port, settings.timeout)
+            report.step("network", f"{settings.host}:{settings.port} reachable")
+        if driver is None:
+            try:
+                import oracledb as driver  # noqa: PLC0415 - optional until here
+            except ImportError:
+                raise CheckError(
+                    "DRIVER_MISSING",
+                    4,
+                    "The oracledb driver is not installed.",
+                    "Run with `uv run oracle.py`, not `python oracle.py`.",
+                ) from None
+        try:
+            conn = connect(settings, driver)
+        except Exception as exc:  # noqa: BLE001 - classified below
+            raise classify(exc, password) from None
+        report.step("login", f"driver {getattr(driver, '__version__', '?')}")
+        warning = getattr(conn, "warning", None)
+        if warning:
+            report.warnings.append(_scrub(str(warning), password))
+        try:
+            for item in basic_check(conn):
+                report.step(item.name, str(item.value))
+        except Exception as exc:  # noqa: BLE001
+            raise classify(exc, password) from None
+        if show_info:
+            report.info = account_info(conn, password or "")
+        if show_perms:
+            report.permissions = permissions(conn, password or "")
+    except CheckError as exc:
+        report.error = exc
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):  # closing is best effort
+                conn.close()
+
+    exit_code = report.error.exit_code if report.error else 0
+    if args.json:
+        _print_json(report, exit_code)
+        if report.error:
+            print(f"error: {report.error.code}: {report.error.message}", file=sys.stderr)
+    else:
+        _print_human(report)
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
