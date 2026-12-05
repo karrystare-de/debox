@@ -210,12 +210,13 @@ class ProfileStore:
         return self.get(profile_id)
 
     def update(self, ref: str, **fields: Any) -> Profile:
-        """Set ``params``, ``environment``, ``classification`` or ``tags``."""
+        """Set ``params``, ``environment``, ``classification``, ``tags`` or ``secret_ref``."""
         columns = {
             "params": ("params_json", lambda v: json.dumps(dict(v), sort_keys=True)),
             "environment": ("environment", lambda v: v),
             "classification": ("classification", lambda v: v),
             "tags": ("tags_json", lambda v: json.dumps(sorted(set(v)))),
+            "secret_ref": ("secret_ref", lambda v: v),
         }
         with self._write():
             profile = self.get(ref)
@@ -273,6 +274,13 @@ class ProfileStore:
             (profile_id, operation, run_id, _now()),
         )
 
+    def record_test(self, run_id: str, profile_id: str, status: str, error_code: str | None):
+        self.con.execute(
+            "INSERT INTO connection_tests (run_id, profile_id, status, error_code, at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (run_id, profile_id, status, error_code, _now()),
+        )
+
     # -- helpers ----------------------------------------------------------------------
 
     @contextmanager
@@ -316,6 +324,11 @@ class VaultResolver:
                 raise _invalid("PROFILE_ARCHIVED", f"Profile {profile.name!r} is archived.")
             store.record_access(profile.id, operation, run_id)
         return profile
+
+    def secret(self, ref: str) -> str:
+        from debox.vault import secrets
+
+        return secrets.load(ref)
 
 
 def _now() -> str:

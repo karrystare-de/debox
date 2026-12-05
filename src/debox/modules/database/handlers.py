@@ -68,8 +68,18 @@ class ProfileResolver(Protocol):
     def resolve(
         self, settings: Mapping[str, Any], ref: str, *, operation: str, run_id: str | None
     ) -> Any:
-        """An object with ``name``, ``platform`` and ``params``; raises ``HandlerError``."""
+        """An object with ``name``, ``platform``, ``params`` and ``secret_ref``."""
         ...
+
+    def secret(self, ref: str) -> str:
+        """The secret behind ``secret_ref``; raises ``HandlerError`` if unavailable."""
+        ...
+
+
+class ProfileParams(dict):
+    """Merged request params. ``secret_ref`` rides along as an attribute, never a param."""
+
+    secret_ref: str | None = None
 
 
 def register(
@@ -148,7 +158,12 @@ class DatabaseHandler(Handler):
                 "PROFILE_PLATFORM_MISMATCH",
                 f"Profile {profile.name!r} is for {profile.platform!r}, not {platform!r}.",
             )
-        return {**profile.params, **params, "platform": platform, "profile": profile.name}
+        merged = ProfileParams(
+            {**profile.params, **params, "platform": platform, "profile": profile.name}
+        )
+        if "password_env" not in params:  # an explicit env var wins over the keyring
+            merged.secret_ref = profile.secret_ref
+        return merged
 
     def _adapter(self, params: Mapping[str, Any]) -> tuple[DatabaseAdapter, Any]:
         """Resolve the adapter and its capability component, then check the driver."""
@@ -177,7 +192,10 @@ class DatabaseHandler(Handler):
 
     def _settings(self, adapter: DatabaseAdapter, params: Mapping[str, Any]) -> Any:
         connection_params = {k: v for k, v in params.items() if k in adapter.connection_params}
-        return adapter.resolve_settings(connection_params)
+        secret_ref = getattr(params, "secret_ref", None)
+        if secret_ref is None or self._profiles is None:
+            return adapter.resolve_settings(connection_params)
+        return adapter.resolve_settings(connection_params, secret=self._profiles.secret(secret_ref))
 
     def _connect(self, adapter: DatabaseAdapter, settings: Any) -> Any:
         connection = adapter.connect(settings)

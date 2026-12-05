@@ -14,6 +14,9 @@ data = [
     "pyarrow>=17",
     "tzdata; sys_platform == 'win32'",  # Windows has no system time zone database
 ]
+vault = [
+    "keyring>=25",  # OS keyring for profile secrets
+]
 
 [project.scripts]
 debox = "debox.cli:main"

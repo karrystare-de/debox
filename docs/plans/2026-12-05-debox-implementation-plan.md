@@ -371,13 +371,22 @@ CREATE TABLE access_history (profile_id TEXT NOT NULL, operation TEXT NOT NULL, 
 
 ### Task 2.4: Keyring secrets (`vault.bind`, `vault.rotate`, `vault.test`)
 
-- [ ] `bind` uses `getpass` (or `--stdin`) and stores the value with `keyring.set_password("debox", profile_id, value)`, setting `secret_ref = "keyring:debox/<id>"`. `resolve` raises `SECRET_UNAVAILABLE` with a re-bind hint when the ref is missing, the keyring is locked or there is no backend.
-- [ ] `rotate` stores the new value under `<id>:next`, runs the adapter's connection probe, and promotes it only on success (`ROTATION_FAILED` otherwise).
-- [ ] `vault.test [NAME | --tag | --env] [--jobs 4]` runs a bounded `ThreadPoolExecutor` over probes, writes `connection_tests`, and isolates failures per profile.
-- [ ] README notes: macOS Keychain ACLs are tied to the Python binary (recreating `.venv` triggers a prompt); headless Linux needs Secret Service or the env-var mode.
-- [ ] Tests use an in-memory fake keyring backend; no secret appears in any result JSON or log.
-- [ ] Add the `vault = ["keyring>=25"]` extra, imported lazily.
-- [ ] Commit: `feat: keyring secret binding, rotation and group tests`.
+- [x] `bind` uses `getpass` (or `--stdin`) and stores the value with `keyring.set_password("debox", profile_id, value)`, setting `secret_ref = "keyring:debox/<id>"`. `resolve` raises `SECRET_UNAVAILABLE` with a re-bind hint when the ref is missing, the keyring is locked or there is no backend.
+- [x] `rotate` stores the new value under `<id>:next`, runs the adapter's connection probe, and promotes it only on success (`ROTATION_FAILED` otherwise).
+- [x] `vault.test [NAME | --tag | --env] [--jobs 4]` runs a bounded `ThreadPoolExecutor` over probes, writes `connection_tests`, and isolates failures per profile.
+- [x] README notes: macOS Keychain ACLs are tied to the Python binary (recreating `.venv` triggers a prompt); headless Linux needs Secret Service or the env-var mode.
+- [x] Tests use an in-memory fake keyring backend; no secret appears in any result JSON or log.
+- [x] Add the `vault = ["keyring>=25"]` extra, imported lazily.
+- [x] Commit: `feat: keyring secret binding, rotation and group tests`.
+
+  *As built:*
+  - **Adapter API:** `resolve_settings(params, *, secret=None, prompt=True)`. The keyring value replaces the env var and prompt; group tests and rotation pass `prompt=False`, so a profile without a secret fails instead of blocking on a prompt.
+  - **Precedence:** an explicit `password_env` in the request beats the bound secret. The secret travels next to the merged params as an attribute (`ProfileParams.secret_ref`), never as a param, so it cannot reach results or run history.
+  - **Secret keys** are the profile id (`keyring:debox/<id>`), so renames keep them and clones start unbound.
+  - **Rotation** stores `<id>:next`, probes with it, and always deletes `:next` afterwards. On failure the error takes the probe's category (for example `permission`) with code `ROTATION_FAILED`; the old secret is untouched.
+  - **Group tests** write one `connection_tests` row per profile (`run_id` = `<run_id>:<profile_id>`, the key of the shipped migration) and return `partial` when some fail.
+  - **CLI:** `vault bind|rotate NAME [--stdin]` prompts with `getpass`; a secret is never accepted as an argument.
+  - Run-history sanitizing of `value` lands with Task 2.7, as planned.
 
 ### Task 2.5: Profile import/export
 

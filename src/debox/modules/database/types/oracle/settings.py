@@ -133,8 +133,12 @@ def resolve_settings(
     connect_timeout: float = 10.0,
     profile: str | None = None,
     environ: dict | None = None,
+    password: str | None = None,
 ) -> OracleSettings:
-    """Build settings from flags, then environment variables, then a prompt."""
+    """Build settings from flags, then environment variables, then a prompt.
+
+    ``password`` (from the vault's keyring) takes the place of the env var and prompt.
+    """
     env = os.environ if environ is None else environ
 
     if dsn and host:
@@ -151,7 +155,8 @@ def resolve_settings(
     if not user:
         raise SettingsError(f"No user given. Pass --user or set {USER_ENV}.")
 
-    password = env.get(password_env)
+    if password is None:
+        password = env.get(password_env)
     if password is None:
         if prompt and sys.stdin.isatty():
             password = getpass.getpass(f"Password for {user}: ")

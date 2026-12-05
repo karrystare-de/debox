@@ -7,13 +7,15 @@ from the ``AdapterRegistry`` injected by ``build_dispatcher``.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from debox.contracts import ErrorCategory
+from debox.contracts import ErrorCategory, Issue, Status
 from debox.runtime import Handler, HandlerError, Outcome, Request
 from debox.state import paths
 from debox.state import settings as settings_file
 
+from . import secrets
 from .profiles import Profile, ProfileStore, check_params
 
 if TYPE_CHECKING:
@@ -21,6 +23,7 @@ if TYPE_CHECKING:
     from debox.runtime import Dispatcher
 
 DEFAULT_CLASSIFICATION = "internal"
+MAX_JOBS = 16
 
 
 class VaultHandler(Handler):
@@ -40,11 +43,14 @@ class VaultHandler(Handler):
         missing = self.requires - set(params)
         if missing:
             raise _invalid("MISSING_PARAMS", f"{self.name} needs: {_names(missing)}")
-        for key in ("name", "new_name", "platform", "environment", "classification", "text"):
+        for key in ("name", "new_name", "platform", "environment", "classification", "text", "tag"):
             if key in params and not isinstance(params[key], str):
                 raise _invalid("INVALID_PARAMS", f"{key} must be a string")
+        if "value" in params and not isinstance(params["value"], str):
+            raise _invalid("INVALID_PARAMS", "value must be text")
         if "tags" in params and not _is_strings(params["tags"]):
             raise _invalid("INVALID_PARAMS", "tags must be a list of strings")
+        self.run_id = request.run_id
         home = paths.home(self.context.settings)
         with ProfileStore.open(home) as store:
             return self.run(store, params)
@@ -174,6 +180,125 @@ class ArchiveHandler(VaultHandler):
         return _one(store, store.archive(params["name"]))
 
 
+class BindHandler(VaultHandler):
+    """Store a profile's secret in the OS keyring. The value never reaches a result."""
+
+    name = "vault.bind"
+    requires = frozenset({"name", "value"})
+
+    def run(self, store, params):
+        profile = store.get(params["name"])
+        secrets.store(profile.id, params["value"])
+        return _one(store, store.update(profile.id, secret_ref=secrets.ref_for(profile.id)))
+
+
+class RotateHandler(VaultHandler):
+    """Replace a bound secret, but only once the new one passes a connection test."""
+
+    name = "vault.rotate"
+    safety_tier = "S1"  # connects: metadata reads only
+    requires = frozenset({"name", "value"})
+
+    def run(self, store, params):
+        profile = store.get(params["name"])
+        if profile.secret_ref is None:
+            raise _invalid("NOT_BOUND", f"Profile {profile.name!r} has no secret; use vault bind.")
+        candidate = profile.id + secrets.NEXT
+        secrets.store(candidate, params["value"])  # survives a crash; doctor reports leftovers
+        try:
+            report = _probe(self._adapters, profile, params["value"])
+            failure = report.failure
+            if failure is not None:
+                issue = (
+                    failure.error.to_issue("", prefix=f"{failure.name} stage failed: ")
+                    if failure.error is not None
+                    else Issue("", f"{failure.name} stage failed", ErrorCategory.EXECUTION)
+                )
+                raise HandlerError(
+                    issue.category or ErrorCategory.EXECUTION,
+                    "ROTATION_FAILED",
+                    f"The new secret was not saved; the old one is kept. {issue.message}",
+                )
+            secrets.store(profile.id, params["value"])
+        finally:
+            secrets.delete(candidate)
+        store.record_access(profile.id, self.name, self.run_id)
+        return _one(store, profile)
+
+
+class ConnectionTestsHandler(VaultHandler):
+    """Test one profile, or every profile with a tag or environment, in parallel."""
+
+    name = "vault.test"
+    safety_tier = "S1"  # connects: metadata reads only
+    accepts = frozenset({"name", "tag", "environment", "jobs"})
+
+    def run(self, store, params):
+        jobs = params.get("jobs", 4)
+        if isinstance(jobs, bool) or not isinstance(jobs, int) or not 1 <= jobs <= MAX_JOBS:
+            raise _invalid("INVALID_PARAMS", f"jobs must be an integer from 1 to {MAX_JOBS}")
+        if "name" in params:
+            profiles = [store.get(params["name"])]
+        else:
+            profiles = store.find(environment=params.get("environment"), tag=params.get("tag"))
+        if not profiles:
+            raise _invalid("NO_PROFILES", "No profile matches.")
+
+        with ThreadPoolExecutor(max_workers=min(jobs, len(profiles))) as pool:
+            results = list(pool.map(lambda p: _test_one(self._adapters, p), profiles))
+
+        rows, errors = [], []
+        for profile, (status, code, issue) in zip(profiles, results, strict=True):
+            store.record_test(f"{self.run_id}:{profile.id}", profile.id, status, code)
+            store.record_access(profile.id, self.name, self.run_id)
+            rows.append({"profile": profile.name, "status": status, "error_code": code})
+            if issue is not None:
+                errors.append(Issue(issue.code, f"{profile.name}: {issue.message}", issue.category))
+        passed = sum(r["status"] == "passed" for r in rows)
+        return Outcome(
+            status=Status.SUCCESS
+            if passed == len(rows)
+            else (Status.PARTIAL if passed else Status.FAILED),
+            metrics={"profiles": len(rows), "passed": passed, "failed": len(rows) - passed},
+            errors=tuple(errors),
+            report={"results": rows},
+        )
+
+
+def _probe(adapters: AdapterRegistry, profile: Profile, secret: str | None) -> Any:
+    adapter = adapters.get(profile.platform)
+    adapter.check_driver()
+    if adapter.connection_probe is None:
+        raise HandlerError(
+            ErrorCategory.UNSUPPORTED,
+            "UNSUPPORTED_OPERATION",
+            f"Connection tests are not supported for platform {profile.platform!r}.",
+        )
+    settings = adapter.resolve_settings(
+        {**profile.params, "profile": profile.name}, secret=secret, prompt=False
+    )
+    return adapter.connection_probe.run(settings)
+
+
+def _test_one(adapters: AdapterRegistry, profile: Profile) -> tuple[str, str | None, Any]:
+    """(status, error code, issue); failures stay with their profile."""
+    try:
+        secret = secrets.load(profile.secret_ref) if profile.secret_ref else None
+        report = _probe(adapters, profile, secret)
+    except HandlerError as exc:
+        return "failed", exc.code, exc.to_issue()
+    except Exception as exc:  # noqa: BLE001 - reported by type name only
+        return "failed", "UNEXPECTED", Issue("UNEXPECTED", type(exc).__name__)
+    failure = report.failure
+    if failure is None:
+        return "passed", None, None
+    if failure.error is not None:
+        issue = failure.error.to_issue(f"{failure.name.upper()}_FAILED")
+    else:
+        issue = Issue(f"{failure.name.upper()}_FAILED", f"{failure.name} stage failed")
+    return "failed", issue.code, issue
+
+
 HANDLERS = (
     AddHandler,
     ListHandler,
@@ -183,6 +308,9 @@ HANDLERS = (
     RenameHandler,
     CloneHandler,
     ArchiveHandler,
+    BindHandler,
+    RotateHandler,
+    ConnectionTestsHandler,
 )
 
 

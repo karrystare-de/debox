@@ -33,6 +33,17 @@ with `--param password_env=VAR`. Every `db` command then takes `--profile dev`, 
 options override the stored values. `debox vault list|show|search|edit|rename|clone|archive`
 manage profiles; a rename keeps the old name working as an alias.
 
+`uv sync --extra vault` adds the OS keyring. `debox vault bind dev` prompts for the
+password (or reads it with `--stdin`) and stores it in the keyring; the vault keeps only a
+reference, and `db` commands use it. `debox vault rotate dev` saves a new password only after
+it passes a connection test, and `debox vault test --tag team --jobs 4` tests a group of
+profiles in parallel. Keyring notes:
+
+- macOS: Keychain grants access to the Python binary that stored the item. Recreating
+  `.venv` changes that binary, so the next read asks for permission once.
+- Headless Linux needs a Secret Service (for example `gnome-keyring` with a D-Bus session).
+  Without one, use `--password-env` instead.
+
 ## Layout
 
 | Path | Contents |

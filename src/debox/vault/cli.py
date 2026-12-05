@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import sys
 from typing import Any
 
 
@@ -64,6 +66,34 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     archive.add_argument("name")
     archive.set_defaults(build=lambda a: ("vault.archive", {"name": a.name}))
 
+    for verb, help_text in (
+        ("bind", "store the profile's password in the OS keyring (prompted, never an argument)"),
+        ("rotate", "replace the stored password once the new one passes a connection test"),
+    ):
+        cmd = _command(commands, verb, help_text)
+        cmd.add_argument("name")
+        cmd.add_argument(
+            "--stdin", action="store_true", help="read the password from the first line of stdin"
+        )
+        cmd.set_defaults(
+            build=lambda a, verb=verb: (
+                f"vault.{verb}",
+                {"name": a.name, "value": _read_secret(a.stdin, f"Password for {a.name}: ")},
+            )
+        )
+
+    test = _command(commands, "test", "connection-test one profile or a group, in parallel")
+    test.add_argument("name", nargs="?")
+    test.add_argument("--tag", help="every profile with this tag")
+    test.add_argument("--env", dest="environment", help="every profile in this environment")
+    test.add_argument("--jobs", type=int, default=4, help="parallel tests (default 4, max 16)")
+    test.set_defaults(
+        build=lambda a: (
+            "vault.test",
+            _drop_none(name=a.name, tag=a.tag, environment=a.environment, jobs=a.jobs),
+        )
+    )
+
 
 def _command(commands: argparse._SubParsersAction, name: str, help_text: str):
     parser = commands.add_parser(name, help=help_text, description=help_text.capitalize() + ".")
@@ -110,6 +140,14 @@ def _edit(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
 
 def _drop_none(**values: Any) -> dict[str, Any]:
     return {k: v for k, v in values.items() if v is not None}
+
+
+def _read_secret(from_stdin: bool, prompt: str) -> str:
+    if from_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    if not sys.stdin.isatty():
+        raise SystemExit("debox: no terminal to prompt on; pass --stdin")
+    return getpass.getpass(prompt)
 
 
 def _key_value(text: str) -> tuple[str, str]:

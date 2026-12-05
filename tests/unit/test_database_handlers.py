@@ -103,7 +103,7 @@ class FakeAdapter(DatabaseAdapter):
         if not self.driver:
             raise HandlerError(ErrorCategory.UNSUPPORTED, "DRIVER_MISSING", "no fake driver")
 
-    def resolve_settings(self, params):
+    def resolve_settings(self, params, *, secret=None, prompt=True):
         if not params.get("user"):
             raise HandlerError(ErrorCategory.INVALID_INPUT, "INVALID_SETTINGS", "no user")
         return FakeSettings(user=params["user"], profile=params.get("profile"))
