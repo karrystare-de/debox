@@ -14,7 +14,7 @@
 - `debox.modules.database.types.oracle`: settings (`DEBOX_ORACLE_PASSWORD` / prompt), error diagnosis, connection test, permissions, catalog.
 - `connections/oracle/`: Docker fixture (`debox_owner` schema with `customers`, `accounts`, `transactions`, `daily_balances`, the `customer_balances` view; `debox_reader` through `debox_read_role`; `debox_minimal`). CI runs unit tests on Linux, macOS and Windows, plus an Oracle service-container job.
 
-**New code follows the same shape:** each area is a package `src/debox/<area>/` with core functions, `handlers.py` (`register(dispatcher, …)`, called from `build_dispatcher`) and `cli.py` (`register(subparsers)`). Areas: `state`, `vault`, `registry`, `datasets`, `workbench`, `mapping`, `backup`, `workspace`. Handler names are `<area>.<operation>`.
+**New code follows the same shape:** each area is a package `src/debox/<area>/` with core functions, `handlers.py` (`register(dispatcher, …)`, called from `build_dispatcher`) and `cli.py` (`register(subparsers)`). Areas: `state`, `vault`, `registry`, `storage`, `datasets`, `workbench`, `mapping`, `backup`, `workspace`. Non-database sources are modules: `modules/transfer` (sftp, owa, http, local) and `modules/files` (csv, parquet, json, excel, zip/tar). Handler names are `<area>.<operation>`.
 
 ---
 
@@ -26,7 +26,7 @@ The repository contains only what a fresh checkout needs: code, tests, synthetic
 
 | Never committed (lives in `DEBOX_HOME`) | Committed |
 | --- | --- |
-| profiles, registries, lookups, saved queries and revisions, recipes, mapping projects, workspaces and their notebooks, datasets, catalog snapshots, exports, asset records and notes, logs, backups, `settings.toml` | `src/`, `tests/` (including `tests/fixtures/` synthetic data), `connections/<engine>/` fixtures, `docs/`, `src/debox/templates/` (pristine: `settings.example.toml`, a notebook template with no outputs, asset README skeletons) |
+| profiles, registries, lookups, saved queries and revisions, recipes, mapping projects, workspaces and their notebooks, datasets, catalog snapshots, storage scopes and fetched files, dumps, exports, asset records and notes, logs, backups, `settings.toml` | `src/`, `tests/` (including `tests/fixtures/` synthetic data), `connections/<engine>/` fixtures, `docs/`, `src/debox/templates/` (pristine: `settings.example.toml`, a notebook template with no outputs, asset README skeletons) |
 
 Enforcement (Tasks 1.1, 2.1, 3B.6):
 - `debox init` copies pristine templates from package data into `DEBOX_HOME`. Tools never write into the source tree at runtime.
@@ -37,9 +37,9 @@ Enforcement (Tasks 1.1, 2.1, 3B.6):
 
 | Class | Items | Protection |
 | --- | --- | --- |
-| **primary** | `vault/credentials.sqlite`, `state/registry.sqlite`, `templates/`, `queries/`, `recipes/`, `mappings/`, `workspaces/*/{workspace.toml,notebooks,queries}`, `assets/`, `config/settings.toml` | `debox backup create` (default tier) |
-| **data** | `datasets/*/*` published versions, `artifacts/catalog/*` snapshots, `workspaces/*/exports` | `--tier data` (deduplicated by SHA-256) |
-| **rebuildable** | `state/assets.sqlite`, `workspaces/*/workspace.duckdb`, `datasets/.staging`, `datasets/*/.claims`, `cache/`, `logs/` | Never backed up; rebuilt by `rebuild` commands |
+| **primary** | `vault/credentials.sqlite`, `state/registry.sqlite`, `templates/`, `queries/`, `recipes/`, `mappings/`, `workspaces/*/{workspace.toml,notebooks,queries}`, `assets/`, `config/settings.toml`, `state/scopes/` | `debox backup create` (default tier) |
+| **data** | `datasets/*/*` published versions, `artifacts/catalog/*` snapshots, `workspaces/*/exports`, `files/*` scopes | `--tier data` (deduplicated by SHA-256) |
+| **rebuildable** | `state/assets.sqlite`, `workspaces/*/workspace.duckdb`, `datasets/.staging`, `datasets/*/.claims`, `files/.trash`, `cache/`, `logs/` | Never backed up; rebuilt by `rebuild` commands |
 | **external** | keyring secrets | Never backed up; restored profiles report `REBIND REQUIRED` |
 
 Each area declares its items in `STATE_ITEMS` (Task 2.1), so the backup flow (Phase 3B), `doctor` and the hygiene test share one inventory. A new stateful file without a declared class fails a unit test.
@@ -53,8 +53,8 @@ The manual mapping studio and its approval gate are in Phase 3 (Tasks 3.7–3.10
 | Layer | Scope | Phase | Tasks |
 | --- | --- | --- | --- |
 | **1. Personal infrastructure** | `debox init`, settings, connection vault, keyring secrets, lookup registry, query registry | P2, P3 | 2.1–2.6, 3.6 |
-| **2. Reusable toolbox** | connection test ✓, permissions ✓, catalog ✓, extract, DDL, Postgres, profiling, quality, reconciliation, catalog diff | P1, P3 | 1.1–1.5, 3.1–3.5 |
-| **3. Engineering applications** | dataset publication and registry, run history, extraction cache, DuckDB workbench, notebook, recipes, **mapping studio** | P1, P2, P3 | 1.2, 2.7–2.14, 3.7–3.10 |
+| **2. Reusable toolbox** | connection test ✓, permissions ✓, catalog ✓, extract, DDL, Postgres, profiling, quality, reconciliation, catalog diff; sources: local files, CSV, Parquet, JSON, Excel, zip/tar, SQLite, database dump, SFTP, Exchange mail, HTTP APIs | P1, P3 | 1.1–1.5, 3.1–3.5, 3.11–3.20 |
+| **3. Engineering applications** | file storage scopes, dataset publication and registry, run history, extraction cache, DuckDB workbench, notebook, recipes, **mapping studio** | P1, P2, P3 | 1.2, 2.6A, 2.7–2.14, 3.7–3.10 |
 | **4. Engineering workspace** | assets in local state, FTS search, inbox, lifecycle, relationships, pages, IDE links, knowledge notes, context bundle | P4 | 4.1–4.8 |
 | **State protection** | inventory, backup create/verify/restore/list/prune, repo hygiene | P3B | 3B.1–3B.6 |
 | Cross-cutting | contracts ✓, dispatcher ✓, doctor, scanning, retention | P1, P5 | 1.1, 5.1–5.4 |
@@ -96,6 +96,9 @@ Delivery order: P1 → P2 → P3 → **P3B** → P4 → P5. Backup lands before 
 ├── datasets/<name>/<version_id>/{part-*.parquet, manifest.json}                       [data]
 ├── datasets/.staging/  datasets/<name>/.claims/                                       [rebuildable]
 ├── artifacts/catalog/<run_id>/   # db.catalog snapshots (main's default)              [data]
+├── files/<scope path>/…          # storage scopes: downloads, dumps, mail, api pages  [data]
+├── files/.trash/                 # deleted scope files, kept storage.trash_days       [rebuildable]
+├── state/scopes/<scope path>.toml  # scope purpose, status, classification            [primary]
 ├── cache/  logs/                                                                      [rebuildable]
 ~/.debox-backups/                 # backup.dir, 0700, outside DEBOX_HOME and worktrees
 ├── objects/<aa>/<sha256>
@@ -123,6 +126,11 @@ staging_hours = 24
 default_days = 90
 [classification]
 by_environment = { prod = "confidential", uat = "internal", dev = "internal" }
+[storage]                               # Task 2.6A, 3.15
+trash_days = 7
+pending_warn_days = 14
+max_text_search_mib = 10
+max_unpack_bytes = "10GiB"
 ```
 
 Precedence: CLI flags > project `debox.toml` (a git-root file, **read-only**; debox never writes it) > `settings.toml` > built-ins. `state.settings.load()` rejects unknown keys (`BAD_SETTING`). The CLI passes the merged mapping as `Dispatcher(settings)`, where `home` already exists on main.
@@ -392,6 +400,46 @@ CREATE VIRTUAL TABLE lookups_fts USING fts5(namespace, key, description, tags); 
 - [ ] Test, the docs' example: `debox.run("registry.set", {"namespace": "mappings", "key": "currency", "value": {"704": "VND", "840": "USD"}})`, then get.
 - [ ] Commit: `feat: lookup registry`.
 
+### Task 2.6A: File storage scopes (`storage.*`)
+
+Every file a tool writes goes into a **storage scope**: a named, persistent directory tree under `DEBOX_HOME/files/`. A handler that needs somewhere to write asks the injected `StorageProvider` for a scope instead of taking a free path. The file therefore cannot land elsewhere on disk, DuckDB can always find it, and nothing is forgotten: every file remembers whether it has been processed.
+
+**Files:** `src/debox/storage/{scope,provider,store,handlers,cli}.py`, tests. Scope metadata: `state/scopes/<scope path>.toml` (primary). Data: `files/<scope path>/…` (data). Index: registry tables `scopes`, `scope_files` (rebuildable from the metadata files and a disk walk). Registry migrations are numbered in the order tasks land; the numbers in this plan are indicative.
+
+**Scopes are multi-level.** A scope path is `/`-separated segments, each following the dataset-name rule: for example `downloads/sftp-bank/2026-12-05`. A child scope inherits its parent's classification and retention unless it sets its own. Listing a parent includes its children. Built-in, read-only scopes map areas that already exist, so search and DuckDB see one namespace without moving anything: `datasets` (written only by `DatasetWriter`), `artifacts/catalog`, and `workspaces/<name>/exports`.
+
+**`ScopedPath` behaves like a `pathlib.Path` but stays inside its scope:**
+
+```python
+scope = storage.scope("downloads/sftp-bank", create=True, purpose="bank statements")
+p = scope / "2026-12" / "stmt.csv"        # ScopedPath; '..', absolute, drive, NUL and reserved names refused
+p.write_bytes(data)                       # atomic: temp file in the same dir, fsync, rename; exclusive unless overwrite=True
+os.fspath(p)                              # absolute native path, checked for containment: pyarrow, pandas, open() accept it
+p.uri                                     # "scope:downloads/sftp-bank/2026-12/stmt.csv": what results and manifests record
+scope.glob("**/*.csv"); scope.search(name="stmt*", text="IBAN", newer_than="7d")
+p.unlink()                                # moves it to files/.trash (restorable until storage.trash_days)
+scope.child("2026-12")                    # a sub-scope (multi-level)
+scope.duckdb_source("**/*.parquet")       # "read_parquet(['…'])" with quotes doubled, for views
+```
+
+- [ ] **Containment.** Every operation resolves the real path (`os.path.realpath`) and requires it to sit under the scope root's real path, compared with `os.path.normcase` on Windows. A symlink or junction pointing outside the scope is refused (`PATH_OUTSIDE_SCOPE`), and so is a `..` or absolute path. Names are NFC-normalized, because macOS stores NFD. Windows reserved names (`CON`, `NUL`, `COM1`…), trailing dots and spaces, and names that differ only in case from an existing sibling are refused, so a scope copies between platforms. Tests run under a home containing `Công Việc` and an apostrophe.
+- [ ] **File states, so nothing is forgotten.** Every file written through a scope gets an index row `{scope, path, sha256, bytes, origin_run_id, origin_operation, state, created_at}`. A file enters as `pending` and becomes `processed` when a consumer reports it (`file.ingest`, `ws.attach`, `mapping.apply`, or `storage.mark --processed`). Scopes carry `open | processed | archived`. `storage.pending` lists what is waiting. The CLI prints a one-line reminder after any run that left new pending files, and `doctor` (Task 5.1) reports pending files older than `storage.pending_warn_days`. Retention never removes a pending file.
+- [ ] **Injection.** `build_dispatcher(..., storage=StorageProvider(home))`, the same constructor-injection pattern as adapters and profiles. Handlers call `self._storage.for_run(operation, run_id, scope=None, purpose=…)`. The default scope is `<area>/<yyyy-mm-dd>/<run_id[:8]>`; a `scope` param overrides it. Tests inject a provider rooted in `tmp_path`.
+- [ ] **One way out.** Tools write only into scopes. `storage.export SCOPE:PATH --to DIR` is the only operation that copies a file outside `DEBOX_HOME`. It checks `ensure_outside_worktree`, refuses `confidential`/`restricted` without `--allow-classification`, records an `artifacts` row (Task 2.8) and leaves the source in place. `storage.put FILE --scope S` is the only way in for outside files: it copies, hashes and records `origin: put`, so originals are never modified. **Retrofit:** `db.catalog --output`, `vault.export --to`, `ws.export` and `mapping.export_review --to` accept a scope URI. An outside path is refused with a `storage.export` hint.
+- [ ] **DuckDB visibility.** `ws.attach scope:downloads/sftp-bank/**/*.parquet --as bank` creates a view over the matched files. `workspace.toml` pins the scope URI plus the matched `{path, sha256}` list, so rebuilding a workspace (Task 2.9) sees exactly the same files, and a changed or missing file is reported as `SCOPE_INPUT_CHANGED`.
+- [ ] **Handlers (all S0):** `storage.create`, `storage.list` (tree; `--pending`), `storage.show`, `storage.ls`, `storage.search` (name glob, size and age filters, an optional text match over files up to 10 MiB, bounded to 200 hits), `storage.mkdir`, `storage.put`, `storage.move` (within or between scopes; the index follows), `storage.delete` (to trash), `storage.restore`, `storage.mark`, `storage.pending`, `storage.export`, `storage.rebuild` (index from `state/scopes/` and a disk walk; unknown files enter as `pending`, origin `unknown`) and `storage.gc` (empties trash older than `trash_days`, drops empty `processed` scopes; `--dry-run`).
+- [ ] **Settings:** `[storage] trash_days = 7`, `pending_warn_days = 14`, `max_text_search_mib = 10` in the pristine template.
+- [ ] **State items:** `state/scopes/**` (primary, file), `files/*` (data, dir: `*` skips `.trash`) and `files/.trash` (rebuildable, dir).
+- [ ] **Tests:**
+  - escape attempts are refused: `..`, absolute paths, a symlink out and a Windows junction (on Windows CI);
+  - an atomic write killed mid-way leaves no partial file;
+  - an exclusive write conflict raises `FILE_EXISTS`;
+  - pending → processed through `ws.attach`;
+  - delete → restore round trip;
+  - rebuild after deleting `registry.sqlite` finds the same files and states (except `processed` marks made after the last metadata write, which are re-derived from `state/scopes/*.toml`);
+  - DuckDB reads a scope under a path containing `Công Việc` and an apostrophe.
+- [ ] Commit: `feat: persistent file storage scopes`.
+
 ### Task 2.7: Run history (dispatcher hook)
 
 **Files:** `src/debox/runtime/dispatcher.py` (optional `run_store` injection), `src/debox/runtime/handler.py` (optional `HandlerContext.progress`), `src/debox/state/runs.py`, tests. Registry migration 2.
@@ -437,7 +485,7 @@ CREATE TABLE artifacts (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEG
 ### Task 2.9: DuckDB workbench (`ws.*`)
 
 - [ ] `ws.create` writes `workspaces/<n>/workspace.toml` (with `tomli-w`; inputs pinned as `name = "version_id"`), plus `notebooks/` and `queries/`.
-- [ ] `ws.attach` creates views over `read_parquet`, with the path literal's quotes doubled. Test under a dir containing `Công Việc` and an apostrophe.
+- [ ] `ws.attach` creates views over `read_parquet` (datasets or `scope:` globs, Task 2.6A), with the path literal's quotes doubled. Test under a dir containing `Công Việc` and an apostrophe.
 - [ ] `ws.sql` opens `read_only=True`. A writer lock conflict is mapped to `WORKSPACE_BUSY`.
 - [ ] `ws.materialize` runs `COPY (sql) TO staging` → `DatasetWriter`, with `source.input_version_ids` = the referenced pinned versions, then attaches the result.
 - [ ] `ws.load_file` handles csv/parquet/json/xlsx (xlsx via `openpyxl` in the `data` extra when the DuckDB excel extension is unavailable offline).
@@ -474,11 +522,12 @@ CREATE TABLE artifacts (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEG
 - [ ] Integration (`oracle` + `notebook` extra): init → profile + fake-keyring bind → extract `DEBOX_OWNER.CUSTOMERS` → workspace → notebook. Then **unset the keyring and password env** and run `nb.reproduce`; it succeeds offline.
 - [ ] Interrupted extract → no version; `clean_staging` cleans up; the cache tests pass.
 - [ ] `grep -r debox_reader_pw "$DEBOX_HOME"` finds nothing.
+- [ ] Every file written during the run sits under `files/`, `datasets/` or `artifacts/`, and `storage.pending` lists none that the notebook consumed.
 - [ ] Commit: `test: milestone 2 acceptance`.
 
 ---
 
-## Phase 3 — Milestone 3: cross-engine toolbox, query registry and mapping studio
+## Phase 3 — Milestone 3: cross-engine toolbox, query registry, mapping studio and source integration
 
 ### Task 3.1: PostgreSQL adapter
 
@@ -589,6 +638,120 @@ A revision (`mappings/<project>/revisions/r0003.json`, contract `schema_version:
 - [ ] `mapping.report` gives coverage (% target columns mapped, % source values covered), findings and decisions.
 - [ ] Milestone 3 acceptance adds: apply the approved docs example (CLIENT_NO, CLIENT_NM, DOB, BRANCH_CD, CUSTOMER_GRP ignored) to a synthetic legacy dataset (`tests/fixtures/mapping/legacy_clients.csv`), then `dataset.reconcile` against the expected fixture with zero mismatches.
 - [ ] Commit: `feat: mapping generation and apply (milestone 3)`.
+
+### Source integration (Tasks 3.11–3.20)
+
+Phase 3 also brings non-database sources in, built on storage scopes (Task 2.6A). The split mirrors `DatabaseAdapter`:
+- **Transports** say where bytes come from: `local`, `sftp`, `owa` (Exchange mail) and `http`. They list and fetch into a scope.
+- **Formats** say how bytes become tables: `csv`, `parquet`, `json`/`ndjson`, `excel` and `zip`/`tar` containers. They read into Arrow batches, and the results publish through `DatasetWriter` with the same manifest and type rules as `db.extract`.
+- **SQLite files** are a database platform, so they get a `DatabaseAdapter` under `modules/database/types/sqlite`.
+
+Every fetched file is `pending` in its scope until something consumes it, so nothing is downloaded and forgotten. All operations go through handlers and the Dispatcher. Handlers never import a driver, and engine code lives in adapters.
+
+### Task 3.11: Connector registry and the transport and format interfaces
+
+**Files:** `src/debox/modules/transfer/{adapter,handlers,cli}.py`, `src/debox/modules/files/{reader,handlers,cli}.py`, `src/debox/connectors.py`, tests.
+
+- [ ] `TransportAdapter` (platform, `connection_params`, `check_driver`, `resolve_settings`, `diagnose`) with capability components `PROBE` (stage-by-stage like `db.connection_test`), `LIST(settings, location, filters) -> [RemoteEntry{id, name, size, modified, kind}]` and `FETCH(settings, entry, dest: ScopedPath, resume)`. Pushing or uploading to remotes is out of scope (§6).
+- [ ] `FormatReader` with `SNIFF(path) -> confidence`, `DESCRIBE(path, options) -> columns + sheets/members`, `BATCHES(path, plan, size) -> Arrow batches`, and `MEMBERS(path)` for containers. Readers receive a `ScopedPath` and never a free path.
+- [ ] A `ConnectorRegistry` gathers database adapters and transports. The vault (Task 2.3) checks profile params against it, so `vault add bank --platform sftp --param host=…` works the same way as for databases. Secrets (password, key passphrase, OAuth client secret, refresh token) live only in the keyring (Task 2.4).
+- [ ] Handlers: `transfer.test` (S1), `transfer.list` (S1: metadata), `transfer.fetch` (S2: data), `file.inspect` (S0: format, schema, 20-row sample, sheets or members) and `file.ingest` (S0: a scope file or glob → dataset version). `file.ingest` records `source = {scope_uri, input sha256 list, format, options}` in the manifest and marks its inputs `processed`.
+- [ ] `transfer.fetch` writes to `<file>.part` and renames it on completion, verifies the size, records `{remote id, size, modified}` in the scope index, and with `--skip-fetched` skips entries already fetched unchanged. Fetches are bounded by `--max-files` and `--max-bytes` and the free-disk check from `db.extract`.
+- [ ] Commit: `feat: transport and format connector interfaces`.
+
+### Task 3.12: Local files, CSV and Parquet
+
+- [ ] `local` transport: `transfer.fetch --platform local --path DIR --glob '*.csv'` is a bulk `storage.put` that never modifies the originals.
+- [ ] CSV reader: delimiter, quote and encoding detection (UTF-8, UTF-8-BOM, cp1258 and latin-1, reported never guessed silently: `ENCODING_ASSUMED`). Header handling, an explicit schema option, and reading with DuckDB `read_csv` with `all_varchar` and then cast by the plan, so leading zeros survive.
+- [ ] Parquet reader: `file.inspect` reads only the footer (schema, row groups, statistics, writer). `file.ingest` re-validates the schema against an optional expected schema and publishes zero-copy where the filesystem allows (hard link when on the same volume, otherwise a copy) with a SHA check.
+- [ ] Commit: `feat: local, CSV and Parquet sources`.
+
+### Task 3.13: JSON and NDJSON
+
+- [ ] Parse with `parse_float=Decimal` and keep large integers, so money and IDs never pass through float. `record_path` (`data.items`) selects the rows. `flatten = struct | dotted | none` chooses between nested Arrow structs, `a.b.c` columns, or one JSON text column.
+- [ ] Schema: an explicit schema file, or inference over `--sample-rows` (default 10,000) with widening int → decimal and mixed types → string, each reported (`JSON_TYPE_WIDENED:<col>`). Keys that appear only after the sample fail the batch with `SCHEMA_DRIFT` instead of being dropped. Duplicate keys in an object give `JSON_DUPLICATE_KEY`.
+- [ ] NDJSON streams line by line in bounded memory. A bad line fails with its line number, never its content.
+- [ ] Commit: `feat: JSON and NDJSON reader`.
+
+### Task 3.14: Excel
+
+**Extra:** `files = ["openpyxl>=3.1"]` (shared with Task 2.9's xlsx fallback).
+
+- [ ] `openpyxl` in `read_only=True, data_only=True` mode. Options: sheet name or index, header row, cell range, and skip rows. `file.inspect` lists the sheets with their dimensions.
+- [ ] Types per column: dates use the workbook's 1900 or 1904 epoch, and text-formatted cells stay strings so leading zeros are kept. A formula cell with no cached value gives `FORMULA_NOT_CACHED` (the file was saved by a tool that does not calculate). Merged cells give the top-left value with a warning.
+- [ ] `.xls` (BIFF) returns `UNSUPPORTED` / `XLS_NOT_SUPPORTED` with a hint to save as `.xlsx` (§6 trigger). Macro-enabled `.xlsm` is read as data only, and macros never run.
+- [ ] Commit: `feat: Excel reader`.
+
+### Task 3.15: Zip and tar containers
+
+- [ ] `file.inspect` lists members. `file.unpack SCOPE:ARCHIVE [--into SCOPE]` extracts into a child scope (default `<archive scope>/<archive stem>`), with each member `pending`. `file.ingest` can also read a member directly (`archive.zip!/inner/data.csv`) without extracting.
+- [ ] **Safety:**
+  - zip-slip: absolute paths, `..`, drive letters and backslash paths are refused;
+  - symlink and hard-link members are refused;
+  - `tarfile` runs with `filter="data"`;
+  - limits: members (10,000), total uncompressed bytes (settings `[storage] max_unpack_bytes`) and compression ratio (100×), all checked from headers *and* while streaming, so a lying header still stops;
+  - nested archives are unpacked one level only unless `--depth N` is given;
+  - encrypted members return `ARCHIVE_ENCRYPTED` (UNSUPPORTED).
+- [ ] Tests generate hostile archives in `tmp_path`: slip, symlink, bomb and lying header. No binary fixtures are committed.
+- [ ] Commit: `feat: safe archive handling`.
+
+### Task 3.16: SQLite files as a database platform
+
+**Files:** `src/debox/modules/database/types/sqlite/`.
+
+- [ ] A `DatabaseAdapter` with `connection_params = {path, timeout, profile}`. `path` is a scope URI, or an outside file opened read-only through `file:…?mode=ro` (URI mode). The file is never written, and no password is needed.
+- [ ] Capabilities:
+  - `connection_test` checks that the file opens, runs `PRAGMA integrity_check` (quick) and reports the SQLite version;
+  - `catalog` reads `sqlite_schema` and `PRAGMA table_xinfo`;
+  - `extract` maps declared type affinity to Arrow; a column with mixed storage classes gives `SQLITE_MIXED_TYPES` and becomes a string, never silently coerced;
+  - `ddl` returns `sqlite_schema.sql` in dependency order;
+  - `permissions` is absent, so the dispatcher reports `unsupported`.
+- [ ] Runs in the Task 3.2 contract suite against a fixture built by the test (same model as the Oracle fixture).
+- [ ] Commit: `feat: SQLite adapter`.
+
+### Task 3.17: Database dump to a scope (`db.dump`, S2)
+
+- [ ] `db.dump --profile P --schema S [--include 'CUST*'] [--exclude …] [--with-ddl] [--jobs 2]` writes `dumps/<profile>/<date>-<run8>/<SCHEMA>/<TABLE>/part-*.parquet` plus `dump.json` (per table: status, rows, columns with native types, files, sha256, warnings). It uses each table's `extract` capability with the same type rules and budgets as `db.extract`, and `--with-ddl` adds DDL via the `ddl` capability.
+- [ ] A failed table makes the run `partial` and the others still complete. `--resume RUN_ID` skips tables whose files verify. `--jobs` is bounded by a connection semaphore (default 2) and cancels cleanly on Ctrl-C.
+- [ ] Unlike a dataset, a dump is a scope; `--publish` turns each table into a dataset version. `ws.attach scope:dumps/<…> --as-schema S` creates one DuckDB view per table from `dump.json`, so a dump is queryable immediately.
+- [ ] Integration (Oracle): dump `DEBOX_OWNER` → attach → per-table counts equal the source; the reader-only role yields `partial` with the denied tables named.
+- [ ] Commit: `feat: database dump to storage scope`.
+
+### Task 3.18: SFTP transport
+
+**Extra:** `sftp = ["paramiko>=3.5"]`, imported lazily. **CI:** a path-filtered `sftp` job with an `atmoz/sftp` service container, like the Oracle job.
+
+- [ ] Profile params: `host`, `port`, `user`, `key_file` (a path; any passphrase is in the keyring), `host_key_sha256`, `base_dir`, `timeout`. A password, if used, is in the keyring.
+- [ ] **Host keys are verified, never auto-added.** A key is checked against `~/.ssh/known_hosts` and the profile's `host_key_sha256`. An unknown key fails `HOST_KEY_UNKNOWN`, showing the fingerprint and a `vault edit --param host_key_sha256=…` hint. A changed key fails `HOST_KEY_CHANGED` (PERMISSION).
+- [ ] `list` takes a glob and `--since`. `fetch` resumes `.part` files by offset, then verifies the size, and records the remote mtime. Errors are classified: auth, permission, missing path and transport.
+- [ ] Commit: `feat: SFTP transport`.
+
+### Task 3.19: Exchange mail attachments (`owa`)
+
+**Extra:** `mail = ["exchangelib>=5.5"]` for on-premises Exchange (EWS). Exchange Online uses Microsoft Graph over the `http` transport, because Microsoft retired EWS for Exchange Online (verify the current status before starting).
+
+- [ ] Profile params: `backend = graph | ews`, `mailbox`, `server` or `tenant_id` and `client_id`, `auth = oauth_device | oauth_client | ntlm`. Client secrets and refresh tokens are in the keyring. Token refresh is written back to the keyring, never to a file.
+- [ ] `transfer.list` lists messages in a folder with filters (`--from`, `--subject`, `--since/--until`, `--has-attachments`). `transfer.fetch` saves the matching attachments (`--attachment '*.xlsx'`) to `mail/<profile>/<received date>/<message id hash>/` with a `message.json` holding the subject, sender, received time and ids. The body is saved only with `--with-body`.
+- [ ] **Read-only:** it never marks messages read, moves or deletes them. The request scopes asked for are read-only (`Mail.Read`).
+- [ ] Tests use a fake Graph server (`http.server` in-process) and a fake EWS account object. No live mailbox is used in CI; manual acceptance is noted in `connections/owa/README.md`.
+- [ ] Commit: `feat: Exchange mail attachment transport`.
+
+### Task 3.20: HTTP APIs (`api.*`)
+
+Uses only the standard library (`urllib.request`, `ssl`), so no new dependency.
+
+- [ ] An `http` transport profile holds `base_url`, `auth = none | bearer | basic | api_key_header | oauth_client`, `headers` (no secrets), `verify_tls` (default true, and `false` requires `--allow-insecure-tls`), `rate_limit_per_s` and `timeout`. Secrets are in the keyring.
+- [ ] Endpoint templates are saved in the query registry (Task 3.6) with engine `http`: method, path, query params, JSON body template and binds. Binds are URL-encoded or JSON-encoded, never string-spliced.
+- [ ] `api.fetch NAME --profile P --bind k=v` follows a declared pagination style (`link_header`, `cursor: <json path>`, `offset`, `page`), stopping at `--max-pages` and `--max-bytes`. It retries 429 and 5xx with backoff, honours `Retry-After`, and times out per request. Each page is saved raw as `page-0001.json` in a scope with `responses.jsonl` (status, url without query secrets, bytes, sha256), so a run can be re-ingested offline.
+- [ ] `file.ingest --format json --record-path …` (Task 3.13) turns the pages into a dataset. `api.fetch --ingest` chains the two in one run.
+- [ ] Tests: an in-process `http.server` with each pagination style, 429 with `Retry-After`, a 500 then success, auth headers checked and never echoed, and an injection attempt in a bind value that stays a literal.
+- [ ] Commit: `feat: HTTP API fetch with pagination`.
+
+- [ ] **Milestone 3 acceptance adds:**
+  - SFTP fixture fetch of a zip → `file.unpack` → ingest the Excel and JSON members → `ws.attach` → a SQL join gives the expected rows;
+  - `db.dump` of `DEBOX_OWNER` → `ws.attach --as-schema` → counts match the source;
+  - `storage.pending` is empty after ingesting and lists exactly the files not consumed;
+  - `grep -r` for every bound secret in `DEBOX_HOME` finds nothing.
 
 ---
 
@@ -727,6 +890,7 @@ A revision (`mappings/<project>/revisions/r0003.json`, contract `schema_version:
   - **vault**: integrity, unresolved secret refs, leftover `:next` entries;
   - **registry**: integrity, versions missing on disk, manifests not indexed, stale staging, abandoned runs;
   - **datasets**: `--deep` re-hash;
+  - **storage**: pending files older than `pending_warn_days`, index rows without files, files outside any scope;
   - **workspaces**: pinned inputs missing or expired, with the lineage needed to regenerate them;
   - **mappings**: approved revisions whose sha drifted;
   - **assets**: unresolved edges, duplicate ids, stale verification;
@@ -760,7 +924,8 @@ A revision (`mappings/<project>/revisions/r0003.json`, contract `schema_version:
 | External secret providers / portable encrypted vault | A managed environment forbids the keyring, or the vault must move between machines |
 | Encrypted backup objects | Backups leave the local disk, or include `confidential` data tiers |
 | Third adapter | Real work needs it; it must pass Task 3.2 |
-| Files/HTTP/object-storage sources (`modules/files`, `modules/http`) | First non-database source |
+| Object storage (S3, Azure Blob, GCS) and uploading to remote transports | First need to read from a bucket or deliver files out |
+| Legacy `.xls` and password-protected Office files | The first such file in real work |
 | Migration execution (`execute_table_migration`, cutover gate) | First real migration after the mapping studio |
 | Scheduler (cron/launchd wrapper) | Run history, cancellation and retry are stable |
 | UI (VS Code extension vs portal) | Observed search and development usage |
@@ -778,6 +943,11 @@ A revision (`mappings/<project>/revisions/r0003.json`, contract `schema_version:
 | Git holds fresh source only | 0.1, 1.1, 2.1, 3B.6 |
 | Tools usable without vault or workspace | main ✓, 2.3 (resolver optional) |
 | Indexing never runs project commands | 4.2, 4.6 |
+| Tools write only inside storage scopes; one audited way out | 2.6A |
+| Fetched files are never forgotten (pending until consumed) | 2.6A, 3.11, 5.1 |
+| Archives cannot write outside their scope or exhaust the disk | 3.15 |
+| SFTP host keys verified, never auto-added | 3.18 |
+| Mail access is read-only | 3.19 |
 
 ## R. Review log
 
@@ -800,3 +970,7 @@ A revision (`mappings/<project>/revisions/r0003.json`, contract `schema_version:
 - Design docs live in `docs/proposal/`; plans stay in `docs/plans/`.
 
 **Still unverified:** `pyarrow.table(odf)` via PyCapsule on oracledb 3.4 (fallback `pa.Table.from_arrays(odf.column_arrays(), names=odf.column_names())`); `cursor.parse()` filling `description` in thin mode for every statement; the DuckDB excel extension offline. I did not run main's test suite locally (no `uv` on this machine).
+
+**Added 2026-12-05 (storage and sources)**
+- Task 2.6A: persistent, multi-level file storage scopes with a `Path`-like `ScopedPath`, containment checks, pending/processed file states, trash, one audited exit (`storage.export`) and DuckDB visibility. Injected like adapters (`build_dispatcher(storage=…)`).
+- Tasks 3.11–3.20: transport and format connectors on top of scopes: local, CSV, Parquet, JSON, Excel, zip/tar, SQLite (as a database platform), `db.dump`, SFTP, Exchange mail and HTTP APIs. They replace the former §6 "Files/HTTP sources" follow-up. Object storage and upload stay triggered.
