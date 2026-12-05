@@ -186,11 +186,12 @@ class ProfileStore:
         environment: str | None = None,
         classification: str = "internal",
         tags: Iterable[str] = (),
+        profile_id: str | None = None,
     ) -> Profile:
         now = _now()
-        with self._write():
+        with self.transaction():
             self._check_free(name)
-            profile_id = uuid.uuid4().hex
+            profile_id = profile_id or uuid.uuid4().hex
             self.con.execute(
                 "INSERT INTO profiles (id, name, platform, environment, params_json, "
                 "classification, tags_json, created_at, updated_at) "
@@ -210,15 +211,18 @@ class ProfileStore:
         return self.get(profile_id)
 
     def update(self, ref: str, **fields: Any) -> Profile:
-        """Set ``params``, ``environment``, ``classification``, ``tags`` or ``secret_ref``."""
+        """Set ``platform``, ``params``, ``environment``, ``classification``, ``tags``,
+        ``secret_ref`` or ``archived_at``."""
         columns = {
+            "platform": ("platform", lambda v: v),
+            "archived_at": ("archived_at", lambda v: v),
             "params": ("params_json", lambda v: json.dumps(dict(v), sort_keys=True)),
             "environment": ("environment", lambda v: v),
             "classification": ("classification", lambda v: v),
             "tags": ("tags_json", lambda v: json.dumps(sorted(set(v)))),
             "secret_ref": ("secret_ref", lambda v: v),
         }
-        with self._write():
+        with self.transaction():
             profile = self.get(ref)
             for key, value in fields.items():
                 column, encode = columns[key]
@@ -229,7 +233,7 @@ class ProfileStore:
         return self.get(profile.id)
 
     def rename(self, ref: str, new_name: str) -> Profile:
-        with self._write():
+        with self.transaction():
             profile = self.get(ref)
             owner = self.con.execute(
                 "SELECT profile_id FROM profile_aliases WHERE alias = ?", (new_name,)
@@ -259,7 +263,7 @@ class ProfileStore:
         )
 
     def archive(self, ref: str) -> Profile:
-        with self._write():
+        with self.transaction():
             profile = self.get(ref)
             if profile.archived_at is None:
                 self.con.execute(
@@ -267,6 +271,21 @@ class ProfileStore:
                 )
                 self._touch(profile.id)
         return self.get(profile.id)
+
+    def lookup(self, ref: str) -> Profile | None:
+        try:
+            return self.get(ref)
+        except HandlerError:
+            return None
+
+    def add_alias(self, alias: str, profile_id: str) -> bool:
+        """Add ``alias`` if no profile or alias uses it yet."""
+        if self.lookup(alias) is not None or not PROFILE_NAME.match(alias):
+            return False
+        self.con.execute(
+            "INSERT INTO profile_aliases (alias, profile_id) VALUES (?, ?)", (alias, profile_id)
+        )
+        return True
 
     def record_access(self, profile_id: str, operation: str, run_id: str | None) -> None:
         self.con.execute(
@@ -284,7 +303,11 @@ class ProfileStore:
     # -- helpers ----------------------------------------------------------------------
 
     @contextmanager
-    def _write(self) -> Iterator[None]:
+    def transaction(self) -> Iterator[None]:
+        """One write transaction; store methods called inside it join it."""
+        if self.con.in_transaction:
+            yield
+            return
         self.con.execute("BEGIN IMMEDIATE")
         try:
             yield
