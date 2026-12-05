@@ -80,7 +80,9 @@ class OracleAdapter(DatabaseAdapter):
                 "python-oracledb is not installed. Install it with `uv sync --extra oracle`.",
             ) from exc
 
-    def resolve_settings(self, params: Mapping[str, Any]) -> OracleSettings:
+    def resolve_settings(
+        self, params: Mapping[str, Any], *, secret: str | None = None, prompt: bool = True
+    ) -> OracleSettings:
         try:
             port = params.get("port")
             return resolve_settings(
@@ -92,6 +94,8 @@ class OracleAdapter(DatabaseAdapter):
                 password_env=params.get("password_env") or DEFAULT_PASSWORD_ENV,
                 connect_timeout=float(params.get("timeout", 10.0)),
                 profile=params.get("profile"),
+                password=secret,
+                prompt=prompt,
             )
         except (SettingsError, ValueError, TypeError) as exc:
             raise HandlerError(ErrorCategory.INVALID_INPUT, "INVALID_SETTINGS", str(exc)) from exc

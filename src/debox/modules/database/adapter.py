@@ -195,8 +195,13 @@ class DatabaseAdapter(ABC):
         """Raise ``HandlerError(UNSUPPORTED, "DRIVER_MISSING", ...)`` if the driver is absent."""
 
     @abstractmethod
-    def resolve_settings(self, params: Mapping[str, Any]) -> ConnectionSettings:
+    def resolve_settings(
+        self, params: Mapping[str, Any], *, secret: str | None = None, prompt: bool = True
+    ) -> ConnectionSettings:
         """Build settings from request params and the environment.
+
+        ``secret`` is a password from the vault's keyring; when given, the adapter uses it
+        instead of its environment variable or prompt. ``prompt=False`` never prompts.
 
         Raise ``HandlerError`` with ``INVALID_INPUT`` for bad or missing settings.
         """
