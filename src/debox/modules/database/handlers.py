@@ -76,6 +76,12 @@ class ProfileResolver(Protocol):
         ...
 
 
+class DatasetIndexHook(Protocol):
+    """Indexes a just-published dataset version (``debox.datasets.registry``)."""
+
+    def index(self, settings: Mapping[str, Any], directory: Path) -> None: ...
+
+
 class ProfileParams(dict):
     """Merged request params. ``secret_ref`` rides along as an attribute, never a param."""
 
@@ -83,7 +89,10 @@ class ProfileParams(dict):
 
 
 def register(
-    dispatcher: Dispatcher, adapters: AdapterRegistry, profiles: ProfileResolver | None = None
+    dispatcher: Dispatcher,
+    adapters: AdapterRegistry,
+    profiles: ProfileResolver | None = None,
+    datasets: DatasetIndexHook | None = None,
 ) -> None:
     for cls in (
         ConnectionTestHandler,
@@ -93,7 +102,9 @@ def register(
         DdlHandler,
     ):
         dispatcher.register(
-            cls.name, lambda cls=cls: cls(adapters, profiles), safety_tier=cls.safety_tier
+            cls.name,
+            lambda cls=cls: cls(adapters, profiles, datasets),
+            safety_tier=cls.safety_tier,
         )
 
 
@@ -108,10 +119,16 @@ class DatabaseHandler(Handler):
     capability: ClassVar[str]
     extra_params: ClassVar[frozenset[str]] = frozenset()
 
-    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
+    def __init__(
+        self,
+        adapters: AdapterRegistry,
+        profiles: ProfileResolver | None = None,
+        datasets: DatasetIndexHook | None = None,
+    ) -> None:
         super().__init__()
         self._adapters = adapters
         self._profiles = profiles
+        self._datasets = datasets
         self._connections: list[Any] = []
         self._connections_lock = threading.Lock()
 
@@ -202,6 +219,22 @@ class DatabaseHandler(Handler):
         with self._connections_lock:
             self._connections.append(connection)
         return connection
+
+    def _index(self, directory: Path) -> tuple[Issue, ...]:
+        """Index a published version; a failure leaves it on disk for ``dataset rebuild``."""
+        if self._datasets is None:
+            return ()
+        try:
+            self._datasets.index(self.context.settings, directory)
+        except Exception as exc:  # noqa: BLE001 - the version is published either way
+            return (
+                Issue(
+                    "INDEX_FAILED",
+                    f"Published, but not indexed ({type(exc).__name__}); "
+                    "run `debox dataset rebuild`.",
+                ),
+            )
+        return ()
 
     def _home(self) -> Path:
         return paths.home(self.context.settings)
@@ -346,8 +379,8 @@ class CatalogHandler(DatabaseHandler):
     capability = CATALOG
     extra_params = frozenset({"schemas", "output"})
 
-    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
-        super().__init__(adapters, profiles)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         self._writer: SnapshotWriter | None = None
 
     def on_shutdown(self) -> None:
@@ -509,8 +542,8 @@ class ExtractHandler(DatabaseHandler):
         }
     )
 
-    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
-        super().__init__(adapters, profiles)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         self._writer: DatasetWriter | None = None
         self._fetching: tuple[Any, Any] | None = None  # (reader, connection)
 
@@ -660,7 +693,7 @@ class ExtractHandler(DatabaseHandler):
         finally:
             self._writer = None
 
-        warnings = plan.warnings
+        warnings = plan.warnings + self._index(final)
         if truncated:
             limit = "max_bytes" if rows < spec["max_rows"] else "max_rows"
             warnings += (
@@ -703,8 +736,8 @@ class DdlHandler(DatabaseHandler):
     capability = DDL
     extra_params = frozenset({"schemas", "dataset"})
 
-    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
-        super().__init__(adapters, profiles)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         self._writer: DatasetWriter | None = None
 
     def on_shutdown(self) -> None:
@@ -816,6 +849,7 @@ class DdlHandler(DatabaseHandler):
         finally:
             self._writer = None
 
+        warnings = (*warnings, *self._index(final))
         by_type: dict[str, int] = {}
         for path in written:
             kind = path.split("/")[2]

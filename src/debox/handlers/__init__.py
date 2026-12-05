@@ -10,6 +10,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from debox.datasets import handlers as dataset_handlers
+from debox.datasets.registry import DatasetIndexer
 from debox.handlers.system import ListOperations
 from debox.modules.database import AdapterRegistry
 from debox.modules.database import handlers as database_handlers
@@ -47,8 +49,12 @@ def build_dispatcher(
     dispatcher = Dispatcher(settings, run_store=run_store)
     dispatcher.register(ListOperations.name, lambda: ListOperations(dispatcher, registry))
     database_handlers.register(
-        dispatcher, registry, profiles if profiles is not None else VaultResolver()
+        dispatcher,
+        registry,
+        profiles if profiles is not None else VaultResolver(),
+        DatasetIndexer(),
     )
+    dataset_handlers.register(dispatcher)
     state_init.register(dispatcher)
     vault_handlers.register(dispatcher, registry)
     registry_handlers.register(dispatcher)

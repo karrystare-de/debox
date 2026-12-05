@@ -825,3 +825,36 @@ def test_extract_reports_progress_after_each_batch(tmp_path, monkeypatch):
     assert extract(handler).status is Status.SUCCESS
     assert [c["rows"] for c in seen] == [2, 4, 6]
     assert all(c["arrow_bytes"] > 0 for c in seen)
+
+
+def test_extract_indexes_the_published_version(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+    from debox.datasets.registry import DatasetIndexer
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("DEBOX_HOME", str(home))
+    adapter = FakeAdapter()
+    adapter.extract = FakeReader()
+    handler = started(ExtractHandler(AdapterRegistry([adapter]), None, DatasetIndexer()))
+    outcome = extract(handler)
+    assert outcome.status is Status.SUCCESS
+    assert "INDEX_FAILED" not in [w.code for w in outcome.warnings]
+    with build_dispatcher({"home": str(home)}, adapters=AdapterRegistry([])) as d:
+        shown = d.dispatch("dataset.show", {"dataset": "customers@1"})
+    assert shown.report["version_id"] == outcome.report["version_id"]
+
+
+def test_an_index_failure_keeps_the_version_and_warns(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+
+    class Broken:
+        def index(self, settings, directory):
+            raise OSError("disk full")
+
+    handler, adapter = extract_handler(tmp_path, monkeypatch)
+    handler = started(ExtractHandler(AdapterRegistry([adapter]), None, Broken()))
+    outcome = extract(handler)
+    assert outcome.status is Status.SUCCESS
+    (warning,) = [w for w in outcome.warnings if w.code == "INDEX_FAILED"]
+    assert "disk full" not in warning.message
+    assert (tmp_path / "home" / "datasets" / "customers").is_dir()

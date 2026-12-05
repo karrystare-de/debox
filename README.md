@@ -64,6 +64,10 @@ Once `DEBOX_HOME` exists, every operation is recorded in the run history with it
 [--failed]`, `debox runs show RUN_ID` and `debox runs retry RUN_ID [--bind NAME=VALUE]` read
 and repeat runs; a run whose process died shows as `abandoned`.
 
+Every published dataset version is indexed. `debox dataset list|search|show|preview|validate|
+annotate|expire` find and inspect them (`customers`, `customers@2` or a version id), and
+`debox dataset rebuild` re-creates the index from the manifests on disk.
+
 ## Layout
 
 | Path | Contents |
