@@ -320,9 +320,16 @@ def open_db(path: Path, migrations: list[str]) -> sqlite3.Connection:
     return con
 ```
 
-- [ ] One shared `fts_query(text)` helper quotes each whitespace token as an FTS5 phrase. Test inputs: `ORA-01031`, `a:b`, `NEAR`, an unbalanced `"`.
-- [ ] Tests: idempotent migrations, `STATE_TOO_NEW`, file mode `0600` on POSIX, two concurrent writers under `busy_timeout`.
-- [ ] Commit: `feat: sqlite migrations helper`.
+- [x] One shared `fts_query(text)` helper quotes each whitespace token as an FTS5 phrase. Test inputs: `ORA-01031`, `a:b`, `NEAR`, an unbalanced `"`.
+- [x] Tests: idempotent migrations, `STATE_TOO_NEW`, file mode `0600` on POSIX, two concurrent writers under `busy_timeout`.
+- [x] Commit: `feat: sqlite migrations helper`.
+
+  *As built:*
+  - **Migration race fixed:** the sketch above read `user_version` before taking the write lock, so two processes opening a fresh file would both apply migration 1. Each migration now runs in `BEGIN IMMEDIATE` and re-reads the version under the lock. Connections use `autocommit=True` (Python 3.12), so `executescript` does not commit early.
+  - **Failed migrations** roll back entirely.
+  - **File mode:** new files are created `0600` before SQLite opens them.
+  - **Transactions:** callers open their own with `BEGIN` / `COMMIT`.
+  - **WAL files:** the `-wal` and `-shm` files belong to their database's inventory item; each area declares this when it adds a database (vault, registry).
 
 ### Task 2.3: Connection vault (`vault.*`)
 
