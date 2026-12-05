@@ -222,7 +222,7 @@
     - starts `sys.executable -m jupyterlab --config=...` detached, logging to `logs/runs/<run_id>.log`, the same way as `storage.notebook`.
   - CLI: `debox notebook [--no-start]`.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
   - Facade:
     - `test_datasets_round_trip`: `write` → `read` → `sql` → `history`, all through the facade; the types are exact.
     - `test_datasets_display_escapes`: a table description containing `<script>` renders escaped in `tables()._repr_html_()`.
@@ -230,7 +230,20 @@
   - Notebook:
     - `test_notebook_config_no_start`: `notebook.open` with `start=False` writes a config whose root is `files/workspace`; the `workspace` scope is a system scope.
     - `test_strip_hook_threshold`: a `public` workspace keeps outputs but clears counts; an `internal` one strips outputs.
-- [ ] **Step 2: Run.** Expected: FAIL.
-- [ ] **Step 3: Implement** per the interfaces.
-- [ ] **Step 4: Run** the full suite and lint. Then manual check: `debox notebook` in a temp home; JupyterLab opens a blank notebook; in a cell, `from debox import Datasets; Datasets().tables()` renders.
-- [ ] **Step 5: README and commit.** Add a notebook section with the `Datasets` example from the spec, and tick this plan. Then PR, merge on green. Message: "Add debox.Datasets and debox notebook".
+- [x] **Step 2: Run.** Expected: FAIL.
+- [x] **Step 3: Implement** per the interfaces.
+- [x] **Step 4: Run** the full suite and lint. Then manual check: `debox notebook` in a temp home; JupyterLab opens a blank notebook; in a cell, `from debox import Datasets; Datasets().tables()` renders.
+- [x] **Step 5: README and commit.** Add a notebook section with the `Datasets` example from the spec, and tick this plan. Then PR, merge on green. Message: "Add debox.Datasets and debox notebook".
+
+### Task 5b: `run.sh` / `run.bat` (owner request, 2026-12-06)
+
+- [x] `run.sh` and `run.bat` at the repo root, both run from the user's work folder:
+  - `DEBOX_HOME` is that folder;
+  - `TEMP`, `TMP` and `TMPDIR` are its `temp/` sub-folder, created if missing;
+  - they then run `uv run --project <repo> --extra data --extra notebook debox notebook --wait`.
+- [x] `debox notebook --wait` keeps JupyterLab in the foreground. The server shares the terminal's process group, so Ctrl-C (with `answer_yes`, no y/n prompt) and closing the window stop it and its kernels directly. debox waits for it, then kills the tree if it is still running.
+- [x] Line endings are pinned in `.gitattributes` (`*.sh` LF, `*.bat` CRLF).
+- [x] Tests run each script against a fake `uv` on its own OS and check the environment it received.
+- [x] Manual check: `run.sh` from a scratch folder starts JupyterLab on `files/workspace`; a notebook saved through the API loses its outputs.
+- [x] Manual check, with a kernel running: Ctrl-C (SIGINT to the group) and closing the window (SIGHUP) each leave no server or kernel behind, in about 3 s.
+
