@@ -22,5 +22,9 @@ keep_last = 10
 staging_hours = 24
 default_days = 90
 
+[storage]
+trash_days = 7                          # storage gc empties trash older than this
+open_warn_days = 14                     # doctor warns about scopes left open longer
+
 [classification]
 by_environment = { prod = "confidential", uat = "internal", dev = "internal" }

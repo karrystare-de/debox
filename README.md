@@ -52,6 +52,13 @@ value in `$DEBOX_HOME/state/registry.sqlite`, with history. `get`, `list`, `sear
 `history`, `diff` (two namespaces), `export` and `import` (preview first, `--apply` writes)
 manage them. Lookups never hold secrets.
 
+`debox storage` manages storage scopes: persistent folders under `$DEBOX_HOME/files/` for
+files that tools fetch or write. Scopes nest (`downloads/bank/2026-12`), carry a purpose,
+classification and status (`open`, `done`, `archived`), and support `list`, `show`, `ls`,
+`search` (name, age, size or text), `mkdir`, `move`, `delete` (to a trash), `restore`, `mark`
+and `gc`. In code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the
+scope.
+
 ## Layout
 
 | Path | Contents |
@@ -63,6 +70,7 @@ manage them. Lookups never hold secrets.
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
+| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/` |
 | `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |
 | `src/debox/modules/` | Feature modules, one per kind of source (`database` now; files, APIs and others later) |
 | `src/debox/modules/database/` | Database adapter interface, adapter registry, engine-neutral `db.*` handlers, catalog snapshot writer and `debox db ...` CLI |

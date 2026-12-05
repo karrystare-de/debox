@@ -1,0 +1,393 @@
+"""Storage scopes: named, persistent folders under ``<home>/files/``.
+
+A scope is a management handle, not a file system wrapper. Code asks it for a path and
+gets a plain ``pathlib.Path`` that has been checked to lie inside the scope; the user
+gets list, search, move, delete and status. Files are not tracked one by one: anything
+under the scope's folder belongs to it.
+
+Each scope has a record in ``<home>/state/scopes/<scope path>.toml`` (purpose, status,
+classification, creator). Scope paths are ``/``-separated segments, each following the
+dataset-name rule, so ``downloads/sftp-bank/2026-12`` is a child of ``downloads``.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import re
+import shutil
+import time
+import tomllib
+import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from debox.contracts import ErrorCategory
+from debox.runtime import HandlerError
+from debox.state.guard import ensure_outside_worktree
+from debox.state.inventory import DATA, PRIMARY, REBUILDABLE, StateItem
+
+FILES_DIR = "files"
+SCOPES_DIR = "state/scopes"
+TRASH_DIR = ".trash"
+
+STATE_ITEMS = (
+    StateItem(SCOPES_DIR + "/**", PRIMARY, "file", "storage scope records"),
+    StateItem(FILES_DIR + "/*", DATA, "dir", "files kept in storage scopes"),
+    StateItem(FILES_DIR + "/" + TRASH_DIR, REBUILDABLE, "dir", "deleted scope files"),
+)
+
+SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
+MAX_DEPTH = 8
+STATUSES = ("open", "done", "archived")
+CLASSIFICATIONS = ("public", "internal", "confidential", "restricted")
+WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$", re.IGNORECASE)
+TEXT_SEARCH_MAX_BYTES = 10 * 1024 * 1024
+SEARCH_LIMIT = 200
+AGE = re.compile(r"^(\d+)([smhd])$")
+AGE_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def check_scope_name(name: Any) -> str:
+    if not isinstance(name, str):
+        raise _invalid("BAD_SCOPE_NAME", "scope must be a string")
+    parts = name.split("/")
+    if len(parts) > MAX_DEPTH or not all(SEGMENT.match(p) for p in parts):
+        raise _invalid(
+            "BAD_SCOPE_NAME",
+            f"Scope paths are up to {MAX_DEPTH} '/'-separated segments of lowercase a-z, 0-9, "
+            "'_', '.' or '-', each starting with a letter or digit.",
+        )
+    return name
+
+
+def check_relative(relative: Any) -> PurePosixPath:
+    """A relative path inside a scope: no '..', absolute paths, drives or reserved names."""
+    if not isinstance(relative, str) or not relative or "\0" in relative:
+        raise _outside("path must be a non-empty string")
+    if "\\" in relative or ":" in relative:
+        raise _outside("use '/' separators and no drive letters")
+    path = PurePosixPath(relative)
+    if path.is_absolute():
+        raise _outside("absolute paths are not allowed")
+    for part in path.parts:
+        if part in ("..", "."):
+            raise _outside("'..' is not allowed")
+        if WINDOWS_RESERVED.match(part) or part != part.rstrip(". "):
+            raise _outside(f"{part!r} is not a portable file name")
+    return path
+
+
+@dataclass(frozen=True)
+class Scope:
+    home: Path
+    name: str
+
+    @property
+    def root(self) -> Path:
+        return self.home / FILES_DIR / self.name
+
+    @property
+    def record_path(self) -> Path:
+        return self.home / SCOPES_DIR / f"{self.name}.toml"
+
+    # -- for code ---------------------------------------------------------------------
+
+    def path(self, relative: str, *, parents: bool = True) -> Path:
+        """A plain ``Path`` inside the scope; parent folders are created by default."""
+        target = self.root.joinpath(*check_relative(relative).parts)
+        self._check_inside(target)
+        if parents:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._check_inside(target)  # a parent may have been a link
+        return target
+
+    def child(self, name: str, **record: Any) -> Scope:
+        return open_scope(self.home, f"{self.name}/{name}", create=True, **record)
+
+    def duckdb_source(self, pattern: str = "**/*.parquet") -> str:
+        """A ``read_parquet([...])`` expression over the matching files, quotes doubled."""
+        files = [str(p) for p in self.files(pattern)]
+        if not files:
+            raise _invalid("NO_FILES", f"No files match {pattern!r} in scope {self.name}.")
+        return "read_parquet([" + ", ".join("'" + f.replace("'", "''") + "'" for f in files) + "])"
+
+    # -- for the user -----------------------------------------------------------------
+
+    def record(self) -> dict[str, Any]:
+        try:
+            return tomllib.loads(self.record_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+
+    def classification(self) -> str | None:
+        """Own classification, else the nearest parent's."""
+        parts = self.name.split("/")
+        for depth in range(len(parts), 0, -1):
+            value = Scope(self.home, "/".join(parts[:depth])).record().get("classification")
+            if value:
+                return value
+        return None
+
+    def mark(self, status: str) -> None:
+        if status not in STATUSES:
+            raise _invalid("INVALID_PARAMS", f"status must be one of {', '.join(STATUSES)}")
+        self._write_record({**self.record(), "status": status, "updated_at": _now()})
+
+    def files(self, pattern: str = "**/*") -> Iterator[Path]:
+        """Files under the scope (children included) matching a glob, symlinks out skipped."""
+        for path in sorted(self.root.glob(pattern)):
+            if path.is_file() and self._inside(path):
+                yield path
+
+    def entries(self, relative: str | None = None) -> list[dict[str, Any]]:
+        folder = self.path(relative, parents=False) if relative else self.root
+        if not folder.is_dir():
+            raise _invalid("NOT_FOUND", f"No folder {relative!r} in scope {self.name}.")
+        out = []
+        for item in sorted(folder.iterdir()):
+            if not self._inside(item):
+                continue
+            stat = item.stat()
+            out.append(
+                {
+                    "name": item.name,
+                    "type": "dir" if item.is_dir() else "file",
+                    "bytes": stat.st_size if item.is_file() else None,
+                    "modified": _iso(stat.st_mtime),
+                }
+            )
+        return out
+
+    def search(
+        self,
+        *,
+        name: str | None = None,
+        text: str | None = None,
+        newer_than: str | None = None,
+        older_than: str | None = None,
+        min_bytes: int | None = None,
+        max_bytes: int | None = None,
+        limit: int = SEARCH_LIMIT,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Matching files, and whether the limit cut the list short."""
+        now = time.time()
+        newer = now - _age(newer_than) if newer_than else None
+        older = now - _age(older_than) if older_than else None
+        needle = text.lower().encode() if text else None
+        hits: list[dict[str, Any]] = []
+        for path in self.files():
+            stat = path.stat()
+            if name and not fnmatch.fnmatch(path.name.lower(), name.lower()):
+                continue
+            if newer is not None and stat.st_mtime < newer:
+                continue
+            if older is not None and stat.st_mtime > older:
+                continue
+            if min_bytes is not None and stat.st_size < min_bytes:
+                continue
+            if max_bytes is not None and stat.st_size > max_bytes:
+                continue
+            if needle is not None and (
+                stat.st_size > TEXT_SEARCH_MAX_BYTES or needle not in path.read_bytes().lower()
+            ):
+                continue
+            if len(hits) == limit:
+                return hits, True
+            hits.append(self._describe(path, stat))
+        return hits, False
+
+    def summary(self) -> dict[str, Any]:
+        files = list(self.files())
+        record = self.record()
+        return {
+            "scope": self.name,
+            "status": record.get("status", "open"),
+            "purpose": record.get("purpose"),
+            "classification": self.classification(),
+            "created_at": record.get("created_at"),
+            "created_by": record.get("created_by"),
+            "files": len(files),
+            "bytes": sum(p.stat().st_size for p in files),
+        }
+
+    # -- helpers ----------------------------------------------------------------------
+
+    def _describe(self, path: Path, stat: os.stat_result) -> dict[str, Any]:
+        return {
+            "scope": self.name,
+            "path": path.relative_to(self.root).as_posix(),
+            "bytes": stat.st_size,
+            "modified": _iso(stat.st_mtime),
+        }
+
+    def _inside(self, path: Path) -> bool:
+        root = os.path.normcase(os.path.realpath(self.root))
+        real = os.path.normcase(os.path.realpath(path))
+        return real == root or real.startswith(root + os.sep)
+
+    def _check_inside(self, path: Path) -> None:
+        if not self._inside(path):
+            raise _outside("it resolves outside the scope (a link?)")
+
+    def _write_record(self, record: dict[str, Any]) -> None:
+        self.record_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in record.items() if v]
+        tmp = self.record_path.with_suffix(".toml.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, self.record_path)
+
+
+def open_scope(
+    home: Path,
+    name: str,
+    *,
+    create: bool = False,
+    purpose: str | None = None,
+    classification: str | None = None,
+    created_by: str | None = None,
+) -> Scope:
+    """The scope ``name``; with ``create``, make it (and any missing parents) if needed."""
+    home = ensure_outside_worktree(Path(home))
+    scope = Scope(home, check_scope_name(name))
+    if classification is not None and classification not in CLASSIFICATIONS:
+        raise _invalid(
+            "INVALID_PARAMS", f"classification must be one of {', '.join(CLASSIFICATIONS)}"
+        )
+    if scope.record_path.exists():
+        return scope
+    if not create:
+        raise _invalid("SCOPE_NOT_FOUND", f"No scope {name!r}. See `debox storage list`.")
+    parts = name.split("/")
+    for depth in range(1, len(parts)):  # parents exist as scopes too, so listing finds them
+        parent = Scope(home, "/".join(parts[:depth]))
+        if not parent.record_path.exists():
+            parent._write_record({"status": "open", "created_at": _now()})
+    scope.root.mkdir(parents=True, exist_ok=True)
+    scope._write_record(
+        {
+            "status": "open",
+            "purpose": purpose,
+            "classification": classification,
+            "created_by": created_by,
+            "created_at": _now(),
+        }
+    )
+    return scope
+
+
+def all_scopes(home: Path) -> list[Scope]:
+    base = Path(home) / SCOPES_DIR
+    names = sorted(p.relative_to(base).with_suffix("").as_posix() for p in base.rglob("*.toml"))
+    return [Scope(Path(home), n) for n in names]
+
+
+def children(scope: Scope) -> list[Scope]:
+    return [s for s in all_scopes(scope.home) if s.name.startswith(scope.name + "/")]
+
+
+# -- trash ----------------------------------------------------------------------------
+
+
+def trash(scope: Scope, relative: str | None) -> str:
+    """Move a file or folder (or the whole scope with its children) to the trash."""
+    if relative:
+        source = scope.path(relative, parents=False)
+        if not source.exists():
+            raise _invalid("NOT_FOUND", f"No {relative!r} in scope {scope.name}.")
+    else:
+        source = scope.root
+    trash_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
+    slot = scope.home / FILES_DIR / TRASH_DIR / trash_id
+    slot.mkdir(parents=True)
+    records = {}
+    if not relative:  # the scope itself goes, with its children's records
+        for s in [scope, *children(scope)]:
+            records[s.name] = s.record()
+    item = {"scope": scope.name, "path": relative, "deleted_at": _now(), "records": records}
+    (slot / "item.json").write_text(json.dumps(item, ensure_ascii=False), encoding="utf-8")
+    if source.exists():
+        shutil.move(source, slot / "data")
+    for name in records:
+        Scope(scope.home, name).record_path.unlink(missing_ok=True)
+    return trash_id
+
+
+def restore(home: Path, trash_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9T]{15}-[0-9a-f]{8}", trash_id or ""):
+        raise _invalid("NOT_FOUND", "No such trash item.")
+    slot = Path(home) / FILES_DIR / TRASH_DIR / trash_id
+    try:
+        item = json.loads((slot / "item.json").read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise _invalid("NOT_FOUND", "No such trash item.") from exc
+    scope = Scope(Path(home), item["scope"])
+    target = scope.path(item["path"]) if item["path"] else scope.root
+    if target.exists() and (item["path"] or any(target.iterdir())):
+        raise _invalid("FILE_EXISTS", f"{item['scope']}/{item['path'] or ''} exists again.")
+    if (slot / "data").exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target.rmdir()
+        shutil.move(slot / "data", target)
+    for name, record in item["records"].items():
+        Scope(Path(home), name)._write_record(record)
+    if not item["path"] and not scope.record_path.exists():
+        scope._write_record({"status": "open", "created_at": _now()})
+    shutil.rmtree(slot)
+    return item
+
+
+def trash_items(home: Path) -> list[dict[str, Any]]:
+    base = Path(home) / FILES_DIR / TRASH_DIR
+    out = []
+    for slot in sorted(base.glob("*/item.json")):
+        item = json.loads(slot.read_text(encoding="utf-8"))
+        out.append(
+            {
+                "trash_id": slot.parent.name,
+                "scope": item["scope"],
+                "path": item["path"],
+                "deleted_at": item["deleted_at"],
+            }
+        )
+    return out
+
+
+def empty_trash(home: Path, older_than_days: int, *, dry_run: bool) -> list[str]:
+    cutoff = time.time() - older_than_days * 86400
+    removed = []
+    for item in trash_items(home):
+        deleted = datetime.fromisoformat(item["deleted_at"]).timestamp()
+        if deleted < cutoff:
+            removed.append(item["trash_id"])
+            if not dry_run:
+                shutil.rmtree(Path(home) / FILES_DIR / TRASH_DIR / item["trash_id"])
+    return removed
+
+
+def _age(text: str) -> float:
+    match = AGE.match(text or "")
+    if not match:
+        raise _invalid("INVALID_PARAMS", "ages look like 30m, 24h or 7d")
+    return int(match[1]) * AGE_SECONDS[match[2]]
+
+
+def _iso(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, UTC).isoformat(timespec="seconds")
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _outside(detail: str) -> HandlerError:
+    return _invalid("PATH_OUTSIDE_SCOPE", f"Path refused: {detail}.")
+
+
+def _invalid(code: str, message: str) -> HandlerError:
+    return HandlerError(ErrorCategory.INVALID_INPUT, code, message)

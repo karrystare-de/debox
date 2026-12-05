@@ -16,6 +16,8 @@ from debox.modules.database import handlers as database_handlers
 from debox.registry import handlers as registry_handlers
 from debox.runtime import Dispatcher
 from debox.state import init as state_init
+from debox.storage import StorageProvider
+from debox.storage import handlers as storage_handlers
 from debox.vault import handlers as vault_handlers
 from debox.vault.profiles import VaultResolver
 
@@ -32,8 +34,10 @@ def build_dispatcher(
     *,
     adapters: AdapterRegistry | None = None,
     profiles: database_handlers.ProfileResolver | None = None,
+    storage: StorageProvider | None = None,
 ) -> Dispatcher:
-    """``profiles`` resolves ``profile=`` for ``db.*``; the default reads the vault."""
+    """``profiles`` resolves ``profile=`` for ``db.*`` (default: the vault); ``storage``
+    hands out storage scopes (default: under ``DEBOX_HOME``)."""
     registry = adapters if adapters is not None else default_adapters()
     dispatcher = Dispatcher(settings)
     dispatcher.register(ListOperations.name, lambda: ListOperations(dispatcher, registry))
@@ -43,6 +47,7 @@ def build_dispatcher(
     state_init.register(dispatcher)
     vault_handlers.register(dispatcher, registry)
     registry_handlers.register(dispatcher)
+    storage_handlers.register(dispatcher, storage if storage is not None else StorageProvider())
     return dispatcher
 
 
