@@ -15,6 +15,10 @@ schema) and ``output`` (snapshot directory; default
 ``$DEBOX_HOME/artifacts/catalog/<run_id>``, with ``DEBOX_HOME`` defaulting to
 ``~/.debox``). ``db.extract`` params are listed on ``ExtractHandler``.
 
+With a ``ProfileResolver`` injected (the vault, by default), ``profile`` names a saved
+connection profile whose params sit under the explicit ones; ``platform`` may then be
+omitted.
+
 Passwords are never params: adapters read them from an environment variable or a
 terminal prompt.
 """
@@ -30,7 +34,7 @@ import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from debox.contracts import Artifact, ErrorCategory, Issue, SourceReference, Status
 from debox.contracts.catalog import COLLECTED, DENIED, SNAPSHOT_FILENAME, UNSUPPORTED
@@ -58,7 +62,19 @@ if TYPE_CHECKING:
     from debox.runtime import Dispatcher
 
 
-def register(dispatcher: Dispatcher, adapters: AdapterRegistry) -> None:
+class ProfileResolver(Protocol):
+    """Looks up a stored connection profile (``debox.vault``) and records its use."""
+
+    def resolve(
+        self, settings: Mapping[str, Any], ref: str, *, operation: str, run_id: str | None
+    ) -> Any:
+        """An object with ``name``, ``platform`` and ``params``; raises ``HandlerError``."""
+        ...
+
+
+def register(
+    dispatcher: Dispatcher, adapters: AdapterRegistry, profiles: ProfileResolver | None = None
+) -> None:
     for cls in (
         ConnectionTestHandler,
         PermissionsHandler,
@@ -66,7 +82,9 @@ def register(dispatcher: Dispatcher, adapters: AdapterRegistry) -> None:
         ExtractHandler,
         DdlHandler,
     ):
-        dispatcher.register(cls.name, lambda cls=cls: cls(adapters), safety_tier=cls.safety_tier)
+        dispatcher.register(
+            cls.name, lambda cls=cls: cls(adapters, profiles), safety_tier=cls.safety_tier
+        )
 
 
 class DatabaseHandler(Handler):
@@ -80,9 +98,10 @@ class DatabaseHandler(Handler):
     capability: ClassVar[str]
     extra_params: ClassVar[frozenset[str]] = frozenset()
 
-    def __init__(self, adapters: AdapterRegistry) -> None:
+    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
         super().__init__()
         self._adapters = adapters
+        self._profiles = profiles
         self._connections: list[Any] = []
         self._connections_lock = threading.Lock()
 
@@ -106,6 +125,30 @@ class DatabaseHandler(Handler):
                 connection.close()
 
     # -- helpers for subclasses -------------------------------------------------------
+
+    def _params(self, request: Request) -> Mapping[str, Any]:
+        """Request params with a ``profile`` expanded: stored params under explicit ones.
+
+        Without a resolver, ``profile`` is only a label for the result's target.
+        """
+        params, ref = request.params, request.params.get("profile")
+        if self._profiles is None or ref is None:
+            return params
+        if not isinstance(ref, str):
+            raise HandlerError(
+                ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "profile must be a string"
+            )
+        profile = self._profiles.resolve(
+            self.context.settings, ref, operation=self.name, run_id=request.run_id
+        )
+        platform = params.get("platform", profile.platform)
+        if platform != profile.platform:
+            raise HandlerError(
+                ErrorCategory.INVALID_INPUT,
+                "PROFILE_PLATFORM_MISMATCH",
+                f"Profile {profile.name!r} is for {profile.platform!r}, not {platform!r}.",
+            )
+        return {**profile.params, **params, "platform": platform, "profile": profile.name}
 
     def _adapter(self, params: Mapping[str, Any]) -> tuple[DatabaseAdapter, Any]:
         """Resolve the adapter and its capability component, then check the driver."""
@@ -159,8 +202,9 @@ class ConnectionTestHandler(DatabaseHandler):
     capability = CONNECTION_TEST
 
     def on_handle(self, request: Request) -> Outcome:
-        adapter, probe = self._adapter(request.params)
-        settings = self._settings(adapter, request.params)
+        params = self._params(request)
+        adapter, probe = self._adapter(params)
+        settings = self._settings(adapter, params)
         report = probe.run(settings)
 
         metrics: dict[str, int | float] = {
@@ -200,7 +244,7 @@ class PermissionsHandler(DatabaseHandler):
     extra_params = frozenset({"tables", "routines", "required_privileges"})
 
     def on_handle(self, request: Request) -> Outcome:
-        params = request.params
+        params = self._params(request)
         adapter, inspector = self._adapter(params)
         try:
             requirements = inspector.parse_requirements(
@@ -284,8 +328,8 @@ class CatalogHandler(DatabaseHandler):
     capability = CATALOG
     extra_params = frozenset({"schemas", "output"})
 
-    def __init__(self, adapters: AdapterRegistry) -> None:
-        super().__init__(adapters)
+    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
+        super().__init__(adapters, profiles)
         self._writer: SnapshotWriter | None = None
 
     def on_shutdown(self) -> None:
@@ -295,7 +339,7 @@ class CatalogHandler(DatabaseHandler):
             writer.discard()
 
     def on_handle(self, request: Request) -> Outcome:
-        params = request.params
+        params = self._params(request)
         adapter, collector = self._adapter(params)
         try:
             schemas = collector.parse_schemas(_strings(params, "schemas"))
@@ -447,8 +491,8 @@ class ExtractHandler(DatabaseHandler):
         }
     )
 
-    def __init__(self, adapters: AdapterRegistry) -> None:
-        super().__init__(adapters)
+    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
+        super().__init__(adapters, profiles)
         self._writer: DatasetWriter | None = None
         self._fetching: tuple[Any, Any] | None = None  # (reader, connection)
 
@@ -463,7 +507,7 @@ class ExtractHandler(DatabaseHandler):
             writer.discard()
 
     def on_handle(self, request: Request) -> Outcome:
-        params = request.params
+        params = self._params(request)
         adapter, reader = self._adapter(params)
         spec = _extract_spec(params)
         home = ensure_outside_worktree(self._home())
@@ -640,8 +684,8 @@ class DdlHandler(DatabaseHandler):
     capability = DDL
     extra_params = frozenset({"schemas", "dataset"})
 
-    def __init__(self, adapters: AdapterRegistry) -> None:
-        super().__init__(adapters)
+    def __init__(self, adapters: AdapterRegistry, profiles: ProfileResolver | None = None) -> None:
+        super().__init__(adapters, profiles)
         self._writer: DatasetWriter | None = None
 
     def on_shutdown(self) -> None:
@@ -651,7 +695,7 @@ class DdlHandler(DatabaseHandler):
             writer.discard()
 
     def on_handle(self, request: Request) -> Outcome:
-        params = request.params
+        params = self._params(request)
         adapter, exporter = self._adapter(params)
         try:
             schemas = exporter.parse_schemas(_strings(params, "schemas"))

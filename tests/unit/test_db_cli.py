@@ -54,11 +54,9 @@ def test_password_flag_does_not_exist(capsys):
     assert "unrecognized arguments" in capsys.readouterr().err
 
 
-def test_platform_is_required(capsys):
-    with pytest.raises(SystemExit) as exc:
-        main(["db", "test-connection", "--dsn", "db/svc"])
-    assert exc.value.code == 2
-    assert "--platform" in capsys.readouterr().err
+def test_platform_is_required_without_a_profile(capsys):
+    assert main(["db", "test-connection", "--dsn", "db/svc", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["errors"][0]["code"] == "PLATFORM_REQUIRED"
 
 
 def test_unknown_platform_is_unsupported(capsys):

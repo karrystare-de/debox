@@ -237,8 +237,8 @@ def _connection_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("connection")
     group.add_argument(
         "--platform",
-        required=True,
-        help="database platform, e.g. oracle (see `debox operations`)",
+        help="database platform, e.g. oracle (see `debox operations`); taken from --profile "
+        "when given",
     )
     group.add_argument("--dsn", help="Easy Connect string, TNS alias or descriptor")
     group.add_argument("--host", help="database host (with --service)")
@@ -251,10 +251,11 @@ def _connection_arguments(parser: argparse.ArgumentParser) -> None:
         help="environment variable holding the password (Oracle default "
         "DEBOX_ORACLE_PASSWORD); without it, you are prompted on a terminal",
     )
+    group.add_argument("--timeout", type=float, help="connect timeout in seconds (default 10)")
     group.add_argument(
-        "--timeout", type=float, default=10.0, help="connect timeout in seconds (default 10)"
+        "--profile",
+        help="saved connection profile (see `debox vault`); other options override its values",
     )
-    group.add_argument("--profile", help="profile name recorded in the result's target")
     # Also accept --json after the subcommand; SUPPRESS keeps the top-level value otherwise.
     parser.add_argument(
         "--json",
