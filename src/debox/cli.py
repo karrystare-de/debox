@@ -32,6 +32,7 @@ from debox.runs import cli as runs_cli
 from debox.runtime import Dispatcher, DispatchResult
 from debox.state import cli as state_cli
 from debox.storage import cli as storage_cli
+from debox.toolkit import cli as toolkit_cli
 from debox.vault import cli as vault_cli
 from debox.workbench import cli as workbench_cli
 
@@ -56,6 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     vault_cli.register(sub)
     registry_cli.register(sub)
     storage_cli.register(sub)
+    toolkit_cli.register(sub)
     runs_cli.register(sub)
     dataset_cli.register(sub)
     workbench_cli.register(sub)

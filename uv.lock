@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.12.*"
 
 [[package]]
@@ -317,6 +317,9 @@ oracle = [
 postgres = [
     { name = "psycopg", extra = ["binary"] },
 ]
+toolkit = [
+    { name = "debox-kit" },
+]
 vault = [
     { name = "keyring" },
 ]
@@ -329,6 +332,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "debox-kit", marker = "extra == 'toolkit'", editable = "toolkit" },
     { name = "duckdb", marker = "extra == 'data'", specifier = ">=1.1" },
     { name = "ipykernel", marker = "extra == 'notebook'", specifier = ">=6" },
     { name = "jupyterlab", marker = "extra == 'notebook'", specifier = ">=4" },
@@ -339,7 +343,20 @@ requires-dist = [
     { name = "pyarrow", marker = "extra == 'data'", specifier = ">=17" },
     { name = "tzdata", marker = "sys_platform == 'win32' and extra == 'data'" },
 ]
-provides-extras = ["oracle", "postgres", "data", "vault", "notebook"]
+provides-extras = ["oracle", "postgres", "data", "vault", "toolkit", "notebook"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8" },
+    { name = "ruff", specifier = ">=0.8" },
+]
+
+[[package]]
+name = "debox-kit"
+version = "0.1.0"
+source = { editable = "toolkit" }
+
+[package.metadata]
 
 [package.metadata.requires-dev]
 dev = [
