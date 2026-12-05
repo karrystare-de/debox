@@ -27,6 +27,7 @@ from debox.contracts import ErrorCategory, ExecutionResult, ExitCode, Issue, Sta
 from debox.handlers import build_dispatcher
 from debox.modules.database import cli as db_cli
 from debox.runtime import Dispatcher, DispatchResult
+from debox.state import cli as state_cli
 
 # A subcommand turns parsed args into (operation name, params).
 CommandBuilder = Callable[[argparse.Namespace], tuple[str, dict[str, Any]]]
@@ -45,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     ops.set_defaults(build=lambda args: ("system.operations", {}))
 
     db_cli.register(sub)
+    state_cli.register(sub)
 
     return parser
 

@@ -20,6 +20,12 @@ Database drivers are optional extras (`uv sync --extra oracle`) and disposable t
 databases run in Docker; tests that need them are marked `integration` and are skipped
 unless selected. See [`connections/oracle/`](connections/oracle/README.md) for the Oracle tools.
 
+`uv run debox init` creates the debox home (`$DEBOX_HOME`, default `~/.debox`, mode 0700)
+with `config/settings.toml` copied from the pristine `src/debox/templates/`. It never
+overwrites a file and reports unknown or mistyped settings. The home must be outside every
+Git worktree. Every kind of file kept there is declared with its backup class in
+`debox.state.inventory`.
+
 ## Layout
 
 | Path | Contents |

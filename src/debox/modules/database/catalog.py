@@ -32,6 +32,12 @@ from debox.contracts.catalog import (
     SnapshotDataset,
 )
 from debox.contracts.manifest import ManifestFile
+from debox.state.inventory import DATA, REBUILDABLE, StateItem
+
+STATE_ITEMS = (
+    StateItem("artifacts/catalog/*", DATA, "dir", "catalog snapshots (default location)"),
+    StateItem("artifacts/catalog/.*", REBUILDABLE, "dir", "interrupted snapshot staging"),
+)
 
 
 @dataclass
