@@ -330,6 +330,7 @@ def open_db(path: Path, migrations: list[str]) -> sqlite3.Connection:
   - **File mode:** new files are created `0600` before SQLite opens them.
   - **Transactions:** callers open their own with `BEGIN` / `COMMIT`.
   - **WAL files:** the `-wal` and `-shm` files belong to their database's inventory item; each area declares this when it adds a database (vault, registry).
+  - **WAL switch retried:** switching a fresh file to WAL fails at once with `SQLITE_BUSY` while another connection holds it (the busy timeout does not apply), so it is retried for up to the busy timeout.
 
 ### Task 2.3: Connection vault (`vault.*`)
 
@@ -346,10 +347,20 @@ CREATE TABLE connection_tests (run_id TEXT PRIMARY KEY, profile_id TEXT NOT NULL
 CREATE TABLE access_history (profile_id TEXT NOT NULL, operation TEXT NOT NULL, run_id TEXT, at TEXT NOT NULL);
 ```
 
-- [ ] Handlers: `vault.add`, `vault.list`, `vault.show`, `vault.search`, `vault.edit`, `vault.rename` (keeps the id), `vault.clone`, `vault.archive`. `params_json` is validated against `adapter.connection_params` through the injected `AdapterRegistry`. `password`/`pwd`/`secret*` keys are refused (`SECRET_IN_SETTINGS`). The classification default comes from `settings.classification.by_environment`.
-- [ ] **Profile resolution for `db.*`:** inject a `ProfileResolver` into the database handlers (`build_dispatcher(..., profiles=…)`), the same constructor-injection pattern as adapters. When params contain `profile`, `DatabaseHandler._settings` merges the stored params under the explicit ones (explicit wins) and asks the resolver for the secret. Without the vault (resolver `None`), explicit params plus env/prompt keep working, so tools stay usable on their own. Every use writes `access_history` and fills `Target.profile` / `Target.user`.
-- [ ] Tests (fake adapter): rename keeps the id; alias/name/id resolution; secret keys refused; `db.connection_test` with `profile=` reaches the fake adapter with the merged params.
-- [ ] Commit: `feat: connection vault and profile resolution`.
+- [x] Handlers: `vault.add`, `vault.list`, `vault.show`, `vault.search`, `vault.edit`, `vault.rename` (keeps the id), `vault.clone`, `vault.archive`. `params_json` is validated against `adapter.connection_params` through the injected `AdapterRegistry`. `password`/`pwd`/`secret*` keys are refused (`SECRET_IN_SETTINGS`). The classification default comes from `settings.classification.by_environment`.
+- [x] **Profile resolution for `db.*`:** inject a `ProfileResolver` into the database handlers (`build_dispatcher(..., profiles=…)`), the same constructor-injection pattern as adapters. When params contain `profile`, `DatabaseHandler._settings` merges the stored params under the explicit ones (explicit wins) and asks the resolver for the secret. Without the vault (resolver `None`), explicit params plus env/prompt keep working, so tools stay usable on their own. Every use writes `access_history` and fills `Target.profile` / `Target.user`.
+- [x] Tests (fake adapter): rename keeps the id; alias/name/id resolution; secret keys refused; `db.connection_test` with `profile=` reaches the fake adapter with the merged params.
+- [x] Commit: `feat: connection vault and profile resolution`.
+
+  *As built:*
+  - **Rename** leaves the old name as an alias, so scripts that used it keep working; a profile can take its own old name back. Names and aliases share one namespace.
+  - **Search** is a case-insensitive "every word appears somewhere" match over name, platform, environment, tags, params and aliases. No FTS table: the vault is small.
+  - **Clone** copies params, environment, classification and tags, never the secret binding.
+  - **Archived** profiles are hidden from `list` (unless `include_archived`) and refused by `db.*` (`PROFILE_ARCHIVED`).
+  - **Resolution** happens before the adapter is chosen, so `--platform` is optional with `--profile` (`PROFILE_PLATFORM_MISMATCH` if both disagree). The canonical name, not the alias used, goes into `Target.profile`. Resolving never creates the vault file. `build_dispatcher` defaults to `VaultResolver`; handlers built directly (unit tests) have no resolver and treat `profile` as a label.
+  - **Secrets:** stored params never contain one; the adapter still reads the password from `password_env` or a prompt. Asking the resolver for the bound secret arrives with the keyring in task 2.4.
+  - **Classification default** reads `config/settings.toml` directly, since settings are not yet loaded into the Dispatcher.
+  - `db` CLI: `--timeout` no longer defaults on the command line, so a profile's stored timeout is not overridden.
 
 ### Task 2.4: Keyring secrets (`vault.bind`, `vault.rotate`, `vault.test`)
 

@@ -1,7 +1,7 @@
 """Built-in handlers and the registry used by the CLI.
 
-Dependencies are injected here: database handlers receive an ``AdapterRegistry``,
-so tests and embedders can pass their own adapters (or fakes) to
+Dependencies are injected here: database handlers receive an ``AdapterRegistry``
+and a ``ProfileResolver``, so tests and embedders can pass their own adapters (or fakes) to
 ``build_dispatcher(adapters=...)``.
 """
 
@@ -15,6 +15,8 @@ from debox.modules.database import AdapterRegistry
 from debox.modules.database import handlers as database_handlers
 from debox.runtime import Dispatcher
 from debox.state import init as state_init
+from debox.vault import handlers as vault_handlers
+from debox.vault.profiles import VaultResolver
 
 
 def default_adapters() -> AdapterRegistry:
@@ -28,12 +30,17 @@ def build_dispatcher(
     settings: Mapping[str, Any] | None = None,
     *,
     adapters: AdapterRegistry | None = None,
+    profiles: database_handlers.ProfileResolver | None = None,
 ) -> Dispatcher:
+    """``profiles`` resolves ``profile=`` for ``db.*``; the default reads the vault."""
     registry = adapters if adapters is not None else default_adapters()
     dispatcher = Dispatcher(settings)
     dispatcher.register(ListOperations.name, lambda: ListOperations(dispatcher, registry))
-    database_handlers.register(dispatcher, registry)
+    database_handlers.register(
+        dispatcher, registry, profiles if profiles is not None else VaultResolver()
+    )
     state_init.register(dispatcher)
+    vault_handlers.register(dispatcher, registry)
     return dispatcher
 
 

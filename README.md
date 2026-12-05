@@ -26,6 +26,13 @@ overwrites a file and reports unknown or mistyped settings. The home must be out
 Git worktree. Every kind of file kept there is declared with its backup class in
 `debox.state.inventory`.
 
+`uv run debox vault add dev --platform oracle --param dsn=db1/svc --param user=reader --env dev`
+saves a connection profile in `$DEBOX_HOME/vault/credentials.sqlite`. Profiles never hold
+passwords (`password`, `pwd` and `secret*` keys are refused); name the variable that holds it
+with `--param password_env=VAR`. Every `db` command then takes `--profile dev`, and its other
+options override the stored values. `debox vault list|show|search|edit|rename|clone|archive`
+manage profiles; a rename keeps the old name working as an alias.
+
 ## Layout
 
 | Path | Contents |
@@ -36,6 +43,7 @@ Git worktree. Every kind of file kept there is declared with its backup class in
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
+| `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |
 | `src/debox/modules/` | Feature modules, one per kind of source (`database` now; files, APIs and others later) |
 | `src/debox/modules/database/` | Database adapter interface, adapter registry, engine-neutral `db.*` handlers, catalog snapshot writer and `debox db ...` CLI |
 | `src/debox/modules/database/types/oracle/` | Oracle adapter: settings, error diagnosis, connection test, permissions probes and catalog collector |
