@@ -13,6 +13,7 @@ from typing import Any
 from debox.handlers.system import ListOperations
 from debox.modules.database import AdapterRegistry
 from debox.modules.database import handlers as database_handlers
+from debox.registry import handlers as registry_handlers
 from debox.runtime import Dispatcher
 from debox.state import init as state_init
 from debox.vault import handlers as vault_handlers
@@ -41,6 +42,7 @@ def build_dispatcher(
     )
     state_init.register(dispatcher)
     vault_handlers.register(dispatcher, registry)
+    registry_handlers.register(dispatcher)
     return dispatcher
 
 

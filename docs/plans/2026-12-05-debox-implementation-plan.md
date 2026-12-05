@@ -411,9 +411,19 @@ CREATE TABLE lookup_history (namespace TEXT, key TEXT, value_json TEXT, changed_
 CREATE VIRTUAL TABLE lookups_fts USING fts5(namespace, key, description, tags);  -- content-storing: contentless cannot DELETE
 ```
 
-- [ ] Handlers `registry.set/get/list/search/delete/history/export/import/diff`. Import previews by default. History and FTS rows are written in the same transaction. The `defaults` namespace joins precedence under `settings.toml`.
-- [ ] Test, the docs' example: `debox.run("registry.set", {"namespace": "mappings", "key": "currency", "value": {"704": "VND", "840": "USD"}})`, then get.
-- [ ] Commit: `feat: lookup registry`.
+- [x] Handlers `registry.set/get/list/search/delete/history/export/import/diff`. Import previews by default. History and FTS rows are written in the same transaction. The `defaults` namespace joins precedence under `settings.toml`.
+- [x] Test, the docs' example: `debox.run("registry.set", {"namespace": "mappings", "key": "currency", "value": {"704": "VND", "840": "USD"}})`, then get.
+- [x] Commit: `feat: lookup registry`.
+
+  *As built:*
+  - **Migration 1** adds a `value` column to `lookups_fts`, so values are searchable (`VND` finds the currency map), and an index on history. `registry.sqlite` and its `-wal`/`-shm` are in the state inventory.
+  - **Values** are any JSON (no NaN, at most 1 MiB). Keys inside values that look like secrets are refused (`SECRET_IN_SETTINGS`), as in the vault.
+  - **`set`** keeps tags and description unless given; setting the same value again is a no-op with no history row (`changed: false`). `delete` keeps a history row.
+  - **`diff`** compares two namespaces (for example `mappings-dev` and `mappings-prod`): keys only on one side and keys whose values differ. Comparing a file with the registry is the import preview.
+  - **Import** checks the whole file first and previews by default (`added`, `changed`, `unchanged`); `apply` writes added and changed entries in one transaction.
+  - **CLI:** `debox registry set NS KEY VALUE` stores text (so `007` keeps its zeros); `--json-value` parses JSON.
+  - **Deferred:** the `defaults` namespace joining settings precedence waits until settings are loaded into the Dispatcher (not yet wired; see task 2.1).
+  - `write_new` (new 0600 file, never overwritten, outside worktrees) moved to `debox.state.files`, and the SQLite `transaction()` helper to `debox.state.sqlite`, shared by the vault and registry.
 
 ### Task 2.6A: File storage scopes (`storage.*`)
 

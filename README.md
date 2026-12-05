@@ -47,6 +47,11 @@ nothing. Keyring notes:
 - Headless Linux needs a Secret Service (for example `gnome-keyring` with a D-Bus session).
   Without one, use `--password-env` instead.
 
+`debox registry set mappings currency '{"704": "VND"}' --json-value` keeps a namespaced lookup
+value in `$DEBOX_HOME/state/registry.sqlite`, with history. `get`, `list`, `search`, `delete`,
+`history`, `diff` (two namespaces), `export` and `import` (preview first, `--apply` writes)
+manage them. Lookups never hold secrets.
+
 ## Layout
 
 | Path | Contents |
@@ -57,6 +62,7 @@ nothing. Keyring notes:
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
+| `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
 | `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |
 | `src/debox/modules/` | Feature modules, one per kind of source (`database` now; files, APIs and others later) |
 | `src/debox/modules/database/` | Database adapter interface, adapter registry, engine-neutral `db.*` handlers, catalog snapshot writer and `debox db ...` CLI |

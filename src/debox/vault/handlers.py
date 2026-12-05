@@ -14,6 +14,7 @@ from debox.contracts import Artifact, ErrorCategory, Issue, Status
 from debox.runtime import Handler, HandlerError, Outcome, Request
 from debox.state import paths
 from debox.state import settings as settings_file
+from debox.state.files import write_new
 
 from . import portable, secrets
 from .profiles import Profile, ProfileStore, check_params
@@ -331,7 +332,7 @@ class ExportHandler(VaultHandler):
         if not profiles:
             raise _invalid("NO_PROFILES", "No profile matches.")
         document = portable.export_profiles(store, profiles)
-        path = portable.write_new(params["path"], document)
+        path = write_new(params["path"], document)
         rebind = [p["name"] for p in document["profiles"] if p["rebind_required"]]
         return Outcome(
             metrics={"profiles": len(profiles)},

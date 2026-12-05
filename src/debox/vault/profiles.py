@@ -15,7 +15,7 @@ import re
 import sqlite3
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,7 +25,7 @@ from debox.contracts import ErrorCategory
 from debox.runtime import HandlerError
 from debox.state import paths
 from debox.state.inventory import PRIMARY, REBUILDABLE, StateItem
-from debox.state.sqlite import open_db
+from debox.state.sqlite import open_db, transaction
 
 VAULT_FILE = "vault/credentials.sqlite"
 
@@ -302,19 +302,9 @@ class ProfileStore:
 
     # -- helpers ----------------------------------------------------------------------
 
-    @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> AbstractContextManager[None]:
         """One write transaction; store methods called inside it join it."""
-        if self.con.in_transaction:
-            yield
-            return
-        self.con.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self.con.execute("ROLLBACK")
-            raise
-        self.con.execute("COMMIT")
+        return transaction(self.con)
 
     def _check_free(self, name: str) -> None:
         if not PROFILE_NAME.match(name):
