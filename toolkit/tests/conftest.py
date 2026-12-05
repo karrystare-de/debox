@@ -43,3 +43,34 @@ def make_tool(tmp_path):
         return path
 
     return make
+
+
+@pytest.fixture
+def oracle_tool():
+    from debox_kit.catalog import find_tools_dir, get_tool
+
+    return get_tool(find_tools_dir(cwd=Path(__file__).parent), "oracle")
+
+
+@pytest.fixture
+def make_tool_in_git_repo(tmp_path, make_tool):
+    import shutil
+    import subprocess
+
+    from debox_kit.catalog import ToolsSource, get_tool
+
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    def make():
+        path = make_tool()
+        git = ["git", "-C", str(tmp_path)]
+        subprocess.run([*git, "init", "-q", "--object-format=sha256"], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run(
+            [*git, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "t"],
+            check=True,
+        )
+        return get_tool(ToolsSource(path.parent, "override"), path.name)
+
+    return make
