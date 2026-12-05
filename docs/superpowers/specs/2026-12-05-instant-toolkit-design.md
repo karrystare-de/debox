@@ -1,6 +1,6 @@
 # Instant toolkit: design
 
-Date: 2026-12-05 · Status: draft for review · Branch: `claude/project-thread-kt1u9v`
+Date: 2026-12-05 · Status: ready for approval · Branch: `claude/project-thread-kt1u9v`
 
 ## Intent
 
@@ -165,6 +165,14 @@ All zips unpack into one top folder, `oracle/`.
   with `[tool.uv] offline = true`, `no-index = true`, `find-links = ["wheels"]` and
   `python-downloads = "never"`. The wrapper points uv at the bundled Python. The first run
   creates `.venv` offline.
+
+**Oracle Instant Client (user decision: optional flag, off by default).** `kit fetch oracle
+--mode package --with-client` also bundles Oracle Instant Client Basic Light for the target in
+`instantclient/` (about 80 MB), and sets `ORACLE_CLIENT_LIB_DIR=./instantclient` as a commented
+default in the zip's `.env`. When it is bundled, the thick-mode hints in the error table point
+there. Without the flag, the hints say to install Instant Client. The flag is only valid with
+package mode and tools whose `[tool.kit]` declares `client = "oracle-instantclient"`. The
+download is cached like the other runtimes. Its licence terms are shown once at fetch time.
 
 The source `pyproject.toml` stays unchanged. Only the copy in the package zip is rewritten.
 Verified locally: uv 0.11 reads `offline`, `no-index`, `find-links` and `python-downloads` from
