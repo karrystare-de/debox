@@ -1,0 +1,115 @@
+"""`debox storage ...`: maps arguments to the ``storage.*`` operations."""
+
+from __future__ import annotations
+
+import argparse
+from typing import Any
+
+
+def register(subparsers: argparse._SubParsersAction) -> None:
+    storage = subparsers.add_parser(
+        "storage", help="storage scopes: persistent folders for files tools fetch or write"
+    )
+    commands = storage.add_subparsers(dest="storage_command", metavar="COMMAND")
+
+    create = _command(commands, "create", "create a scope (parents are created too)")
+    create.add_argument("scope", help="scope path, e.g. downloads/bank")
+    create.add_argument("--purpose")
+    create.add_argument(
+        "--classification", choices=("public", "internal", "confidential", "restricted")
+    )
+    create.set_defaults(
+        build=lambda a: (
+            "storage.create",
+            _drop_none(scope=a.scope, purpose=a.purpose, classification=a.classification),
+        )
+    )
+
+    ls_scopes = _command(commands, "list", "list scopes, open ones first")
+    ls_scopes.add_argument("--status", choices=("open", "done", "archived"))
+    ls_scopes.set_defaults(build=lambda a: ("storage.list", _drop_none(status=a.status)))
+
+    show = _command(commands, "show", "show a scope: status, size, children and folder")
+    show.add_argument("scope")
+    show.set_defaults(build=lambda a: ("storage.show", {"scope": a.scope}))
+
+    ls = _command(commands, "ls", "list a folder inside a scope")
+    ls.add_argument("scope")
+    ls.add_argument("path", nargs="?")
+    ls.set_defaults(build=lambda a: ("storage.ls", _drop_none(scope=a.scope, path=a.path)))
+
+    search = _command(commands, "search", "find files by name, age, size or text")
+    search.add_argument("--scope", help="only this scope and its children")
+    search.add_argument("--name", help="file name glob, e.g. 'stmt*.csv'")
+    search.add_argument("--text", help="text the file contains (files up to 10 MiB)")
+    search.add_argument("--newer-than", help="age such as 30m, 24h or 7d")
+    search.add_argument("--older-than", help="age such as 30m, 24h or 7d")
+    search.add_argument("--min-bytes", type=int)
+    search.add_argument("--max-bytes", type=int)
+    search.add_argument("--limit", type=int, help="at most this many hits (max 200)")
+    search.set_defaults(
+        build=lambda a: (
+            "storage.search",
+            _drop_none(
+                scope=a.scope,
+                name=a.name,
+                text=a.text,
+                newer_than=a.newer_than,
+                older_than=a.older_than,
+                min_bytes=a.min_bytes,
+                max_bytes=a.max_bytes,
+                limit=a.limit,
+            ),
+        )
+    )
+
+    mkdir = _command(commands, "mkdir", "create a folder inside a scope")
+    mkdir.add_argument("scope")
+    mkdir.add_argument("path")
+    mkdir.set_defaults(build=lambda a: ("storage.mkdir", {"scope": a.scope, "path": a.path}))
+
+    move = _command(commands, "move", "move a file or folder; never overwrites")
+    move.add_argument("scope")
+    move.add_argument("path")
+    move.add_argument("to_path")
+    move.add_argument("--to-scope", help="move into another scope")
+    move.set_defaults(
+        build=lambda a: (
+            "storage.move",
+            _drop_none(scope=a.scope, path=a.path, to_path=a.to_path, to_scope=a.to_scope),
+        )
+    )
+
+    delete = _command(commands, "delete", "move a file, folder or whole scope to the trash")
+    delete.add_argument("scope")
+    delete.add_argument("path", nargs="?")
+    delete.set_defaults(build=lambda a: ("storage.delete", _drop_none(scope=a.scope, path=a.path)))
+
+    restore = _command(commands, "restore", "restore from the trash (no id: list the trash)")
+    restore.add_argument("trash_id", nargs="?")
+    restore.set_defaults(build=lambda a: ("storage.restore", _drop_none(trash_id=a.trash_id)))
+
+    mark = _command(commands, "mark", "set a scope's status")
+    mark.add_argument("scope")
+    mark.add_argument("status", choices=("open", "done", "archived"))
+    mark.set_defaults(build=lambda a: ("storage.mark", {"scope": a.scope, "status": a.status}))
+
+    gc = _command(commands, "gc", "empty trash older than storage.trash_days")
+    gc.add_argument("--dry-run", action="store_true")
+    gc.set_defaults(build=lambda a: ("storage.gc", {"dry_run": a.dry_run}))
+
+
+def _command(commands: argparse._SubParsersAction, name: str, help_text: str):
+    parser = commands.add_parser(name, help=help_text, description=help_text.capitalize() + ".")
+    # Also accept --json after the subcommand; SUPPRESS keeps the top-level value otherwise.
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="print the structured execution result on stdout",
+    )
+    return parser
+
+
+def _drop_none(**values: Any) -> dict[str, Any]:
+    return {k: v for k, v in values.items() if v is not None}

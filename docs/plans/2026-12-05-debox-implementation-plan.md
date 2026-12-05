@@ -445,26 +445,35 @@ scope.duckdb_source("**/*.parquet")  # read_parquet([...]) literal with quotes d
 scope.mark("done")                   # open | done | archived
 ```
 
-- [ ] **Containment, checked when a path is handed out and in every management operation.** The real path (`os.path.realpath`, compared with `os.path.normcase` on Windows) must sit under the scope root's real path. `..`, absolute paths, and symlinks or junctions out are refused with `PATH_OUTSIDE_SCOPE`, and so are Windows reserved names. What code does with the returned `Path` afterwards is not policed.
-- [ ] **Multi-level:** a scope path is `/`-separated segments, each following the dataset-name rule. A child inherits its parent's classification unless it sets its own, and listing a parent includes its children.
-- [ ] **Not forgotten:** a scope is `open` until marked `done` or `archived`. `storage.list` shows open scopes first with their size, file count and age. `doctor` (Task 5.1) warns about open scopes older than `storage.open_warn_days`.
-- [ ] **Injection:** `build_dispatcher(..., storage=StorageProvider(home))`, the same pattern as adapters and profiles. A handler that writes files asks `self._storage.for_run(operation, run_id, scope=None)` and gets a scope: by default `<area>/<yyyy-mm-dd>/<run_id[:8]>`, or the one named by a `scope` param. Output-path options (`db.catalog --output` and later exports) default to a scope; explicit outside paths keep their `ensure_outside_worktree` check.
-- [ ] **DuckDB:** `ws.attach scope:downloads/sftp-bank/**/*.parquet --as bank` creates a view over the matched files.
-- [ ] **Handlers (all S0):**
+- [x] **Containment, checked when a path is handed out and in every management operation.** The real path (`os.path.realpath`, compared with `os.path.normcase` on Windows) must sit under the scope root's real path. `..`, absolute paths, and symlinks or junctions out are refused with `PATH_OUTSIDE_SCOPE`, and so are Windows reserved names. What code does with the returned `Path` afterwards is not policed.
+- [x] **Multi-level:** a scope path is `/`-separated segments, each following the dataset-name rule. A child inherits its parent's classification unless it sets its own, and listing a parent includes its children.
+- [x] **Not forgotten:** a scope is `open` until marked `done` or `archived`. `storage.list` shows open scopes first with their size, file count and age. `doctor` (Task 5.1) warns about open scopes older than `storage.open_warn_days`.
+- [x] **Injection:** `build_dispatcher(..., storage=StorageProvider(home))`, the same pattern as adapters and profiles. A handler that writes files asks `self._storage.for_run(operation, run_id, scope=None)` and gets a scope: by default `<area>/<yyyy-mm-dd>/<run_id[:8]>`, or the one named by a `scope` param. Output-path options (`db.catalog --output` and later exports) default to a scope; explicit outside paths keep their `ensure_outside_worktree` check.
+- [x] **DuckDB:** `ws.attach scope:downloads/sftp-bank/**/*.parquet --as bank` creates a view over the matched files.
+- [x] **Handlers (all S0):**
   - `storage.create`, `storage.list` (a tree; `--status`), `storage.show` and `storage.ls`;
   - `storage.search`: name glob, size and age filters, and an optional text match over files up to 10 MiB, bounded to 200 hits;
   - `storage.mkdir` and `storage.move` (within or between scopes);
   - `storage.delete`, which moves to `files/.trash`, and `storage.restore`;
   - `storage.mark` and `storage.gc` (empties trash older than `trash_days`; `--dry-run`).
-- [ ] **Settings:** `[storage] trash_days = 7`, `open_warn_days = 14`.
-- [ ] **State items:** `state/scopes/**` (primary, file), `files/*` (data, dir; `*` skips `.trash`) and `files/.trash` (rebuildable, dir).
-- [ ] **Tests:**
+- [x] **Settings:** `[storage] trash_days = 7`, `open_warn_days = 14`.
+- [x] **State items:** `state/scopes/**` (primary, file), `files/*` (data, dir; `*` skips `.trash`) and `files/.trash` (rebuildable, dir).
+- [x] **Tests:**
   - escape attempts are refused: `..`, absolute paths, a symlink out and a junction on Windows CI;
   - a nested scope inherits its classification;
   - search across children;
   - delete → restore round trip;
   - DuckDB reads a scope under a path containing `Công Việc` and an apostrophe.
-- [ ] Commit: `feat: file storage scopes`.
+- [x] Commit: `feat: file storage scopes`.
+
+  *As built:*
+  - **API:** `open_scope(home, name, create=, purpose=, classification=, created_by=)` and `StorageProvider(home=None)`, whose `scope(settings, name)` and `for_run(settings, operation, run_id, scope=None)` take the dispatcher settings like `VaultResolver`. Creating a scope also records any missing parents, so `storage.list` shows the whole tree.
+  - **Path checks:** `scope.path()` refuses `..`, absolute paths, backslashes and drive letters, Windows reserved names and trailing dots/spaces, then compares real paths. A symlink out is refused, and listing and search skip it. `a/./b` normalizes to `a/b` and is allowed. Junctions are covered by the same real-path check; there is no Windows-only junction test (creating one needs `mklink` in CI).
+  - **Records** are written by hand as `key = "json-quoted value"` lines, which is valid TOML and needs no writer dependency.
+  - **Search** (`storage.search`) runs over every top-level scope, or one scope with its children, and reports `truncated` when the 200-hit cap cuts it short.
+  - **Trash:** `storage.delete` moves a file, a folder, or a whole scope with its children and their records into `files/.trash/<id>/`. `storage.restore` with no id lists the trash. `storage.gc` uses `storage.trash_days` from settings.toml.
+  - **DuckDB** joins the `data` extra (it was planned for the workbench); `duckdb_source()` is tested against DuckDB under a home containing `Công Việc` and an apostrophe.
+  - **Injection** is wired (`build_dispatcher(storage=…)`), but no handler writes through it yet. `db.extract` and `db.catalog` keep writing to `datasets/` and `artifacts/catalog/`. The first users are the workbench exports and the Phase 3 transports.
 
 ### Task 2.7: Run history (dispatcher hook)
 
