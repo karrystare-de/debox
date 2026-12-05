@@ -11,7 +11,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from debox.contracts import ErrorCategory
@@ -75,6 +76,21 @@ def _migrate_one(con: sqlite3.Connection, path: Path, migrations: Sequence[str])
         if con.in_transaction:
             con.execute("ROLLBACK")
         raise
+
+
+@contextmanager
+def transaction(con: sqlite3.Connection) -> Iterator[None]:
+    """A ``BEGIN IMMEDIATE`` write transaction; joins one that is already open."""
+    if con.in_transaction:
+        yield
+        return
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    con.execute("COMMIT")
 
 
 def fts_query(text: str) -> str:

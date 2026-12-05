@@ -26,6 +26,7 @@ from debox import __version__
 from debox.contracts import ErrorCategory, ExecutionResult, ExitCode, Issue, Status
 from debox.handlers import build_dispatcher
 from debox.modules.database import cli as db_cli
+from debox.registry import cli as registry_cli
 from debox.runtime import Dispatcher, DispatchResult
 from debox.state import cli as state_cli
 from debox.vault import cli as vault_cli
@@ -49,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     db_cli.register(sub)
     state_cli.register(sub)
     vault_cli.register(sub)
+    registry_cli.register(sub)
 
     return parser
 

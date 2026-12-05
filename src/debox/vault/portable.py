@@ -11,15 +11,13 @@ nothing; otherwise it applies ``skip``, ``rename`` or ``replace`` in one transac
 from __future__ import annotations
 
 import json
-import os
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from debox.contracts import ErrorCategory
 from debox.runtime import HandlerError
-from debox.state.guard import ensure_outside_worktree
 
 from .profiles import PROFILE_NAME, Profile, ProfileStore
 
@@ -51,20 +49,6 @@ def export_profiles(store: ProfileStore, profiles: Iterable[Profile]) -> dict[st
             for p in profiles
         ],
     }
-
-
-def write_new(path: Path, document: Mapping[str, Any]) -> Path:
-    """Write JSON to a new file (mode 0600) outside any worktree; never overwrite."""
-    path = ensure_outside_worktree(Path(path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as exc:
-        raise _invalid("FILE_EXISTS", f"{path.name} already exists; choose a new path.") from exc
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(document, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    return path
 
 
 def read_export(path: Path) -> list[dict[str, Any]]:
