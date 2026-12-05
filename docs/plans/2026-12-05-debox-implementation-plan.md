@@ -489,11 +489,20 @@ CREATE TABLE run_events (run_id TEXT NOT NULL REFERENCES runs(run_id), at TEXT N
   kind TEXT NOT NULL, detail_json TEXT);    -- phase | progress | timeout | cancel
 ```
 
-- [ ] `Dispatcher(…, run_store=None)` calls `run_store.started(request)` before `handle` and `run_store.finished(result)` after. With no store, behaviour is unchanged and existing tests are untouched. `HandlerContext.progress(**counters)` defaults to a no-op and is throttled to 10 s. Events also go to `logs/<run_id>.jsonl`.
-- [ ] Sanitizing: values under `binds`, `password`, `secret*` and `vault.*` `value` keys are replaced by sha256.
-- [ ] Handlers `runs.list [--failed]`, `runs.show`, `runs.retry RUN_ID` (re-dispatches the stored params with `attempt_of`; refused if hashed values are not supplied again).
-- [ ] Tests: crash → `running` → `abandoned` once the pid is gone; retry linkage; `db.extract` progress events.
-- [ ] Commit: `feat: persistent run history and retries`.
+- [x] `Dispatcher(…, run_store=None)` calls `run_store.started(request)` before `handle` and `run_store.finished(result)` after. With no store, behaviour is unchanged and existing tests are untouched. `HandlerContext.progress(**counters)` defaults to a no-op and is throttled to 10 s. Events also go to `logs/<run_id>.jsonl`.
+- [x] Sanitizing: values under `binds`, `password`, `secret*` and `vault.*` `value` keys are replaced by sha256.
+- [x] Handlers `runs.list [--failed]`, `runs.show`, `runs.retry RUN_ID` (re-dispatches the stored params with `attempt_of`; refused if hashed values are not supplied again).
+- [x] Tests: crash → `running` → `abandoned` once the pid is gone; retry linkage; `db.extract` progress events.
+- [x] Commit: `feat: persistent run history and retries`.
+
+  *As built:*
+  - **Package:** `debox.runs` (`store`, `handlers`, `cli`) rather than `state/runs.py`, following the area layout. Migration 2 also indexes `runs.started_at` and `run_events.run_id`.
+  - **Dispatcher:** `Dispatcher(run_store=...)` and `dispatch(..., attempt_of=)`. `build_dispatcher(runs=...)` defaults to a `RunStore` on `DEBOX_HOME`. A store error is logged as a warning and never fails the run. Ctrl-C or SIGTERM during a run records `failed` + `CANCELLED` with a `cancel` event before re-raising. (The CLI's printed cancelled result still carries its own run id.)
+  - **Progress:** `HandlerContext.progress(**counters)` routes to the handler's current run and is throttled with the dispatcher's clock (10 s). `db.extract` reports `rows` and `arrow_bytes` after every batch. Only `progress` and `cancel` events exist so far.
+  - **Nothing is recorded until `DEBOX_HOME` exists,** so a stray command never creates it. While fixing this, `open_db` now creates missing state folders with mode `0700`.
+  - **Abandoned:** reading the history marks `running` rows abandoned when their pid is gone (POSIX `kill(pid, 0)`, Windows `OpenProcess`; the current process is never reaped) or their heartbeat is over 24 h old (pid reuse).
+  - **Retry:** `runs.retry RUN_ID [params]` merges supplied params over the stored ones. Any value still hashed gives `RETRY_NEEDS_VALUES` with its dotted path. `runs.*` and running runs are not retried. CLI: `debox runs retry ID --bind d=2026-12-01 [--params-json '{...}']`.
+  - **Tests** get an isolated `DEBOX_HOME` (autouse fixture in `tests/conftest.py`), so no test touches `~/.debox`.
 
 ### Task 2.8: Dataset registry (`dataset.*`)
 

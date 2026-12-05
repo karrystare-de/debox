@@ -23,7 +23,7 @@ BUSY_TIMEOUT_MS = 5000
 
 def open_db(path: Path, migrations: Sequence[str]) -> sqlite3.Connection:
     """Open (creating with mode 0600) and migrate ``path``. Autocommit; use ``BEGIN``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    os.makedirs(path.parent, mode=0o700, exist_ok=True)  # state folders are private
     if not path.exists():
         os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))  # private before any data
     con = sqlite3.connect(path, autocommit=True)  # explicit transactions only

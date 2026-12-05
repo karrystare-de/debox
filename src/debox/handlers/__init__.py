@@ -14,6 +14,8 @@ from debox.handlers.system import ListOperations
 from debox.modules.database import AdapterRegistry
 from debox.modules.database import handlers as database_handlers
 from debox.registry import handlers as registry_handlers
+from debox.runs import handlers as runs_handlers
+from debox.runs.store import RunStore
 from debox.runtime import Dispatcher
 from debox.state import init as state_init
 from debox.storage import StorageProvider
@@ -35,11 +37,14 @@ def build_dispatcher(
     adapters: AdapterRegistry | None = None,
     profiles: database_handlers.ProfileResolver | None = None,
     storage: StorageProvider | None = None,
+    runs: RunStore | None = None,
 ) -> Dispatcher:
     """``profiles`` resolves ``profile=`` for ``db.*`` (default: the vault); ``storage``
-    hands out storage scopes (default: under ``DEBOX_HOME``)."""
+    hands out storage scopes and ``runs`` records run history (defaults: under
+    ``DEBOX_HOME``)."""
     registry = adapters if adapters is not None else default_adapters()
-    dispatcher = Dispatcher(settings)
+    run_store = runs if runs is not None else RunStore(settings=settings)
+    dispatcher = Dispatcher(settings, run_store=run_store)
     dispatcher.register(ListOperations.name, lambda: ListOperations(dispatcher, registry))
     database_handlers.register(
         dispatcher, registry, profiles if profiles is not None else VaultResolver()
@@ -47,6 +52,7 @@ def build_dispatcher(
     state_init.register(dispatcher)
     vault_handlers.register(dispatcher, registry)
     registry_handlers.register(dispatcher)
+    runs_handlers.register(dispatcher, run_store)
     storage_handlers.register(dispatcher, storage if storage is not None else StorageProvider())
     return dispatcher
 

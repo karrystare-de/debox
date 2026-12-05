@@ -15,7 +15,7 @@ from debox.state.sqlite import open_db
 REGISTRY_FILE = "state/registry.sqlite"
 
 STATE_ITEMS = (
-    StateItem(REGISTRY_FILE, PRIMARY, "file", "lookups, and later runs and datasets"),
+    StateItem(REGISTRY_FILE, PRIMARY, "file", "lookups and run history; later datasets"),
     StateItem(REGISTRY_FILE + "-wal", REBUILDABLE, "file", "SQLite journal of the registry"),
     StateItem(REGISTRY_FILE + "-shm", REBUILDABLE, "file", "SQLite journal of the registry"),
 )
@@ -30,6 +30,18 @@ MIGRATIONS = (
       changed_at TEXT NOT NULL, op TEXT NOT NULL);
     CREATE INDEX lookup_history_key ON lookup_history (namespace, key, changed_at);
     CREATE VIRTUAL TABLE lookups_fts USING fts5(namespace, key, description, tags, value);
+    """,
+    # 2: run history (task 2.7). params_json is sanitized; result_json is the contract JSON.
+    """
+    CREATE TABLE runs (run_id TEXT PRIMARY KEY, operation TEXT NOT NULL,
+      status TEXT NOT NULL,  -- running | success | partial | failed | abandoned
+      attempt_of TEXT REFERENCES runs(run_id), params_json TEXT NOT NULL,
+      pid INTEGER, heartbeat_at TEXT, safety_tier TEXT, started_at TEXT NOT NULL,
+      duration_ms INTEGER, error_code TEXT, result_json TEXT);
+    CREATE INDEX runs_started ON runs (started_at);
+    CREATE TABLE run_events (run_id TEXT NOT NULL REFERENCES runs(run_id), at TEXT NOT NULL,
+      kind TEXT NOT NULL, detail_json TEXT);  -- progress | cancel
+    CREATE INDEX run_events_run ON run_events (run_id, at);
     """,
 )
 

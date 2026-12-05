@@ -812,3 +812,16 @@ def test_ddl_rejects_bad_input_and_reports_listing_failures(tmp_path, monkeypatc
     assert adapter.connections == []
     handler, _ = ddl_handler(tmp_path, monkeypatch, FakeExporter(list_error=RuntimeError("x")))
     assert handler.handle(request("db.ddl", platform="fake", user="u")).errors[0].code == "FAKE-1"
+
+
+def test_extract_reports_progress_after_each_batch(tmp_path, monkeypatch):
+    pytest.importorskip("pyarrow")
+    monkeypatch.setenv("DEBOX_HOME", str(tmp_path / "home"))
+    adapter = FakeAdapter()
+    adapter.extract = FakeReader(batches=3, rows=2)
+    seen = []
+    handler = ExtractHandler(AdapterRegistry([adapter]))
+    handler.init(HandlerContext(progress=lambda **counters: seen.append(counters)))
+    assert extract(handler).status is Status.SUCCESS
+    assert [c["rows"] for c in seen] == [2, 4, 6]
+    assert all(c["arrow_bytes"] > 0 for c in seen)
