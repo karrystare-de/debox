@@ -4,6 +4,9 @@
 - Each handler is initialized once, on first dispatch, and reused until shutdown.
 - Every dispatch gets a run ID and is tracked as an active run while it executes.
 - Failures become a failed ExecutionResult with a category, never a raw traceback.
+- With a ``run_store`` attached, every run is recorded when it starts and when it ends
+  (or is interrupted), and handlers' ``context.progress(...)`` reports are recorded,
+  at most one per ``PROGRESS_INTERVAL``. A failing store never fails the run.
 - ``shutdown()`` stops handlers in reverse start order. Use the dispatcher as a
   context manager so shutdown also happens on errors, KeyboardInterrupt and SystemExit.
 """
@@ -16,9 +19,9 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol
 
 from debox.contracts import ErrorCategory, ExecutionResult, Issue, Status, Target
 from debox.runtime.handler import (
@@ -33,6 +36,21 @@ from debox.runtime.handler import (
 log = logging.getLogger("debox.dispatcher")
 
 HandlerFactory = Callable[[], Handler]
+PROGRESS_INTERVAL = timedelta(seconds=10)
+
+
+class RunStore(Protocol):
+    """Persistent run history (``debox.runs.store.RunStore``)."""
+
+    def started(
+        self, request: Request, *, safety_tier: str | None, attempt_of: str | None
+    ) -> None: ...
+
+    def progress(self, run_id: str, counters: Mapping[str, int | float]) -> None: ...
+
+    def finished(self, result: ExecutionResult) -> None: ...
+
+    def cancelled(self, run_id: str, reason: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -66,6 +84,7 @@ class Dispatcher:
         logger: logging.Logger | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         new_run_id: Callable[[], str] = lambda: uuid.uuid4().hex,
+        run_store: RunStore | None = None,
     ) -> None:
         self._settings = MappingProxyType(dict(settings or {}))
         self._logger = logger or logging.getLogger("debox")
@@ -76,6 +95,9 @@ class Dispatcher:
         self._tiers: dict[str, str | None] = {}
         self._handlers: dict[str, Handler] = {}  # insertion order == start order
         self._runs: dict[str, ActiveRun] = {}
+        self._run_store = run_store
+        self._current: dict[str, str] = {}  # operation -> run_id (a handler runs one at a time)
+        self._last_progress: dict[str, datetime] = {}
         self._closed = False
 
     # -- registry ---------------------------------------------------------------------
@@ -123,7 +145,9 @@ class Dispatcher:
         params: Mapping[str, Any] | None = None,
         *,
         target: Target | None = None,
+        attempt_of: str | None = None,
     ) -> DispatchResult:
+        """Run ``operation``. ``attempt_of`` links a retry to the run it repeats."""
         run_id = self._new_run_id()
         started_at = self._clock()
         t0 = time.monotonic()
@@ -150,11 +174,18 @@ class Dispatcher:
             if self._closed:
                 raise DispatcherClosedError("dispatcher has been shut down")
             self._runs[run_id] = ActiveRun(run_id, operation, started_at)
+        self._record(
+            "started", request, safety_tier=self.safety_tier(operation), attempt_of=attempt_of
+        )
         try:
             try:
                 handler = self._acquire(operation)
             except HandlerError as exc:
-                return finish(_failed(exc.to_issue()), _version_of(self._factories.get(operation)))
+                out = finish(_failed(exc.to_issue()), _version_of(self._factories.get(operation)))
+                self._record("finished", out.result)
+                return out
+            with self._lock:
+                self._current[operation] = run_id
             try:
                 outcome = handler.handle(request)
             except HandlerError as exc:
@@ -162,10 +193,39 @@ class Dispatcher:
             except Exception as exc:  # unexpected bug in a handler
                 self._logger.debug("unhandled error in %s", operation, exc_info=True)
                 outcome = _failed(_unexpected(exc, "handle"))
-            return finish(outcome, handler.version)
+            out = finish(outcome, handler.version)
+            self._record("finished", out.result)
+            return out
+        except BaseException as exc:  # Ctrl-C, SIGTERM: the run did not finish
+            self._record("cancelled", run_id, type(exc).__name__)
+            raise
         finally:
             with self._lock:
                 self._runs.pop(run_id, None)
+                if self._current.get(operation) == run_id:
+                    del self._current[operation]
+                self._last_progress.pop(run_id, None)
+
+    def _record(self, event: str, *args: Any, **kwargs: Any) -> None:
+        if self._run_store is None:
+            return
+        try:
+            getattr(self._run_store, event)(*args, **kwargs)
+        except Exception as exc:  # history must never break the run itself
+            self._logger.warning("run history: %s failed (%s)", event, type(exc).__name__)
+            self._logger.debug("run history failure", exc_info=True)
+
+    def _progress(self, operation: str, counters: Mapping[str, int | float]) -> None:
+        now = self._clock()
+        with self._lock:
+            run_id = self._current.get(operation)
+            if run_id is None:
+                return
+            last = self._last_progress.get(run_id)
+            if last is not None and now - last < PROGRESS_INTERVAL:
+                return
+            self._last_progress[run_id] = now
+        self._record("progress", run_id, dict(counters))
 
     def _acquire(self, operation: str) -> Handler:
         """Return an initialized handler, creating and initializing it on first use."""
@@ -190,7 +250,9 @@ class Dispatcher:
             handler = factory()
             self._handlers[operation] = handler
             context = HandlerContext(
-                settings=self._settings, logger=self._logger.getChild(operation)
+                settings=self._settings,
+                logger=self._logger.getChild(operation),
+                progress=lambda **counters: self._progress(operation, counters),
             )
             try:
                 handler.init(context)

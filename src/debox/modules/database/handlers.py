@@ -609,6 +609,7 @@ class ExtractHandler(DatabaseHandler):
                         sink.write_table(batch)
                         rows += batch.num_rows
                         nbytes += batch.nbytes
+                        self.context.progress(rows=rows, arrow_bytes=nbytes)
                         if truncated:
                             break
                         if nbytes > spec["max_bytes"]:

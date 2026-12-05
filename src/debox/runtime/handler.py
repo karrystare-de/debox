@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
@@ -59,12 +59,22 @@ class HandlerStateError(RuntimeError):
     """A lifecycle method was called in a state that does not allow it."""
 
 
+def _no_progress(**counters: int | float) -> None:
+    return None
+
+
 @dataclass(frozen=True)
 class HandlerContext:
-    """What a handler receives at init: resolved settings and a logger."""
+    """What a handler receives at init: resolved settings, a logger and a progress hook.
+
+    ``progress(**counters)`` reports how far the current request has got, for example
+    ``progress(rows=10_000, bytes=1_234_567)``. The dispatcher records it (throttled) in
+    the run history; it is a no-op when no run store is attached.
+    """
 
     settings: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     logger: logging.Logger = field(default_factory=lambda: logging.getLogger("debox"))
+    progress: Callable[..., None] = _no_progress
 
 
 @dataclass(frozen=True)

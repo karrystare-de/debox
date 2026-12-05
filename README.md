@@ -59,6 +59,11 @@ classification and status (`open`, `done`, `archived`), and support `list`, `sho
 and `gc`. In code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the
 scope.
 
+Once `DEBOX_HOME` exists, every operation is recorded in the run history with its params
+(bind values and secrets stored only as hashes), progress and result. `debox runs list
+[--failed]`, `debox runs show RUN_ID` and `debox runs retry RUN_ID [--bind NAME=VALUE]` read
+and repeat runs; a run whose process died shows as `abandoned`.
+
 ## Layout
 
 | Path | Contents |
