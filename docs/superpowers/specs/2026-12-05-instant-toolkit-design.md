@@ -17,9 +17,9 @@ fills in `.env` and runs it.
 ## Goals
 
 - Each tool is one folder with exactly three files: `.env`, one script and `pyproject.toml`.
-  `uv run <script>.py` is the only command needed (barebone mode).
+  `uv run <script>.py` is the only command needed (slim mode).
 - Three delivery modes, chosen at fetch time:
-  1. **barebone:** the three files. The machine needs Python, uv and internet.
+  1. **slim:** the three files. The machine needs Python, uv and internet.
   2. **box:** the three files plus the uv binary for the target. uv downloads its own Python and
      the packages on first run, so it needs internet, but no Python or uv on the machine.
   3. **package:** everything, with no network: uv, a uv-managed standalone Python and the
@@ -65,7 +65,7 @@ fills in `.env` and runs it.
 
 | Option | Trade-off |
 |---|---|
-| **Zip on fetch from source (chosen)** | Always matches the code, offline-capable for barebone, Git stays source-only. Fetching box/package needs a one-time download of uv and Python (cached). |
+| **Zip on fetch from source (chosen)** | Always matches the code, offline-capable for slim, Git stays source-only. Fetching box/package needs a one-time download of uv and Python (cached). |
 | Commit prebuilt zips | Fetch is a copy, but zips drift and Git holds binaries. |
 | CI release assets | Clean, but fetch always needs GitHub access. |
 
@@ -141,9 +141,9 @@ tags = ["database", "connection"]
 - `kit list`: name, engine and summary of each tool.
 - `kit show oracle`: metadata, files, the `.env` keys with their comments, and run commands for
   each mode. `--file oracle.py` prints a file.
-- `kit fetch oracle [--mode barebone|box|package] [--target linux|windows] [--out DIR] [--force]`:
-  defaults are barebone, the current OS and `./dist` in the current directory. Writes
-  `dist/oracle-<mode>-<target>.zip` (barebone has no target: `oracle-barebone.zip`). Refuses to
+- `kit fetch oracle [--mode slim|box|package] [--target linux|windows] [--out DIR] [--force]`:
+  defaults are slim, the current OS and `./dist` in the current directory. Writes
+  `dist/oracle-<mode>-<target>.zip` (slim has no target: `oracle-slim.zip`). Refuses to
   overwrite without `--force`. Prints the path and the run command.
 - `--json` on every command, for scripts and for the debox wrapper.
 - Exit codes: 0 ok, 2 bad input (unknown tool, mode, target), 1 other failures (for example a
@@ -156,7 +156,7 @@ The CLI is a thin layer over a library API (`catalog.list_tools()`, `catalog.get
 
 All zips unpack into one top folder, `oracle/`.
 
-- **barebone:** `.env`, `oracle.py`, `pyproject.toml`.
+- **slim:** `.env`, `oracle.py`, `pyproject.toml`.
 - **box:** the above plus `uv` (`uv.exe` on Windows), plus `run.sh` / `run.cmd` that call the
   bundled uv with `UV_PYTHON_INSTALL_DIR=./.python` and `UV_CACHE_DIR=./.uv-cache`, so nothing
   leaks into the user profile. Python and packages download on first run.
@@ -277,7 +277,7 @@ whatever `main` looks like then.
 - Oracle script: unit tests for the `.env` parser and error classification (synthetic
   exception messages), run with the script imported by path. An integration test against the
   existing disposable database in `connections/oracle` (marked `integration`, `oracle`) runs
-  `uv run oracle.py --all` from an unzipped barebone bundle.
+  `uv run oracle.py --all` from an unzipped slim bundle.
 - debox: handler tests driving the handlers directly (allowed for unit tests) and one
   dispatcher-level test through `debox toolkit fetch`.
 - CI: add `toolkit` lint and unit tests to `ci.yml`. A slower job builds box/package zips for
