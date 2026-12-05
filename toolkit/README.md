@@ -282,6 +282,27 @@ only if it is pure Python; otherwise the fetch fails and names it. A tool whose 
 has no manylinux2014 wheel at all sets `glibc = "2.28"` (or another floor) in `[tool.kit]`,
 and its Linux package uses wheels for that glibc.
 
+## Utilities
+
+Utilities live in [`utils/`](utils/README.md) and ship the same way (`kit fetch <name>`), but
+they are quick fixes rather than connection checks: a port listener, a file peek, a JWT
+decoder. Each has a shape: **oneshot** (input in, result out), **check** (connect and report)
+or **server** (runs until Ctrl-C or `--duration S`). They share `--json`, `--quiet`, `--env`,
+`--self-test` and `--version`, the exit codes 0 ok, 1 failure, 2 invalid settings or input,
+3 refused, 4 dependency problem, and secret scrubbing. `kit list --kind utility` lists them;
+`kit fetch --all` builds tools and utilities (`--kind` narrows it).
+
+| Utility | What it does | Shape |
+|---|---|---|
+| `certgen` | Make a key plus a self-signed certificate, a CSR, a local CA or a certificate signed by it. | oneshot |
+| `jwtdecode` | Decode a JWT: header, claims, expiry in local time, and the signature when a key is given. | oneshot |
+| `listener` | Answer telnet, nc, UDP and HTTP calls on chosen ports and log who connected. | server |
+| `oracleunwrap` | Turn wrapped PL/SQL (10g and later) back into source, from files or ALL_SOURCE. | oneshot |
+| `peek` | Show the schema, row count, empty values and first rows of a CSV, Parquet, JSON or Excel file. | oneshot |
+| `sysinfo` | Print OS, CPU, memory, disks, network, Python, Java, ODBC, Oracle client, proxy and CA facts. | oneshot |
+| `tlsinspect` | Show protocols, cipher, certificate chain, trust, name match and expiry of TLS endpoints. | check |
+| `uuidulid` | Generate UUIDs of every version (1-8, nil, max) and ULIDs, and decode their version and time. | oneshot |
+
 ## Adding a tool
 
 See [`tools/README.md`](tools/README.md) for the folder contract, a step-by-step guide, the

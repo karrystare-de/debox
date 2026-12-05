@@ -422,3 +422,116 @@ NOTES: dict[str, list[str]] = {
         "**Write test** creates an ephemeral sequential znode that disappears with the session.",
     ],
 }
+
+# Notes for utilities in toolkit/utils, same rules as NOTES.
+UTIL_NOTES: dict[str, list[str]] = {
+    "sysinfo": [
+        "**For a ticket:** `./run.sh --json > facts.json` and attach it; run it on the working "
+        "and the broken machine and diff the two files.",
+        "**Safe to share:** proxy passwords are replaced by `***`. Host names, user name and IP "
+        "addresses are shown, so check before posting publicly.",
+        "**Java:** shows the `java` on PATH and JAVA_HOME separately; when they differ, tools "
+        "that use JAVA_HOME (Spark, Maven, many launchers) run another Java than your shell.",
+        "**ODBC:** on Windows the 64-bit drivers registered in the registry; on Linux and macOS "
+        "the sections of `odbcinst.ini`.",
+        "**Disks:** mounts under 1 GB (snap, squashfs) are left out; add a folder to "
+        "SYSINFO_PATHS to see the space where it lives.",
+    ],
+    "certgen": [
+        "**Self-signed or a local CA?** A self-signed certificate must be trusted one by one. "
+        "For a team, make one CA (`--mode ca`), trust its `.crt` once on each machine, and sign "
+        "every server with `--mode signed`; servers then send `*.fullchain.crt`.",
+        "**Trusting the CA:** Windows `certutil -addstore Root team-dev-ca.crt` (admin); macOS "
+        "Keychain Access, System, Always Trust; Linux copy to `/usr/local/share/ca-certificates/` "
+        "and run `update-ca-certificates`; Java `keytool -importcert -cacerts -file ...`.",
+        "**For a real CA:** `--mode csr` writes the key and the CSR; send only the `.csr`. The "
+        "key never leaves this machine and is written readable by you only.",
+        "**Windows, IIS and Java** take the `.pfx` (`--pfx`). Set `CERTGEN_PFX_PASSWORD` in the "
+        "environment; without one the PFX is unprotected.",
+        "**Browsers** refuse server certificates valid for more than 397 days and always check "
+        "the names in CERTGEN_SANS, not the common name.",
+    ],
+    "uuidulid": [
+        "**Which version for database keys?** v7 (or a ULID): random enough to be unguessable, "
+        "but ordered by time, so B-tree indexes stay compact. v4 is fully random; v1 and v6 "
+        "carry the machine's MAC address unless it is random.",
+        "**Repeatable IDs:** v5 (SHA-1) or v3 (MD5) always give the same UUID for the same "
+        "namespace and name, e.g. `--namespace url --name https://example.com/order/42`.",
+        "**ULID vs UUID:** a ULID is the same 128 bits written as 26 Crockford base32 letters; "
+        "`decode` shows the UUID form, which fits a `uuid` column.",
+        "**Windows GUIDs:** `--upper --braces` prints `{XXXXXXXX-...}`; decode accepts braces, "
+        "`urn:uuid:` and hex without dashes.",
+        "**Bulk:** `--count 100000` writes one per line, ready to pipe into a file or a loader.",
+    ],
+    "jwtdecode": [
+        "**The token stays private.** It is never printed, and neither is the secret. The claims "
+        "are, so mind what you paste them into: they can hold names and emails.",
+        "**Keep it out of shell history:** `pbpaste | ./run.sh -` (macOS), `Get-Clipboard | "
+        "run.cmd -` (Windows) or `xclip -o | ./run.sh -`. A leading `Bearer ` is ignored.",
+        "**Azure AD / Entra, Keycloak, Okta:** use the issuer's JWKS URL, e.g. "
+        "`https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys` or "
+        "`https://<keycloak>/realms/<realm>/protocol/openid-connect/certs`.",
+        "**Expired is not an error:** an expired token decodes with a warning and exit 0, so "
+        "you can still read it. A wrong signature, audience or issuer exits 3.",
+        "**JWE tokens** (five parts) are encrypted; only their header can be read without the "
+        "private key.",
+    ],
+    "peek": [
+        "**Nothing leaves the machine.** The file is read locally by DuckDB; only what you see "
+        "on screen is produced.",
+        "**Old Vietnamese or Windows exports:** pass `--encoding cp1258` (Vietnamese Windows), "
+        "`--encoding latin-1` or `--encoding utf-16`. Any codec Python knows works; the file is "
+        "converted to UTF-8 in a temporary folder first.",
+        "**Big files:** the row count reads the whole file, but nothing is loaded into memory "
+        "at once; Parquet counts come from its metadata and are instant.",
+        "**Reusing the CSV options:** the sniffed delimiter, quote and header are printed and "
+        "are in `--json` (`csv_options`), ready for a loader or `read_csv` call.",
+        "**Excel:** formulas show their last saved values. Old `.xls` files are not read; save "
+        "them as `.xlsx` first.",
+    ],
+    "tlsinspect": [
+        "**Browser happy, Java or Python not?** Look for `missing_intermediate`: browsers fetch "
+        "a missing intermediate certificate themselves, other clients do not. The fix is on the "
+        "server: serve the full chain (leaf, then intermediates).",
+        "**Private CA:** `--ca corp-root.pem` (or `TLSINSPECT_CA`) trusts your company root "
+        "instead of this machine's store; that is what `trusted` then means.",
+        "**Old protocols:** `not testable here` means this machine's OpenSSL will not even try "
+        'TLS 1.0/1.1, so the answer is unknown, not "refused".',
+        "**Behind a proxy:** port 443 goes through `HTTPS_PROXY` with CONNECT unless "
+        "`NO_PROXY` covers the host or `TLSINSPECT_DIRECT=1`. Other ports always connect directly.",
+        "**Database and LDAP ports** (Oracle TCPS 2484, LDAPS 636, Kafka 9093) speak TLS from "
+        "the first byte and work. Protocols that start in plain text and upgrade (SMTP "
+        "STARTTLS, Postgres) show `NO_TLS`.",
+    ],
+    "oracleunwrap": [
+        "**Your code only.** Wrapping is how vendors protect their packages, and many licences "
+        "forbid reverse engineering. Use this to recover source your team wrote and lost.",
+        "**Which versions?** Code wrapped by Oracle 10g and later (including 19c, 21c and 23ai) "
+        "uses the format this tool decodes. Oracle 9i and older wrapped differently; those files "
+        "are reported as `OLD_FORMAT`.",
+        "**From the database:** `--db` reads `ALL_SOURCE`, so the account must see the object "
+        "(its owner, or `SELECT ANY DICTIONARY`/`DBA` rights for other schemas). `OWNER.*` "
+        "unwraps every wrapped object of a schema.",
+        "**Output:** each object becomes a `CREATE OR REPLACE ... /` script you can run in "
+        "SQL*Plus or SQLcl. Comments inside the original are kept; the original formatting may "
+        "differ where `wrap` normalised it.",
+        "**Encoding:** source is written as UTF-8. Text that is not valid UTF-8 is read as "
+        "Latin-1 rather than failing.",
+    ],
+    "listener": [
+        "**The usual test:** run it on the target machine (`./run.sh --tcp 1521`), then from the "
+        "source machine `telnet <target> 1521`, `nc -vz <target> 1521` or, on Windows, "
+        "`Test-NetConnection <target> -Port 1521`. A banner or `TcpTestSucceeded: True` means the "
+        "path is open; the listener's log shows the caller's address as the target sees it (NAT "
+        "and proxies show up here).",
+        "**Nothing arrives?** Check the host firewall on the listener's side first: Windows asks "
+        "once to allow Python or uv through the firewall; on Linux check `firewall-cmd` or "
+        "`iptables`. A cloud security group or a network firewall can drop it too.",
+        "**Testing the real port while the service is down:** stop the service first, because "
+        "two programs cannot hold one port (`PORT_IN_USE`). Ports below 1024 need admin rights.",
+        "**UDP has no handshake:** a UDP test only proves something if the listener logs the "
+        "datagram, or the sender gets the banner back. `nc -u <target> 514` then type a line.",
+        "**TLS:** `LISTEN_TLS=1` makes a throwaway self-signed certificate for the machine's "
+        "names and addresses; use `curl -k` or `openssl s_client -connect <target>:8443` to test.",
+    ],
+}
