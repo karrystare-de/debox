@@ -26,7 +26,7 @@ The repository contains only what a fresh checkout needs: code, tests, synthetic
 
 | Never committed (lives in `DEBOX_HOME`) | Committed |
 | --- | --- |
-| profiles, registries, lookups, saved queries and revisions, recipes, mapping projects, workspaces and their notebooks, datasets, catalog snapshots, storage scopes and fetched files, dumps, exports, asset records and notes, logs, backups, `settings.toml` | `src/`, `tests/` (including `tests/fixtures/` synthetic data), `connections/<engine>/` fixtures, `docs/`, `src/debox/templates/` (pristine: `settings.example.toml`, a notebook template with no outputs, asset README skeletons) |
+| profiles, registries, lookups, saved queries and revisions, recipes, mapping projects, workspaces and their notebooks, datasets, catalog snapshots, storage scopes, dumps, exports, asset records and notes, logs, backups, `settings.toml` | `src/`, `tests/` (including `tests/fixtures/` synthetic data), `connections/<engine>/` fixtures, `docs/`, `src/debox/templates/` (pristine: `settings.example.toml`, a notebook template with no outputs, asset README skeletons) |
 
 Enforcement (Tasks 1.1, 2.1, 3B.6):
 - `debox init` copies pristine templates from package data into `DEBOX_HOME`. Tools never write into the source tree at runtime.
@@ -128,8 +128,7 @@ default_days = 90
 by_environment = { prod = "confidential", uat = "internal", dev = "internal" }
 [storage]                               # Task 2.6A, 3.15
 trash_days = 7
-pending_warn_days = 14
-max_text_search_mib = 10
+open_warn_days = 14
 max_unpack_bytes = "10GiB"
 ```
 
@@ -402,43 +401,44 @@ CREATE VIRTUAL TABLE lookups_fts USING fts5(namespace, key, description, tags); 
 
 ### Task 2.6A: File storage scopes (`storage.*`)
 
-Every file a tool writes goes into a **storage scope**: a named, persistent directory tree under `DEBOX_HOME/files/`. A handler that needs somewhere to write asks the injected `StorageProvider` for a scope instead of taking a free path. The file therefore cannot land elsewhere on disk, DuckDB can always find it, and nothing is forgotten: every file remembers whether it has been processed.
+A **storage scope** is a named, persistent folder under `DEBOX_HOME/files/` that keeps files inside debox and easy to find. It is a management handle, not a file system wrapper:
+- **for code:** the scope hands out a plain `pathlib.Path` that has been checked to lie inside it, so drivers, pyarrow, DuckDB and `open()` use it as normal;
+- **for the user:** it adds the management functions: list, search, move, delete, status.
 
-**Files:** `src/debox/storage/{scope,provider,store,handlers,cli}.py`, tests. Scope metadata: `state/scopes/<scope path>.toml` (primary). Data: `files/<scope path>/…` (data). Index: registry tables `scopes`, `scope_files` (rebuildable from the metadata files and a disk walk). Registry migrations are numbered in the order tasks land; the numbers in this plan are indicative.
+Debox does not track individual files. Anything under the scope's folder belongs to it.
 
-**Scopes are multi-level.** A scope path is `/`-separated segments, each following the dataset-name rule: for example `downloads/sftp-bank/2026-12-05`. A child scope inherits its parent's classification and retention unless it sets its own. Listing a parent includes its children. Built-in, read-only scopes map areas that already exist, so search and DuckDB see one namespace without moving anything: `datasets` (written only by `DatasetWriter`), `artifacts/catalog`, and `workspaces/<name>/exports`.
-
-**`ScopedPath` behaves like a `pathlib.Path` but stays inside its scope:**
+**Files:** `src/debox/storage/{scope,provider,handlers,cli}.py`, tests. Scope records: `state/scopes/<scope path>.toml` (primary: purpose, status, classification, created by which run). Data: `files/<scope path>/…` (data). There is no SQLite index: listing and search walk the disk.
 
 ```python
 scope = storage.scope("downloads/sftp-bank", create=True, purpose="bank statements")
-p = scope / "2026-12" / "stmt.csv"        # ScopedPath; '..', absolute, drive, NUL and reserved names refused
-p.write_bytes(data)                       # atomic: temp file in the same dir, fsync, rename; exclusive unless overwrite=True
-os.fspath(p)                              # absolute native path, checked for containment: pyarrow, pandas, open() accept it
-p.uri                                     # "scope:downloads/sftp-bank/2026-12/stmt.csv": what results and manifests record
-scope.glob("**/*.csv"); scope.search(name="stmt*", text="IBAN", newer_than="7d")
-p.unlink()                                # moves it to files/.trash (restorable until storage.trash_days)
-scope.child("2026-12")                    # a sub-scope (multi-level)
-scope.duckdb_source("**/*.parquet")       # "read_parquet(['…'])" with quotes doubled, for views
+p = scope.path("2026-12/stmt.csv")   # plain Path, checked inside the scope; parent dirs created
+p.write_bytes(data)                  # normal Path use from here on
+scope.child("2026-12")               # scopes are multi-level
+scope.search(name="stmt*", newer_than="7d", text="IBAN")
+scope.duckdb_source("**/*.parquet")  # read_parquet([...]) literal with quotes doubled
+scope.mark("done")                   # open | done | archived
 ```
 
-- [ ] **Containment.** Every operation resolves the real path (`os.path.realpath`) and requires it to sit under the scope root's real path, compared with `os.path.normcase` on Windows. A symlink or junction pointing outside the scope is refused (`PATH_OUTSIDE_SCOPE`), and so is a `..` or absolute path. Names are NFC-normalized, because macOS stores NFD. Windows reserved names (`CON`, `NUL`, `COM1`…), trailing dots and spaces, and names that differ only in case from an existing sibling are refused, so a scope copies between platforms. Tests run under a home containing `Công Việc` and an apostrophe.
-- [ ] **File states, so nothing is forgotten.** Every file written through a scope gets an index row `{scope, path, sha256, bytes, origin_run_id, origin_operation, state, created_at}`. A file enters as `pending` and becomes `processed` when a consumer reports it (`file.ingest`, `ws.attach`, `mapping.apply`, or `storage.mark --processed`). Scopes carry `open | processed | archived`. `storage.pending` lists what is waiting. The CLI prints a one-line reminder after any run that left new pending files, and `doctor` (Task 5.1) reports pending files older than `storage.pending_warn_days`. Retention never removes a pending file.
-- [ ] **Injection.** `build_dispatcher(..., storage=StorageProvider(home))`, the same constructor-injection pattern as adapters and profiles. Handlers call `self._storage.for_run(operation, run_id, scope=None, purpose=…)`. The default scope is `<area>/<yyyy-mm-dd>/<run_id[:8]>`; a `scope` param overrides it. Tests inject a provider rooted in `tmp_path`.
-- [ ] **One way out.** Tools write only into scopes. `storage.export SCOPE:PATH --to DIR` is the only operation that copies a file outside `DEBOX_HOME`. It checks `ensure_outside_worktree`, refuses `confidential`/`restricted` without `--allow-classification`, records an `artifacts` row (Task 2.8) and leaves the source in place. `storage.put FILE --scope S` is the only way in for outside files: it copies, hashes and records `origin: put`, so originals are never modified. **Retrofit:** `db.catalog --output`, `vault.export --to`, `ws.export` and `mapping.export_review --to` accept a scope URI. An outside path is refused with a `storage.export` hint.
-- [ ] **DuckDB visibility.** `ws.attach scope:downloads/sftp-bank/**/*.parquet --as bank` creates a view over the matched files. `workspace.toml` pins the scope URI plus the matched `{path, sha256}` list, so rebuilding a workspace (Task 2.9) sees exactly the same files, and a changed or missing file is reported as `SCOPE_INPUT_CHANGED`.
-- [ ] **Handlers (all S0):** `storage.create`, `storage.list` (tree; `--pending`), `storage.show`, `storage.ls`, `storage.search` (name glob, size and age filters, an optional text match over files up to 10 MiB, bounded to 200 hits), `storage.mkdir`, `storage.put`, `storage.move` (within or between scopes; the index follows), `storage.delete` (to trash), `storage.restore`, `storage.mark`, `storage.pending`, `storage.export`, `storage.rebuild` (index from `state/scopes/` and a disk walk; unknown files enter as `pending`, origin `unknown`) and `storage.gc` (empties trash older than `trash_days`, drops empty `processed` scopes; `--dry-run`).
-- [ ] **Settings:** `[storage] trash_days = 7`, `pending_warn_days = 14`, `max_text_search_mib = 10` in the pristine template.
-- [ ] **State items:** `state/scopes/**` (primary, file), `files/*` (data, dir: `*` skips `.trash`) and `files/.trash` (rebuildable, dir).
+- [ ] **Containment, checked when a path is handed out and in every management operation.** The real path (`os.path.realpath`, compared with `os.path.normcase` on Windows) must sit under the scope root's real path. `..`, absolute paths, and symlinks or junctions out are refused with `PATH_OUTSIDE_SCOPE`, and so are Windows reserved names. What code does with the returned `Path` afterwards is not policed.
+- [ ] **Multi-level:** a scope path is `/`-separated segments, each following the dataset-name rule. A child inherits its parent's classification unless it sets its own, and listing a parent includes its children.
+- [ ] **Not forgotten:** a scope is `open` until marked `done` or `archived`. `storage.list` shows open scopes first with their size, file count and age. `doctor` (Task 5.1) warns about open scopes older than `storage.open_warn_days`.
+- [ ] **Injection:** `build_dispatcher(..., storage=StorageProvider(home))`, the same pattern as adapters and profiles. A handler that writes files asks `self._storage.for_run(operation, run_id, scope=None)` and gets a scope: by default `<area>/<yyyy-mm-dd>/<run_id[:8]>`, or the one named by a `scope` param. Output-path options (`db.catalog --output` and later exports) default to a scope; explicit outside paths keep their `ensure_outside_worktree` check.
+- [ ] **DuckDB:** `ws.attach scope:downloads/sftp-bank/**/*.parquet --as bank` creates a view over the matched files.
+- [ ] **Handlers (all S0):**
+  - `storage.create`, `storage.list` (a tree; `--status`), `storage.show` and `storage.ls`;
+  - `storage.search`: name glob, size and age filters, and an optional text match over files up to 10 MiB, bounded to 200 hits;
+  - `storage.mkdir` and `storage.move` (within or between scopes);
+  - `storage.delete`, which moves to `files/.trash`, and `storage.restore`;
+  - `storage.mark` and `storage.gc` (empties trash older than `trash_days`; `--dry-run`).
+- [ ] **Settings:** `[storage] trash_days = 7`, `open_warn_days = 14`.
+- [ ] **State items:** `state/scopes/**` (primary, file), `files/*` (data, dir; `*` skips `.trash`) and `files/.trash` (rebuildable, dir).
 - [ ] **Tests:**
-  - escape attempts are refused: `..`, absolute paths, a symlink out and a Windows junction (on Windows CI);
-  - an atomic write killed mid-way leaves no partial file;
-  - an exclusive write conflict raises `FILE_EXISTS`;
-  - pending → processed through `ws.attach`;
+  - escape attempts are refused: `..`, absolute paths, a symlink out and a junction on Windows CI;
+  - a nested scope inherits its classification;
+  - search across children;
   - delete → restore round trip;
-  - rebuild after deleting `registry.sqlite` finds the same files and states (except `processed` marks made after the last metadata write, which are re-derived from `state/scopes/*.toml`);
   - DuckDB reads a scope under a path containing `Công Việc` and an apostrophe.
-- [ ] Commit: `feat: persistent file storage scopes`.
+- [ ] Commit: `feat: file storage scopes`.
 
 ### Task 2.7: Run history (dispatcher hook)
 
@@ -522,7 +522,7 @@ CREATE TABLE artifacts (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEG
 - [ ] Integration (`oracle` + `notebook` extra): init → profile + fake-keyring bind → extract `DEBOX_OWNER.CUSTOMERS` → workspace → notebook. Then **unset the keyring and password env** and run `nb.reproduce`; it succeeds offline.
 - [ ] Interrupted extract → no version; `clean_staging` cleans up; the cache tests pass.
 - [ ] `grep -r debox_reader_pw "$DEBOX_HOME"` finds nothing.
-- [ ] Every file written during the run sits under `files/`, `datasets/` or `artifacts/`, and `storage.pending` lists none that the notebook consumed.
+- [ ] Every file written during the run sits under `files/`, `datasets/` or `artifacts/`.
 - [ ] Commit: `test: milestone 2 acceptance`.
 
 ---
@@ -646,22 +646,22 @@ Phase 3 also brings non-database sources in, built on storage scopes (Task 2.6A)
 - **Formats** say how bytes become tables: `csv`, `parquet`, `json`/`ndjson`, `excel` and `zip`/`tar` containers. They read into Arrow batches, and the results publish through `DatasetWriter` with the same manifest and type rules as `db.extract`.
 - **SQLite files** are a database platform, so they get a `DatabaseAdapter` under `modules/database/types/sqlite`.
 
-Every fetched file is `pending` in its scope until something consumes it, so nothing is downloaded and forgotten. All operations go through handlers and the Dispatcher. Handlers never import a driver, and engine code lives in adapters.
+Fetches land in a run scope that stays `open` until marked done, so nothing is downloaded and forgotten. All operations go through handlers and the Dispatcher. Handlers never import a driver, and engine code lives in adapters.
 
 ### Task 3.11: Connector registry and the transport and format interfaces
 
 **Files:** `src/debox/modules/transfer/{adapter,handlers,cli}.py`, `src/debox/modules/files/{reader,handlers,cli}.py`, `src/debox/connectors.py`, tests.
 
-- [ ] `TransportAdapter` (platform, `connection_params`, `check_driver`, `resolve_settings`, `diagnose`) with capability components `PROBE` (stage-by-stage like `db.connection_test`), `LIST(settings, location, filters) -> [RemoteEntry{id, name, size, modified, kind}]` and `FETCH(settings, entry, dest: ScopedPath, resume)`. Pushing or uploading to remotes is out of scope (§6).
-- [ ] `FormatReader` with `SNIFF(path) -> confidence`, `DESCRIBE(path, options) -> columns + sheets/members`, `BATCHES(path, plan, size) -> Arrow batches`, and `MEMBERS(path)` for containers. Readers receive a `ScopedPath` and never a free path.
+- [ ] `TransportAdapter` (platform, `connection_params`, `check_driver`, `resolve_settings`, `diagnose`) with capability components `PROBE` (stage-by-stage like `db.connection_test`), `LIST(settings, location, filters) -> [RemoteEntry{id, name, size, modified, kind}]` and `FETCH(settings, entry, dest: Path, resume)` (dest handed out by a scope). Pushing or uploading to remotes is out of scope (§6).
+- [ ] `FormatReader` with `SNIFF(path) -> confidence`, `DESCRIBE(path, options) -> columns + sheets/members`, `BATCHES(path, plan, size) -> Arrow batches`, and `MEMBERS(path)` for containers. Readers receive a plain `Path`.
 - [ ] A `ConnectorRegistry` gathers database adapters and transports. The vault (Task 2.3) checks profile params against it, so `vault add bank --platform sftp --param host=…` works the same way as for databases. Secrets (password, key passphrase, OAuth client secret, refresh token) live only in the keyring (Task 2.4).
-- [ ] Handlers: `transfer.test` (S1), `transfer.list` (S1: metadata), `transfer.fetch` (S2: data), `file.inspect` (S0: format, schema, 20-row sample, sheets or members) and `file.ingest` (S0: a scope file or glob → dataset version). `file.ingest` records `source = {scope_uri, input sha256 list, format, options}` in the manifest and marks its inputs `processed`.
-- [ ] `transfer.fetch` writes to `<file>.part` and renames it on completion, verifies the size, records `{remote id, size, modified}` in the scope index, and with `--skip-fetched` skips entries already fetched unchanged. Fetches are bounded by `--max-files` and `--max-bytes` and the free-disk check from `db.extract`.
+- [ ] Handlers: `transfer.test` (S1), `transfer.list` (S1: metadata), `transfer.fetch` (S2: data), `file.inspect` (S0: format, schema, 20-row sample, sheets or members) and `file.ingest` (S0: a scope file or glob → dataset version). `file.ingest` records `source = {scope_uri, input sha256 list, format, options}` in the manifest.
+- [ ] `transfer.fetch` writes to `<file>.part` and renames it on completion, verifies the size, appends `{remote id, size, modified, path}` to the scope's `fetched.jsonl`, and with `--skip-fetched` skips entries already fetched unchanged. Fetches are bounded by `--max-files` and `--max-bytes` and the free-disk check from `db.extract`.
 - [ ] Commit: `feat: transport and format connector interfaces`.
 
 ### Task 3.12: Local files, CSV and Parquet
 
-- [ ] `local` transport: `transfer.fetch --platform local --path DIR --glob '*.csv'` is a bulk `storage.put` that never modifies the originals.
+- [ ] `local` transport: `transfer.fetch --platform local --path DIR --glob '*.csv'` copies into a scope and never modifies the originals.
 - [ ] CSV reader: delimiter, quote and encoding detection (UTF-8, UTF-8-BOM, cp1258 and latin-1, reported never guessed silently: `ENCODING_ASSUMED`). Header handling, an explicit schema option, and reading with DuckDB `read_csv` with `all_varchar` and then cast by the plan, so leading zeros survive.
 - [ ] Parquet reader: `file.inspect` reads only the footer (schema, row groups, statistics, writer). `file.ingest` re-validates the schema against an optional expected schema and publishes zero-copy where the filesystem allows (hard link when on the same volume, otherwise a copy) with a SHA check.
 - [ ] Commit: `feat: local, CSV and Parquet sources`.
@@ -684,7 +684,7 @@ Every fetched file is `pending` in its scope until something consumes it, so not
 
 ### Task 3.15: Zip and tar containers
 
-- [ ] `file.inspect` lists members. `file.unpack SCOPE:ARCHIVE [--into SCOPE]` extracts into a child scope (default `<archive scope>/<archive stem>`), with each member `pending`. `file.ingest` can also read a member directly (`archive.zip!/inner/data.csv`) without extracting.
+- [ ] `file.inspect` lists members. `file.unpack SCOPE:ARCHIVE [--into SCOPE]` extracts into a child scope (default `<archive scope>/<archive stem>`). `file.ingest` can also read a member directly (`archive.zip!/inner/data.csv`) without extracting.
 - [ ] **Safety:**
   - zip-slip: absolute paths, `..`, drive letters and backslash paths are refused;
   - symlink and hard-link members are refused;
@@ -750,7 +750,7 @@ Uses only the standard library (`urllib.request`, `ssl`), so no new dependency.
 - [ ] **Milestone 3 acceptance adds:**
   - SFTP fixture fetch of a zip → `file.unpack` → ingest the Excel and JSON members → `ws.attach` → a SQL join gives the expected rows;
   - `db.dump` of `DEBOX_OWNER` → `ws.attach --as-schema` → counts match the source;
-  - `storage.pending` is empty after ingesting and lists exactly the files not consumed;
+  - all files of the run are found by `storage.search` under the run's scope;
   - `grep -r` for every bound secret in `DEBOX_HOME` finds nothing.
 
 ---
@@ -890,7 +890,7 @@ Uses only the standard library (`urllib.request`, `ssl`), so no new dependency.
   - **vault**: integrity, unresolved secret refs, leftover `:next` entries;
   - **registry**: integrity, versions missing on disk, manifests not indexed, stale staging, abandoned runs;
   - **datasets**: `--deep` re-hash;
-  - **storage**: pending files older than `pending_warn_days`, index rows without files, files outside any scope;
+  - **storage**: open scopes older than `open_warn_days`, files under `files/` outside any recorded scope;
   - **workspaces**: pinned inputs missing or expired, with the lineage needed to regenerate them;
   - **mappings**: approved revisions whose sha drifted;
   - **assets**: unresolved edges, duplicate ids, stale verification;
@@ -943,8 +943,8 @@ Uses only the standard library (`urllib.request`, `ssl`), so no new dependency.
 | Git holds fresh source only | 0.1, 1.1, 2.1, 3B.6 |
 | Tools usable without vault or workspace | main ✓, 2.3 (resolver optional) |
 | Indexing never runs project commands | 4.2, 4.6 |
-| Tools write only inside storage scopes; one audited way out | 2.6A |
-| Fetched files are never forgotten (pending until consumed) | 2.6A, 3.11, 5.1 |
+| Tool output lands inside storage scopes by default | 2.6A |
+| Fetched files are not forgotten (scope stays open until marked done) | 2.6A, 3.11, 5.1 |
 | Archives cannot write outside their scope or exhaust the disk | 3.15 |
 | SFTP host keys verified, never auto-added | 3.18 |
 | Mail access is read-only | 3.19 |
@@ -972,5 +972,5 @@ Uses only the standard library (`urllib.request`, `ssl`), so no new dependency.
 **Still unverified:** `pyarrow.table(odf)` via PyCapsule on oracledb 3.4 (fallback `pa.Table.from_arrays(odf.column_arrays(), names=odf.column_names())`); `cursor.parse()` filling `description` in thin mode for every statement; the DuckDB excel extension offline. I did not run main's test suite locally (no `uv` on this machine).
 
 **Added 2026-12-05 (storage and sources)**
-- Task 2.6A: persistent, multi-level file storage scopes with a `Path`-like `ScopedPath`, containment checks, pending/processed file states, trash, one audited exit (`storage.export`) and DuckDB visibility. Injected like adapters (`build_dispatcher(storage=…)`).
+- Task 2.6A: persistent, multi-level file storage scopes as a management handle: code gets a plain, containment-checked `Path`; the user gets list/search/move/delete/status. No per-file tracking. DuckDB visibility. Injected like adapters (`build_dispatcher(storage=…)`).
 - Tasks 3.11–3.20: transport and format connectors on top of scopes: local, CSV, Parquet, JSON, Excel, zip/tar, SQLite (as a database platform), `db.dump`, SFTP, Exchange mail and HTTP APIs. They replace the former §6 "Files/HTTP sources" follow-up. Object storage and upload stay triggered.
