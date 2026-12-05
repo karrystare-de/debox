@@ -15,7 +15,7 @@ from debox.state.sqlite import open_db
 REGISTRY_FILE = "state/registry.sqlite"
 
 STATE_ITEMS = (
-    StateItem(REGISTRY_FILE, PRIMARY, "file", "lookups and run history; later datasets"),
+    StateItem(REGISTRY_FILE, PRIMARY, "file", "lookups, run history and the dataset index"),
     StateItem(REGISTRY_FILE + "-wal", REBUILDABLE, "file", "SQLite journal of the registry"),
     StateItem(REGISTRY_FILE + "-shm", REBUILDABLE, "file", "SQLite journal of the registry"),
 )
@@ -42,6 +42,21 @@ MIGRATIONS = (
     CREATE TABLE run_events (run_id TEXT NOT NULL REFERENCES runs(run_id), at TEXT NOT NULL,
       kind TEXT NOT NULL, detail_json TEXT);  -- progress | cancel
     CREATE INDEX run_events_run ON run_events (run_id, at);
+    """,
+    # 3: dataset registry (task 2.8). Rebuildable from datasets/*/*/manifest.json.
+    """
+    CREATE TABLE datasets (name TEXT PRIMARY KEY, tags_json TEXT NOT NULL DEFAULT '[]',
+      purpose TEXT, classification TEXT NOT NULL DEFAULT 'internal', retention_days INTEGER);
+    CREATE TABLE dataset_versions (version_id TEXT PRIMARY KEY,
+      dataset TEXT NOT NULL REFERENCES datasets(name), version INTEGER NOT NULL, run_id TEXT,
+      format TEXT, path TEXT NOT NULL UNIQUE, row_count INTEGER, bytes INTEGER,
+      manifest_sha256 TEXT NOT NULL, extracted_at TEXT NOT NULL, expired_at TEXT,
+      cache_key TEXT, classification TEXT, UNIQUE (dataset, version));
+    CREATE TABLE dataset_inputs (version_id TEXT NOT NULL, input_version_id TEXT NOT NULL,
+      evidence TEXT NOT NULL DEFAULT 'declared', PRIMARY KEY (version_id, input_version_id));
+    CREATE TABLE artifacts (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEGER,
+      run_id TEXT, source_version_id TEXT, kind TEXT, classification TEXT,
+      created_at TEXT NOT NULL, retention_days INTEGER);
     """,
 )
 

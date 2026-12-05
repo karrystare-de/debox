@@ -521,10 +521,18 @@ CREATE TABLE artifacts (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, bytes INTEG
   source_version_id TEXT, kind TEXT, classification TEXT, created_at TEXT NOT NULL, retention_days INTEGER);
 ```
 
-- [ ] `index(dir)` is idempotent and runs in one transaction. `db.extract` calls it after publish when a registry is injected. An indexing failure leaves the version on disk, and `dataset.rebuild` (scanning `datasets/*/*/manifest.json`, skipping `.staging` and `.claims`) recovers it.
-- [ ] Handlers `dataset.list/search/show/preview/validate/annotate/rebuild/expire`. `resolve("name" | "name@3" | version_id)`. `validate` = `DatasetManifest.verify()`.
-- [ ] Docs acceptance test: publish → delete `registry.sqlite` → rebuild → the version is found with the same `version`.
-- [ ] Commit: `feat: dataset registry with manifest rebuild`.
+- [x] `index(dir)` is idempotent and runs in one transaction. `db.extract` calls it after publish when a registry is injected. An indexing failure leaves the version on disk, and `dataset.rebuild` (scanning `datasets/*/*/manifest.json`, skipping `.staging` and `.claims`) recovers it.
+- [x] Handlers `dataset.list/search/show/preview/validate/annotate/rebuild/expire`. `resolve("name" | "name@3" | version_id)`. `validate` = `DatasetManifest.verify()`.
+- [x] Docs acceptance test: publish → delete `registry.sqlite` → rebuild → the version is found with the same `version`.
+- [x] Commit: `feat: dataset registry with manifest rebuild`.
+
+  *As built:*
+  - **Indexing:** `db.extract` and `db.ddl` receive a `DatasetIndexHook` (default `DatasetIndexer`) through `build_dispatcher`, like adapters and profiles. An indexing failure becomes an `INDEX_FAILED` warning naming only the exception type; the version stays published.
+  - **Re-indexing** refreshes path, counts and the manifest hash but keeps `expired_at`; declared inputs come from `source.input_version_ids`. `rebuild` also reports versions that are indexed but gone from disk (`VERSION_MISSING`) and manifests it cannot read (`MANIFEST_UNREADABLE`).
+  - **Resolve:** a bare name gives the newest unexpired version; `name@N` and version ids also reach expired versions. `dataset.show NAME` lists versions; `show NAME@N` adds columns, files and source.
+  - **Validate** re-hashes every file and also reports a manifest changed since it was indexed (`INTEGRITY_FAILED`, execution category).
+  - **Search** matches every word against name, purpose, tags and classification. Column names are not indexed.
+  - **Expire** marks versions only; deleting files is Task 5.3. The `artifacts` table is created now and filled by later export tasks.
 
 ### Task 2.9: DuckDB workbench (`ws.*`)
 

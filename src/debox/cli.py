@@ -24,6 +24,7 @@ from typing import Any
 
 from debox import __version__
 from debox.contracts import ErrorCategory, ExecutionResult, ExitCode, Issue, Status
+from debox.datasets import cli as dataset_cli
 from debox.handlers import build_dispatcher
 from debox.modules.database import cli as db_cli
 from debox.registry import cli as registry_cli
@@ -55,6 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     registry_cli.register(sub)
     storage_cli.register(sub)
     runs_cli.register(sub)
+    dataset_cli.register(sub)
 
     return parser
 
