@@ -61,12 +61,14 @@ def test_project_state_comes_back_with_the_project(d):
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     cat = StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme"))
     with cat:
-        cat.execute("INSERT INTO project_state (scope, scaffold_commit) VALUES ('proj', 'abc')")
+        cat.execute('UPDATE project_state SET approved_secrets = \'{"A": "p"}\'')
+        made = cat.one("SELECT scaffold_commit, approved_secrets FROM project_state")
     tid = ok(d.dispatch("storage.trash", scope="proj"))["trash_id"]
     ok(d.dispatch("storage.restore", trash_id=tid))
     with cat:
-        row = cat.one("SELECT scaffold_commit FROM project_state WHERE scope = 'proj'")
-    assert row == {"scaffold_commit": "abc"}
+        row = cat.one("SELECT scaffold_commit, approved_secrets FROM project_state")
+    assert row == made and made["approved_secrets"] == '{"A": "p"}'
+    assert ok(d.dispatch("storage.trash", scope="proj"))  # the guard still knows the scaffold
 
 
 def test_dry_run_changes_nothing(d):

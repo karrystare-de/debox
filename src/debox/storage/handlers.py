@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import difflib
+import json
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
 from debox.runtime import Handler, Outcome, Request
-from debox.storage import reading, scopes, trash
+from debox.storage import projects, reading, scopes, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 
@@ -157,6 +161,9 @@ class TrashParams(Params):
         default=False, metadata={"help": "A lake table (dataset drop only).", "internal": True}
     )
     dry_run: bool = field(default=False, metadata={"help": "Only show what would be trashed."})
+    force: bool = field(
+        default=False, metadata={"help": "Trash a project even with unsaved work in it."}
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -572,6 +579,7 @@ class Trash(_Storage):
             p.path,
             lake_table=p.lake_table,
             dry_run=p.dry_run,
+            force=p.force,
             caller=r.caller,
         )
 
@@ -663,6 +671,196 @@ class CopyIn(_Storage):
         )
 
 
+@dataclass(frozen=True, kw_only=True)
+class ApproveParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    confirm: bool = field(
+        default=False, metadata={"help": "Approve without the prompt (needed off a terminal)."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    task: str = field(
+        metadata={"help": "A task from [tool.debox.tasks] in pyproject.toml.", "positional": True}
+    )
+    args: list[str] = field(
+        default_factory=list,
+        metadata={"help": 'Extra arguments for the task, e.g. ["--day", "1"].'},
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class NotebookParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    port: int | None = field(default=None, metadata={"help": "Port (default: a free one)."})
+    wait: bool = field(default=False, metadata={"help": "Run in the foreground until Ctrl-C."})
+    stop: bool = field(default=False, metadata={"help": "Stop the project's notebook servers."})
+
+
+class _Project(_Storage):
+    """Shared: the project's row, folder, settings and its clean environment."""
+
+    def project(self, cat: StorageCatalog, files: Path, scope: str) -> tuple[dict, Path]:
+        row = scopes.get(cat, scope)
+        if row["kind"] != "project":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "NOT_A_PROJECT",
+                f"{scope} is a {row['kind']}, not a project",
+                "Create one: debox storage create NAME --kind project",
+            )
+        state = cat.one("SELECT * FROM project_state WHERE scope = ?", (scope,)) or {}
+        return {**row, "approved": projects.approvals(state.get("approved_secrets"))}, (
+            scopes.folder(files, scope)
+        )
+
+    def env(self, row: dict, root: Path, settings: dict[str, dict[str, str]]) -> dict[str, str]:
+        """Clean env + the project's env + its approved secrets from the vault."""
+        secrets = settings["secrets"]
+        changed = sorted(k for k, v in secrets.items() if row["approved"].get(k) != v)
+        if changed:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "SECRET_NOT_APPROVED",
+                f"{row['name']} uses secrets not approved as they are now: {', '.join(changed)}",
+                f"Review pyproject.toml, then run: debox storage approve_secrets {row['name']}",
+            )
+        env = {**projects.base_env(projects.temp_dir(self.context.tenant, row["id"]))}
+        env.update(settings["env"])
+        if secrets:
+            ops = {o.name for o in self.context.dispatcher.operations()}
+            if "vault.secret_env" not in ops:
+                raise DeboxError(
+                    ErrorCategory.UNSUPPORTED,
+                    "NOT_AVAILABLE",
+                    "secrets need the vault module, which is not available yet",
+                    "Remove [tool.debox.secrets] from pyproject.toml to run without them.",
+                )
+            got = self.context.dispatch("vault.secret_env", names=dict(secrets)).report
+            env.update(projects.check_secret_env(got.get("env", {}), secrets))
+        return env
+
+    def uv(self) -> str:
+        uv = projects.find_uv()
+        if uv is None:
+            raise DeboxError(
+                ErrorCategory.UNSUPPORTED, "NOT_INSTALLED", "uv is not installed", projects.UV_HINT
+            )
+        return uv
+
+
+class ApproveSecrets(_Project):
+    """Approve the secrets a project's pyproject.toml asks for (asks in a terminal)."""
+
+    name = "storage.approve_secrets"
+    params_cls = ApproveParams
+
+    def run(self, cat, files, p, r):
+        row, root = self.project(cat, files, p.scope)
+        wanted = projects.settings(root)["secrets"]
+        previous = row["approved"]
+        if not p.confirm:
+            if not projects.interactive():
+                raise DeboxError(
+                    ErrorCategory.PERMISSION,
+                    "CONFIRM_REQUIRED",
+                    "approving secrets needs a confirmation",
+                    f"Run it in a terminal to be asked, or pass --confirm (confirm=True): "
+                    f"debox storage approve_secrets {p.scope} --confirm",
+                )
+            lines = [f"  {k} -> vault profile {v}" for k, v in sorted(wanted.items())]
+            print(
+                f"{p.scope} asks for these secrets (its pyproject.toml, project code):",
+                *(lines or ["  (none)"]),
+                sep="\n",
+                file=sys.stderr,
+            )
+            if projects.ask("Approve them? [y/N] ").lower() not in ("y", "yes"):
+                raise DeboxError(
+                    ErrorCategory.PERMISSION,
+                    "NOT_APPROVED",
+                    "the secrets were not approved",
+                    "Nothing changed; answer y to approve.",
+                )
+        cat.execute(
+            "UPDATE project_state SET approved_secrets = ? WHERE scope = ?",
+            (json.dumps(wanted, sort_keys=True), p.scope),
+        )
+        return {
+            "scope": p.scope,
+            "previous": previous,
+            "approved": wanted,
+            "added": sorted(k for k in wanted if previous.get(k) != wanted[k]),
+            "removed": sorted(k for k in previous if k not in wanted),
+        }
+
+
+class Run(_Project):
+    """Run a project task in the project's uv environment with a clean environment."""
+
+    name = "storage.run"
+    params_cls = RunParams
+
+    def run(self, cat, files, p, r):
+        row, root = self.project(cat, files, p.scope)
+        settings = projects.settings(root)
+        tasks = settings["tasks"]
+        if p.task not in tasks:
+            near = difflib.get_close_matches(p.task, list(tasks), n=1)
+            raise DeboxError(
+                ErrorCategory.NOT_FOUND,
+                "TASK_NOT_FOUND",
+                f"{p.scope} has no task {p.task!r}",
+                (f"Did you mean `{near[0]}`? " if near else "")
+                + f"Tasks: {', '.join(sorted(tasks)) or '(none)'}; add them under "
+                "[tool.debox.tasks] in pyproject.toml.",
+            )
+        uv = self.uv()
+        env = self.env(row, root, settings)
+        argv = [uv, "run", "--project", str(root), *projects.split(tasks[p.task]), *p.args]
+        code = projects.spawn(argv, cwd=root, env=env)
+        if code != 0:
+            raise DeboxError(
+                ErrorCategory.EXTERNAL,
+                "TASK_FAILED",
+                f"task {p.task} of {p.scope} exited with code {code}",
+                "Its output is above; fix the task and run it again.",
+            )
+        return {"scope": p.scope, "task": p.task, "argv": argv[1:], "exit_code": code}
+
+
+class ProjectNotebook(_Project):
+    """Start JupyterLab in a project's own uv environment (clean env, no debox)."""
+
+    name = "storage.notebook"
+    params_cls = NotebookParams
+
+    def run(self, cat, files, p, r):
+        row, root = self.project(cat, files, p.scope)
+        runtime = projects.temp_dir(self.context.tenant, row["id"]) / "jupyter"
+        running = jupyter.servers(runtime)
+        if p.stop:
+            for info in running:
+                jupyter.shutdown(info)
+            return {"stopped": [jupyter.public(i) for i in running]}
+        if running and not p.wait:
+            return {**jupyter.public(running[0]), "note": "already running"}
+        uv = self.uv()
+        env = self.env(row, root, projects.settings(root))
+        argv = [uv, "run", "--project", str(root), "--with", "jupyterlab", "jupyter", "lab"]
+        argv += [f"--ServerApp.root_dir={root}"] + ([] if p.wait else ["--no-browser"])
+        if p.port is not None:
+            argv += [f"--port={p.port}", "--ServerApp.port_retries=0"]
+        info = jupyter.start(argv, cwd=root, env=env, runtime=runtime, wait=p.wait)
+        if p.wait:
+            return info
+        if sys.stderr.isatty():  # the token goes to the terminal, never into results
+            print(f"open: {jupyter.full_url(info)}", file=sys.stderr)
+        return {**jupyter.public(info), "log": info["log"]}
+
+
 def _invalid(message: str, hint: str) -> DeboxError:
     return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
@@ -686,4 +884,7 @@ HANDLERS = (
     Gc,
     Search,
     CopyIn,
+    ApproveSecrets,
+    Run,
+    ProjectNotebook,
 )

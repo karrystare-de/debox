@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import difflib
 import logging
+import os
 import warnings
 import weakref
 from collections.abc import Callable, Mapping
@@ -201,11 +202,13 @@ class Session:
 def session(
     tenant: str | None = None, environment: str | None = None, **configs: ModuleConfig
 ) -> Session:
-    """Open a session. The tenant is `tenant`, else DEBOX_TENANT, else the only tenant.
+    """Open a session. The tenant is `tenant`, else DEBOX_TENANT, else the only tenant;
+    the environment is `environment`, else DEBOX_ENVIRONMENT.
 
     With no tenant chosen and none to pick, the session runs tenant commands only; other
     operations then fail with TENANT_REQUIRED and a hint. `configs` are per-module
     configs keyed by module name."""
+    environment = environment or os.environ.get("DEBOX_ENVIRONMENT") or None
     if environment is not None:
         check_name(environment, "environment")
     try:

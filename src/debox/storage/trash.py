@@ -20,6 +20,7 @@ from typing import Any
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext, case_insensitive
+from debox.storage import projects
 from debox.storage.scopes import (
     LAKE_OWNER,
     LEVELS,
@@ -167,6 +168,15 @@ def _whole(cat: Cat, files: Path, scope: str) -> tuple[Path, dict[str, Any], dic
     special = [f"{r['kind']} {r['name']}" for r in rows if r["kind"] in ("lake", "project")]
     if special:
         report["note"] = "this also trashes " + ", ".join(special)
+    commits = {s["scope"]: s["scaffold_commit"] for s in states}
+    unsaved = {
+        r["name"]: work
+        for r in rows
+        if r["kind"] == "project"
+        and (work := projects.unsaved_work(folder(files, r["name"]), commits.get(r["name"])))
+    }
+    if unsaved:
+        report["unsaved"] = unsaved
     return src, snapshot, report
 
 
@@ -179,6 +189,7 @@ def trash(
     *,
     lake_table: bool = False,
     dry_run: bool = False,
+    force: bool = False,
     caller: str | None = None,
 ) -> dict[str, Any]:
     get(cat, scope)
@@ -188,6 +199,9 @@ def trash(
             raise _invalid("lake_table needs the table's path", "Pass path=TABLE.")
         src, snapshot, report = _whole(cat, files, scope)
         level = max(snapshot["levels"].values(), key=LEVELS.index)  # strictest inside
+        if report.get("unsaved") and not force and not dry_run:
+            message, hint = projects.describe_work(report["unsaved"])
+            raise _err(ErrorCategory.CONFLICT, "PROJECT_HAS_WORK", message, hint)
     else:
         src, name = _locate(tenant, files, scope, rel)
         if src == folder(files, scope):

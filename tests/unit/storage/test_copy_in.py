@@ -102,8 +102,8 @@ def test_links_out_of_the_source_not_followed(d, tmp_path):
     (src / "leak.txt").symlink_to(outside)
     (src / "dir").symlink_to(tmp_path)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
-    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
-    assert sorted(p.name for p in (files() / "proj/src").iterdir()) == ["a.txt", "inner.txt"]
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), path="in"))
+    assert sorted(p.name for p in (files() / "proj/in").iterdir()) == ["a.txt", "inner.txt"]
     assert rep["skipped_links"] == 2
 
 
@@ -322,12 +322,14 @@ def test_staging_lives_in_temp_not_the_scope(d, tmp_path, monkeypatch):
     real = reading._merge_or_rename
 
     def spy(*a, **k):
-        seen.extend(p for p in (files() / "proj").rglob("*") if p.name.startswith("."))
+        dots = (p for p in (files() / "proj").rglob("*") if p.name.startswith("."))
+        seen.extend(p for p in dots if p not in scaffold)
         seen.append(a[1])  # the staging folder
         return real(*a, **k)
 
     monkeypatch.setattr(reading, "_merge_or_rename", spy)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    scaffold = set((files() / "proj").rglob("*"))  # .git, .gitignore: written by create
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
     staged = seen[-1]
     assert seen[:-1] == []
@@ -407,8 +409,9 @@ def test_vanished_staging_fails_cleanly(d, tmp_path, monkeypatch, lost):
 
     _at_third_source(monkeypatch, src, vanish)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    scaffold = sorted((files() / "proj").rglob("*"))
     err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_STAGING_LOST")
-    assert list((files() / "proj").iterdir()) == []  # nothing moved into the scope
+    assert sorted((files() / "proj").rglob("*")) == scaffold  # nothing moved into the scope
 
 
 def test_gc_during_a_merge_keeps_the_originals(d, tmp_path, monkeypatch):

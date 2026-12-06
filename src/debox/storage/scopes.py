@@ -15,6 +15,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import is_reserved
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
+from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfig, lake_toml
 
@@ -620,18 +621,38 @@ def create(
         row = get(cat, name)
         adopted = root.is_dir()
         made = _mkdirs(files, root)
+        undo = None
+        extra: dict[str, Any] = {}
         try:
             root.chmod(0o700)
             if kind == "lake":
                 _write_lake_toml(files, row)
+            if isinstance(cfg, ProjectConfig):
+                extra, undo = projects.scaffold(root, name, cfg)
+                cat.execute(
+                    "INSERT INTO project_state (scope, scaffold_commit) VALUES (?, ?)",
+                    (name, extra["scaffold_commit"]),
+                )
+                if cfg.secrets:
+                    extra["note"] = "; ".join(
+                        [
+                            *([extra["note"]] if "note" in extra else []),
+                            "its secrets run only once approved: debox storage "
+                            f"approve_secrets {name}",
+                        ]
+                    )
         except BaseException:
+            if undo is not None:
+                undo()
             (root / (LAKE_TOML + ".tmp")).unlink(missing_ok=True)
             _undo_dirs(made)
             raise
+    report = {**describe(files, row), **extra}
     if adopted:
         note = "the folder already existed; its existing files now belong to this scope"
-        return {**describe(files, row), "adopted": True, "note": note}
-    return describe(files, row)
+        report["note"] = "; ".join(x for x in (note, extra.get("note")) if x)
+        return {**report, "adopted": True}
+    return report
 
 
 def show(cat: Cat, files: Path, name: str) -> dict[str, Any]:
