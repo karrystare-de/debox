@@ -1,0 +1,680 @@
+# debox runtimes: plugins, execution environments and one-way tickets
+
+Status: approved by the owner, 2026-12-07. It changes the foundation design
+(`2026-12-06-foundation-design.md`) from Phase 4 on. Read it with
+`2026-12-06-plugins-design.md` (the processors and how data moves) and
+`2026-12-07-projects-design.md` (projects as a Makefile). Decisions marked *(owner)* were made
+by the owner, and those marked *(call)* were made without them.
+
+## Intent
+
+debox has many expansion points: database engines, the lake, APIs, SFTP, mail, the pipeline,
+the toolkit. Each needs its own drivers. With one environment, every driver would have to be
+installed in it, and that is hard to manage: big installs, version clashes, and a broken
+driver breaking everything.
+
+So debox splits **managing** from **executing** *(owner)*:
+- **Main** stays light. It runs the CLI, the notebook, the catalogs and the managing modules,
+  and it never imports a driver.
+- **Runtimes** are separate environments that execute operations. A **runtime manager** picks
+  or builds the right runtime for each call, and gives it exactly what that call needs, once.
+
+It works like a homemade Docker *(owner)*: a runtime is a throwaway environment built from a
+definition, and it can be reset (deleted and rebuilt) at any time.
+
+## Words used here
+
+- **Main:** the debox environment the owner runs (`run.sh` / `run.bat`, the CLI, the main
+  notebook's kernel).
+- **Plugin:** a package that adds one module (db, dataset, query, pipeline, ...). Its light
+  part is importable in main; its drivers come as extras that only runtimes install.
+- **Kit:** a toolkit item (a tool or a utility) with an importable interface. Plugins and kits
+  are the only two kinds of processor *(owner)*.
+- **Feature:** what a runtime installs: a plugin plus extras (`db[oracle]`, `dataset`,
+  `transfer[sftp]`), or a kit (`toolkit[fixedwidth]`).
+- **Runtime:** an execution environment. It is a storage scope of kind `runtime`, owned by the
+  `runtimes` module, defined by its `runtime.toml`.
+- **Package store:** a storage scope of kind `store` that holds the wheels runtimes install
+  from.
+- **Temp scope:** a storage scope of kind `temp` that holds one call's scratch files: its
+  output values, the files a `download` stages, and a shortcut's buffer. Storage creates it
+  and discards it.
+- **Ticket:** what main hands a runtime for one call: the call, and everything it is allowed to
+  see, resolved in advance. Used once.
+- **Cursor:** what `fetch_many` opens. It returns the next batch of rows each time it is
+  called, as a DB-API cursor does.
+- **Effects:** writes a runtime asks main to make for it after the call (register an
+  artifact, move a downloaded file into a user folder).
+
+## Goals
+
+1. **Main is light *(owner)*.** Main installs the core packages, the managing modules
+   (tenants, storage, notebook, runs, artifacts, vault, runtimes), DuckDB *(owner)*, pyarrow
+   *(call: main must receive Arrow tables)*, `requests` and `cryptography` *(owner: so the
+   main notebook can use the kits that need nothing else)*, defusedxml *(owner: for the direct
+   pipeline functions)*, keyring and, as today, the `notebook` extra. It never installs or imports a database, lake, transfer or mail driver.
+2. **Every module beyond the managing ones is a plugin *(owner)*,** shaped like a toolkit item
+   (the toolkit is the template). Main imports each plugin's light part: its `MODULE`, `Params`,
+   `Config` classes and catalog operations. The CLI, completion, prompts, facades and the
+   vault's connector-config checks keep working without any driver installed. **Kits are the
+   only other kind of processor *(owner)*:** toolkit items with an importable interface and a
+   config, like a module (plugins spec).
+3. **A runtime manager runs every driver-bound call in a runtime *(owner)*.**
+   - It works out what the call needs (features, profiles, paths, child operations).
+   - It uses a runtime that already has those features.
+   - If there is none, it installs them into the default runtime.
+   - If that install fails, it creates a new runtime and installs them there.
+4. **Two runtimes exist by default *(owner)*:** main (with the main notebook) and `default`,
+   the executor that grows as calls need features.
+5. **Storage is the only gate for runtimes and their packages *(owner)*.** The runtime manager
+   never creates a folder, runs `uv`, downloads a package or starts a process itself. It
+   dispatches storage operations: create, fetch packages, `uv add`, `uv sync`, reset, run
+   checks or tests, start the worker, and create or discard a call's temp scope. Storage
+   manages files and folders only, and each folder kind's interface; it never processes data
+   *(owner)*.
+6. **One-way, single-use tickets *(owner: approach B)*.** A runtime never opens a catalog or
+   the keyring. Main resolves everything the call may use before it starts, passes it down
+   once, and the runtime cannot ask for more.
+7. **Runtimes and projects stay strictly apart *(owner)*.** A runtime is a managed execution
+   environment that the owner never edits. A project is the owner's own space, with full
+   permission inside it and no debox access. Neither can be used as the other.
+8. **Pipelines run through the same flow *(owner)*.** A pipeline run is planned like any other
+   call, and executes in **the pipeline's own runtime** *(owner)*, which no other call uses.
+9. **A runtime can be reset at any time *(owner)*.** Nothing worth keeping lives in it: data is
+   in storage and the catalogs, and its definition is its `runtime.toml`.
+10. **Runtimes can also be made by hand *(owner)*.** The owner can create one and add a plugin,
+    a kit or a plain library to it. Adding a plugin or a kit installs its requirements and
+    marks the runtime as able to run it.
+11. **A runtime can expire *(owner)*,** so debox stops using one with stale libraries instead of
+    running them. The default is no expiry.
+
+## Non-goals
+
+- **Third-party plugins.** The plugin contract is open, but only debox's own plugins, in this
+  repository, are supported now. Discovering outside packages (entry points) comes later.
+- **Installing debox from a wheel or index.** debox runs from a checkout, as `run.sh` does
+  today, and runtimes install debox and its plugins from that checkout.
+- **Remote or containerised runtimes.** Runtimes are local folders with uv environments.
+- **Mixing projects into runtimes.** Projects keep their behaviour (`storage.run`,
+  `storage.notebook`, approved secrets), plus the Makefile-like interface of
+  `2026-12-07-projects-design.md`. They never install from the package store.
+- **A warm worker pool.** Each call starts a fresh worker process. A warm worker is a later
+  option if start-up time hurts (see "Left to the builder").
+
+## Anti-goals
+
+- **A runtime that can reach a catalog, the keyring or another tenant** through debox, or that
+  receives `DEBOX_HOME` or `DEBOX_TENANT`.
+- **A ticket that is written to disk,** logged, stored in run history, or usable twice.
+- **A second route:** the runtime manager touching folders, running `uv` or downloading by
+  itself, or a runtime writing a catalog.
+- **A runtime changed other than through `runtimes` commands** (editing its files, running `uv`
+  in it), or a runtime being used as a project (or the reverse).
+- **Main growing a driver** "just for one operation".
+- **A plugin that behaves differently in a runtime than in its unit tests,** because it reached
+  around the Dispatcher.
+
+## Constraints
+
+- Every rule in `AGENTS.md` still holds: every call goes through a handler and the Dispatcher,
+  params and configs are typed, errors are safe to persist, and contracts are versioned.
+- The protection level matches projects: it **prevents mistakes, not hostile code**. Runtimes
+  run as the same OS user with a clean environment, not in a sandbox.
+- Linux, macOS and Windows; Python 3.12 everywhere, so runtimes use main's interpreter *(call)*
+  and never download Python.
+- The QoL baseline applies to every new operation.
+
+## Approaches considered (how a runtime gets what it needs)
+
+- **A. The runtime calls back to main** for each secret, path or registration, and main checks
+  each request. Flexible, but it needs a two-way channel, and main must keep serving while the
+  runtime works.
+- **B. A one-way ticket.** Main's runtime manager resolves everything through the normal gates
+  before the call, and passes it down once over the worker's stdin. The runtime returns a
+  result and a list of effects, which main applies through the normal gates. *Chosen by the
+  owner.* Cost: everything must be known before the run. Anything else fails with
+  `NOT_GRANTED`.
+- **C. The runtime opens the catalogs itself,** limited by a permission list. The simplest to
+  build, but the limits are enforced only by the runtime's own code, and the catalogs get
+  written from many processes.
+
+## Design
+
+### Packages and plugins
+
+Repository layout *(call)*:
+```
+src/debox/              main package `debox`: core, runtime, contracts, cli, api, session,
+                        the worker, and the managing modules
+plugins/<name>/         one folder per plugin, package `debox-<name>`
+  pyproject.toml        base dependency: debox only. Extras: `run` (the plugin's own
+                        execution dependencies, e.g. pyarrow, deltalake) and one per engine
+                        (`oracle`, `postgres`, `sftp`, ...). [tool.debox] metadata:
+                        title, summary, module, features (extra -> one-line help), tags
+  README.md             generated top part plus hand-written notes, as in the toolkit
+  src/debox_<name>/     MODULE, params, configs, handlers, cli, facade;
+                        drivers only in types/<engine>/, imported lazily
+  tests/                the plugin's unit tests, never shipped
+```
+- **Packaging.** The root `pyproject.toml` makes the repository a uv workspace. Main depends on
+  every first-party plugin **without extras**, so their light parts are importable in main.
+  `debox/modules.py` lists their `MODULE`s next to the managing modules.
+- **The managing modules stay in `src/debox/`:** tenants, storage, notebook, runs, artifacts,
+  vault and runtimes.
+- **These become plugins:** db (with the oracle, postgres and sqlite engines), dataset, query,
+  httpapi, transfer, mail, files, toolkit, backup, lookups and pipeline. They are built in the
+  later phases, as plugins from the start.
+- **Import boundary.**
+  - A plugin imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`.
+  - Drivers are imported only in a plugin's `types/<engine>/`.
+  - The main package imports no driver except keyring (vault) and duckdb.
+  - `debox.cli`, `debox.api`, `debox.session` and `debox.modules` may import a plugin's
+    `MODULE`, `cli` and `facade`, as they do for modules today.
+- **The plugin catalog.** `runtimes.plugins` lists every plugin with its features, from
+  `[tool.debox]` and the plugin's `MODULE` *(owner: "a catalog interface to select which
+  package to install")*.
+
+### What runs where
+
+- **Every handler declares `runs_in: Literal["main", "runtime"]`,** default `"main"` *(call)*.
+  - An operation runs in main only if it needs nothing beyond main's own dependencies.
+    Examples: catalog operations like `query.save`, `dataset.annotate` and `dataset.contract`.
+  - Everything that touches a driver, a Delta table or a remote system runs in a runtime.
+    Examples: `db.fetch_*`, `dataset.write`/`fetch_*`/`check`, `httpapi.fetch_*`,
+    `files.fetch_*`, every `download`, and `pipeline.run`. The plugins spec lists them all,
+    and sets the verbs every plugin uses.
+- **Routing.** The Dispatcher in main parses the params, runs the preflight checks and records
+  the run as today. Then, for a `runtime` operation, it hands the request to an injected
+  `Executor` instead of calling `on_handle`. The `runtimes` module provides the executor
+  through its `ModuleSpec`, the same way `runs` provides the `RunStore`. The core packages
+  never import a module.
+- **The main notebook.** It runs in main. `s.db.fetch_all(...)` in a notebook takes the same
+  route as the CLI, and the table comes back to the notebook as Arrow.
+
+### Planning a call: features and the ticket
+
+Before a runtime operation runs, main **plans** it. Planning runs in main, uses only the
+plugin's light part, and goes through the normal gates.
+
+- **The `plan(params, planner)` hook.** Each runtime handler may implement it *(call)*. The
+  planner offers:
+  - `planner.feature("db[oracle]")`: a feature the call needs;
+  - `planner.profile(name)`: runs `vault.resolve` and `vault.secret` now, adds the profile's
+    engine feature (from the plugin's `connector_configs`), and keeps both answers;
+  - `planner.ask(operation, **params)`: runs a main-side read now, as the plugin's module (so
+    owner checks still apply), and keeps the answer. Examples: `storage.path(lake, table,
+    write=True)` as dataset, or `dataset.contract_rules(table)`;
+  - `planner.child(operation, **params)`: the call may run this runtime operation inside the
+    runtime. It plans that operation too, recursively. Example: `db.fetch_all(to=...)` plans
+    `dataset.write`;
+  - `planner.defer(operation, **params)`: the call may ask main to run this main-side write
+    after it finishes. Ids the runtime needs back (an artifact id, for example) are allocated
+    now.
+- **Defaults without a hook.** A field whose metadata has `complete="profile"` is planned with
+  `planner.profile` automatically, and the plugin's base `run` feature is always added. A
+  `dry_run=True` call is planned with no write answers and no deferred writes, so it cannot
+  write by construction.
+- **The ticket** (`debox.contracts.Ticket`, schema version 1) holds:
+  - `ticket_id` (a ULID);
+  - the debox version and the plugin versions main runs;
+  - the tenant name and environment (no paths to the tenant's catalogs);
+  - the run id, the operation and its full params, binds included (the ticket is never
+    stored);
+  - `features`;
+  - `answers`: (module, operation, params) → the report main got, with secrets included;
+  - `children`: the runtime operations allowed, with their params;
+  - `deferred`: the main-side writes allowed, with their params and allocated ids;
+  - `temp`: the path of the call's temp scope, which storage created for this ticket;
+  - `value_in`: the path of an input value file, if the call has a value.
+
+### Choosing a runtime
+
+`runtimes.select(features)` is internal, part of the executor *(owner's order; call on the
+details)*. A pipeline run skips it and uses its pipeline's own runtime (see "Pipelines").
+For every other call:
+1. **Use a runtime that has every feature already.** It must be ready, not expired, and match
+   main's debox version. Runtimes made by hand count like any other *(call)*; pipeline
+   runtimes never do. Prefer `default`, then the one with the fewest extra features, then the
+   most recently used.
+2. **Otherwise, add the missing features to `default`** (`storage.env_add`).
+3. **If uv cannot resolve them together** (`ENV_CONFLICT`), create a runtime named
+   `auto-<8 hex of the sorted features>` with exactly these features, and use it.
+4. **If the packages cannot be found** (offline, missing from the store), fail with
+   `PACKAGES_UNAVAILABLE`. A new runtime would not help. The hint names `debox runtimes fetch`
+   and the proxy and index variables uv reads.
+
+More rules:
+- **`default` is created on the first runtime call,** with nothing but debox *(call)*.
+- **A runtime is never changed while a call runs in it.** A change waits for running calls to
+  end, then fails with `RUNTIME_BUSY` after `RuntimesConfig.busy_wait_s`. On Windows, a
+  driver library in use cannot be replaced.
+- **A version mismatch means a rebuild.** A runtime whose debox or plugin versions differ from
+  main's is synced before use (`RUNTIME_STALE` is handled, not shown, unless the sync fails).
+- **First installs say what they do.** Progress goes to stderr, for example
+  `runtime default: installing db[oracle] (first use)`. The result reports `runtime` and
+  `installed`.
+
+### Storage: runtime scopes, the package store, temp scopes and environment operations
+
+Storage gets two new sealed scope kinds, **`runtime`** and **`store`**, owned by `runtimes`
+*(call on the names)*.
+- **Layout.** The module scope is `runtimes/`. Runtimes are `runtimes/<name>`, and the
+  tenant's one store is `runtimes/store`.
+- **Who creates them.** Only the `runtimes` module, through `storage.create`. A top-level
+  `storage.create --kind runtime` is refused with `KIND_RESERVED` and the hint
+  `debox runtimes create NAME`.
+- **Who writes in them.** Only storage's own environment operations, never the owner through
+  `storage.path(write=True)` (`ENV_MANAGED`), and never the owner directly. Users can `show`
+  and `list` them. Only `runtimes.remove` (through `storage.trash` as owner) deletes one.
+- **Strict separation from projects *(owner)*.** Environment operations refuse a `project`
+  (`NOT_A_RUNTIME`), and `storage.run`, `storage.notebook` and `storage.approve_secrets`
+  refuse a `runtime` (`NOT_A_PROJECT`).
+
+A runtime scope holds:
+- `runtime.toml`, its definition:
+  - `features`: the plugins and kits it can run (`db[oracle]`, `toolkit[fixedwidth]`);
+  - `packages`: plain libraries added by hand (`requests`). They mark nothing as runnable;
+  - `expires_after_days` (none by default) and when it was last built;
+  - Python `3.12`, and the debox source it was built from;
+- a generated `pyproject.toml` (`package = false`) and `uv.lock`;
+- `.venv/`.
+
+`runtime.toml` is the whole definition: reset deletes everything else and rebuilds from it.
+
+The store holds:
+- a flat `wheels/` folder that uv reads as `--find-links`, with each wheel checked against its
+  hash;
+- `store.toml`, listing which runtime uses which wheel (for gc);
+- `.uv-cache/`, the uv cache, so no tenant installs from another tenant's cache.
+
+#### Temp scopes *(owner)*
+
+Storage gets a third new kind, **`temp`**: a scope that holds one call's buffers and is thrown
+away after it.
+- **What uses one.** Every runtime call gets one, and an open cursor keeps it. The worker
+  writes the call's output values there as Arrow IPC files. A `download` stages its files
+  there before storage moves them into place. A shortcut (`transfer.fetch_all` on a remote
+  CSV) buffers the whole download there, then reads it with `files.fetch_*`.
+- **Where.** `tenants/<t>/temp/scopes/<id>/` (0700), on the same disk as `files/` (the trash
+  already needs that), so storage moves a staged file into a user scope with `os.replace`. It
+  is a row in `scopes` with kind `temp`, the module it was made for, and the session that made
+  it *(call)*.
+- **Who.** Only storage creates or deletes one, through hidden operations:
+  - `storage.temp_create(purpose)`: dispatched by the executor (as `runtimes`) for each
+    ticket;
+  - `storage.temp_discard(scope)`;
+  - `storage.temp_sweep()`: dispatched by the session.
+
+  A top-level `storage.create --kind temp` is refused with `KIND_RESERVED`. The worker writes
+  inside its own temp scope only. The owner can `list` and `show` temp scopes, to look while a
+  call runs, and nothing more.
+- **When it goes *(owner)*.**
+  - Storage discards it when the fetch is done: the value is released, the cursor is closed,
+    or the call failed.
+  - Every debox session (a notebook, a script, a CLI command) sweeps when it opens and when it
+    closes. It discards its own leftovers, and those of sessions that are gone.
+  - A session counts as gone when it no longer holds its lock file
+    (`temp/sessions/<id>.lock`). So a second notebook that is still open keeps its temp scopes
+    *(call)*.
+- **Windows.** A value file that is still memory-mapped can't be deleted. A failed discard is
+  left for the next sweep, and `debox doctor` reports it with the fix (close the session that
+  holds it).
+- **What it is not.** Never an artifact, never backed up, never a project. Its contents take
+  the classification of the call that made it, so a shortcut's `files.fetch_*` keeps the
+  source's classification.
+
+#### Environment operations
+
+New storage operations for runtimes. All are hidden, all are callable only with
+`caller == "runtimes"` (`SCOPE_OWNED` otherwise), and all are recorded in run history:
+
+| Operation | What it does |
+|---|---|
+| `storage.env_fetch(store, features, packages=())` | **The only operation that downloads packages for runtimes.** It resolves the features against the pins (see "Pins") with `uv pip compile --generate-hashes`, and downloads the wheels into the store. That includes the build backend's wheels (hatchling), which offline editable installs need. It ports `debox_kit/runtimes.py`'s wheel fetch. It does not import the toolkit. Operations still reach their own external systems (a database, an API, an SFTP server) from a runtime: that is what they are for. |
+| `storage.env_add(scope, features, packages=())` / `env_remove` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. |
+| `storage.env_sync(scope)` | `uv sync` offline from the store. |
+| `storage.env_reset(scope, dry_run=False)` | Deletes `.venv`, `pyproject.toml` and `uv.lock`, then rebuilds from `runtime.toml`. |
+| `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. |
+| `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`). |
+| `storage.env_spawn(scope, argv)` | Starts a process in the runtime with a clean environment and returns its handle as the in-process value. |
+
+- **Where debox comes from.** Runtimes install `debox` and its plugins from the checkout main
+  runs from, as editable path installs *(call)*. Code changes reach runtimes without a
+  rebuild. A change to a plugin's dependencies (its `pyproject.toml` hash) triggers a sync. A
+  runtime installs `debox` without main's own extras. A kit's script is loaded from the
+  checkout too, so `toolkit[<kit>]` installs only the kit's dependencies.
+- **Pins *(owner: A)*.** Runtimes install exactly the versions in the repository's `uv.lock`,
+  which CI tests. The workspace lock covers every plugin extra and every kit's dependencies
+  (plugins spec, "Kits").
+  - Extras that can't be installed together are declared in `[tool.uv] conflicts`. CI then
+    installs them in groups instead of `--all-extras`, and those groups are the only reason
+    an `auto-*` runtime is ever created.
+  - The package store can always be refilled identically, offline machines included.
+  - A plain library added by hand (`--package`) is not in the lock. It is resolved within the
+    lock's versions where they overlap, and `runtimes show` marks it "not pinned".
+- **Network settings.** uv reads the proxy and index variables already in `ENV_ALLOW`
+  (`HTTPS_PROXY`, `UV_INDEX_URL`, `SSL_CERT_FILE`, ...) from main's environment *(call)*. An
+  employer tenant sets them in the shell or script that starts debox for that tenant. No new
+  setting is stored.
+
+### The worker: running one ticket
+
+`python -m debox.worker` is part of the main package, so every runtime has it.
+- **Start.** `storage.env_spawn` starts it with a clean environment: the `ENV_ALLOW` system
+  variables, `TEMP`/`TMP`/`TMPDIR` set to the ticket's temp scope, and no `DEBOX_*`.
+- **Reading the ticket.** It reads the ticket from stdin until EOF, closes stdin, and checks the
+  schema version (`TICKET_VERSION`) and the debox version (`RUNTIME_STALE`).
+- **Keeping the protocol channel clean.** It moves the real stdout aside for the result, and
+  points file descriptor 1 at stderr, so a driver or plugin that prints cannot corrupt the
+  channel. That output reaches the owner's terminal.
+- **Its Dispatcher.** It builds a Dispatcher for the ticket's tenant name with:
+  - the plugin modules the ticket's operations belong to;
+  - **ticket-backed stand-ins** for every main-side operation (see the next section);
+  - a buffering `RunStore` whose records go back in the result.
+- **Running.** It dispatches the ticket's operation with its params and the input value. It
+  writes the result envelope to the saved stdout, and output values as Arrow IPC files in the
+  ticket's temp scope. Then it exits, unless the call opened a cursor (see "Cursors").
+
+### Child calls inside a runtime
+
+Plugin code is unchanged: it calls `context.dispatch(...)` as it does in main. Inside a
+runtime, the worker's Dispatcher handles each child call one of three ways:
+1. **A runtime operation listed in `children`:** it runs in the runtime. Examples:
+   `dataset.write` called by `db.fetch_all(to=...)`, and a shortcut's `download` and
+   `files.fetch_*`.
+2. **A main-side read listed in `answers`:** it gets the stored report. Examples:
+   `vault.resolve`, `vault.secret`, `storage.path` and `dataset.contract_rules`.
+3. **A main-side write listed in `deferred`:** it is recorded as an effect and returns at once
+   with `{"deferred": true}` plus the allocated id. Examples: `artifacts.register`, and
+   `storage.write_file` for a file a `download` staged in the temp scope.
+
+Anything else is refused with `NOT_GRANTED`. The hint names the operation, and says which
+plugin's `plan()` must declare it. Matching is exact on (module, operation, params), with one
+exception: a deferred write may grant a folder (`path_under=`) instead of one path. Then an
+operation whose file names are only known at run time (downloads, attachments) can write any
+file under that folder.
+
+### Results, effects and run history
+
+The result envelope (`debox.contracts.RuntimeResult`, schema version 1) holds:
+- `ticket_id`;
+- the outcome (status, report, warnings, errors, metrics, classification, artifacts);
+- the output value's file, if any;
+- the child runs' records, already sanitized in the runtime with `core.params.sanitize`;
+- `effects`, in order.
+
+When the worker exits, main:
+1. **Checks the envelope.** It accepts exactly one envelope per ticket, only from the process
+   it started for it. Anything else is refused with `TICKET_MISMATCH`.
+2. **Applies the effects in order,** each as a child dispatch from the effect's module, through
+   the normal gates, and only those the ticket allowed. A failed effect makes the call
+   PARTIAL, with the effect's error. The existing `ARTIFACT_MISSING` / `artifacts.doctor`
+   path covers a registration that failed after a Delta commit.
+3. **Records the child runs** under the parent run, with `caller` and `parent_run_id`, as if
+   they had run in main.
+4. **Returns the outcome.** The value is read from its Arrow IPC file (memory-mapped). Storage
+   discards the call's temp scope when the value is released, or at the latest when the
+   session ends.
+
+Failures:
+- **A worker that dies** (crash, killed, non-zero exit without an envelope) fails the call with
+  `RUNTIME_CRASHED`, the exit code, and the hint
+  `debox runtimes check NAME, then debox runtimes reset NAME`.
+- **Ctrl-C in main** kills the worker, and the run is recorded as cancelled.
+
+Run history keeps `runtime` and `ticket_id` (in `history_keys`), never the ticket.
+
+### Cursors (`fetch_many`)
+
+`fetch_many` works like a DB-API cursor *(owner)*: each call returns the next batch. So a
+cursor must keep its place between calls, and it does so in the worker *(call)*:
+- **Opening.** `fetch_many` is planned and ticketed like any call. The worker runs it up to
+  the first batch, sends that batch, and waits. It keeps the connection and the source's
+  position.
+- **The next batch.** `cur.fetch_many()` dispatches `db.fetch_many(cursor=<id>)`. The
+  Dispatcher hands it to the executor, which asks the open worker for the next batch over its
+  stdin. Nothing is planned and no ticket is made. The request carries only a size, so it
+  grants nothing: children, answers and deferred writes are still only the ticket's.
+  `cur.fetch_one()` and `cur.fetch_all()` work the same way.
+- **Batches.** Each batch comes back as an Arrow IPC file in the temp scope, with a short batch
+  message (rows, done). The final envelope, with the effects and the child runs, comes when the
+  cursor closes, and main applies it then.
+- **Closing.** The cursor closes when:
+  - it is empty;
+  - `close()` is called, or the cursor object is garbage-collected;
+  - no request comes for `RuntimesConfig.cursor_idle_s` (600 seconds);
+  - the session ends.
+
+  Then the worker sends the final envelope and exits, and storage discards the temp scope.
+- **Run history.** A cursor is one run. It is recorded when it opens and finished when it
+  closes, with rows and batches in its metrics. Next-batch requests are not separate runs.
+- **A runtime with an open cursor is busy.** It is not changed until the cursor closes
+  (`RUNTIME_BUSY` after `busy_wait_s`).
+- **The trade-off.** Secrets stay in the worker's memory while the cursor is open, not for one
+  call only.
+- **`fetch_one` and `fetch_all` open no cursor.** The worker stops after the first row, or
+  after everything, and exits.
+- **The CLI** can't keep a cursor past one command. The plugins spec says what
+  `debox <plugin> fetch-many` shows.
+
+### Smaller calls from the builder check *(calls)*
+
+- **Module configs travel in the ticket:** the configs the session holds for each plugin
+  module that the ticket's operations use. Configs are typed and never hold secrets.
+- **The call's temp scope** is created and discarded by storage (see "Temp scopes"). The
+  executor asks for it, as it asks storage for everything else. A crashed session's leftovers
+  go at the next session's sweep.
+- **The shape of vault's answers** is vault's contract (Phase 5). The runtime machinery treats
+  every answer as the answered operation's report and never looks inside it. Phase 4 tests use
+  a fake vault module.
+- **`run.sh` and `run.bat` keep using main's environment** (the checkout's `.venv` from
+  `uv sync`). Runtimes never use it.
+- **A runtime records the checkout it was built from** in `runtime.toml`. A runtime built from
+  another checkout is stale, and is rebuilt before use.
+
+### Single use, spelled out
+
+- **The ticket never touches disk.** It exists only in main's memory and on the worker's
+  stdin. It is never logged, never stored, and never put in errors or results.
+- **One worker process per ticket.** The worker reads the ticket once, runs one call (or
+  serves one cursor) and exits.
+- **Main accepts one final envelope per ticket, only from that process.** A cursor's batch
+  messages come before it and grant nothing. Answers match exactly. Anything not in the ticket
+  is `NOT_GRANTED`.
+- **Secrets live only in the worker's memory, for one call or one open cursor.** The worker's
+  errors go through the same rules as main's: no secrets, connection strings or bound values.
+
+### The `runtimes` module (main)
+
+`RuntimesConfig(ModuleConfig)`: `default="default"`, `auto_install=True`,
+`auto_create=True`, `busy_wait_s=60`, `cursor_idle_s=600`, `keep_unused_days=30`,
+`expire_after_days=None` *(call; the owner: no expiry by default)*. With `auto_install` or
+`auto_create` off, the call fails with `FEATURE_MISSING` and a hint naming the exact
+`runtimes install` command.
+
+`RuntimeCatalog` (`catalogs/runtimes.sqlite`) has a `runtimes` table: name, scope, status
+(`building|ready|broken|expired`), how it was made (`auto`, `manual` or `pipeline`, with the
+pipeline's name), features and packages (JSON), debox version, built_at, expires_at,
+created_at, last_used_at and last_error_code.
+
+**Expiry *(owner)*.** A runtime's expiry comes from `runtimes create --expires-after DAYS`, or
+else `expire_after_days`; none by default. It counts from the last build, so a reset starts it
+again.
+- **Past it, the runtime is never selected.** Its status becomes `expired`, and a call that
+  needs its features installs them elsewhere, as if it didn't exist.
+- **`default` and pipeline runtimes are rebuilt instead** (`env_reset`) before their next
+  use. Progress says why.
+- **`runtimes gc` removes the other expired runtimes** (with `--dry-run`), like unused `auto-*`
+  ones. `debox doctor` lists them before that.
+- With pins from the lock (option A), a rebuild gets newer versions only after the lock
+  changes. Expiry matters most for libraries added by hand, which are not pinned.
+
+**Made by hand *(owner)*.** `runtimes create NAME`, then `runtimes install NAME ...`:
+- a feature (`db[oracle]`) or a kit (`--kit fixedwidth`) is looked up in the plugin catalog,
+  its requirements are installed through storage, and the runtime is marked as able to run
+  it;
+- a plain library (`--package requests`) is installed and marks nothing.
+
+Everything goes through storage's environment operations, like an automatic install.
+
+Operations:
+
+| Operation | Tier | What it does |
+|---|---|---|
+| `runtimes.list` | S0 | name, features, status, size, last used |
+| `runtimes.show NAME` | S0 | `runtime.toml`, installed packages and versions, recent runs |
+| `runtimes.plugins` | S0 | the processor catalog: plugins and kits, their features, one-line help |
+| `runtimes.explain OPERATION [--param value ...]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
+| `runtimes.create NAME [--features ...] [--expires-after DAYS]` | S1 | a new runtime, made by hand |
+| `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth` |
+| `runtimes.uninstall NAME [FEATURES...] [--kit ...] [--package ...]` | S1 | |
+| `runtimes.reset NAME [--dry-run]` | S1 | delete and rebuild from `runtime.toml` |
+| `runtimes.check NAME` / `runtimes.test NAME PLUGIN` | S0 / S1 | `storage.env_check` / `env_test` |
+| `runtimes.fetch FEATURES...` | S1 | fill the store ahead of time, for example before going offline |
+| `runtimes.remove NAME [--dry-run]` | S2 | trash a runtime. `default` can only be reset. |
+| `runtimes.gc [--dry-run]` | S1 | remove expired runtimes (except `default` and pipeline runtimes, which are rebuilt), `auto-*` runtimes unused for `keep_unused_days`, runtimes of pipelines that no longer exist, and store wheels no runtime uses |
+| `runtimes.doctor` | S0 | stale, broken or expired runtimes, unpinned packages, store size, unused runtimes, each with its fix |
+
+- **Artifacts.** Runtimes are registered as artifacts of type `runtime`.
+- **QoL.** Names complete in the shell, `@last` works, and `debox doctor` includes
+  `runtimes.doctor`.
+
+### Pipelines and the toolkit
+
+- **Pipelines.**
+  - A pipeline is a DAG of steps, kept in a catalog and run by hand *(owner)*. There is no
+    scheduler.
+  - `pipeline.run` is a runtime operation. Its `plan()` walks the saved document:
+    - each source step plans its profile (and with it the engine feature);
+    - each lake read asks for read paths;
+    - each write plans `dataset.write` as a child.
+  - The whole pipeline runs in one runtime with one ticket.
+  - A dry run is planned without write answers or deferred writes, so it cannot write
+    *(matches the pipeline spec's anti-goal)*.
+- **Each pipeline has its own runtime *(owner)*,** named `pipeline-<name>`.
+  - **What it holds:** exactly the features its saved document needs. The planner knows them,
+    because the document names every source, profile and step.
+  - **Why its own:** a change to `default`, or to another pipeline, never changes what a
+    pipeline runs with. A pipeline keeps the libraries it was built with until its document
+    changes, so a rerun next month uses what the last run used *(call on the reasons)*.
+  - **When it is built:** on the first run, or ahead of time with
+    `debox pipeline prepare NAME` *(call)*, so the first run doesn't wait for the install. A
+    dry run uses the same runtime, so it tests what the real run will use.
+  - **When it changes:** a new revision that needs other features updates it before the next
+    run (`env_add` / `env_remove`), waiting for running calls as any change does. A revision
+    that needs the same features leaves it alone.
+  - **Nothing else uses it.** Selection skips pipeline runtimes, and a pipeline never uses
+    `default`. Two runs of the same pipeline may share it at the same time.
+  - **Its features must install together.** There is no `auto-*` fallback, because one
+    pipeline is one ticket in one runtime. With pins from the lock, a clash is known in
+    advance (two features declared in `[tool.uv] conflicts`), so `pipeline.save` refuses it
+    with `ENV_CONFLICT`, naming the features, before anything runs.
+  - **The document may name another runtime instead** (`runtime = "erp-legacy"`, one made by
+    hand), as long as it has every feature the plan needs *(call)*.
+  - **Expiry and cleanup.** An expired pipeline runtime is rebuilt before the next run, as
+    `default` is, because nothing else may run the pipeline. `runtimes gc` removes the runtime
+    of a pipeline that no longer exists.
+  - **Cost.** One environment per pipeline. uv links files from its cache, so each one costs
+    little disk, but the first build of each takes time.
+- **Direct pipeline functions** (`pipeline.trim(table)` and the like) run in the main notebook
+  *(owner)*. They shape data the notebook already holds, with DuckDB, pyarrow and defusedxml,
+  all in main.
+- **Pipeline's job is to help with data *(owner)*:** it chains processors and shapes the data
+  between them. It reaches sources and files only through those processors.
+- **The toolkit** is a plugin, and each kit is one of its operations (`toolkit.<kit>`). A kit
+  runs in main when main has all its dependencies (76 of 183 today), and otherwise in a
+  runtime with `toolkit[<kit>]`, planned like any call. See "Kits" in the plugins spec.
+
+### Contracts
+
+`debox.contracts` gains:
+- `Ticket` and `RuntimeResult`, schema version 1. Readers reject other versions, and ignore
+  unknown fields as every contract does.
+- The effect record: `module`, `operation`, `params`, `value_file`.
+- The cursor's messages: the next-batch request (`size`, or `close`) and the batch message
+  (`rows`, `value_file`, `done`).
+
+### Tests
+
+- **Plugins.** A plugin's unit tests run in-process through an **inline executor**: the same
+  planner, ticket, stand-ins and effects, with no process and no uv *(call)*. Tests exercise
+  the ticket path, and still use fake drivers, no network and a temporary `DEBOX_HOME`.
+- **One end-to-end test** builds a real runtime with uv, offline, from a test plugin with no
+  outside dependencies. It runs a call, and checks the result, the run history, the effects
+  and that no `DEBOX_*` variable reached the worker. It runs in CI.
+- **Failure paths:**
+  - a child call not in the ticket gives `NOT_GRANTED`;
+  - a second envelope for a ticket is refused;
+  - a crashed worker gives `RUNTIME_CRASHED`;
+  - a conflict creates an `auto-*` runtime;
+  - offline gives `PACKAGES_UNAVAILABLE`;
+  - a project refuses environment operations, and a runtime refuses project operations;
+  - a cursor's next-batch request can't reach anything the ticket didn't grant;
+  - an idle cursor closes, and its effects are applied;
+  - a session's sweep discards a gone session's temp scopes, and leaves an open session's
+    alone;
+  - no secret appears in output, errors, run history, the envelope or any file in the temp
+    scope.
+- **`scripts/affected_tests.py`:**
+  - `plugins/<name>/...` selects `plugins/<name>/tests`;
+  - a core change selects every unit test and every plugin's tests;
+  - a `runtimes` or `storage` change also selects the end-to-end test.
+- **`scripts/architecture.py`** also walks `plugins/*/src/` and checks the plugin rules above.
+
+## Changes to the foundation design
+
+- **Goal 5 (workspaces)** gains runtimes as a third kind of environment: managed, for
+  execution only, changed only through `runtimes` commands. Projects gain the Makefile-like
+  interface of `2026-12-07-projects-design.md`.
+- **Who does what:** processors (modules and kits), pipeline (helps with data), storage (files
+  and folders only), as the plugins spec's table says.
+- **Layout** gains `plugins/`. The module list under "Other modules", and the phases, use
+  plugins from Phase 5 on.
+- **Import boundary** as above. The driver list is unchanged, but drivers live only in plugins
+  (keyring and duckdb also in main).
+- **Storage** gains the `runtime`, `store` and `temp` kinds, and every session sweeps temp
+  scopes when it opens and closes.
+- **Modules** move data with the flows and the standard verbs of the plugins spec
+  (`fetch_one`, `fetch_many`, `fetch_all`, `download`).
+- **Main's dependencies** gain `requests`, `cryptography` and `defusedxml`.
+- **The toolkit** gains an importable interface for every kit, built in the toolkit's phase.
+- **Phases:** a new **Phase 4: runtimes** comes before vault. Every later phase moves down by
+  one, and builds its module as a plugin.
+
+## Phases (inside the new Phase 4)
+
+1. **Workspace and plugin layout:**
+   - the uv workspace and the `plugins/` template;
+   - a test plugin;
+   - the architecture checker and `affected_tests.py` for plugins;
+   - CI;
+   - the plugin authoring README.
+2. **Core:** `runs_in`, the `plan()` hook and the planner, the `Ticket` and `RuntimeResult`
+   contracts, the `Executor` protocol in the Dispatcher, the inline executor, and the shared
+   `FetchHandler`, `FileSource`, `FileTarget`, the format options, `FetchConfig` and the
+   planner helpers from the plugins spec.
+3. **The worker:** stdin and stdout, the stand-ins, buffered runs, Arrow IPC values and
+   cursors.
+4. **Storage:** the `runtime`, `store` and `temp` kinds, the environment operations, the
+   session sweep and the separation from projects.
+5. **The `runtimes` module:** catalog, selection, auto install and create, runtimes made by
+   hand, expiry, effects, run recording, operations and QoL, and the end-to-end test.
+   `toolkit[<kit>]` features work once the toolkit phase gives kits their interface, and
+   pipeline runtimes once the pipeline phase builds `pipeline.run` and `pipeline.prepare`.
+
+## Decided by the owner
+
+- **Pins: A, the repository's `uv.lock`** (see "Pins"). The alternative, a fresh resolution
+  from the index for each runtime, was turned down: its combinations are untested, and clashes
+  would show up only at install time.
+
+## Left to the builder
+
+- The exact framing on stdin and stdout (length-prefixed JSON is fine).
+- How wheels are named and grouped in the store, beyond the flat `--find-links` folder.
+- The lock that keeps a runtime from changing during a call.
+- Error codes beyond those named here.
+- Which operations of each plugin run in main, following the rule under "What runs where".
+- Whether a warm worker pool is worth it: measure start-up time first (a cold `db.fetch_all`
+  with pyarrow and the driver imported, and a `files.fetch_all` of a small CSV) and keep the
+  numbers.

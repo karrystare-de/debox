@@ -1,0 +1,1679 @@
+# debox Runtimes, Plugins and Remaining Modules Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Finish debox on top of the merged foundation (phases 1–3). Main stays light and runs
+every driver-bound call in a managed runtime through single-use tickets. Each remaining module
+is built as a plugin that moves data with one set of verbs. Toolkit kits become the second kind
+of processor.
+
+**Architecture:**
+- **Main** (CLI, notebook, catalogs, managing modules) imports only the light part of each
+  plugin. A handler with `runs_in = "runtime"` is planned in main: features, answers, child
+  operations and deferred writes. The plan becomes a `Ticket`, which the `runtimes` module's
+  executor hands to `python -m debox.worker` in a uv environment kept in a storage scope.
+- **Effects come back and are applied through the normal gates.** Storage is the only gate for
+  files, folders, temp scopes and environments.
+- **Plugins live in `plugins/<name>/`** as uv workspace members. They use the shared fetch
+  verbs, `FileSource` and `FileTarget`.
+
+**Tech Stack:** Python 3.12, uv (workspace, offline installs from a wheel store), SQLite
+(stdlib), pyarrow (Arrow IPC), DuckDB, deltalake ≥1.7, keyring, oracledb, psycopg, paramiko,
+exchangelib, defusedxml, openpyxl, requests, cryptography, pytest, ruff.
+
+**Spec:**
+- `docs/superpowers/specs/2026-12-06-runtimes-design.md`: runtimes, tickets, the worker,
+  storage kinds, the `runtimes` module and cursors.
+- `docs/superpowers/specs/2026-12-06-plugins-design.md`: processors, data flows, verbs,
+  FileSource and FileTarget, each plugin, and kits.
+- `docs/superpowers/specs/2026-12-07-projects-design.md`: projects as a Makefile.
+- `docs/superpowers/specs/2026-12-06-foundation-design.md`: still holds for everything the
+  three above don't change.
+- Phase 9 also uses `docs/superpowers/specs/2026-12-06-pipeline-design.md` and
+  `docs/superpowers/plans/2026-12-06-pipeline.md`.
+
+This plan replaces Tasks 14–37 of `docs/superpowers/plans/2026-12-06-foundation.md`. Phases
+1–3 of that plan are done. Task numbers here are this plan's own. When a task says "the old
+Task N", read that task in the foundation plan, which keeps it for reference.
+
+## Global Constraints
+
+Everything in the foundation plan's Global Constraints still holds. That covers:
+- reference behaviour from `git show dc3289409f21:<path>`;
+- the layout, the name rules, params and configs;
+- secrets, classification, platforms;
+- testing, lint, commits (`git -c user.name=Claude -c user.email=noreply@anthropic.com commit`,
+  messages ending `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`) and QoL.
+
+Additions:
+- **Branches:** each PR below gets its own branch from `main` and merges back through a PR.
+  Each merge needs the owner's OK.
+- **Plugins:**
+  - layout `plugins/<name>/` with package `debox-<name>` and import name `debox_<name>`;
+  - base dependency: debox only;
+  - extras: `run` plus one per engine, named after its platform;
+  - `[tool.debox]` holds title, summary, module, tags and features.
+- **Main's environment:** `debox` itself depends only on `pyarrow` (and `tzdata` on Windows),
+  which every runtime needs.
+  - Main's own packages are the `main` extra: duckdb, keyring, requests, cryptography,
+    defusedxml.
+  - `notebook` stays an extra.
+  - `run.sh` and `run.bat` sync with `--extra main --extra notebook`.
+  - Runtimes install `debox` with no extras.
+- **Dependency bounds:** every dependency (main, plugin or kit) has a lower bound and a cap on
+  the next major of the version `uv lock` picks.
+- **Pins (owner: A):** runtimes install exactly the versions in the repository's `uv.lock`.
+  - Extras that can't be installed together are declared in `[tool.uv] conflicts`.
+  - CI installs them in groups instead of `--all-extras`.
+- **Import boundary:**
+  - A plugin imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`.
+  - Drivers (`oracledb psycopg paramiko exchangelib keyring deltalake duckdb`) are imported
+    only under `debox_<name>/types/<engine>/`, and lazily.
+  - The main package imports `keyring` only in `vault/types/keyring/`.
+  - `debox.cli`, `debox.api`, `debox.session`, `debox.modules`, `debox.worker` and
+    `debox.testing` may import a plugin's `MODULE`, `cli` and `facade`.
+- **One gate:**
+  - The `runtimes` module never creates folders, runs `uv`, downloads or starts processes; it
+    dispatches storage.
+  - A runtime never opens a catalog or the keyring and never sees `DEBOX_HOME` or `DEBOX_*`.
+  - The ticket never touches disk, logs, errors or run history.
+- **Storage manages files and folders only.** Processors (plugins and kits) never pick where a
+  file lives. Every write goes through storage.
+- **Pipelines are a catalog of DAGs run by hand (owner).** No scheduler.
+- **Error codes:** use the ones the specs name, upper case, each with a `hint`.
+
+## QoL baseline (every operation; reviews flag gaps)
+1. Every error says how to fix it (`hint`, close-name suggestions).
+2. Defaults for everything optional.
+3. Missing required params are prompted for in a terminal; a non-terminal caller gets
+   `INVALID_PARAMS` with the hint.
+4. `--json` everywhere. Plain output is a short table or `key: value` lines.
+5. Shell completion, with name completion through each field's `complete` artifact type.
+6. `@last` and `@last-run`.
+7. Notebook niceties: `_repr_html_`, `to_arrow()` and `to_pandas()`, and real facade
+   signatures and docstrings.
+8. `dry_run=True` on every S1+ operation that changes or deletes several things.
+9. `debox doctor` includes the module's `doctor`.
+
+## Review Focus
+1. **Two sessions make their first runtime call at the same moment.** `default` must be built
+   once: the second waits on the change lock, then reuses it. No half-built `.venv`, no
+   `RUNTIME_BUSY` unless `busy_wait_s` passes (Task 15,
+   `test_concurrent_first_calls_build_default_once`).
+2. **An install interrupted by Ctrl-C or a crash** leaves a row in `building` with no builder.
+   The next call must treat it as broken and reset it, never wait on it forever (Task 15,
+   `test_interrupted_build_recovered`).
+3. **A notebook drops an open cursor without closing it** (cell re-run, `del`, kernel
+   interrupt). Garbage collection must close it, apply its effects, finish its run and free the
+   runtime (Task 6 `test_cursor_gc_closes`, Task 15 `test_abandoned_cursor_frees_runtime`).
+4. **Windows: a notebook still holds a memory-mapped value** when its temp scope is discarded.
+   The discard is left for the next sweep, nothing raises, and `debox doctor` names the fix
+   (Task 11, `test_discard_busy_file_left_for_sweep`).
+5. **Windows: a deep `DEBOX_HOME`** makes paths in a runtime's `.venv` exceed 260 characters.
+   uv's failure must map to `PATH_TOO_LONG`, with a hint to enable long paths or move
+   `DEBOX_HOME`, not a raw uv message (Task 13, `test_long_path_failure_maps_path_too_long`).
+
+---
+
+## Phase 4: runtimes (PRs 4.1–4.5)
+
+### PR 4.1: workspace and plugin layout
+
+### Task 1: uv workspace, main's dependencies, `runs_in`, the echo test plugin
+
+**Files:**
+- Modify `pyproject.toml`:
+  - `dependencies = ["pyarrow>=17,<N", "tzdata; sys_platform == 'win32'"]`;
+  - the `main` extra (duckdb, keyring, requests, cryptography, defusedxml) and `notebook`;
+  - remove the extras `oracle postgres data vault sftp mail toolkit` (they return in their
+    plugins). Keep `[tool.uv.sources] debox-kit`, which the toolkit plugin uses in Task 33;
+  - `[tool.uv.workspace] members = ["plugins/*"]`;
+  - pytest: `testpaths = ["tests", "plugins"]`, `addopts = "--import-mode=importlib"`, and the
+    marker `e2e`;
+  - ruff: `src` adds `plugins/*/src`;
+  - run `uv lock`.
+- Modify `run.sh`, `run.bat` (`uv sync --extra main --extra notebook`).
+- Modify `src/debox/runtime/handler.py` (`runs_in`) and `src/debox/runtime/dispatcher.py`
+  (validate it in `register`).
+- Create:
+  - `plugins/README.md`: the authoring guide (layout, light part, features, `runs_in`,
+    `plan()`, the verbs, tests), from the plugins spec's "Rules every plugin follows";
+  - `plugins/echo/`: `pyproject.toml` (`debox-echo`, empty `run` extra,
+    `[tool.debox] internal = true`), `src/debox_echo/{__init__,params,handlers}.py`,
+    `tests/test_echo.py`.
+- Modify `AGENTS.md` (architecture, plugins, import boundary, main's environment, checks) and
+  `README.md` (layout).
+- Test: `tests/unit/core/test_workspace.py`, `tests/unit/runtime/test_dispatcher.py`.
+
+**Interfaces:**
+- **Produces:**
+  - `Handler.runs_in: ClassVar[Literal["main", "runtime"]] = "main"`; `register` refuses
+    other values with `INVALID_RUNS_IN`.
+  - Plugin `echo` (module `echo`). Main doesn't depend on it and `debox.modules` doesn't list
+    it; tests register it. Later tasks add its operations; this task gives it
+    `echo.say(text: str) -> {"text"}` with `runs_in="runtime"`.
+
+- [ ] Step 1: Write the tests.
+  - `test_root_dependencies_are_light`: parse `pyproject.toml`. The base dependency names
+    are exactly `{pyarrow, tzdata}`. No dependency or extra names `oracledb`, `psycopg`,
+    `paramiko`, `exchangelib` or `deltalake`. Every dependency has `>=` and `<`.
+  - `test_runs_in_defaults_to_main`.
+  - `test_register_refuses_bad_runs_in`: code `INVALID_RUNS_IN`.
+  - `test_echo_plugin_registers`: `Dispatcher.register(debox_echo.MODULE)`, and
+    `echo.say` is listed with runs_in `runtime`.
+- [ ] Steps 2–5: Run `uv run pytest tests/unit/core/test_workspace.py
+  tests/unit/runtime plugins/echo -q` (FAIL), implement, run again (PASS) and ruff, then
+  commit `Make the repo a uv workspace: light main, runs_in, echo test plugin`.
+
+### Task 2: Architecture checker, affected tests, plugin READMEs, CI
+
+**Files:**
+- Modify: `scripts/architecture.py`, `scripts/affected_tests.py`, `.github/workflows/ci.yml`.
+- Create:
+  - `scripts/gen_plugin_readmes.py`, ported from `toolkit/template/gen_readmes.py`;
+  - `plugins/echo/README.md`;
+  - `tests/unit/core/test_light_main.py`.
+- Test: `tests/unit/core/test_architecture.py`, `tests/unit/core/test_affected_tests.py`,
+  `tests/unit/core/test_plugin_readmes.py`.
+
+**Interfaces:**
+- **`check(root)`** also walks `plugins/*/src/debox_<name>/` as module `<name>`, with the
+  rules in Global Constraints, and adds `worker` and `testing` to the roots allowed to import a
+  plugin's `MODULE`, `cli` and `facade`.
+- **`affected(changed)`:**
+  - `plugins/<name>/...` → `plugins/<name>/tests`;
+  - a core change → `tests/unit` plus every `plugins/*/tests`;
+  - a change under `src/debox/runtimes/` or `src/debox/storage/` also adds `tests/e2e`;
+  - `pyproject.toml` or `uv.lock` → everything.
+- **`gen_plugin_readmes.py [--check]`:** writes the README part above the notes markers from
+  `[tool.debox]` and the `MODULE`'s operations. Table columns: operation, runs in, tier, help.
+- **CI:**
+  - `uv sync --locked --all-packages --all-extras` (split into groups when the first
+    `[tool.uv] conflicts` entry lands);
+  - lint, `architecture.py`, `gen_plugin_readmes.py --check`;
+  - `pytest -m "not integration and not e2e"`;
+  - a `light-main` job: `uv sync --locked --all-packages --extra main` with no plugin extras,
+    then `pytest tests/unit/core/test_light_main.py`;
+  - an `e2e` job: `pytest -m e2e` (Task 16 adds the test).
+
+- [ ] Step 1: Write the tests.
+  - `test_architecture_flags_plugin_cross_import`: `debox_a` imports `debox_b`.
+  - `test_architecture_flags_driver_outside_plugin_types`.
+  - `test_architecture_flags_keyring_in_main_outside_vault_types`.
+  - `test_architecture_allows_worker_import_of_plugin_module`.
+  - `test_affected_plugin_change`: `["plugins/db/src/debox_db/x.py"] -> ["plugins/db/tests"]`.
+  - `test_affected_core_change_runs_all_and_plugins`.
+  - `test_affected_storage_change_adds_e2e`.
+  - `test_plugin_readme_check_detects_drift`.
+  - `test_plugins_import_without_drivers`: a `sys.meta_path` finder refuses every driver
+    name; every workspace plugin's `MODULE` imports; `debox --help` and
+    `debox completion bash` build.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/core -q` and ruff, then commit
+  `Teach the checker, affected tests, README generator and CI about plugins`.
+- [ ] Step 6: Open **PR 4.1**.
+
+### PR 4.2: core (planner, tickets, stand-ins, inline executor, fetch verbs, file params)
+
+The spec puts the stand-ins in PR 4.3. They move here because the inline executor needs them
+to run a ticket in-process.
+
+### Task 3: `Ticket` and `RuntimeResult` contracts
+
+**Files:** Create `src/debox/contracts/ticket.py`; Test: `tests/unit/contracts/test_ticket.py`.
+
+**Interfaces:**
+- **Produces (all frozen dataclasses, all with `to_bytes() -> bytes` and
+  `from_bytes(data) -> Self`):**
+  - `Call(module: str, operation: str, params: Mapping[str, Any])`, with `key() -> str`
+    (canonical JSON, sorted keys).
+  - `Answer(call: Call, report: Mapping[str, Any])`.
+  - `DeferredGrant(call: Call, path_under: str | None = None, ids: Mapping[str, str] = {})`.
+  - `Ticket(ticket_id, debox_version, plugin_versions, tenant, environment, run_id,
+    operation, params, configs: Mapping[str, Mapping[str, Any]], features: tuple[str, ...],
+    answers: tuple[Answer, ...], children: tuple[Call, ...],
+    deferred: tuple[DeferredGrant, ...], temp: str, value_in: str | None,
+    runtime: str | None)`.
+    - `schema_version = 1`.
+    - `__repr__` shows only `ticket_id` and `operation`.
+  - `Effect(module, operation, params, value_file: str | None)`.
+  - `RuntimeResult(ticket_id, outcome: Mapping[str, Any], value_file: str | None,
+    child_runs: tuple[Mapping[str, Any], ...], effects: tuple[Effect, ...])`, with
+    `schema_version = 1`.
+  - `BatchRequest(size: int | None = None, close: bool = False)` and
+    `BatchMessage(rows: int, value_file: str | None, done: bool)`.
+- **Readers** ignore unknown fields and refuse other schema versions with `TICKET_VERSION` or
+  `RESULT_VERSION`.
+
+- [ ] Step 1: Write the tests.
+  - `test_ticket_round_trip`.
+  - `test_ticket_repr_hides_params_and_answers`: a secret marker in params and in an answer
+    is absent from `repr` and `str`.
+  - `test_reader_ignores_unknown_fields`.
+  - `test_reader_rejects_other_version`.
+  - `test_call_key_is_order_independent`.
+  - `test_result_round_trip_with_effects`.
+  - `test_batch_request_has_only_size_and_close`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+  `Add Ticket and RuntimeResult contracts`.
+
+### Task 4: The planner and the `plan()` hook
+
+**Files:** Create `src/debox/runtime/planner.py`; Modify `src/debox/runtime/handler.py`
+(`plan`, `HandlerContext.dispatch_for`); Test: `tests/unit/runtime/test_planner.py` (with a
+fake `vault` and a fake `storage` module).
+
+**Interfaces:**
+- **Consumes:** Task 3's `Call`, `Answer`, `DeferredGrant`, `Ticket`.
+- **Produces:**
+  - `Handler.plan(cls, params: Params, planner: Planner) -> None`, a classmethod; the
+    default does nothing.
+  - `HandlerContext.dispatch_for(module: str, operation: str, value=None, **params)`: a
+    child dispatch with `caller=module`. Only the module that provides the executor may call
+    it; others get `NOT_EXECUTOR`.
+  - `Planner(context: HandlerContext, *, run_id: str, temp_scope: str | None,
+    dry_run: bool = False, explain: bool = False)`, plus the classmethod
+    `Planner.for_explain(context) -> Planner`.
+  - `Planner.plan(handler: type[Handler], params: Params) -> Plan`:
+    - adds the base feature (the module name);
+    - plans every field with `metadata["complete"] == "profile"` with `profile()`;
+    - calls `handler.plan`.
+  - `Plan(features, answers, children, deferred, staged, runtime: str | None,
+    made_for: str | None)`, with
+    `ticket(*, operation, params, configs, value_in) -> Ticket`.
+  - **The planner's methods:**
+    - `feature(name: str) -> None`.
+    - `profile(name: str) -> Mapping[str, Any]`:
+      - dispatches `vault.resolve` and then `vault.secret` as the plugin's module;
+      - adds `<module>[<platform>]` for the registered spec whose `connector_configs` holds the
+        platform;
+      - in explain mode it skips `vault.secret`.
+    - `ask(operation: str, **params) -> Mapping[str, Any]`: dispatches as the plugin's
+      module and keeps the report as an `Answer`. In dry run, params with `write=True` raise
+      `PLAN_WRITE_IN_DRY_RUN`.
+    - `child(operation: str, **params) -> None`: refuses a main operation
+      (`NOT_A_RUNTIME_OPERATION`), then plans the child recursively.
+    - `defer(operation: str, *, path_under: str | None = None, allocate: Sequence[str] = (),
+      **params) -> Mapping[str, str]`: allocates ids with `new_id()`. In dry run it records
+      nothing and still returns ids.
+    - `use_runtime(name: str, *, made_for: str | None = None) -> None`: names a runtime of
+      its own for this call (pipelines, Task 49).
+    - `stage`, `fetch_targets` and `download_targets`: Task 7.
+
+- [ ] Step 1: Write the tests.
+  - `test_profile_field_planned_automatically`: an `oracle` profile on a fake spec with
+    `connector_configs={"oracle": ...}` gives feature `fake[oracle]` and two answers.
+  - `test_base_feature_always_added`.
+  - `test_ask_runs_as_plugin_module`: the fake storage op records `caller == "fake"`.
+  - `test_child_planned_recursively`: the child's answers and features are merged.
+  - `test_child_main_operation_refused`.
+  - `test_dry_run_records_no_deferred_and_refuses_write_asks`.
+  - `test_explain_never_fetches_secrets`: the fake `vault.secret` is not called.
+  - `test_defer_allocates_ids`.
+  - `test_dispatch_for_refused_outside_executor_module`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+  `Add the planner and the plan() hook`.
+
+### Task 5: Grants, stand-ins, ticket runs, effects and the inline executor
+
+**Files:**
+- Create:
+  - `src/debox/runtime/executor.py` (`Executor`, `RuntimeCall`);
+  - `src/debox/runtime/grants.py` (`Grants`, `BufferedRunStore`);
+  - `src/debox/runtime/ticketrun.py` (`TicketRun`);
+  - `src/debox/runtime/apply.py` (`apply_result`);
+  - `src/debox/runtime/inline.py` (`InlineExecutor`);
+  - `src/debox/testing.py` (`inline_session`).
+- Modify:
+  - `dispatcher.py` (routing, `grants=`, `session_id`);
+  - `module.py` (`ModuleSpec.executor`);
+  - `src/debox/core/tenant.py` (`TenantContext.for_runtime`);
+  - `src/debox/runs/catalog.py` (`RunStore.imported`);
+  - `session.py`;
+  - `plugins/echo` (operations below).
+- Test: `tests/unit/runtime/test_routing.py`, `test_grants.py`, `test_inline.py`.
+
+**Interfaces:**
+- **Consumes:** Tasks 3 and 4.
+- **Produces:**
+  - **`Executor` protocol:** `execute(call: RuntimeCall) -> Outcome`,
+    `next_batch(cursor_id: str, size: int | None) -> Outcome`,
+    `close_cursor(cursor_id: str) -> Outcome`, `close() -> None`.
+  - **`RuntimeCall(request: Request, handler: type[Handler],
+    configs: Mapping[str, ModuleConfig])`.**
+  - **`ModuleSpec.executor: Callable[[HandlerContext], Executor] | None = None`.** A second
+    provider is refused with `EXECUTOR_EXISTS`.
+  - **`Dispatcher(tenant, configs, run_store, *, grants: Grants | None = None)`:**
+    - `session_id: str`, a ULID made at init;
+    - a `runtime` operation goes to the executor, or fails with `NO_EXECUTOR` and the hint
+      "use debox.session(), which registers runtimes";
+    - with `grants` (worker mode) it runs in-process.
+  - **`Grants.from_ticket(ticket)`,**
+    `match(caller: str, operation: str, params: Mapping) -> Literal["child", "answer",
+    "deferred"]`:
+    - matching is exact on `Call.key()`, except a `path_under` grant. That matches
+      `storage.write_file` with a `path` inside that folder (after normalising; `..` never
+      matches) and a `staged` file inside the ticket's own temp scope;
+    - anything else is `NOT_GRANTED`, and the hint names the operation and says
+      "declare it in `<module>`'s plan()".
+  - **Worker-mode child calls:**
+    - an answer returns the stored report;
+    - a deferred call records an `Effect` and returns `{"deferred": true, **ids}`.
+  - **`BufferedRunStore`** keeps child-run records already sanitized with
+    `core.params.sanitize`.
+  - **`TenantContext.for_runtime(name, environment, temp: Path)`:** `catalog_path()` and
+    `files_root` raise `NOT_GRANTED`.
+  - **`TicketRun(ticket, modules: Sequence[ModuleSpec], value)`:**
+    - `.result() -> RuntimeResult` for a plain call;
+    - `.batch(size) -> BatchMessage` and `.close() -> RuntimeResult` for a cursor (Task 6).
+  - **`apply_result(context, ticket, result) -> Outcome`:**
+    - refuses a foreign `ticket_id` with `TICKET_MISMATCH`;
+    - applies the effects in order through `dispatch_for(effect.module, ...)`;
+    - a failed effect makes the outcome PARTIAL with that error;
+    - puts each applied effect's report, in order, in `report["effects"]`;
+    - records the child runs with `RunStore.imported(records, parent_run_id)`.
+  - **`RunStore.imported(records: Sequence[Mapping[str, Any]], parent_run_id: str) -> None`**
+    (`NullRunStore` ignores it).
+  - **`InlineExecutor(context, modules)`:** plans, builds the ticket, runs `TicketRun` in
+    this process and applies the result. Its temp folder is `tenant.temp/inline/<id>` until
+    Task 11 switches it to `storage.temp_create`.
+  - **`debox.testing.inline_session(tenant="t", *, modules=(), **configs) -> Session`:**
+    - creates the tenant in the test's `DEBOX_HOME`;
+    - registers the managing modules plus `modules`;
+    - registers a stand-in module named `runtimes` whose executor is `InlineExecutor`.
+  - **Echo operations (all `runs_in="runtime"`):**
+    - `echo.ask_path(scope)` plans `ask storage.path`;
+    - `echo.register(name)` plans `defer artifacts.register`;
+    - `echo.sneak(operation)` calls an operation it didn't plan;
+    - `echo.nested(text)` plans `child echo.say`;
+    - `echo.secret(profile)` returns the length of the profile's secret.
+
+- [ ] Step 1: Write the tests.
+  - `test_runtime_op_without_executor_refused`.
+  - `test_inline_echo_round_trip_records_run`.
+  - `test_child_not_in_ticket_not_granted_with_hint`.
+  - `test_answer_returned_from_ticket_exactly`: other params give `NOT_GRANTED`.
+  - `test_deferred_write_applied_after_call_in_order`.
+  - `test_deferred_path_under_matches_only_inside_folder`: `out/a.csv` matches;
+    `out/../x` and `other/a.csv` don't.
+  - `test_failed_effect_makes_partial`.
+  - `test_child_runs_recorded_under_parent`.
+  - `test_foreign_result_refused`: `TICKET_MISMATCH`.
+  - `test_runtime_tenant_cannot_open_catalog`.
+  - `test_no_secret_in_result_runs_or_errors`: a fake vault secret marker.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
+  commit `Run tickets through stand-ins with an inline executor`.
+
+### Task 6: Fetch verbs and cursors
+
+**Files:**
+- Create `src/debox/runtime/fetch.py` (`FetchConfig`, `FetchHandler`) and
+  `src/debox/api/cursor.py` (`Cursor`).
+- Modify:
+  - `src/debox/runtime/{dispatcher,ticketrun,inline}.py`;
+  - `src/debox/session.py` (fetch results, cursor bookkeeping);
+  - `src/debox/cli/main.py` (`fetch-many` paging);
+  - `plugins/echo` (`echo.rows`).
+- Test: `tests/unit/runtime/test_fetch.py`, `tests/unit/api/test_cursor.py`,
+  `tests/unit/cli/test_cli.py`.
+
+**Interfaces:**
+- **Consumes:** Task 5 (`Executor`, `TicketRun`, `InlineExecutor`).
+- **Produces:**
+  - **`FetchConfig(ModuleConfig)`:** `max_rows: int = 1_000_000`, `fetch_size: int = 10_000`.
+  - **`FetchHandler(Handler)`:**
+    - class attributes `module`, `source_cls: type[Params]`;
+    - abstract `batches(self, params, context) -> Iterator[pyarrow.RecordBatch]`;
+    - when there are no rows it yields one empty batch with the schema;
+    - closing the generator cancels the source.
+  - **`FetchHandler.verbs() -> tuple[type[Handler], type[Handler], type[Handler]]`** makes
+    `<module>.fetch_one`, `fetch_many` and `fetch_all`, all with `runs_in="runtime"`,
+    `safety_tier="S0"` and `returns_value=True`:
+    - `fetch_many` adds `size: int | None = None` (default: the module's `fetch_size`);
+    - `fetch_all` adds `max_rows: int | None = None`, `to: str | None = None`,
+      `mode="append"`, `keys: tuple[str, ...] = ()`;
+    - all three add `allow_classification=None`;
+    - `fetch_all` at `max_rows` is PARTIAL with `TRUNCATED`, and the hint names `fetch_many`
+      and `to=`.
+  - **`Handler.returns_value: ClassVar[bool] = False`.** When True, `Session.run` returns the
+    value (an Arrow table, or a `Cursor`) instead of `Rows` or `Item`.
+  - **`Dispatcher.next_batch(cursor_id: str, size: int | None = None) -> DispatchResult`** and
+    **`Dispatcher.close_cursor(cursor_id) -> DispatchResult`** go to the executor and are not
+    recorded as runs. This is the spec's `db.fetch_many(cursor=<id>)`. An unknown id gives
+    `CURSOR_NOT_FOUND`.
+  - **The cursor's run** is recorded when it opens and finished when it closes, with metrics
+    `rows` and `batches`.
+  - **`Cursor`:** `fetch_many(size=None)`, `fetch_one()`, `fetch_all()` (each returns a
+    `pyarrow.Table`), `close()`, a context manager, `__del__` → `close()`, and
+    `_repr_html_`. `Session.close()` closes open cursors.
+  - **CLI:** in a terminal, `debox <module> fetch-many` shows `size` rows and asks
+    "more? [y/N]". With `--json` or outside a terminal it returns the first batch only.
+  - **`echo.rows(n: int, batch: int = 3)`:** a `FetchHandler` that counts opens and closes in
+    its report.
+
+- [ ] Step 1: Write the tests.
+  - `test_fetch_all_truncates_partial_with_hint`.
+  - `test_fetch_one_closes_source_and_keeps_columns_when_empty`.
+  - `test_fetch_many_returns_successive_batches_until_empty`.
+  - `test_cursor_fetch_one_and_fetch_all_continue_position`.
+  - `test_cursor_close_applies_effects_and_finishes_one_run`.
+  - `test_cursor_gc_closes` (Review Focus 3): `del cur; gc.collect()` closes the source and
+    finishes the run.
+  - `test_session_close_closes_open_cursors`.
+  - `test_unknown_cursor_id_refused`.
+  - `test_cli_fetch_many_non_tty_first_batch_only`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
+  commit `Add fetch verbs and DB-API-style cursors`.
+
+### Task 7: `FileSource`, `FileTarget`, format options and the planner's file helpers
+
+**Files:** Create `src/debox/runtime/files.py`; Modify `src/debox/runtime/planner.py` and
+`src/debox/cli/main.py` (the `DIR/NAME` split); Test: `tests/unit/runtime/test_files.py`.
+
+**Interfaces:**
+- **Produces:**
+  - **`FileSource(Params)`:**
+    - fields: `scope: str | None = None`, `dir: str = ""`, `name: str | None = None`,
+      `outside: str | None = None`,
+      `format: Literal["csv","json","jsonl","parquet","xlsx","xml"] | None = None`,
+      `columns: tuple[str, ...] | None = None`, `csv`, `excel`, `json` and `xml` option blocks
+      (default empty), `add_file_column: str | None = None`;
+    - `source_format() -> str`, from `format` or the extension;
+    - `check()`: either `scope` and `name`, or `outside`; an option block for another format
+      is refused. Both give `INVALID_PARAMS`.
+  - **`FileTarget(Params)`:** `to_scope: str`, `to_dir: str = ""`, `to_name: str | None = None`,
+    `if_exists: Literal["fail","overwrite","skip"] = "fail"`, `dry_run: bool = False`.
+  - **Option classes** (frozen `Config`):
+    - `CsvOptions(delimiter=",", quote='"', header=True, encoding="utf-8", skip_rows=0,
+      null_values=("",))`;
+    - `ExcelOptions(sheet=None, header_row=1, range=None)`;
+    - `JsonOptions(records=None)`;
+    - `XmlOptions(records)`;
+    - `ParquetOptions(compression="zstd")`.
+  - **Templates:**
+    - `fill_dir_template(to_dir, *, run_id, now) -> str` fills `{date}` (YYYY-MM-DD),
+      `{time}` (HHMMSS) and `{run_id}`;
+    - `fill_name_template(to_name, *, source_name, run_id, now) -> str` also fills `{name}`,
+      `{stem}` and `{ext}`;
+    - an unknown placeholder is `INVALID_PARAMS`, listing the valid ones.
+  - **`safe_name(raw: str) -> str`:**
+    - keeps the last path segment;
+    - replaces `<>:"/\|?*` and control characters with `_`;
+    - refuses with `INVALID_NAME` a name that is empty, reserved (`con prn aux nul com1-9
+      lpt1-9`, any case, any extension) or longer than 255.
+  - **Planner helpers:**
+    - `fetch_targets(params)`: when `to` is set, `child("dataset.write", table=to, mode=mode,
+      keys=keys)`.
+    - `download_targets(params) -> str`:
+      - `ask("storage.show", scope=to_scope)` for its classification; a missing scope gives
+        `SCOPE_NOT_FOUND` with the hint `debox storage create`;
+      - unless dry run, `defer("storage.write_file", scope=to_scope, path_under=<filled
+        to_dir>)`;
+      - returns the filled `to_dir`.
+    - `stage(path: str) -> str`: unless explain or dry run, dispatches `storage.copy_in` into
+      the call's temp scope; returns the path inside it.
+  - **`download_report(outcome) -> list[dict]`:** one row per file, built from the
+    `storage.write_file` effect reports. Each row holds the source name, `to_scope`,
+    `to_dir`, `to_name`, size, SHA-256 and `written|overwritten|skipped`. Every `download`
+    puts it in its report as `files`.
+  - **CLI:** a single `DIR/NAME` positional for a `FileSource` is split at the last `/`.
+
+- [ ] Step 1: Write the tests.
+  - `test_file_source_needs_scope_name_or_outside`.
+  - `test_options_block_for_other_format_refused`.
+  - `test_format_from_extension`.
+  - `test_dir_template_filled_at_plan_time`.
+  - `test_name_template_unknown_placeholder_refused`.
+  - `test_safe_name_cases` (parametrized):
+    - `"../../etc/passwd" -> "passwd"`;
+    - `"a:b.csv" -> "a_b.csv"`;
+    - `"CON.txt"`, `""` and 300 characters → `INVALID_NAME`.
+  - `test_download_targets_grant_folder_and_classification`.
+  - `test_download_targets_dry_run_defers_nothing`.
+  - `test_stage_skipped_on_explain_and_dry_run`.
+  - `test_cli_splits_dir_name`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+  `Add FileSource, FileTarget, format options and planner file helpers`.
+- [ ] Step 6: Open **PR 4.2**.
+
+### PR 4.3: the worker
+
+### Task 8: The channel and `python -m debox.worker` for one call
+
+**Files:**
+- Create:
+  - `src/debox/runtime/channel.py`;
+  - `src/debox/runtime/values.py`;
+  - `src/debox/worker/{__init__,__main__}.py`.
+- Modify `plugins/echo`: `echo.say(shout=True)` prints to stdout; `echo.env()` reports the
+  names of its environment variables.
+- Test: `tests/unit/worker/test_worker.py`. It spawns `sys.executable -m debox.worker` from
+  the dev environment.
+
+**Interfaces:**
+- **Consumes:** Task 3's contracts, Task 5's `TicketRun`.
+- **Produces:**
+  - **Framing:** `write_frame(stream, kind: Literal["ticket","request","batch","result"],
+    payload: bytes) -> None` and `read_frame(stream) -> tuple[str, bytes]`, length-prefixed.
+  - **`WorkerChannel(process)`:** `send_ticket(ticket)`,
+    `receive() -> BatchMessage | RuntimeResult`, `request(req: BatchRequest)`.
+    - A process that exits without a result gives `RUNTIME_CRASHED`, with the exit code and
+      the hint `debox runtimes check NAME, then debox runtimes reset NAME`.
+    - A second result frame gives `TICKET_MISMATCH`.
+  - **Values:** `write_value(value, folder: Path) -> str` writes an Arrow IPC file and returns
+    the name; `read_value(path: Path) -> pyarrow.Table` reads it memory-mapped.
+  - **The worker's `main(argv=None) -> int`:**
+    - reads exactly one ticket frame, and closes stdin unless the call opens a cursor;
+    - checks the schema version (`TICKET_VERSION`) and the debox version (`RUNTIME_STALE`);
+    - saves the real stdout for frames, then `os.dup2(2, 1)` and `sys.stdout = sys.stderr`;
+    - registers the modules of the ticket's operation and children (from `debox.modules`
+      plus the plugin specs);
+    - runs `TicketRun`, writes values into `ticket.temp` and sends the result frame;
+    - exits 0 once a result is sent;
+    - `--self-test` imports every installed feature's drivers and prints the versions (used
+      by `storage.env_check`).
+
+- [ ] Step 1: Write the tests.
+  - `test_worker_runs_echo_and_returns_envelope`.
+  - `test_plugin_print_does_not_corrupt_channel`.
+  - `test_worker_refuses_other_ticket_version`.
+  - `test_worker_stale_debox_version`.
+  - `test_worker_value_written_as_ipc_in_temp`.
+  - `test_exit_without_envelope_is_crash`.
+  - `test_ticket_never_written_to_disk`: after a run, no file under `tmp_path` contains the
+    ticket's secret marker.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/worker tests/unit/runtime -q`,
+  then commit `Add the worker process and its channel`.
+
+### Task 9: Worker cursors
+
+**Files:** Modify `src/debox/worker/__main__.py` and `src/debox/runtime/channel.py`; Test:
+`tests/unit/worker/test_worker_cursor.py`.
+
+**Interfaces:**
+- **Consumes:** Task 6's `TicketRun.batch` and `.close`, Task 8's channel.
+- **Produces:**
+  - **For a `fetch_many` ticket,** the worker:
+    - sends the first `batch` frame and keeps stdin open;
+    - answers each `request` frame with the next batch;
+    - on `close`, on an empty source, or on stdin EOF, sends the final `result` frame and
+      exits.
+  - **The idle timeout is main's job** (Task 15).
+
+- [ ] Step 1: Write the tests.
+  - `test_worker_cursor_batches_then_final_envelope`.
+  - `test_worker_closes_cursor_on_stdin_eof`.
+  - `test_request_grants_nothing`: a request frame with extra fields is read as size only,
+    and `echo.rows` can't make a call it didn't plan.
+  - `test_fetch_one_worker_exits_without_cursor`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Serve cursors from the worker`.
+- [ ] Step 6: Open **PR 4.3**.
+
+### PR 4.4: storage for runtimes
+
+### Task 10: The `runtime`, `store` and `temp` kinds, and separation from projects
+
+**Files:** Modify `src/debox/storage/{scopes,catalog,handlers}.py` (a migration adds
+`made_for` and `session_id` to `scopes`); Test: `tests/unit/storage/test_env_kinds.py`.
+
+**Interfaces:**
+- **Produces:**
+  - `SEALED_KINDS = ("project", "lake", "runtime", "store", "temp")` and
+    `RESERVED_KINDS = ("runtime", "store", "temp")`.
+  - **A top-level `storage.create` of a reserved kind** gives `KIND_RESERVED`; for `runtime`,
+    the hint is `debox runtimes create NAME`.
+  - **Only `caller == "runtimes"`** creates `runtime` scopes (`runtimes/<name>`) and the
+    `store` scope (`runtimes/store`).
+  - **`ENV_MANAGED`:** `storage.path(write=True)`, `write_file`, `mkdir`, `copy_in` and
+    `trash` on a runtime or the store, unless the caller is `runtimes` (trash) or storage's own
+    environment operations.
+  - **`NOT_A_PROJECT`:** `storage.run`, `storage.notebook` and `storage.approve_secrets` on any
+    scope that is not a project.
+  - `ListParams.kind` gains `runtime`, `store` and `temp`.
+
+- [ ] Step 1: Write the tests.
+  - `test_top_level_create_runtime_refused_with_hint`.
+  - `test_runtimes_creates_runtime_and_store`.
+  - `test_user_write_into_runtime_refused_env_managed`.
+  - `test_project_ops_refuse_runtime`.
+  - `test_list_and_show_runtime`.
+  - `test_only_runtimes_trashes_runtime`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+  `Add runtime, store and temp scope kinds`.
+
+### Task 11: Temp scopes, the session sweep, `storage.doctor` and `debox doctor`
+
+**Files:**
+- Create `src/debox/storage/temp.py` and `src/debox/cli/doctor.py`.
+- Modify the storage handlers, `src/debox/session.py` and `src/debox/runtime/inline.py`.
+- Test: `tests/unit/storage/test_temp.py`, `tests/unit/cli/test_doctor.py`.
+
+**Interfaces:**
+- **Consumes:** Task 5's `Dispatcher.session_id`, Task 10's kinds.
+- **Produces (hidden, child-only operations; top level gets `CHILD_ONLY`):**
+  - **`storage.temp_create(purpose: str, session: str) -> {scope, path}`:**
+    - folder `tenants/<t>/temp/scopes/<id>/` at 0700;
+    - a row of kind `temp` with `made_for` (the caller) and `session_id`.
+  - **`storage.temp_discard(scope: str)`:** deletes the folder and the row. A file that is
+    busy on Windows (winerror 32) keeps both, marks the row `discard_failed`, and warns
+    `TEMP_BUSY`.
+  - **`storage.temp_sweep(session: str, closing: bool = False)`:**
+    - the first call takes the session's lock `temp/sessions/<session>.lock` (an OS file lock
+      held until the storage handler shuts down);
+    - it discards the session's own temp scopes, plus those of sessions whose lock nobody
+      holds.
+  - **`storage.copy_in`** into a temp scope is allowed when the caller made it (for
+    `planner.stage`).
+  - **`storage.doctor()` (S0):** temp scopes whose discard failed, with the fix "close the
+    session that holds it; the next debox command sweeps it".
+  - **The session** calls `temp_sweep` after it opens, and `temp_sweep(closing=True)` before
+    it closes.
+  - **`InlineExecutor`** creates and discards its temp scope through these operations.
+  - **`debox doctor`:** runs every registered `<module>.doctor` operation, prints one summary
+    with fixes, and exits 5 when anything is found.
+
+- [ ] Step 1: Write the tests.
+  - `test_temp_create_layout_and_row`.
+  - `test_temp_create_refused_top_level`.
+  - `test_discard_on_value_release`: the inline executor's value is dropped, then
+    `gc.collect()` removes the folder.
+  - `test_discard_busy_file_left_for_sweep` (Review Focus 4): monkeypatch the delete to raise
+    `PermissionError` with winerror 32; no exception reaches the caller.
+  - `test_sweep_discards_gone_session_keeps_open_one`: a second process holds the other
+    lock.
+  - `test_session_sweeps_on_open_and_close`.
+  - `test_doctor_lists_failed_discards`.
+  - `test_debox_doctor_aggregates`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage tests/unit/cli
+  tests/unit/runtime -q`, then commit `Add temp scopes, the session sweep and debox doctor`.
+
+### Task 12: `storage.write_file` takes staged files, plus `if_exists`
+
+**Files:** Modify `src/debox/storage/handlers.py` (`WriteParams`, `WriteFileParams`); Test:
+`tests/unit/storage/test_owned.py`.
+
+**Interfaces:**
+- **Produces:**
+  - `WriteParams.overwrite` becomes `if_exists: Literal["fail","overwrite","skip"] = "fail"`
+    (`write_parquet` too, until Task 24 removes it).
+  - **`WriteFileParams.staged: str | None`** (internal): a file inside a temp scope, moved into
+    place with `os.replace`. A path outside every temp scope gives `NOT_STAGED`.
+  - **The report:** `path`, `size`, `sha256`, and `action` (`written`, `overwritten` or
+    `skipped`).
+  - **On Windows and macOS,** an existing name that differs only in case counts as existing.
+  - **`if_exists="fail"`** gives `FILE_EXISTS`, naming the file.
+
+- [ ] Step 1: Write the tests.
+  - `test_staged_file_moved_into_place`.
+  - `test_staged_outside_temp_refused`.
+  - `test_if_exists_fail_names_file`.
+  - `test_if_exists_skip_reports_skipped`.
+  - `test_case_collision_counts_as_exists` (case-insensitive file systems only).
+  - `test_report_has_size_and_sha256`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+  `Let storage.write_file move staged files and choose if_exists`.
+
+### Task 13: Environment operations
+
+**Files:**
+- Create:
+  - `src/debox/storage/envs.py`;
+  - `src/debox/storage/uv.py` (`UvRunner`, `SubprocessUv`);
+  - `src/debox/storage/wheels.py`, which ports the wheel fetch from
+    `toolkit/src/debox_kit/runtimes.py` and does not import the toolkit.
+- Modify the storage handlers.
+- Test: `tests/unit/storage/test_envs.py`, with a `FakeUv` that records arguments and returns
+  scripted results.
+
+**Interfaces:**
+- **Produces:**
+  - **`UvRunner` protocol:**
+    `run(args: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> UvResult(code: int,
+    stderr_tail: str)`. Storage's config may inject one; tests inject `FakeUv`.
+  - **`runtime.toml`:** `features`, `packages`, `expires_after_days`, `built_at`,
+    `python = "3.12"`, `source` (the checkout path) and `plugin_hashes` (the SHA-256 of each
+    installed plugin's `pyproject.toml`).
+    - `read_runtime_toml(path) -> RuntimeDef` and `write_runtime_toml(path, RuntimeDef)`.
+  - **The operations** (all hidden; `caller == "runtimes"` only, otherwise `SCOPE_OWNED`;
+    each refuses a non-runtime scope with `NOT_A_RUNTIME`):
+    - **`storage.env_fetch(store, features, packages=())`:**
+      - exports pinned requirements with hashes for the features from the workspace lock
+        (`uv export --frozen`);
+      - downloads the missing wheels into `wheels/`, checking each hash;
+      - includes the build backend (hatchling);
+      - records the users in `store.toml`.
+    - **`storage.env_add(scope, features, packages=())` and `env_remove`:**
+      - update `runtime.toml` and the generated `pyproject.toml` (debox and plugins as
+        editable path installs from the checkout);
+      - `env_add` fetches what's missing first, as a child call;
+      - run `uv add` or `uv remove` with `--offline --no-index --find-links <store>/wheels`;
+      - set `UV_CACHE_DIR=<store>/.uv-cache`.
+    - **`storage.env_sync(scope)`, `storage.env_reset(scope, dry_run=False)`** (keeps only
+      `runtime.toml`, then rebuilds), **`storage.env_check(scope)`** (the worker's
+      `--self-test`), **`storage.env_test(scope, plugin)`** (`pytest -m "not integration"`
+      on the plugin's tests from the checkout).
+    - **`storage.env_spawn(scope, argv) -> value: subprocess.Popen`:**
+      - starts the venv's Python with stdin and stdout as pipes;
+      - environment: the `ENV_ALLOW` names from `storage/configs.py`, plus
+        `TEMP`/`TMP`/`TMPDIR` set to the call's temp scope, and no `DEBOX_*`.
+  - **Mapped failures:**
+    - a resolution conflict gives `ENV_CONFLICT`, naming the features;
+    - no network or a missing wheel gives `PACKAGES_UNAVAILABLE`, with the hint
+      `debox runtimes fetch FEATURES` and `HTTPS_PROXY` / `UV_INDEX_URL`;
+    - Windows error 206 or "path too long" gives `PATH_TOO_LONG`, with the hint to enable
+      long paths or use a shorter `DEBOX_HOME`.
+
+- [ ] Step 1: Write the tests.
+  - `test_env_ops_refused_for_other_callers`.
+  - `test_env_ops_refuse_project`.
+  - `test_env_add_runs_offline_from_store`: the args hold `--offline`, `--no-index` and
+    `--find-links`.
+  - `test_env_add_fetches_missing_first_as_child`.
+  - `test_resolution_conflict_maps_env_conflict`.
+  - `test_offline_maps_packages_unavailable_with_hint`.
+  - `test_env_reset_keeps_only_runtime_toml`.
+  - `test_env_spawn_env_is_clean`.
+  - `test_long_path_failure_maps_path_too_long` (Review Focus 5).
+  - `test_runtime_toml_round_trip`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+  `Add storage environment operations for runtimes`.
+- [ ] Step 6: Open **PR 4.4**.
+
+### PR 4.5: the `runtimes` module
+
+### Task 14: Catalog, config, plugin catalog, runtimes made by hand
+
+**Files:** Create `src/debox/runtimes/{__init__,catalog,configs,plugins,handlers}.py`;
+Modify `src/debox/modules.py`; Test: `tests/unit/runtimes/test_manual.py`,
+`test_plugin_catalog.py` (fake storage environment operations).
+
+**Interfaces:**
+- **Produces:**
+  - **`RuntimesConfig(ModuleConfig)`:** `default="default"`, `auto_install=True`,
+    `auto_create=True`, `busy_wait_s=60`, `cursor_idle_s=600`, `keep_unused_days=30`,
+    `expire_after_days: int | None = None`.
+  - **`RuntimeCatalog`** (`catalogs/runtimes.sqlite`), table `runtimes`. Rows are read as a
+    frozen `RuntimeRow` dataclass with the same fields:
+    - name, scope;
+    - status (`building|ready|broken|expired`);
+    - `made_by` (`auto|manual|pipeline`) and `made_for` (`pipeline:<name>` or null);
+    - features and packages (JSON), debox_version;
+    - built_at, expires_at, created_at, last_used_at;
+    - last_error_code.
+  - **`plugin_catalog(checkout: Path, *, internal=False) -> list[ProcessorInfo]`:**
+    - `ProcessorInfo(name, kind: Literal["plugin","kit"], title, summary,
+      features: Mapping[str, str], tags)`;
+    - plugins come from `plugins/*/pyproject.toml [tool.debox]`, and kits from `toolkit/tools`
+      and `toolkit/utils` `[tool.kit]`, read with `tomllib`;
+    - a kit's feature is `toolkit[<kit>]`.
+  - **Operations:**
+    - `runtimes.plugins` (S0);
+    - `runtimes.create(name, features=(), expires_after: int | None = None)` (S1):
+      `storage.create(kind="runtime")`, `env_add`, then registers a `runtime` artifact;
+    - `runtimes.install(name, features=(), kit=(), package=())` and `runtimes.uninstall`
+      (S1);
+    - `runtimes.list` (S0) and `runtimes.show(name)` (S0), which marks packages not in the
+      lock "not pinned".
+  - **An unknown feature or kit** gives `FEATURE_UNKNOWN` with close names.
+  - `ModuleSpec(name="runtimes", owns_scope=True, artifact_types=("runtime",))`.
+
+- [ ] Step 1: Write the tests.
+  - `test_create_registers_scope_and_artifact`.
+  - `test_install_feature_marks_runnable`.
+  - `test_install_kit_maps_to_toolkit_feature`.
+  - `test_install_package_marks_nothing_and_not_pinned`.
+  - `test_unknown_feature_hint`.
+  - `test_plugins_lists_features_and_kits`.
+  - `test_all_changes_go_through_storage`: `subprocess.Popen` is monkeypatched to raise;
+    the fake storage records every operation.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q`, then commit
+  `Add the runtimes module: catalog and runtimes made by hand`.
+
+### Task 15: Selection, auto install, expiry, locks and the runtime executor
+
+**Files:** Create `src/debox/runtimes/{select,locks,executor}.py`; Modify
+`src/debox/runtimes/__init__.py` (`executor=`); Test: `tests/unit/runtimes/test_select.py`,
+`test_executor.py`. Fake storage environment operations; `env_spawn` returns a fake process
+that runs `TicketRun` on a thread over OS pipes.
+
+**Interfaces:**
+- **Consumes:** Tasks 4–9, 11–14.
+- **Produces:**
+  - **`select(features: frozenset[str], rows: Sequence[RuntimeRow], *, default: str,
+    now: datetime) -> Choice(name: str, install: tuple[str, ...], create: bool)`**, in the
+    spec's order:
+    - a ready, unexpired runtime that matches main's version and has every feature;
+      `made_by == "pipeline"` is never chosen;
+    - prefer `default`, then the fewest extra features, then the most recently used;
+    - else add the missing features to `default`, which the first runtime call creates with
+      nothing but debox;
+    - on `ENV_CONFLICT`, create `auto-<8 hex of sha256(sorted features)>`;
+    - `PACKAGES_UNAVAILABLE` never creates one.
+  - **A dedicated runtime** (`Plan.runtime` from `planner.use_runtime`):
+    - with `made_for` set, it is created with exactly the plan's features
+      (`made_by="pipeline"`), and missing features are added;
+    - without it, the named runtime must have every feature, or the call fails with
+      `FEATURE_MISSING`.
+  - **`RuntimeExecutor(context)`, one call:**
+    1. `storage.temp_create`;
+    2. plan;
+    3. select, and ensure the runtime:
+       - `env_add`, or create;
+       - `env_reset` when an expired `default` or pipeline runtime is used, or when
+         `runtime.toml`'s `source` is another checkout;
+       - `env_sync` when the debox version or a plugin hash differs;
+    4. `env_spawn([-m, debox.worker])`, send the ticket, receive;
+    5. `apply_result`;
+    6. read the value with `weakref.finalize(value, temp_discard)`.
+
+    The report adds `runtime` and `installed`, which are also the handler's `history_keys`
+    with `ticket_id`.
+  - **Locks (`locks.py`):** calls hold a shared lock on the runtime, and an open cursor holds
+    it until it closes. Changes take an exclusive lock and wait up to `busy_wait_s` before
+    `RUNTIME_BUSY`. A `building` row whose builder
+    lock is free is recovered as broken, then reset.
+  - **Progress on stderr:** `runtime <name>: installing <features> (first use)`, and the
+    reason for a rebuild.
+  - **Auto flags:** with `auto_install` or `auto_create` off, the call fails with
+    `FEATURE_MISSING` and the exact `debox runtimes install ...` command.
+  - **Ctrl-C** kills the worker, records the run as cancelled and discards the temp scope.
+  - **Cursors:** a cursor that gets no request for `cursor_idle_s` is closed by a timer, and
+    its effects are applied.
+
+- [ ] Step 1: Write the tests.
+  - `test_select_prefers_default_then_fewest_then_recent`.
+  - `test_select_skips_expired_stale_and_pipeline_runtimes`.
+  - `test_missing_features_added_to_default`.
+  - `test_conflict_creates_auto_runtime_named_by_hash`.
+  - `test_packages_unavailable_fails_without_new_runtime`.
+  - `test_auto_install_off_feature_missing_hint`.
+  - `test_expired_default_rebuilt_with_progress`.
+  - `test_dedicated_runtime_created_with_plan_features_only`.
+  - `test_concurrent_first_calls_build_default_once` (Review Focus 1): two threads, one
+    `env_add`.
+  - `test_interrupted_build_recovered` (Review Focus 2).
+  - `test_busy_runtime_change_times_out`.
+  - `test_plugin_pyproject_change_triggers_sync`.
+  - `test_crashed_worker_runtime_crashed_hint`.
+  - `test_ctrl_c_kills_worker_and_cancels_run`.
+  - `test_idle_cursor_closed_and_effects_applied`.
+  - `test_abandoned_cursor_frees_runtime` (Review Focus 3).
+  - `test_history_has_runtime_and_ticket_id_not_ticket`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
+  -q`, then commit `Select, build and run in runtimes through storage`.
+
+### Task 16: Maintenance operations, explain, doctor, QoL and the end-to-end test
+
+**Files:** Modify `src/debox/runtimes/handlers.py`; Create `tests/e2e/test_runtime_e2e.py`
+(marker `e2e`); Test: `tests/unit/runtimes/test_maintenance.py`.
+
+**Interfaces:**
+- **Produces:**
+  - `runtimes.explain(operation, params: Mapping = {})` (S0): features, the runtime it would
+    use, what it would install, and the names of the profiles, scopes and operations it would
+    be granted. Never values. It uses `Planner.for_explain`.
+  - `runtimes.reset(name, dry_run=False)`, `check(name)`, `test(name, plugin)`,
+    `fetch(features)`.
+  - `runtimes.remove(name, dry_run=False)` (S2): `default` gives `DEFAULT_RESET_ONLY`.
+  - `runtimes.gc(dry_run=False)`: removes expired runtimes other than `default` and pipeline
+    ones, `auto-*` runtimes unused for `keep_unused_days`, pipeline runtimes whose
+    `made_for` artifact is gone (`artifacts.get`), and store wheels no runtime uses.
+  - `runtimes.doctor`: stale, broken or expired runtimes, unpinned packages, store size,
+    unused runtimes and failed temp discards, each with its fix.
+  - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
+  - **The end-to-end test:**
+    - `runtimes.fetch echo` (the only network step);
+    - then, with `UV_OFFLINE=1`, an `echo.register` call through a real runtime;
+    - it checks the result, the run history, the applied effect, that `echo.env` sees no
+      `DEBOX_*`, and that no file under `DEBOX_HOME` holds the ticket's secret marker.
+
+- [ ] Step 1: Write the tests.
+  - `test_explain_shows_names_never_values`.
+  - `test_reset_restarts_expiry`.
+  - `test_default_cannot_be_removed`.
+  - `test_gc_dry_run_lists_expired_auto_and_orphaned_pipeline_runtimes`.
+  - `test_doctor_reports_with_fixes`.
+  - `test_runtime_names_complete`.
+  - The e2e test.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q` and
+  `uv run pytest -m e2e`, then commit `Add runtime maintenance, explain, doctor and the e2e
+  test`.
+- [ ] Step 6: Open **PR 4.5**. Update the runtimes spec if the build changed anything it says.
+
+---
+
+## Phase 5: vault (PR 5)
+
+### Task 17: Vault per tenant, connector configs, environments and planner answers
+
+**Files:** Create `src/debox/vault/{__init__,catalog,profiles,portable,handlers}.py` and
+`src/debox/vault/types/keyring/store.py`, ported from `main:src/debox/vault/`; Modify
+`src/debox/modules.py` and the planner tests; Test: `tests/unit/vault/test_profiles.py`,
+`test_environments.py`, `test_portable.py`, `test_planner_vault.py`. Use an in-memory fake
+keyring.
+
+**Interfaces:**
+- **As in the foundation plan's old Task 14:** `VaultConfig`, add, edit, show, list,
+  archive, the environment rule, `secret_env`, export and import.
+- **Changed:**
+  - **Connector values:** `vault.add` and `vault.edit` check them through
+    `<module>.connector_schema(platform)`. The module is found from `connector_configs` in
+    `dispatcher.modules()`.
+  - **`vault.test(name)`** child-dispatches `<module>.probe(profile=name)`, which runs in a
+    runtime.
+  - **The answer contract the planner relies on:**
+    - `vault.resolve(name) -> {platform, settings, connector, classification, environment}`;
+    - `vault.secret(name) -> {secret}`;
+    - both are child-only (`CHILD_ONLY` at the top level).
+  - **The environment rule applies at plan time:** a wrong environment fails the call with
+    `PROFILE_WRONG_ENVIRONMENT` before any worker starts.
+
+- [ ] Step 1: Write the tests.
+  - From the old Task 14:
+    - `test_profile_secret_never_in_output_or_runs`;
+    - `test_connector_values_validated_via_schema_op`;
+    - `test_environment_resolution_matrix`;
+    - `test_resolve_child_only`;
+    - `test_keyring_namespace_per_tenant`;
+    - `test_export_import_round_trip`;
+    - `test_secret_prompt_in_tty`.
+  - `test_test_dispatches_probe_through_runtime`: inline session, a fake plugin with
+    `probe`.
+  - `test_planner_profile_with_real_vault_feature_and_answers`.
+  - `test_wrong_environment_refused_at_plan_time`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/vault tests/unit/runtime -q`,
+  then commit `Add the vault with connector schemas and planner answers`.
+- [ ] Step 6: Open **PR 5**.
+
+---
+
+## Phase 6: dataset plugin (PR 6a: Tasks 18–19, PR 6b: Tasks 20–21)
+
+Each new plugin from here on is:
+- added to the root `dependencies` (no extras) and to `debox/modules.py`;
+- given a generated README;
+- tested through `debox.testing.inline_session`.
+
+### Task 18: Lake tables
+
+**Files:** Create `plugins/dataset/`:
+- `pyproject.toml`: `run` = pyarrow, deltalake, duckdb;
+- `src/debox_dataset/{__init__,configs,params,catalog,handlers,facade,cli}.py`;
+- `src/debox_dataset/types/delta/`, ported from `main:src/debox/lake/`;
+- `tests/`.
+
+**Interfaces:**
+- **Consumes:** `FetchHandler`, `FetchConfig`, the planner (Phase 4).
+- **Produces:**
+  - **Config and scope:** `DatasetConfig(FetchConfig)` with `write_batch_rows=100_000` and
+    `sample_rows=20`. `owns_scope`; lakes are storage scopes of kind `lake`, owned by
+    `dataset`.
+  - **Runs in a runtime:**
+    - `dataset.write(table, value, mode="append"|"overwrite"|"merge", keys=(),
+      dry_run=False, allow_classification=None)`. Its plan:
+      - `ask storage.show` (the lake's classification);
+      - `ask storage.path(lake, name, write=True)`, except in dry run;
+      - `ask dataset.contract_rules(table)`;
+      - for a new table, `defer artifacts.register(type="lake_table", name=table)`;
+    - `dataset.fetch_*(table=None, sql=None, version=None)`, exactly one of `table` and
+      `sql` (`sql` comes in Task 19);
+    - `dataset.show(table)`, `dataset.history(table)`.
+  - **Runs in main:** `dataset.tables(lake=None)`, and `dataset.drop(table)`
+    (`storage.trash(lake_table=True)` as owner, `artifacts.remove`).
+  - **Facade `debox.Datasets`:** `ds.write`, `ds.fetch_all`, and `ds["alias.table"]` (the
+    latest version).
+
+- [ ] Step 1: Write the tests.
+  - From the old Task 15: `test_write_append_overwrite_versions`, `test_write_batches`,
+    `test_schema_mismatch_hint`, `test_classification_blocked`,
+    `test_drop_and_restore_via_storage`, `test_non_owner_cannot_write_lake_folder`,
+    `test_windows_busy_drop`.
+  - `test_write_plans_path_contract_and_register`: `runtimes.explain` lists them.
+  - `test_dry_run_write_has_no_write_answer`.
+  - `test_new_table_artifact_registered_via_effect`.
+  - `test_fetch_all_table_version`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/dataset -q`, then commit
+  `Add the dataset plugin: lake tables`.
+
+### Task 19: SQL over lake tables
+
+**Files:** `plugins/dataset/src/debox_dataset/types/duckdb/engine.py` (port
+`main:src/debox/lake/engine.py` and the SQL checks); Test: `plugins/dataset/tests/test_sql.py`.
+
+**Interfaces:**
+- **`dataset.fetch_*(sql=...)`:**
+  - plans read paths for every lake table of the tenant (`ask storage.list(kind="lake")`,
+    then `ask storage.path` for each);
+  - one `SELECT` only, with the sandbox settings from `main`;
+  - the result takes the strictest classification of the tables it reads;
+  - DuckDB spills into the ticket's temp scope.
+- **QoL:** an unknown table gets a "did you mean" hint.
+
+- [ ] Step 1: Write the tests (from the old Task 16).
+  - `test_single_select_enforced`, including the multi-statement exploit from #104.
+  - `test_result_classification_strictest`.
+  - `test_read_text_refused_by_sandbox`.
+  - `test_spill_in_temp_scope`.
+  - `test_table_and_sql_together_refused`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add SQL fetches over lake tables`.
+- [ ] Step 6: Open **PR 6a**.
+
+### Task 20: Rules, profile, check, reconcile
+
+**Files:** `plugins/dataset/src/debox_dataset/{rules,reconcile}.py` (port as the old Task 17
+says, with the stash fixes); Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`.
+
+**Interfaces:**
+- **Run in a runtime:**
+  - `dataset.profile(table, version=None)`;
+  - `dataset.check(table, rules=None, rules_file=None, version=None)`;
+  - `dataset.reconcile(left, right, keys, group_by=(), measures=(), exclude=(),
+    float_tolerance=1e-9)`.
+
+  They return reports, not data.
+- **Rules from a file:** `dataset.read_rules(scope, path)` is hidden, child-only and runs in
+  main. `check`'s plan asks it for the rules file's parsed rules.
+- **The rule types:** the ten, each with a `level`. Duplicate keys count as a difference for
+  `TABLES_DIFFER`.
+
+- [ ] Step 1: Write the tests. Port them from `main` and the stash, then add:
+  - `test_duplicate_keys_differ`;
+  - `test_rules_file_read_in_main_and_answered`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add profile, check and reconcile`.
+
+### Task 21: Notes, contracts, doctor
+
+**Files:** `plugins/dataset/src/debox_dataset/{catalog,handlers}.py`; Test:
+`plugins/dataset/tests/test_contracts.py`, `test_doctor.py`.
+
+**Interfaces:**
+- **Run in main:**
+  - `dataset.annotate(table, note)` and
+    `dataset.contract(table, rules=None, rules_file=None, clear=False)`, kept in
+    `DatasetCatalog`;
+  - `dataset.contract_rules(table)`: S0, hidden, child-only;
+  - `dataset.doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN`. It
+    child-dispatches `dataset.inspect_tables(lake)`, a hidden runtime operation that runs the
+    Delta checks.
+- **`dataset.show(table)`** now also plans the note and the contract (`ask`), and shows them.
+- **The contract is checked in the runtime** on every write, against the table as it would be
+  after the write:
+  - a failed error-level rule gives `CONTRACT_FAILED`, and nothing is written;
+  - a failed warn-level rule gives `CONTRACT_WARNING`.
+
+- [ ] Step 1: Write the tests.
+  - From the old Task 18:
+    - `test_append_duplicate_in_existing_refused_version_unchanged`;
+    - `test_warn_rule_writes_with_warning`;
+    - `test_overwrite_checks_new_only`;
+    - `test_drop_removes_note_and_contract`;
+    - `test_dry_run_reports_without_writing`.
+  - `test_contract_checked_in_runtime_with_rules_from_main`.
+  - `test_doctor_dispatches_inspect_tables`.
+  - `test_contract_orphan`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add notes, contracts and dataset doctor`.
+- [ ] Step 6: Open **PR 6b**.
+
+---
+
+## Phase 7: files and fetchers
+
+PRs: 7a covers Tasks 22–24, 7b Tasks 25–27, 7c Tasks 28–29, and 7d Tasks 30–31.
+
+### Task 22: `storage.copy_in`: move when asked, and the size prompt
+
+**Files:** Modify `src/debox/storage/{handlers,configs}.py`; Test:
+`tests/unit/storage/test_copy_in.py`.
+
+**Interfaces:**
+- **`CopyInParams`** gains `mode: Literal["copy","move"] = "copy"` and `dry_run: bool = False`.
+- **`StorageConfig.copy_warn_bytes = 2**30`.** In a terminal, a copy above it asks first.
+- **Progress** goes to stderr; `dry_run` reports the size.
+- **Move:**
+  - on the same disk it is an `os.replace`;
+  - across disks (`errno.EXDEV`) it copies, checks the SHA-256, then deletes the original;
+  - an original that can't be deleted makes the call PARTIAL with `ORIGINAL_KEPT`.
+- **Links:** never created.
+
+- [ ] Step 1: Write the tests.
+  - `test_move_same_disk_is_rename`.
+  - `test_move_across_disks_verifies_then_deletes`.
+  - `test_move_original_delete_fails_partial`.
+  - `test_large_copy_prompts_in_tty`.
+  - `test_dry_run_shows_size`.
+  - `test_result_is_regular_file_not_link`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+  `Let copy_in move when asked and warn before large copies`.
+
+### Task 23: The files plugin: reading files into Arrow
+
+**Files:** Create `plugins/files/`:
+- `pyproject.toml`: `run` = pyarrow; `excel` = openpyxl; `xml` = defusedxml;
+- `src/debox_files/...`, with readers ported from main's old `file.ingest`.
+
+Test: `plugins/files/tests/test_fetch.py`.
+
+**Interfaces:**
+- **Consumes:** `FetchHandler`, `FileSource`, `planner.stage`, `planner.fetch_targets`.
+- **Produces:**
+  - **`FilesConfig(FetchConfig)`:** `max_unpack_bytes = 10 * 2**30`.
+  - **`files.fetch_*(+FileSource)`,** run in a runtime. The plan:
+    - `ask storage.path(scope, dir/name)`, or the folder for a pattern;
+    - for `outside`, `stage(outside)`;
+    - `.xlsx` adds `files[excel]` and `.xml` adds `files[xml]`.
+  - **Patterns** read several files in name order. `add_file_column` records each row's file.
+  - **Errors:**
+    - files whose columns differ give `SCHEMA_MISMATCH`, naming the first one;
+    - no match gives `FILE_NOT_FOUND` with close names.
+  - **Classification:** a file read from a scope takes the scope's level. A file read from
+    `outside` is `internal`, and the hint points to `storage.copy_in` for repeated reads.
+  - **`files.fetch_all(..., to=table)`** replaces the old `dataset.ingest`.
+
+- [ ] Step 1: Write the tests.
+  - `test_fetch_csv_with_options`.
+  - `test_pattern_reads_in_name_order_with_file_column`.
+  - `test_pattern_schema_mismatch_names_file`.
+  - `test_no_match_suggests_close_names`.
+  - `test_outside_staged_into_temp_and_classified_internal`.
+  - `test_outside_not_copied_on_explain`.
+  - `test_xlsx_plans_excel_feature`.
+  - `test_fetch_all_to_lake`.
+  - `test_other_tenant_path_refused`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files -q`, then commit
+  `Add the files plugin: reading files into Arrow`.
+
+### Task 24: files `show`, `write`, `pack`, `unpack`; retire `storage.write_parquet`
+
+**Files:** Modify `plugins/files/src/debox_files/handlers.py` and
+`src/debox/storage/handlers.py` (remove `write_parquet` and its tests; its cases move here);
+Test: `plugins/files/tests/test_write.py`, `test_archives.py`.
+
+**Interfaces (all run in main):**
+- **`files.show(scope, dir, name)` (S0):** kind, size, members, and a preview of text, CSV,
+  JSON or Parquet.
+- **`files.write(value, format="parquet"|"csv", csv={}, parquet={}, +FileTarget)` (S1):**
+  - writes into a temp scope (`storage.temp_create`), then `storage.write_file(staged=...)`
+    with `if_exists`;
+  - checks classification against the scope.
+- **`files.pack(scope, dir, names, +FileTarget)` (S1).**
+- **`files.unpack(scope, dir, name, to_scope, to_dir="", if_exists="fail", dry_run=False)`
+  (S1):**
+  - refuses zip-slip;
+  - enforces `max_unpack_bytes`;
+  - writes each member through `storage.write_file`;
+  - lakes are refused.
+
+- [ ] Step 1: Write the tests.
+  - `test_write_parquet_via_storage`.
+  - `test_write_csv_options`.
+  - `test_write_classification_blocked_and_override_recorded`.
+  - `test_write_if_exists_skip`.
+  - `test_show_preview_csv_json_parquet`.
+  - `test_unpack_zip_slip_refused`.
+  - `test_unpack_size_limit`.
+  - `test_unpack_into_lake_refused`.
+  - `test_pack_unpack_round_trip`.
+  - `test_storage_write_parquet_removed`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files tests/unit/storage -q`,
+  then commit `Add files write, show, pack and unpack; retire storage.write_parquet`.
+- [ ] Step 6: Open **PR 7a**.
+
+### Task 25: The db plugin: engines, connector schema, probe, list, show
+
+**Files:** Create `plugins/db/`:
+- extras `oracle` (oracledb), `postgres` (psycopg[binary]), `sqlite` (none), `run` (pyarrow);
+- `src/debox_db/types/{oracle,postgres,sqlite}/`, porting the adapters, catalog collectors,
+  DDL export and probe from `main:src/debox/modules/database/`.
+
+Test: `plugins/db/tests/` with fake drivers.
+
+**Interfaces:**
+- **Configs:**
+  - `DbConfig(FetchConfig)`;
+  - `OracleConfig(arraysize=10_000, prefetchrows=10_001, fetch_lobs=False,
+    call_timeout_ms=None, number_scale=10)`;
+  - `PostgresConfig(itersize=10_000, statement_timeout_ms=None, number_scale=10)`;
+  - `SqliteConfig()`;
+  - in `connector_configs`.
+- **Operations:**
+  - `db.connector_schema(platform)` (main, hidden, S0);
+  - `db.probe(profile)`, `db.list(profile, schema=None, pattern=None)` and
+    `db.show(profile, object)` (runtime, S0, reports).
+- **Precedence:** class default < the profile's `connector` < per call (`oracle={}`,
+  `postgres={}`).
+
+- [ ] Step 1: Write the tests. Port them, then add:
+  - `test_connector_schema_lists_fields`;
+  - `test_probe_plans_engine_feature`;
+  - `test_connector_precedence`;
+  - `test_list_and_show_are_reports`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/db -q`, then commit
+  `Add the db plugin: engines, probe, list and show`.
+
+### Task 26: db `fetch_*` and `download`
+
+**Files:** `plugins/db/src/debox_db/handlers.py`; Test: `plugins/db/tests/test_fetch.py`,
+`test_download.py`.
+
+**Interfaces:**
+- **`DbSource(Params)`:** `profile` (`complete="profile"`), `sql`, `binds={}`, `oracle={}`,
+  `postgres={}`.
+- **`DbFetch(FetchHandler)`:**
+  - `batches` uses the driver's server-side cursor (`arraysize` / `itersize`);
+  - closing it cancels the query;
+  - one connection per call or per open cursor.
+- **`db.download(profile, sql=None, objects=(), format="parquet"|"csv"|"sql", csv={},
+  parquet={}, +FileTarget)` (runtime, S1):**
+  - planned with `download_targets`;
+  - rows need `to_name` (a terminal prompts for it);
+  - `sql` writes one `{object}.sql` per object.
+- **Classification** comes from the profile.
+
+- [ ] Step 1: Write the tests.
+  - `test_fetch_all_returns_arrow_no_files_written`.
+  - `test_fetch_all_to_lake_child_and_classification`.
+  - `test_fetch_many_cursor_keeps_one_connection`.
+  - `test_fetch_one_cancels_query`.
+  - `test_binds_never_in_runs_errors_or_temp_files`.
+  - `test_download_rows_require_to_name`.
+  - `test_download_ddl_one_file_per_object`.
+  - `test_download_if_exists_skip`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add db fetch verbs and download`.
+
+### Task 27: The query plugin
+
+**Files:** Create `plugins/query/`, ported from `main:src/debox/queries/`; Test:
+`plugins/query/tests/`.
+
+**Interfaces (all run in main):**
+- **Config:** `QueriesConfig(max_text_bytes=1_000_000)`.
+- **Operations:**
+  - `query.save(name, sql, engine, description=None)` registers a `query` artifact;
+  - `show`, `list`, `search`, `diff(name, a, b)`, `rename`;
+  - `query.text(name, rev=None)`: hidden, child-only;
+  - `query.fetch_*(name, profile, binds={}, rev=None)`:
+    - checks the declared bind names against `binds` exactly;
+    - child-dispatches the same verb on db, which goes to a runtime;
+    - returns db's value: a table, or db's cursor.
+
+- [ ] Step 1: Write the tests. Port them, then add:
+  - `test_fetch_delegates_same_verb_to_db`;
+  - `test_fetch_many_returns_db_cursor`;
+  - `test_bind_names_checked_exactly`;
+  - `test_text_child_only`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add the query plugin`.
+- [ ] Step 6: Open **PR 7b**.
+
+### Task 28: The lookups plugin
+
+**Files:** Create `plugins/lookups/`, ported from `main:src/debox/registry/lookups.py`; Test:
+`plugins/lookups/tests/`.
+
+**Interfaces:** `LookupCatalog`; `lookups.set`, `get`, `list`, `remove`, `search` (all in
+main). Planners read values with `ask lookups.get(name)`.
+
+- [ ] Steps 1–5: Port the tests and add `test_get_answers_a_plan`, then fail, implement, pass
+  and commit `Add the lookups plugin`.
+
+### Task 29: The httpapi plugin
+
+**Files:** Create `plugins/httpapi/`, ported from `main:src/debox/modules/api/`; Test:
+`plugins/httpapi/tests/` with a fake transport.
+
+**Interfaces:**
+- **Connector config:** `HttpConfig(timeout_s=30, retries=2, page_size=None)`.
+- **Operations:**
+  - `connector_schema` (main), `probe(profile)` (runtime).
+  - `httpapi.fetch_*(profile, path, method="GET", params={}, body=None, paginate=None,
+    format=None, ...FileSource read options)` (runtime):
+    - JSON is flattened to Arrow;
+    - `fetch_many` requests pages as it needs them, and `fetch_one` the first page only;
+    - lookups in templates are planned with `ask lookups.get`;
+    - with `format=` the call is a shortcut: `child httpapi.download` into the temp scope,
+      then `child files.fetch_*`.
+  - `httpapi.download(profile, path, method="GET", params={}, body=None, +FileTarget)`
+    (runtime, S1): `to_name` defaults to `safe_name` of `Content-Disposition`, else the URL's
+    last segment.
+
+- [ ] Step 1: Write the tests.
+  - `test_fetch_json_flattened`.
+  - `test_fetch_many_requests_pages_lazily`.
+  - `test_fetch_one_first_page_only`.
+  - `test_format_csv_is_download_then_files_fetch`: two child runs under the parent; the
+    temp scope is discarded.
+  - `test_download_content_disposition_sanitized`.
+  - `test_lookup_in_template_planned`.
+  - `test_secret_header_never_in_report`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add the httpapi plugin`.
+- [ ] Step 6: Open **PR 7c**.
+
+### Task 30: The transfer plugin
+
+**Files:** Create `plugins/transfer/`, ported from `main:src/debox/modules/transfer/` (http,
+sftp): `transfer` covers http, and `transfer[sftp]` adds paramiko. Test:
+`plugins/transfer/tests/` with a fake SFTP.
+
+**Interfaces:**
+- **Operations:**
+  - `connector_schema` (main), `probe(profile)` (runtime);
+  - `transfer.list(profile, dir="", name=None)` (runtime, S0);
+  - `transfer.download(profile, dir="", name, +FileTarget)` (runtime, S1): `name` may be a
+    pattern, and `to_name` defaults to each remote name through `safe_name`;
+  - `transfer.fetch_*(profile, dir="", name, format=None, ...read options)` (runtime, S0): a
+    shortcut for one file. More than one match gives `MULTIPLE_FILES`, with the hint
+    `download`, then `files.fetch_*` with a pattern.
+- **The `local` platform is gone:** a `local` profile gives `PLATFORM_REMOVED`, with the hint
+  `debox storage copy-in`.
+
+- [ ] Step 1: Write the tests.
+  - `test_download_goes_through_storage_path_under`.
+  - `test_download_report_lists_each_file`.
+  - `test_download_pattern_many_files`.
+  - `test_remote_name_untrusted_sanitized`.
+  - `test_fetch_shortcut_multiple_files_refused_with_hint`.
+  - `test_fetch_shortcut_temp_discarded`.
+  - `test_local_platform_refused_hint_copy_in`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add the transfer plugin`.
+
+### Task 31: The mail plugin
+
+**Files:** Create `plugins/mail/`, ported from main's transfer `owa` type: `mail` is OWA
+over HTTP, and `mail[ews]` adds exchangelib. Test: `plugins/mail/tests/` with fakes.
+
+**Interfaces:**
+- `connector_schema`, `probe`.
+- `mail.list(profile, folder="Inbox", since=None, query=None)`: a report.
+- `mail.download(profile, messages=(), query=None, attachment=None, +FileTarget)` (S1).
+- `mail.fetch_*(profile, messages=(), query=None, attachment=None, format=None, ...)`: a
+  shortcut for one attachment.
+
+- [ ] Step 1: Write the tests.
+  - `test_attachments_downloaded_via_storage`.
+  - `test_attachment_pattern_filter`.
+  - `test_attachment_name_sanitized`.
+  - `test_fetch_attachment_shortcut`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add the mail plugin`.
+- [ ] Step 6: Open **PR 7d**.
+
+---
+
+## Phase 8: toolkit, kits, projects and backup
+
+PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
+
+### Task 32: The kit interface in the toolkit
+
+**Files:**
+- Modify:
+  - `toolkit/template/kit_util.py` and `toolkit/template/kit_common.py` (`run_standalone`);
+  - every copy through `template/sync_common.py`;
+  - `toolkit/tests/tool_harness.py` (`load_interface`);
+  - `toolkit/tools/README.md`, `toolkit/template/README.md`.
+- Convert the first batch: csvdoctor, filecrypt, fixedwidth, pdftools, xmltable, jsonflatten,
+  splitfile, regextest and netpath. Regenerate their READMEs.
+- Test: `toolkit/tests/test_interface.py`, and each converted kit's own tests.
+
+**Interfaces:**
+- **Each converted `<kit>.py` defines:**
+  - `Config` (frozen, kw_only; secret fields marked `metadata={"secret": True}`);
+  - `Params` (frozen, kw_only; file fields marked `metadata={"file": "input"|"output"|
+    "output_dir"}`);
+  - `process(config: Config, params: Params) -> dict`, which never reads `.env`, parses
+    arguments, prints or picks paths.
+- **`run_standalone(config_cls, params_cls, process, argv=None, environ=None) -> int`:**
+  `.env` → `Config` (key `<PREFIX>_<FIELD>`), the command line → `Params`, then `process`, then
+  the report printed and the exit code as today.
+- **`load_interface(path) -> tuple[type, type, Callable]`.**
+- **The kit stays a quick-fix script:** `uv run <kit>.py` behaves as before.
+
+- [ ] Step 1: Write the tests.
+  - `test_interface_shape`: every kit that defines `process` also has frozen kw_only
+    `Config` and `Params`, and valid file markers.
+  - Per converted kit: `test_process_called_directly`.
+  - Existing standalone tests pass unchanged.
+- [ ] Steps 2–5: From `toolkit/`, run `uv run pytest -m "not integration" tests
+  <kit dirs>`, `template/sync_common.py --check` and `template/gen_readmes.py --check` (FAIL,
+  then PASS after implementing). Commit `Give kits an importable Config, Params and process`.
+- [ ] Step 6: Open **PR 8a**. Later batches follow the same steps, most used first.
+
+### Task 33: The toolkit plugin
+
+**Files:**
+- Create `plugins/toolkit/`: it depends on `debox-kit` (path source); one extra per kit whose
+  dependencies main lacks; `src/debox_toolkit/{__init__,catalog,kits,handlers}.py`.
+- Create `scripts/gen_kit_extras.py` (`--check` in CI). Declare conflicting kit extras in the
+  root `[tool.uv] conflicts`.
+- Core change: `Handler.load_params()`, and `OperationInfo.dry_run` computed lazily.
+- Test: `plugins/toolkit/tests/`, `tests/unit/runtime/test_lazy_params.py`.
+
+**Interfaces:**
+- **Core:**
+  - `Handler.load_params(cls) -> type[Params]` (default: `params_cls`);
+  - `operation_info` never touches params;
+  - the CLI, completion and facades call `load_params()` only for the operation being
+    described or run.
+- **Catalog operations (main):**
+  - `toolkit.list`, `show`, `bundle` (was `fetch`), `verify`, `cache`, `doctor`;
+  - they call `debox_kit`;
+  - the cache is `cache/` in the `toolkit` module scope;
+  - zips go to `dist/` there, or to a user scope through `storage.write_file`.
+- **One operation per kit, `toolkit.<kit>`,** generated from `[tool.kit]` with `tomllib`:
+  - **params:** the kit's `Params`, loaded lazily when the operation is described, planned or
+    run. A `file: input` field becomes a `FileSource`; outputs become one `FileTarget`.
+  - **config:** from `profile=` by field name (`[tool.kit] config_map` for names that
+    differ). Secrets come from the `vault.secret` answer.
+  - **tier:** S0 without outputs, S1 with them.
+  - **runs_in:** `main` when the kit's dependencies are all in
+    `{requests, cryptography, defusedxml, duckdb, pyarrow}` or the standard library; otherwise
+    `runtime`, with the feature `toolkit[<kit>]`.
+  - **files:** inputs resolve through `ask storage.path`; outputs go into the temp scope and
+    move into place by deferred `storage.write_file` (`path_under`).
+  - **result:** the kit's report as an `Item`, plus the files written.
+  - **The script** loads from the checkout (`toolkit/tools|utils/<kit>/<kit>.py`).
+  - **A kit without `process`** gives `KIT_NOT_READY`, with the hint
+    `uv run toolkit/tools/<kit>/<kit>.py`.
+
+- [ ] Step 1: Write the tests.
+  - `test_catalog_light_no_script_import`: after `toolkit.list` and `debox --help`, no kit
+    module is in `sys.modules`.
+  - `test_kit_params_mapped_with_file_fields`.
+  - `test_kit_config_from_profile_secret_not_recorded`.
+  - `test_kit_runs_in_main_when_deps_in_main`: every kit whose dependencies main has, none
+    hard-coded.
+  - `test_kit_in_runtime_plans_toolkit_feature`.
+  - `test_kit_outputs_moved_into_to_scope_by_storage`.
+  - `test_kit_not_ready_hint`.
+  - `test_bundle_replaces_fetch`.
+  - `test_kit_extras_in_sync`.
+  - `test_lazy_params_loaded_only_for_described_operation`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/toolkit tests/unit -q`, then
+  commit `Add the toolkit plugin with one operation per kit`.
+- [ ] Step 6: Open **PR 8b**.
+
+### Task 34: Projects as a Makefile
+
+**Files:** Modify `src/debox/storage/{projects,configs,handlers}.py`; Test:
+`tests/unit/storage/test_projects.py`, `tests/integration/test_project_template.py` (marker
+`integration`).
+
+**Interfaces:**
+- **The scaffold adds:**
+  - a `dev` group: `ruff>=0.8,<1`, `pytest>=8,<10`;
+  - `[tool.ruff]` (line length 100, `E F I B UP SIM`);
+  - `[tool.pytest.ini_options] testpaths = ["tests"]`;
+  - tasks `lint = "ruff check ."`, `format = "ruff format ."` and `test = "pytest"`, merged
+    with `ProjectConfig.tasks` (the owner's win);
+  - `tests/` with one passing test.
+- **Operations:**
+  - `storage.lint(scope, args=())` (S0), `storage.format(scope, check=False)` (S1) and
+    `storage.test(scope, args=())` (S0): `storage.run` with a fixed task. A missing task
+    gives `TASK_NOT_FOUND`, with the line to add and `debox storage project_update SCOPE`.
+  - `storage.git(scope, args)` (S1):
+    - `args[0]` must be a git command, not an option (`INVALID_PARAMS`);
+    - runs with the safe settings (`GIT_SAFE`: hooks and fsmonitor off);
+    - without git, `NOT_INSTALLED`.
+  - `storage.project_update(scope, dry_run=False)` (S1): adds only missing parts and commits
+    nothing.
+  - All of them refuse a non-project (`NOT_A_PROJECT`).
+- **`storage.doctor`** also reports projects missing template parts. In a terminal,
+  `storage.run` with no task lists the default tasks.
+
+- [ ] Step 1: Write the tests.
+  - `test_scaffold_has_dev_group_ruff_pytest_tests`.
+  - `test_default_tasks_merged_owner_wins`.
+  - `test_lint_format_test_run_fixed_task`.
+  - `test_missing_task_hint_names_project_update`.
+  - `test_git_refuses_option_first_and_runs_hooks_off`.
+  - `test_git_not_installed`.
+  - `test_project_update_adds_missing_keeps_existing`.
+  - `test_project_update_dry_run_writes_nothing`.
+  - `test_project_ops_refuse_non_project_incl_runtime`.
+  - `test_doctor_reports_template_gaps`.
+  - Integration: `test_new_project_lint_format_check_test_pass`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+  `Give projects a ready template and Makefile-like storage operations`.
+- [ ] Step 6: Open **PR 8c**.
+
+### Task 35: The backup plugin
+
+**Files:** Create `plugins/backup/` (all in main); Test: `plugins/backup/tests/`.
+
+**Interfaces:**
+- **Config:** `BackupConfig(dir="~/.debox-backups", keep_last=10)`.
+- **Operations:** `backup.create(dry_run=False)`, `list`, `restore(name, dry_run=False)`,
+  `prune`.
+- **What a backup holds:**
+  - catalogs, through SQLite's backup API;
+  - keyring entries through `vault.export` (child);
+  - runtime scopes, the store, temp scopes and `temp/` are skipped, but each `runtime.toml` is
+    kept.
+
+- [ ] Step 1: Write the tests.
+  - `test_backup_restores_tenant_round_trip`.
+  - `test_backup_skips_runtimes_store_temp_keeps_runtime_toml`.
+  - `test_prune_keeps_last`.
+  - `test_restore_dry_run`.
+- [ ] Steps 2–5: Fail, implement, pass, and commit `Add the backup plugin`.
+- [ ] Step 6: Open **PR 8d**.
+
+---
+
+## Phase 9: pipeline (PRs 9a, 9b, 9c, 9d)
+
+### Tasks 36–48: The pipeline
+
+**Source:** pipeline plan Tasks 7–19 (`docs/superpowers/plans/2026-12-06-pipeline.md`), in
+that order, with these substitutions applied to every one of them.
+- **Package:** the plugin is `plugins/pipeline/` (`debox-pipeline`, `debox_pipeline`).
+  - Its `run` extra holds pyarrow, duckdb and defusedxml.
+  - Its catalog is `PipelineCatalog`.
+  - Documents are files in the `pipeline` scope.
+- **A catalog of DAGs, run by hand (owner).**
+  - The list, chain and handle forms all save one DAG.
+  - Saved pipelines run only when the owner runs them (`debox pipeline run NAME`, `p.run()`).
+  - No scheduler code.
+- **Runs in main:**
+  - `save`, `load`, `list`, `show` (the step graph as text) and `diff`;
+  - `record_run`: hidden, the deferred bookkeeping target;
+  - the direct functions (`pipeline.trim(table)` and the like).
+
+  The direct functions' DuckDB code lives in `debox_pipeline/types/duckdb/` and is imported
+  lazily, so the light part stays driver-free.
+- **`pipeline.run(name, rev=None, vars={}, dry_run=False)` runs in a runtime.** Its `plan()`
+  walks the saved document, as the plugins spec's table says:
+
+  | Step | Plans |
+  |---|---|
+  | `source` | profile; `child db.fetch_all`; a saved query's SQL from `ask query.text` |
+  | `api` | profile; `child httpapi.fetch_all` |
+  | lake read | `child dataset.fetch_all` |
+  | `write` | `child dataset.write`, without a write answer when `dry_run` |
+  | run folder | `ask storage.path(pipeline, runs/<run_id>, write=not dry_run)` |
+  | lookups in expressions | `ask lookups.get` |
+  | bookkeeping | `defer pipeline.record_run`, `defer artifacts.link(type=produced_by)` |
+
+  Pipeline plan Part D (sources) is built here, inside Task 47's step catalogue.
+- **The gates:**
+  - rules are checked by child calls to dataset, never imported;
+  - the expression DSL is ported into `debox_pipeline/dsl.py`;
+  - pipeline plan Task 14 (retire mapping) is dropped.
+- **Config, artifacts and QoL:**
+  - `PipelineConfig(dry_run_rows=1000, keep_failed_days=7)`;
+  - pipelines are artifacts, and runs link `produced_by`;
+  - `pipeline.show` renders the graph as text;
+  - `p.dry_run()` renders a per-step table in Jupyter;
+  - `debox pipeline run @last`.
+
+- [ ] Each task follows its pipeline-plan steps with the substitutions.
+  - PR 9a: DSL, document, catalog, runner.
+  - PR 9b: builder, handlers, core steps, sources.
+  - PR 9c: merge, shape, slices, JSON, XML.
+
+### Task 49: Each pipeline's own runtime
+
+**Files:** Modify `plugins/pipeline/src/debox_pipeline/handlers.py` and
+`src/debox/runtimes/handlers.py` (`runtimes.ensure`, `runtimes.conflicts`); Test:
+`plugins/pipeline/tests/test_runtime.py`, `tests/unit/runtimes/test_ensure.py`.
+
+**Interfaces:**
+- **Consumes:** `planner.use_runtime`, `Planner.for_explain` (Task 4); dedicated runtimes in
+  `RuntimeExecutor` (Task 15).
+- **Produces:**
+  - **The runtime `pipeline.run` uses:**
+    - `pipeline.run`'s plan calls `use_runtime(f"pipeline-{name}",
+      made_for=f"pipeline:{name}")`;
+    - or, when the document has `runtime = "<name>"`, `use_runtime(name)`, which must have
+      every planned feature (`FEATURE_MISSING` otherwise).
+  - **`runtimes.ensure(operation: str, params: Mapping, dry_run=False)`:** hidden,
+    child-only, S1. It plans the operation and creates or updates its runtime
+    (`env_add` / `env_remove`) without running it. It returns the features and what it
+    installed.
+  - **`pipeline.prepare(name, rev=None, dry_run=False)` (S1, main)** child-dispatches
+    `runtimes.ensure("pipeline.run", {name, rev}, dry_run)`.
+  - **`runtimes.conflicts(features) -> {conflicts: [[feature, feature], ...]}`** (hidden, S0)
+    reads the root `[tool.uv] conflicts`.
+  - **`pipeline.save`** plans the new revision on `Planner.for_explain` and refuses a clash
+    with `ENV_CONFLICT`, naming the features.
+  - **Rules:**
+    - an expired pipeline runtime is rebuilt before the next run;
+    - two runs of one pipeline share its runtime;
+    - `runtimes.gc` removes a pipeline runtime whose pipeline artifact is gone.
+
+- [ ] Step 1: Write the tests.
+  - `test_run_uses_own_runtime_never_default`.
+  - `test_prepare_builds_runtime_without_running`.
+  - `test_prepare_dry_run_lists_installs`.
+  - `test_new_revision_updates_runtime_features`.
+  - `test_same_features_leave_runtime_alone`.
+  - `test_save_refuses_conflicting_features`.
+  - `test_named_runtime_missing_feature_refused`.
+  - `test_dry_run_uses_same_runtime_and_writes_nothing`.
+  - `test_gc_removes_runtime_of_deleted_pipeline`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline tests/unit/runtimes
+  -q`, then commit `Run each pipeline in its own runtime`.
+- [ ] Step 6: Open **PR 9d**.
+
+---
+
+## Phase 10: finish
+
+### Task 50: Docs, measurement, QoL sweep, final review
+- [ ] Rewrite `README.md` around tenants, workspaces (main, projects, runtimes), plugins and
+  kits, and the data flows. Include one end-to-end example that really runs:
+  1. create a tenant, a lake and a profile;
+  2. `db.fetch_all(..., to=...)`;
+  3. `dataset.check`;
+  4. save a pipeline and run it by hand.
+
+  Regenerate every plugin README.
+- [ ] Measure start-up time. Record the numbers under "Left to the builder" in the runtimes
+  spec, with the warm-pool recommendation:
+  - a cold `db.fetch_all` with pyarrow and the driver imported;
+  - a `files.fetch_all` of a small CSV.
+- [ ] Run the QoL sweep: check every operation against baseline items 1–9, then list and fix
+  the gaps.
+- [ ] Run the full suite, the e2e job and ruff on Linux, macOS and Windows (CI).
+- [ ] Do a whole-branch review on the most capable model:
+  - single gate, tickets single-use, no secrets, runtimes and projects apart;
+  - Windows;
+  - missing QoL.
+- [ ] Update the foundation design's status, then open the final PR. It needs the owner's OK.

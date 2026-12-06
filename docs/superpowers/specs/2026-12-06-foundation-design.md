@@ -1,6 +1,18 @@
 # debox foundation: tenants, storage, catalogs and single gates
 
-Status: draft for approval, 2026-12-06. This is a greenfield build: nothing is deployed and there is no existing state to keep. Decisions marked *(owner)* were made by the owner, and those marked *(call)* were made without them.
+Status: approved, 2026-12-06; phases 1–3 built. This is a greenfield build: nothing is deployed and there is no existing state to keep. Decisions marked *(owner)* were made by the owner, and those marked *(call)* were made without them.
+
+> **Changed from Phase 4 on (2026-12-07).** Three approved specs change this design:
+> - `2026-12-06-runtimes-design.md`: main stays light, and driver-bound calls run in managed
+>   runtimes through single-use tickets.
+> - `2026-12-06-plugins-design.md`: every module beyond the managing ones is a plugin in
+>   `plugins/`, data moves with one set of verbs (`fetch_*`, `download`), and toolkit kits get
+>   an importable interface.
+> - `2026-12-07-projects-design.md`: projects get a ready template, and storage runs their
+>   tasks like a Makefile.
+>
+> Where they disagree with this document, they win. The plan is
+> `docs/superpowers/plans/2026-12-07-runtimes-and-plugins.md`.
 
 It is Phase 01 of the end goal, the owner's "Data Engineering Workbench — Tenant-First UI Screen Inventory": tenant isolation, workspace context, storage contracts, artifact registry and relationship model, plus the data path and pipeline built on them. It covers the backend only.
 
@@ -16,8 +28,8 @@ debox is a personal, local-first engineering workbench. Each employer, and perso
    - A module's catalog and its scope are changed only by that module's operations.
    - Others go through its operations via the Dispatcher, including as a **child operation** from inside a handler.
    - **Only the dataset module writes lake (Delta) tables.**
-   - **Fetchers only fetch:** they return Arrow tables or batches. Their `to=` option child-dispatches the dataset write *(owner, as convenience)*.
-   - Writing Parquet into a folder is a storage operation.
+   - **Fetchers only fetch:** they return Arrow tables or batches. Their `to=` option child-dispatches the dataset write *(owner, as convenience)*. *(Now the `fetch_*` and `download` verbs of the plugins spec.)*
+   - Writing Parquet into a folder is a storage operation. *(Changed: it is `files.write`, because storage only manages files and folders; see the plugins spec.)*
 3. **Typed configuration everywhere *(owner)*.**
    - Every module and every connector engine has a frozen config dataclass, for example `OracleConfig(arraysize, prefetchrows, ...)` and `QueriesConfig(batch_size, ...)`.
    - Every operation takes **keyword-only typed params** declared as a `Params` dataclass.
@@ -28,6 +40,7 @@ debox is a personal, local-first engineering workbench. Each employer, and perso
    - **Main**, one per tenant, runs debox with full access, and its Jupyter has `debox`.
    - **Project** workspaces are managed storage folders with their own environment and Jupyter, and **no debox access**.
    - Main reaches a project only through storage, never the reverse.
+   - **Runtimes** *(added 2026-12-07)* are a third kind: managed environments for execution only, changed only through `runtimes` commands, and kept strictly apart from projects (runtimes spec).
 6. **Environments *(owner)*** (`dev`, `prod`, ...) affect **execution only**: which vault profiles resolve. Every other catalog is the same in every environment.
 7. **Artifact registry *(owner)*.**
    - Every named thing is an artifact, with a stable id, type, common metadata and typed links.
@@ -204,6 +217,7 @@ DEBOX_HOME/
 - **Operations:** `add`, `edit`, `show` (never secrets), `list`, `archive`, `test`, and portable export and import (encrypted).
 
 ### Data path
+*(Replaced from Phase 4 on by the plugins spec's "How data moves": `fetch_one`, `fetch_many`, `fetch_all`, `download`, `files.*` and shortcuts. Kept for the history of the decision.)*
 - **Fetchers** return `Outcome.value`, a `pyarrow.Table` or, with `stream=True`, a `pyarrow.RecordBatchReader`, and a report with counts. They never write files. Fetchers include:
   - `db.extract` (profile plus SQL);
   - `query.run` (a saved query);
@@ -228,7 +242,7 @@ Built as `docs/superpowers/specs/2026-12-06-pipeline-design.md` describes, with 
 - pipelines are artifacts.
 
 ### Other modules
-`transfer` (SFTP), `mail`, `files` (pack and unpack, through storage), `toolkit` (the instant toolkit bridge) and `backup` are built the same way. Each has a `ModuleSpec`, a config class, typed `Params`, engines under `types/`, and fetch-only semantics wherever they bring data in.
+`transfer` (SFTP), `mail`, `files` (pack and unpack, through storage), `toolkit` (the instant toolkit bridge) and `backup` are built the same way. Each has a `ModuleSpec`, a config class, typed `Params`, engines under `types/`, and fetch-only semantics wherever they bring data in. *(From Phase 4 on they are plugins in `plugins/<name>/`, and the toolkit plugin runs each kit as `toolkit.<kit>`; see the plugins spec.)*
 
 ### Tests
 - `tests/unit/<module>/` mirrors `src/debox/<module>/`, and `tests/unit/core/` covers the core packages.
@@ -242,12 +256,15 @@ Built as `docs/superpowers/specs/2026-12-06-pipeline-design.md` describes, with 
 1. **Core:** catalog, config, params, tenant, ids, runtime (typed params, child dispatch, archived refusal), contracts, tenant catalog and commands, sessions, CLI and facade generation, `affected_tests.py`, and the import-boundary test.
 2. **Storage and workspaces:** scopes, module scopes, owner checks, lakes, projects with secret approval, file and Parquet writes, trash, and both Jupyter launchers.
 3. **Runs and artifacts.**
-4. **Vault:** profiles, keyring per tenant, connector configs, environments.
-5. **Dataset:** lake tables, quality rules, profile, reconcile, notes and contracts.
-6. **Fetchers:** database engines (Oracle, Postgres, SQLite), queries, api, ingest, transfer, mail; `to=` / `to_scope=`.
-7. **Remaining modules:** files, toolkit bridge, backup, lookups.
-8. **Pipeline.**
-9. **Final PR to `main`:** README and docs, and the full review loop.
+From Phase 4 on, the phases are those of `docs/superpowers/plans/2026-12-07-runtimes-and-plugins.md` *(changed 2026-12-07)*:
+
+4. **Runtimes:** workspace and plugin layout, the planner and tickets, the worker, storage for runtimes and temp scopes, the `runtimes` module.
+5. **Vault:** profiles, keyring per tenant, connector configs, environments.
+6. **Dataset plugin:** lake tables, SQL, quality rules, profile, reconcile, notes and contracts.
+7. **Files and fetchers:** files, db, query, lookups, httpapi, transfer, mail.
+8. **Toolkit, kits, projects and backup.**
+9. **Pipeline:** a catalog of DAGs run by hand, each in its own runtime.
+10. **Finish:** README and docs, measurements, and the full review loop.
 
 ## Left to the builder
 - Exact `Params` field names beyond those named here.

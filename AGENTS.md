@@ -6,8 +6,11 @@ request in the conversation conflicts with it, ask, then do what the person says
 
 ## Read first
 
-- Design: `docs/superpowers/specs/2026-12-06-foundation-design.md` (and the pipeline spec it links).
-- Plan: `docs/superpowers/plans/2026-12-06-foundation.md`.
+- Design: `docs/superpowers/specs/2026-12-06-foundation-design.md` (and the pipeline spec it
+  links), changed from Phase 4 on by `2026-12-06-runtimes-design.md`,
+  `2026-12-06-plugins-design.md` and `2026-12-07-projects-design.md`.
+- Plan: `docs/superpowers/plans/2026-12-07-runtimes-and-plugins.md` (Phase 4 on). Phases 1–3
+  were built from `docs/superpowers/plans/2026-12-06-foundation.md`.
 - Setup and layout: `README.md`. Toolkit: `toolkit/README.md`, `toolkit/tools/README.md`,
   `toolkit/template/README.md`.
 - Read the code you will touch and its tests before you change it. Copy the closest existing
