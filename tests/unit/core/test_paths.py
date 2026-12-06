@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from debox.core.paths import locate
 
+from debox.core.paths import locate
 from debox.core.tenant import case_insensitive, debox_home
 from debox.tenants import service
 
@@ -51,3 +51,30 @@ def test_case_variants_above_and_below_home(home):
     p = locate(home, "acme", swapped / "tenants/acme/FILES/RAW/New.csv")
     assert (p.area, p.rest) == ("files", "raw/New.csv")  # on-disk names; missing tail as given
     assert locate(home, "acme", parent.parent / parent.name.swapcase()).area == "above"
+
+
+def test_listdir_is_cached_and_skipped_when_names_match(home, monkeypatch):
+    import os
+
+    raw = home / "tenants/acme/files/raw"
+    for i in range(30):
+        (raw / f"f{i}.csv").write_bytes(b"x")
+    calls = []
+    real = os.listdir
+    monkeypatch.setattr(os, "listdir", lambda p=".": calls.append(p) or real(p))
+    cache: dict = {}
+    for i in range(30):
+        assert locate(home, "acme", raw / f"f{i}.csv", cache).area == "files"
+    assert len(calls) <= 6  # one per parent folder at most, not one per file
+    calls.clear()
+    if case_insensitive(home):
+        for i in range(30):
+            p = locate(home, "acme", home / f"TENANTS/acme/files/RAW/f{i}.csv", cache)
+            assert p.rest == f"raw/f{i}.csv"
+        assert len(calls) <= 6
+
+
+def test_case_insensitive_probe_documented():
+    from debox.core import paths
+
+    assert "letters" in paths.case_insensitive.__doc__

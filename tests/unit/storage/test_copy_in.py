@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 from storage_helpers import d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
@@ -274,3 +275,61 @@ def test_overwrite_into_folder_rolls_back_on_failure(d, tmp_path, monkeypatch):
     assert sorted(p.name for p in dest.iterdir()) == ["a"]
     assert (dest / "a").read_bytes() == b"old"
     assert sorted(p.name for p in (files() / "proj").iterdir() if p.name.startswith(".f")) == []
+
+
+# -- review round 3 -------------------------------------------------------------------
+
+
+def test_failed_put_back_keeps_the_backup(d, tmp_path, monkeypatch):
+    import os
+
+    src = tmp_path / "f"
+    src.mkdir()
+    (src / "a").write_bytes(b"old")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    (src / "a").write_bytes(b"new")
+    (src / "c").write_bytes(b"new")
+    real = os.replace
+    backups = []
+
+    def replace(a, b, *args, **kw):
+        if str(b).endswith(os.sep + "c"):
+            raise OSError("disk full")  # the merge fails...
+        if str(b).endswith(os.sep + "a") and str(a) in backups:
+            raise OSError("still full")  # ...and so does putting `a` back
+        if os.sep + "proj" + os.sep in str(a) and str(a).endswith(os.sep + "a"):
+            backups.append(str(b))
+        return real(a, b, *args, **kw)
+
+    monkeypatch.setattr(os, "replace", replace)
+    e = err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True),
+        "COPY_ROLLBACK_INCOMPLETE",
+    )
+    monkeypatch.setattr(os, "replace", real)
+    assert backups and Path(backups[0]).read_bytes() == b"old"  # kept, not deleted
+    assert str(Path(backups[0]).parent) in e.message or str(Path(backups[0]).parent) in e.hint
+
+
+def test_staging_lives_in_temp_not_the_scope(d, tmp_path, monkeypatch):
+    from debox.storage import reading
+
+    src = tmp_path / "f"
+    src.mkdir()
+    (src / "a").write_bytes(b"1")
+    seen = []
+    real = reading._merge_or_rename
+
+    def spy(*a, **k):
+        seen.extend(p for p in (files() / "proj").rglob("*") if p.name.startswith("."))
+        seen.append(a[1])  # the staging folder
+        return real(*a, **k)
+
+    monkeypatch.setattr(reading, "_merge_or_rename", spy)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    staged = seen[-1]
+    assert seen[:-1] == []
+    assert str(staged).startswith(str(debox_home() / "tenants/acme/temp"))
+    assert len(staged.name) <= 12

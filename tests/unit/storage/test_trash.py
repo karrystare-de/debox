@@ -470,3 +470,63 @@ def test_gc_dry_run_and_list_report_stranded_and_leftovers(d):
     assert rep["stranded"] == [tid] and rep["leftover_deleting"] == 1
     rep = ok(d.dispatch("storage.trash_list"))
     assert rep["leftover_deleting"] == 1
+
+
+# -- review round 3 -------------------------------------------------------------------
+
+
+def test_stranded_restore_checks_the_destination(d):
+    tid = _strand(d)
+    ok(d.dispatch("storage.create", scope="works"))
+    ok(d.dispatch("storage.trash", scope="work"))
+    e = err(d.dispatch("storage.restore", trash_id=tid), "SCOPE_NOT_FOUND")
+    assert "--to works" in e.hint
+    rep = ok(d.dispatch("storage.restore", trash_id=tid, to="works", as_="b.txt"))
+    assert rep["kind"] == "stranded" and (files() / "works/b.txt").read_bytes() == b"x"
+    assert rep["level"] == "internal"
+
+
+def test_stranded_restore_checks_classification(d):
+    ok(d.dispatch("storage.create", scope="work", classification="confidential"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="a.txt"))["trash_id"]
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme")) as cat:
+        cat.execute("DELETE FROM trash WHERE id = ?", (tid,))
+    assert ok(d.dispatch("storage.trash_list"))["trash"][0]["level"] == "confidential"
+    ok(d.dispatch("storage.mark", scope="work", classification="public"))
+    err(d.dispatch("storage.restore", trash_id=tid), "CLASSIFICATION_BLOCKED")
+    ok(d.dispatch("storage.restore", trash_id=tid, allow_classification="confidential"))
+
+
+def test_stranded_whole_scope_refuses_to_and_as(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    tid = ok(d.dispatch("storage.trash", scope="work"))["trash_id"]
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme")) as cat:
+        cat.execute("DELETE FROM trash WHERE id = ?", (tid,))  # rows of `work` were never removed
+        cat.execute(
+            "INSERT INTO scopes (id, name, kind, created_at, updated_at) "
+            "VALUES ('x', 'work', 'folder', '', '')"
+        )
+    err(d.dispatch("storage.restore", trash_id=tid, as_="w2"), "INVALID_PARAMS")
+    ok(d.dispatch("storage.restore", trash_id=tid))
+    assert (files() / "work").is_dir()
+
+
+def test_stranded_with_broken_origin(d):
+    tid = _strand(d)
+    (trash_dir() / tid / "origin.json").write_text("{not json", encoding="utf-8")
+    e = err(d.dispatch("storage.restore", trash_id=tid), "TRASH_STRANDED")
+    assert str(trash_dir() / tid / "data") in e.hint
+
+
+def test_gc_removes_stale_copy_staging_but_keeps_backups(d):
+    work = debox_home() / "tenants/acme/temp/copy"
+    (work / "stale/s").mkdir(parents=True)
+    (work / "kept/b").mkdir(parents=True)
+    old = 1_000_000_000
+    for w in ("stale", "kept"):
+        os.utime(work / w, (old, old))
+    rep = ok(d.dispatch("storage.gc", dry_run=True))
+    assert rep["copy_leftovers"] == 1 and rep["copy_backups"] == [str(work / "kept/b")]
+    rep = ok(d.dispatch("storage.gc"))
+    assert not (work / "stale").exists() and (work / "kept/b").exists()

@@ -29,16 +29,29 @@ def _same(a: Path, b: Path) -> bool:
         return False
 
 
-def _disk_name(parent: Path, name: str) -> str:
-    """`name`'s spelling on disk inside `parent` (it exists)."""
-    try:
-        entries = os.listdir(parent)
-    except OSError:
-        return name
+def case_insensitive(folder: Path) -> bool:
+    """Whether the volume holding `folder` ignores case. The probe only works for an
+    existing folder whose name has letters (it looks up the name in the other case)."""
+    swapped = folder.parent / folder.name.swapcase()
+    return swapped.exists() and _same(swapped, folder)
+
+
+Listing = dict[Path, frozenset[str]]  # per-call cache of folder listings
+
+
+def _disk_name(parent: Path, name: str, cache: Listing) -> str:
+    """`name`'s spelling on disk inside `parent` (it exists); only asked on a
+    case-insensitive volume, where the given spelling may differ."""
+    if parent not in cache:
+        try:
+            cache[parent] = frozenset(os.listdir(parent))
+        except OSError:
+            cache[parent] = frozenset()
+    entries = cache[parent]
     if name in entries:
         return name
     folded = name.casefold()
-    for entry in entries:
+    for entry in sorted(entries):
         if entry.casefold() == folded and _same(parent / entry, parent / name):
             return entry
     return name
@@ -48,8 +61,10 @@ def _eq(a: str, b: str, insensitive: bool) -> bool:
     return a.casefold() == b.casefold() if insensitive else a == b
 
 
-def locate(home: Path, own: str, path: Path) -> Place:
-    """The area `path` (links followed) lies in, for the tenant `own`."""
+def locate(home: Path, own: str, path: Path, cache: Listing | None = None) -> Place:
+    """The area `path` (links followed) lies in, for the tenant `own`. Pass the same
+    `cache` for many paths (copying a folder) so each folder is listed once."""
+    cache = {} if cache is None else cache
     real = Path(path).resolve()
     tail: list[str] = []  # missing parts, outermost first, as given
     cur = real
@@ -62,12 +77,13 @@ def locate(home: Path, own: str, path: Path) -> Place:
         return Place("home" if _same(home, cur) else "above")
     for anc in (cur, *cur.parents):
         if _same(anc, home):
+            # Probe a lettered folder that exists once a tenant does; home is the fallback.
+            probe = home / "tenants" if (home / "tenants").is_dir() else home
+            insensitive = case_insensitive(probe)
             names, d = [], anc
             for part in cur.relative_to(anc).parts:
-                names.append(_disk_name(d, part))
+                names.append(_disk_name(d, part, cache) if insensitive else part)
                 d = d / names[-1]
-            swapped = home.parent / home.name.swapcase()
-            insensitive = swapped.exists() and _same(swapped, home)
             return _interpret([*names, *tail], own, insensitive)
     return Place("outside")
 

@@ -38,6 +38,7 @@ TEXT_SEARCH_MAX_BYTES = 10 * 2**20  # text search skips bigger files
 SEARCH_LINES_PER_FILE = 5
 LINE_CHARS = 200
 SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__"})  # rebuildable or git's
+WORK_PREFIX = ".debox-"  # copy_in's staging folder when temp/ is on another disk
 SCOPE_SOURCE = re.compile(r"^([a-z0-9][a-z0-9_./-]*):(.*)$")
 DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
 
@@ -56,7 +57,7 @@ def _walk(root: Path):
     """Files under root (sorted, SKIP_DIRS pruned), with the links among them; links to
     folders are listed, not entered."""
     for d, dirs, fs in os.walk(root):
-        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS)
+        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(WORK_PREFIX))
         links = [x for x in dirs if (Path(d) / x).is_symlink()]
         yield from (Path(d) / f for f in sorted(fs))
         yield from (Path(d) / x for x in links)
@@ -168,10 +169,13 @@ def _state_error(source: str) -> DeboxError:
     )
 
 
-def _where(tenant: TenantContext, path: Path, source: str, allowed: str) -> str:
+def _where(
+    tenant: TenantContext, path: Path, source: str, allowed: str, cache: dict | None = None
+) -> tuple[str, str]:
     """Refuse a path (links followed, compared by identity) that is not in the `allowed`
-    area (`outside`, or `files` of this tenant); returns its rest below files/."""
-    place = locate(tenant.root.parent.parent, tenant.name, path)
+    area (`outside`, or `files` of this tenant; "" for either); returns its area and its
+    rest below files/."""
+    place = locate(tenant.root.parent.parent, tenant.name, path, cache)
     if place.area == "tenant":
         raise _err(
             ErrorCategory.PERMISSION,
@@ -181,7 +185,7 @@ def _where(tenant: TenantContext, path: Path, source: str, allowed: str) -> str:
         )
     if place.area not in ("outside", "files") or (allowed and place.area != allowed):
         raise _state_error(source)
-    return place.rest
+    return place.area, place.rest
 
 
 def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[Path, str, str]:
@@ -193,9 +197,9 @@ def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[
         path, name = resolve(tenant, files, m[1], m[2])
     else:
         path = Path(os.path.abspath(Path(source).expanduser()))
-        rest = _where(tenant, path, source, "")
+        found, rest = _where(tenant, path, source, "")
         name = None
-        if locate(tenant.root.parent.parent, tenant.name, path).area == "files":
+        if found == "files":
             name = rest.lower() if case_insensitive(files) else rest
             if not name or deepest_scope(cat, name) is None:
                 raise _state_error(source)
@@ -263,9 +267,37 @@ def _replace(a: Path, b: Path) -> None:
         raise busy_error(exc, b.name) or exc from exc
 
 
-def _merge(files: Path, staged: Path, dest: Path, rels: list[Path], backup: Path) -> None:
-    """Move staged files into an existing folder; on any failure put every replaced file
-    back and remove the added ones, so the folder is never left half-merged."""
+def _put_back(done: list[tuple[Path, Path | None]], backup: Path) -> None:
+    """Undo a partial merge: every replaced file back, every added one gone. Keeps going
+    past failures; if any file could not go back, the backup is kept and named."""
+    failed = []
+    for target, saved in reversed(done):
+        try:
+            if saved is None:
+                target.unlink(missing_ok=True)
+            elif saved.exists():
+                os.replace(saved, target)
+        except OSError:
+            failed.append(target)
+    if failed:
+        raise _err(
+            ErrorCategory.RESOURCE,
+            "COPY_ROLLBACK_INCOMPLETE",
+            f"the copy failed and {len(failed)} file(s) could not be put back; the originals "
+            f"are kept in {backup}",
+            f"Move the files from {backup} back over {failed[0].parent} by hand (same "
+            "relative paths), then delete that folder.",
+        )
+
+
+def _merge_or_rename(
+    files: Path, staged: Path, dest: Path, rels: list[Path], backup: Path, exists: bool
+) -> None:
+    """A new folder: one rename. An existing one: merge the staged files with backups of
+    what they replace, and on failure put everything back (never a half-merged folder)."""
+    if not exists:
+        _replace(staged, dest)
+        return
     done: list[tuple[Path, Path | None]] = []
     made: list[list[Path]] = []
     try:
@@ -287,14 +319,23 @@ def _merge(files: Path, staged: Path, dest: Path, rels: list[Path], backup: Path
             done.append((target, saved))
             _replace(staged / rel, target)
     except BaseException:
-        for target, saved in reversed(done):
-            if saved is not None and saved.exists():
-                os.replace(saved, target)
-            elif saved is None:
-                target.unlink(missing_ok=True)
+        _put_back(done, backup)
         for dirs in reversed(made):
             _undo_dirs(dirs)
         raise
+
+
+def _work_dir(tenant: TenantContext, dest_parent: Path) -> Path:
+    """A private folder for staging, in temp/ when it shares a disk with the scope (so the
+    final renames are atomic), else hidden next to the destination."""
+    short = new_id()[-10:].lower()
+    temp = tenant.temp
+    if temp.is_dir() and os.stat(temp).st_dev == os.stat(dest_parent).st_dev:
+        work = temp / "copy" / short
+    else:
+        work = dest_parent / f"{WORK_PREFIX}{short}"
+    work.mkdir(mode=0o700, parents=True)
+    return work
 
 
 def copy_in(
@@ -333,8 +374,9 @@ def copy_in(
                 + f"pass --path (path=) with a free name, e.g. {free[0]}.",
             )
     pairs, skipped = _pairs(src)
+    cache: dict = {}
     for s, _ in pairs:  # each file's real path, by identity, not only the folder's
-        _where(tenant, s, str(s), area)
+        _where(tenant, s, str(s), area, cache)
     total = _total(pairs)
     if total > max_bytes:
         raise _too_large(source, total, max_bytes)
@@ -351,23 +393,23 @@ def copy_in(
     if not src.is_dir():
         write_atomic(files, dest, overwrite, lambda tmp: copy(src, tmp))
     else:
-        # Stage the whole folder next to dest; only a complete copy lands in the scope.
-        tag = new_id()
-        staged = dest.with_name(f".{dest.name}.{tag}.staging")
-        backup = dest.with_name(f".{dest.name}.{tag}.backup")
         made = _mkdirs(files, dest.parent)
+        work = _work_dir(tenant, dest.parent)
+        staged, backup = work / "s", work / "b"
+        keep = False
         try:
             staged.mkdir(mode=0o700)
             for s, r in pairs:
                 (staged / r).parent.mkdir(parents=True, exist_ok=True)
                 copy(s, staged / r)
-            if exists:
-                _merge(files, staged, dest, [r for _, r in pairs], backup)
-            else:
-                staged.rename(dest)
+            _merge_or_rename(files, staged, dest, [r for _, r in pairs], backup, exists)
+        except DeboxError as exc:
+            keep = exc.code == "COPY_ROLLBACK_INCOMPLETE"  # the backup holds originals
+            raise
         finally:
             shutil.rmtree(staged, ignore_errors=True)
-            shutil.rmtree(backup, ignore_errors=True)
+            if not keep:
+                shutil.rmtree(work, ignore_errors=True)
             if not dest.exists():
                 _undo_dirs(made)
     report: dict[str, Any] = {

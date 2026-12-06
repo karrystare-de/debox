@@ -19,7 +19,6 @@ from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.paths import locate
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.scopes import (
     LAKE_OWNER,
@@ -240,7 +239,14 @@ def trash(
     slot = trash_root(tenant) / tid
     slot.mkdir(mode=0o700, parents=True)
     data = slot / "data"
-    origin = {"scope": scope, "path": report["path"], "location": str(src)}
+    origin = {
+        "scope": scope,
+        "path": report["path"],
+        "location": str(src),
+        "kind": report["kind"],
+        "lake_table": int(lake_table),
+        "level": level,
+    }
     (slot / ORIGIN).write_text(json.dumps(origin), encoding="utf-8")
     try:
         with cat.transaction():
@@ -369,7 +375,7 @@ def restore(
     slot = trash_root(tenant) / tid
     data = slot / "data"
     if item is None:
-        report = _restore_stranded(tenant, files, tid, data)
+        report = _restore_stranded(cat, tenant, files, tid, data, as_, to, allow, caller)
     elif item["kind"] == "scope":
         report = _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved)
     else:
@@ -380,26 +386,60 @@ def restore(
     return {"trash_id": tid, "kind": item["kind"] if item else "stranded", **report}
 
 
-def _restore_stranded(tenant: TenantContext, files: Path, tid: str, data: Path) -> dict[str, Any]:
-    """Move a stranded slot's data back where its origin.json says it came from."""
-    origin = json.loads((data.parent / ORIGIN).read_text(encoding="utf-8"))
-    location = Path(origin["location"])
-    if locate(tenant.root.parent.parent, tenant.name, location.parent).area != "files":
-        raise _outside(str(location))
-    if _there(location):
+def _restore_stranded(cat, tenant, files, tid, data, as_, to, allow, caller) -> dict[str, Any]:
+    """Put a stranded slot (no row) back with the checks of a normal restore, from what its
+    origin.json recorded."""
+    try:
+        origin = json.loads((data.parent / ORIGIN).read_text(encoding="utf-8"))
+        scope, path = origin["scope"], origin.get("path")
+    except (OSError, ValueError, KeyError, TypeError):
+        raise _err(
+            ErrorCategory.RESOURCE,
+            "TRASH_STRANDED",
+            f"stranded trash item {tid} has no readable {ORIGIN}, so debox cannot tell where "
+            "it belongs",
+            f"Its data is at {data}; move it back where it belongs by hand, then delete "
+            f"{data.parent}.",
+        ) from None
+    level = origin.get("level") or "internal"
+    if path is not None:
+        item = {
+            "id": tid,
+            "scope": scope,
+            "relative_path": path,
+            "kind": origin.get("kind", "file"),
+            "lake_table": origin.get("lake_table", 0),
+            "level": level,
+        }
+        return {
+            **_restore_path(cat, tenant, files, item, data, as_, to, allow, caller),
+            "level": level,
+        }
+    if as_ or to:  # its rows were never removed: the scope is where it was
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            "a stranded whole scope goes back to its own folder",
+            f"Run: debox storage restore {tid}, then debox storage rename / move.",
+        )
+    get(cat, scope)
+    check_not_owned(cat, scope, caller, whole_lake_ok=True)
+    dst = folder(files, scope)
+    _check_inside(files, dst)
+    if _there(dst):
         raise _err(
             ErrorCategory.CONFLICT,
             "RESTORE_CONFLICT",
-            f"{location} exists again",
-            f"Move the new one away and retry, or take the data from {data} by hand.",
+            f"{dst} exists again",
+            f"Move the new folder away and retry, or take the data from {data} by hand.",
         )
-    made = _mkdirs(files, location.parent)
+    made = _mkdirs(files, dst.parent)
     try:
-        _move(data, location, location.name)
+        _move(data, dst, scope)
     except BaseException:
         _undo_dirs(made)
         raise
-    return {"scope": origin.get("scope"), "path": origin.get("path"), "location": str(location)}
+    return {"scope": scope, "path": None, "location": str(dst), "level": level}
 
 
 def _moved_back(dst: Path, data: Path, made: list[Path]) -> None:
@@ -553,7 +593,7 @@ def trash_list(cat: Cat, tenant: TenantContext, scope: str | None = None) -> dic
                     "path": origin.get("path"),
                     "kind": "stranded",
                     "bytes": _size(s / "data"),
-                    "level": None,
+                    "level": origin.get("level"),
                     "deleted_at": mtime.isoformat(timespec="seconds"),
                     "age": _age((now - mtime).total_seconds()),
                 }
@@ -614,6 +654,7 @@ def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[
             "total_bytes": sum(i["bytes"] for i in items),
             "stranded": [s.name for s, _ in _stranded(root, known)],
             "leftover_deleting": _leftovers(root),
+            **_copy_work(tenant, now, remove=False),
             "dry_run": True,
         }
     for leftover in root.glob(f"*{DELETING}"):  # an earlier gc stopped halfway
@@ -643,4 +684,26 @@ def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[
         "emptied": emptied,
         "skipped": skipped,
         "total_bytes": sum(i["bytes"] for i in emptied),
+        **_copy_work(tenant, now, remove=True),
     }
+
+
+def _copy_work(tenant: TenantContext, now: datetime, remove: bool) -> dict[str, Any]:
+    """copy_in's staging folders older than an hour (a crash left them). Ones holding a
+    backup (COPY_ROLLBACK_INCOMPLETE) keep originals: listed, never removed."""
+    root = tenant.temp / "copy"
+    old = [
+        w
+        for w in (sorted(root.iterdir()) if root.is_dir() else [])
+        if now.timestamp() - w.stat().st_mtime > 3600
+    ]
+    backups = [str(w / "b") for w in old if (w / "b").exists()]
+    stale = [w for w in old if not (w / "b").exists()]
+    if remove:
+        for w in stale:
+            shutil.rmtree(w, ignore_errors=True)
+    out: dict[str, Any] = {"copy_leftovers": len(stale)}
+    if backups:
+        out["copy_backups"] = backups
+        out["note"] = "copy_backups hold originals from a failed copy_in: move them back by hand"
+    return out

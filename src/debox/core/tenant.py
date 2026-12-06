@@ -11,7 +11,7 @@ from pathlib import Path
 from debox.core.catalog import Catalog
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.names import is_reserved
-from debox.core.paths import locate
+from debox.core.paths import case_insensitive, locate  # noqa: F401 (re-exported)
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 NAME_RULE = "^[a-z0-9][a-z0-9_-]{0,99}$"
@@ -126,19 +126,6 @@ def resolve_tenant(home: Path, requested: str | None) -> TenantContext:
 
 def _names_equal(a: str, b: str, insensitive: bool) -> bool:
     return a.casefold() == b.casefold() if insensitive else a == b
-
-
-def _same(a: Path, b: Path) -> bool:
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
-
-
-def case_insensitive(folder: Path) -> bool:
-    """Whether the volume holding `folder` (existing, with letters in its name) ignores case."""
-    swapped = folder.parent / folder.name.swapcase()
-    return swapped.exists() and _same(swapped, folder)
 
 
 def path_in_other_tenant(home: Path, ctx: TenantContext, path: Path) -> bool:
