@@ -32,18 +32,28 @@ from debox.runtime.handler import Handler, HandlerContext
 FOLDER_WRITE = "storage.write_file"  # the one operation a `path_under` grant can allow
 
 
-def to_json(value: Any) -> Any:
+def to_json(value: Any, what: str = "a value") -> Any:
     """`value` with JSON types only: mappings, lists (from tuples and sorted sets), paths as
-    text. Other values pass through unchanged."""
+    text. Any other type than None, bool, int, float and str is refused with NOT_JSON, naming
+    the type (never the value, which may be sensitive); `what` says where it was found."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
     if isinstance(value, Mapping):
-        return {str(k): to_json(v) for k, v in value.items()}
+        return {str(k): to_json(v, what) for k, v in value.items()}
     if isinstance(value, (set, frozenset)):  # sorted: the same call always has the same key
-        return sorted((to_json(v) for v in value), key=repr)
+        return sorted((to_json(v, what) for v in value), key=repr)
     if isinstance(value, (list, tuple)):
-        return [to_json(v) for v in value]
+        return [to_json(v, what) for v in value]
     if isinstance(value, PurePath):
         return str(value)
-    return value
+    raise DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "NOT_JSON",
+        f"{what} holds a {type(value).__name__}, which JSON cannot carry",
+        "Reports and params that cross to a runtime hold JSON values only: text, numbers, "
+        "booleans, None, lists and dicts (paths become text). Convert dates, decimals and "
+        "bytes to text first.",
+    )
 
 
 def fields_to_json(obj: Any) -> dict[str, Any]:
@@ -301,7 +311,9 @@ class Planner:
                 "Plan the write with `defer` instead, or leave `write=True` out of the ask.",
             )
         # stored as JSON values (a Path becomes text), as the ticket and the runtime see it
-        report = to_json(self.context.dispatch(operation, **params).report)
+        report = to_json(
+            self.context.dispatch(operation, **params).report, f"the report of {operation}"
+        )
         call = call_of(self.context.module, operation, parsed)
         self._state.answers[call.key()] = Answer(call, report)
         return report
@@ -353,12 +365,13 @@ class Planner:
 
         plan_fetch_targets(self, params)
 
-    def download_targets(self, params: Any) -> str:
+    def download_targets(self, params: Any, *, now: datetime | None = None) -> str:
         """Plan where a download writes (`FileTarget`): the scope's classification and a
-        folder grant for the filled `to_dir`, which is returned."""
+        folder grant for the filled `to_dir`, which is returned. `now` (default: the local
+        time) fills `{date}` and `{time}`; tests pass it to be exact."""
         from debox.runtime.files import plan_download_targets
 
-        return plan_download_targets(self, params, now=datetime.now().astimezone())
+        return plan_download_targets(self, params, now=now or datetime.now().astimezone())
 
     def stage(self, path: str) -> str:
         """Copy an outside file into the call's temp scope; returns its path there."""

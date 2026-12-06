@@ -440,6 +440,8 @@ def test_write_file_reports_where_size_and_hash(d, tmp_path):
     assert got["sha256"] == hashlib.sha256(b"abc").hexdigest() and got["bytes"] == 3
     got = ok(d.dispatch("storage.write_file", b"zz", scope="work", path="a/b.bin", overwrite=True))
     assert got["sha256"] == hashlib.sha256(b"zz").hexdigest() and "source" not in got
+    table = pa.table({"x": [1]})  # only write_file hashes: others would re-read what they wrote
+    assert "sha256" not in ok(d.dispatch("storage.write_parquet", table, scope="work", path="p"))
 
 
 def test_from_file_streams_and_reports_overwrite(d, tmp_path, monkeypatch):

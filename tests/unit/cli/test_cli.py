@@ -444,7 +444,7 @@ def file_plugin(acme, monkeypatch):
 
         def on_handle(self, request):
             p = request.params
-            return Outcome(report={"scope": p.scope, "dir": p.dir, "name": p.name})
+            return Outcome(report={"scope": p.scope, "dir": p.dir, "name": p.name, "json": p.json})
 
     spec = ModuleSpec("filesrc", ModuleConfig, (Read,))
     monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, spec))
@@ -459,9 +459,14 @@ def test_cli_splits_dir_name(file_plugin, capsys):
     code, out, err = run(capsys, "filesrc", "read", "landing", "2026/12/orders.csv", "--json")
     assert code == 0, out + err
     got = json.loads(out)["report"]
-    assert got == {"scope": "landing", "dir": "2026/12", "name": "orders.csv"}
+    assert got == {"scope": "landing", "dir": "2026/12", "name": "orders.csv", "json": {}}
     code, out, err = run(capsys, "filesrc", "read", "landing", "orders.csv", "--json")
-    assert json.loads(out)["report"] == {"scope": "landing", "dir": "", "name": "orders.csv"}
+    assert json.loads(out)["report"] == {
+        "scope": "landing",
+        "dir": "",
+        "name": "orders.csv",
+        "json": {},
+    }
     code, out, err = run(  # an explicit --dir is never overridden
         capsys, "filesrc", "read", "landing", "a/b.csv", "--dir", "x", "--json"
     )
@@ -475,3 +480,26 @@ def test_field_named_like_a_global_flag_gets_its_own_flag(file_plugin, capsys):
         main(["filesrc", "read", "--help"])
     out = capsys.readouterr().out
     assert "--json-opts" in out and "--csv" in out
+
+
+def test_json_opts_flag_fills_the_json_block(file_plugin, capsys):
+    code, out, err = run(
+        capsys,
+        "filesrc",
+        "read",
+        "landing",
+        "a.json",
+        "--json-opts",
+        '{"records": "rows"}',
+        "--json",
+    )
+    assert code == 0, out + err
+    assert json.loads(out)["report"]["json"] == {"records": "rows"}
+
+
+@pytest.mark.parametrize("arg", ["a/", "/x.csv"])
+def test_cli_refuses_a_dir_name_with_no_folder_or_no_name(file_plugin, capsys, arg):
+    code, out, err = run(capsys, "filesrc", "read", "landing", arg, "--json")
+    assert code != 0
+    (e,) = json.loads(out)["errors"]
+    assert e["code"] == "INVALID_ARGS" and e["hint"]

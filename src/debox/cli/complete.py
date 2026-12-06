@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import typing
 
-from debox.cli.render import flag
+from debox.cli.render import GLOBAL_FLAGS, flag
 from debox.core.params import FieldInfo, describe
 from debox.runtime import OperationInfo
 from debox.session import NAMES
@@ -21,7 +21,6 @@ NOT_ARTIFACTS = {
     "task",
     "run",
 }  # `complete` types that @last does not apply to
-GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
 SHELLS = ("bash", "zsh", "powershell")
 
 SCRIPTS = {

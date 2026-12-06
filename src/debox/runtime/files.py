@@ -204,10 +204,16 @@ class FileSource(Params):
     def check(self) -> None:
         """Refuse a source that names no file, names two, or carries options for another
         format."""
+        for field_name in ("outside", "scope", "name"):
+            if getattr(self, field_name) == "":
+                raise _invalid(
+                    f"`{field_name}` is empty",
+                    f"Give `{field_name}` a value, or leave it out.",
+                )
         outside = self.outside is not None
-        if outside and (self.scope is not None or self.name is not None):
+        if outside and (self.scope is not None or self.name is not None or self.dir):
             raise _invalid(
-                "`outside` and `scope`/`name` both name the file",
+                "`outside` and `scope`/`dir`/`name` both name the file",
                 "Give either scope and name (a file in storage) or outside (a path outside "
                 "debox), not both.",
             )
@@ -293,7 +299,7 @@ class FileTarget(Params):
     )
     dry_run: bool = field(
         default=False, metadata={"help": "List what would be written; write nothing."}
-    )  # noqa: E501
+    )
 
 
 # -- names and templates -----------------------------------------------------------------
@@ -318,9 +324,10 @@ def safe_name(raw: str) -> str:
             "and with any extension.",
             "INVALID_NAME",
         )
-    if len(name) > MAX_NAME:
+    size = len(name.encode("utf-8"))  # file systems limit bytes, not characters
+    if size > MAX_NAME:
         raise _invalid(
-            f"the file name is {len(name)} characters long; the limit is {MAX_NAME}",
+            f"the file name is {size} bytes long; the limit is {MAX_NAME} bytes",
             "Pass a shorter to_name.",
             "INVALID_NAME",
         )
@@ -380,16 +387,32 @@ def plan_fetch_targets(planner: Planner, params: Any) -> None:
     planner.child("dataset.write", table=params.to, mode=params.mode, keys=params.keys)
 
 
+def check_folder_names(to_dir: str) -> None:
+    """Refuse a folder whose segments `safe_name` would change or refuse (reserved names,
+    forbidden characters, trailing dots). Folder names are never rewritten silently."""
+    for segment in filter(None, to_dir.split("/")):
+        if safe_name(segment) != segment:
+            raise _invalid(
+                f"the folder name {segment!r} has characters or an ending Windows does not allow",
+                'Rename the folder: no < > : " | ? * or control characters, and no dot or '
+                "space at the end.",
+                "INVALID_NAME",
+            )
+
+
 def plan_download_targets(planner: Planner, params: Any, *, now: datetime) -> str:
     """Ask for the target scope (its classification), then allow the runtime to write files
     anywhere under the filled `to_dir`. Returns that folder."""
     to_dir = fill_dir_template(params.to_dir, run_id=planner.run_id, now=now)
+    if params.to_name is not None:  # only the placeholder names: the source is unknown yet
+        fill_name_template(params.to_name, source_name="x.y", run_id=planner.run_id, now=now)
     if not folder_grantable(to_dir):
         raise _invalid(
             f"to_dir {params.to_dir!r} is not a folder inside a scope",
             "Use a relative folder with `/` between names: no `..`, no backslash, no "
             "drive or leading `/`, e.g. to_dir='orders/{date}'.",
         )
+    check_folder_names(to_dir)
     try:
         planner.ask("storage.show", scope=params.to_scope)
     except DeboxError as exc:
@@ -457,6 +480,15 @@ def download_report(outcome: Outcome) -> list[dict[str, Any]]:
     for effect in outcome.report.get("effects", ()):
         if not isinstance(effect, Mapping) or "rel_path" not in effect:
             continue
+        missing = [k for k in ("scope", "bytes", "sha256", "overwrote") if k not in effect]
+        if missing:
+            raise DeboxError(
+                ErrorCategory.INTERNAL,
+                "BAD_EFFECT_REPORT",
+                f"a storage.write_file effect report lacks {', '.join(missing)}",
+                "This is a debox bug: the report of storage.write_file must carry scope, "
+                "rel_path, bytes, sha256 and overwrote. Report it with the run id.",
+            )
         rel = PurePosixPath(effect["rel_path"])
         action = (
             "skipped"

@@ -202,7 +202,18 @@ def _split_file_name(raw: dict, fields: list[FieldInfo]) -> dict:
     names = {f.name for f in fields}
     name = raw.get("name")
     if {"scope", "dir", "name", "outside"} <= names and "dir" not in raw and "/" in (name or ""):
-        raw["dir"], raw["name"] = split_dir_name(name)
+        folder, leaf = split_dir_name(name)
+        if not folder or not leaf:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_ARGS",
+                f"{name!r} is not DIR/NAME: "
+                + ("the folder" if not folder else "the name")
+                + " is empty",
+                "Give the folder and the file name, e.g. 2026/12/orders.csv (no leading or "
+                "trailing /); a file in the scope's top folder is just its name.",
+            )
+        raw["dir"], raw["name"] = folder, leaf
     return raw
 
 
@@ -362,9 +373,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return render(_failed(info.name, err), as_json=args.json, fields=fields)
             raw["args"] = json.dumps(tail)
-        raw = _split_file_name(raw, fields)
         try:
-            raw = _read_secrets(raw, fields)
+            raw = _read_secrets(_split_file_name(raw, fields), fields)
             # tenant commands need no tenant
             active = session(args.tenant, args.environment) if info.needs_tenant else Session(None)
         except DeboxError as exc:

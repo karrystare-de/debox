@@ -204,6 +204,10 @@ class Show(Handler):
                 "no scope 'gone'",
                 "Run: debox storage list",
             )
+        if request.params.scope == "bytes":
+            return Outcome(report={"data": b"s3cret-bytes"})
+        if request.params.scope == "object":
+            return Outcome(report={"when": datetime(2026, 1, 1)})
         return Outcome(
             report={"classification": "internal", "folder": Path("/files/raw")}  # a Path, as real
         )
@@ -294,9 +298,8 @@ def folder_grants(plan: Plan):
 def test_download_targets_grant_folder_and_classification():
     p = planner()
     target = FileTarget(to_scope="raw", to_dir="orders/{date}/{run_id}", if_exists="overwrite")
-    to_dir = p.download_targets(target)
-    today = datetime.now().astimezone().strftime("%Y-%m-%d")
-    assert to_dir == f"orders/{today}/R1"
+    to_dir = p.download_targets(target, now=NOW)
+    assert to_dir == "orders/2026-12-07/R1"
     plan = p.finish()
     assert ("storage.show", "fake", {"scope": "raw"}) in SEEN
     (show,) = [a for a in plan.answers if a.call.operation == "storage.show"]
@@ -491,3 +494,83 @@ def test_download_report_reads_real_storage_write_reports():
         ("raw", "in", "a.csv", "overwritten"),
     ]
     assert rows[0]["sha256"] == hashlib.sha256(b"abc").hexdigest() and rows[1]["size"] == 4
+
+
+# -- fix round 1 ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("scope", "kind"), [("bytes", "bytes"), ("object", "datetime")])
+def test_ask_refuses_a_report_json_cannot_carry(scope, kind):
+    with pytest.raises(DeboxError) as e:
+        planner().ask("storage.show", scope=scope)
+    assert e.value.code == "NOT_JSON" and kind in e.value.message and e.value.hint
+    assert "storage.show" in e.value.message
+    assert "s3cret" not in e.value.message and "2026" not in e.value.message
+
+
+def test_to_json_refuses_unknown_types_and_keeps_json_ones():
+    from debox.runtime.planner import to_json
+
+    assert to_json({"a": (1, 2.5, None, True, "x"), "p": Path("a"), "s": {2, 1}}) == {
+        "a": [1, 2.5, None, True, "x"],
+        "p": "a",
+        "s": [1, 2],
+    }
+    with pytest.raises(DeboxError) as e:
+        to_json({"x": [object()]})
+    assert e.value.code == "NOT_JSON" and "object" in e.value.message
+
+
+def test_download_report_malformed_effect_is_a_hinted_error():
+    bad = {"rel_path": "a.csv", "scope": "raw"}  # no size, hash or overwrote
+    with pytest.raises(DeboxError) as e:
+        download_report(Outcome(report={"effects": [bad]}))
+    assert e.value.code == "BAD_EFFECT_REPORT" and e.value.hint
+    assert e.value.category is ErrorCategory.INTERNAL
+    assert "bytes" in e.value.message
+
+
+def test_file_source_refuses_empty_names_and_dir_with_outside():
+    for bad in (
+        FileSource(outside=""),
+        FileSource(scope="", name="a.csv"),
+        FileSource(scope="raw", name=""),
+        FileSource(outside="/x/a.csv", dir="sub"),
+    ):
+        with pytest.raises(DeboxError) as e:
+            bad.check()
+        assert e.value.code == "INVALID_PARAMS" and e.value.hint
+
+
+def test_safe_name_limit_counts_utf8_bytes():
+    assert safe_name("é" * 127) == "é" * 127  # 254 bytes
+    with pytest.raises(DeboxError) as e:
+        safe_name("é" * 128)  # 256 bytes, 128 characters
+    assert e.value.code == "INVALID_NAME" and "bytes" in e.value.message
+    assert safe_name("é") == "é"  # no normalization
+
+
+@pytest.mark.parametrize("bad", ["con/x", "orders/nul.d", "a<b", "a/b?", "a./b", "x/ "])
+def test_download_targets_checks_each_folder_name(bad):
+    p = planner()
+    with pytest.raises(DeboxError) as e:
+        p.download_targets(FileTarget(to_scope="raw", to_dir=bad), now=NOW)
+    assert e.value.code == "INVALID_NAME" and e.value.hint
+    assert p.finish().deferred == ()
+
+
+def test_download_targets_checks_to_name_placeholders_in_main():
+    p = planner()
+    with pytest.raises(DeboxError) as e:
+        p.download_targets(FileTarget(to_scope="raw", to_name="{stm}.csv"), now=NOW)
+    assert e.value.code == "INVALID_PARAMS" and "{stm}" in e.value.message
+    p = planner()
+    p.download_targets(FileTarget(to_scope="raw", to_name="{stem}_{date}{ext}"), now=NOW)
+    assert len(p.finish().deferred) == 1
+
+
+def test_download_targets_uses_the_given_clock():
+    p = planner()
+    assert p.download_targets(FileTarget(to_scope="raw", to_dir="o/{date}"), now=NOW) == (
+        "o/2026-12-07"
+    )

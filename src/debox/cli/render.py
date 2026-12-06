@@ -30,7 +30,8 @@ def exit_code(result: DispatchResult) -> int:
     return EXIT.get(category, 1)
 
 
-GLOBAL_NAMES = ("json", "tenant", "environment", "help", "version")
+GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
+GLOBAL_NAMES = tuple(f[2:] for f in GLOBAL_FLAGS)
 
 
 def flag(f: FieldInfo) -> str:
