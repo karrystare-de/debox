@@ -82,9 +82,18 @@ def tenant_required(names: list[str]) -> DeboxError:
         ErrorCategory.INVALID_INPUT,
         "TENANT_REQUIRED",
         "no tenant chosen",
-        (f"pass a tenant; existing: {', '.join(names)}" if names else "debox tenant create NAME")
-        + HINT_ENV,
+        f"pass a tenant; existing: {', '.join(names)}{HINT_ENV}"
+        if names
+        else "Run: debox tenant create NAME",
     )
+
+
+def not_found_hint(name: str, names: list[str]) -> str:
+    """'Did you mean ...? Tenants: ...' or, with no tenants, how to create one."""
+    if not names:
+        return "Run: debox tenant create NAME"
+    close = difflib.get_close_matches(name.lower(), names, n=1)
+    return (f"Did you mean {close[0]!r}? " if close else "") + f"Tenants: {', '.join(names)}."
 
 
 def resolve_tenant(home: Path, requested: str | None) -> TenantContext:
@@ -105,17 +114,11 @@ def resolve_tenant(home: Path, requested: str | None) -> TenantContext:
         else:
             raise tenant_required(names)
     if name not in rows:
-        close = difflib.get_close_matches(name.lower(), names, n=1)
         raise DeboxError(
             ErrorCategory.NOT_FOUND,
             "TENANT_NOT_FOUND",
             f"tenant {name!r} does not exist",
-            (
-                f"Did you mean {close[0]!r}?"
-                if close
-                else (f"existing: {', '.join(names)}" if names else "debox tenant create NAME")
-            )
-            + HINT_ENV,
+            not_found_hint(name, names) + (HINT_ENV if names else ""),
         )
     return TenantContext(name, home / "tenants" / name, None, rows[name] == "archived")
 

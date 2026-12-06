@@ -7,11 +7,21 @@ rem Temp files go to the tenant's temp\ folder.
 setlocal
 set "DEBOX_SRC=%~dp0"
 set "DEBOX_HOME=%CD%"
-rem debox resolves the tenant (and prints the fix when it cannot)
-set "RESOLVED="
-for /f "delims=" %%t in ('uv run --project "%DEBOX_SRC%." debox _tenant %1') do set "RESOLVED=%%t"
-if not defined RESOLVED exit /b 2
-set "DEBOX_TENANT=%RESOLVED%"
+set "ARG=%~1"
+rem debox resolves the tenant (and prints the fix when it cannot); keep its exit code
+set "OUT=%TEMP%\debox-tenant-%RANDOM%.txt"
+if defined ARG (
+    uv run --project "%DEBOX_SRC%." debox _tenant "%ARG%" > "%OUT%"
+) else (
+    uv run --project "%DEBOX_SRC%." debox _tenant > "%OUT%"
+)
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    del "%OUT%" 2>nul
+    exit /b %RC%
+)
+set /p DEBOX_TENANT=<"%OUT%"
+del "%OUT%" 2>nul
 set "TEMP=%DEBOX_HOME%\tenants\%DEBOX_TENANT%\temp"
 set "TMP=%TEMP%"
 set "TMPDIR=%TEMP%"

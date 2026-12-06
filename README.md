@@ -9,6 +9,42 @@ A portable data engineering toolbox: small, independently useful CLI tools and P
 libraries that share versioned, machine-readable contracts. Design docs live in
 [`docs/proposal/`](docs/proposal/design-proposal.md).
 
+## CLI and Python session (rewrite)
+
+What works on the rewrite branch today: tenants, the generated CLI and the Python session.
+Other commands in this README are from the old code and come back phase by phase.
+
+```sh
+uv run debox tenant create acme      # then: tenant list | show | archive | unarchive
+uv run debox tenant list --json      # --json prints the result contract on any command
+uv run debox --tenant acme <group> <operation> --help
+uv run debox doctor                  # every module's checks with fixes ("no checks yet" for now)
+```
+
+Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
+required values are asked for (choices numbered, secrets hidden); a secret flag also takes
+`-` to type it hidden or read one line from stdin. Name arguments will accept `@last` and
+`@last-run` once runs and artifacts exist.
+
+**Exit codes:** 0 ok, 2 invalid input, 3 not found, 4 permission, 5 partial (or quality),
+1 anything else, 130 interrupted.
+
+**Shell completion:** `eval "$(debox completion bash)"` in `~/.bashrc`,
+`eval "$(debox completion zsh)"` in `~/.zshrc`, or
+`debox completion powershell | Out-String | Invoke-Expression` in your PowerShell `$PROFILE`.
+It completes commands, flags, choices and tenant names.
+
+**Python session:** the same operations, with signatures and docstrings for `?` and Tab in
+Jupyter. Results are `Item` (a record) or `Rows` (records, shown as a table, with
+`.to_arrow()` and `.to_pandas()`); a failure raises `OperationError` with its hint.
+
+```python
+import debox
+
+with debox.session("acme") as s:  # tenant: argument, else DEBOX_TENANT, else the only one
+    s.tenant.list()
+```
+
 ## Setup
 
 Requires [uv](https://docs.astral.sh/uv/). Python is pinned to 3.12 (`.python-version`)
@@ -178,11 +214,14 @@ by the data (a failed cast, a duplicate key) keeps only its type, since DuckDB q
 values. Scratch queries may not change the lake views themselves (`LAKE_VIEWS_CHANGED`). A session sees other
 sessions' new commits after `lake refresh`.
 
-**Notebook.** `run.sh` (Linux, macOS) or `run.bat` (Windows) opens debox in a notebook with
-the folder you start it from as the debox home: run it from your work folder, for example
-`cd ~/work && ~/src/debox/run.sh`. It sets `DEBOX_HOME` to that folder, points `TEMP`, `TMP`
-and `TMPDIR` at its `temp/` sub-folder, and runs `debox notebook --wait`, which starts
-JupyterLab on the built-in `workspace` scope until you press Ctrl-C (a folder inside the debox
+**Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
+notebook for one tenant, with the folder you start it from as the debox home: run it from your
+work folder, for example `cd ~/work && ~/src/debox/run.sh acme`. TENANT may be left out when
+exactly one tenant exists or `DEBOX_TENANT` is set; a wrong name stops the script with the fix.
+It sets `DEBOX_HOME` to that folder and `DEBOX_TENANT`, points `TEMP`, `TMP` and `TMPDIR` at
+`tenants/<tenant>/temp/`, and runs `debox notebook start --wait` (*rewrite in progress:
+`debox notebook start` arrives with the workspaces phase; the rest of this paragraph describes
+the old code*), which starts JupyterLab on the built-in `workspace` scope until you press Ctrl-C (a folder inside the debox
 source tree is refused). Without `--wait`, `debox notebook` starts the server in the background
 and logs to `logs/runs/` (the log holds the server's login URL with its token; it stays in
 your debox home). The notebook is blank and runs in debox's own environment; reach

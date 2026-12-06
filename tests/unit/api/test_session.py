@@ -109,6 +109,7 @@ def test_rows_repr_html_escapes():
     rows = Rows([{"name": "<b>&", "n": i} for i in range(60)])
     html = rows._repr_html_()
     assert "&lt;b&gt;&amp;" in html and "<b>&" not in html
+    assert "(no rows)" in Rows([])._repr_html_()
     assert html.count("<tr>") == 51 and "10 more" in html  # header + 50 rows
     item = Item({"x": "<script>"})
     assert "&lt;script&gt;" in item._repr_html_() and "<script>" not in item._repr_html_()
@@ -129,3 +130,33 @@ def test_rows_to_arrow_and_pandas():
         assert e.value.code == "NOT_INSTALLED" and "pandas" in e.value.hint
     else:
         assert len(rows.to_pandas()) == 2
+
+
+def test_environment_without_tenant_warns():
+    with pytest.warns(UserWarning, match="environment"), debox.session(environment="dev") as s:
+        assert s.context is None
+
+
+def test_group_clashing_with_session_attribute_refused(dummy, monkeypatch):
+    from dataclasses import replace
+
+    from debox import modules
+
+    class Run(dummy.handlers[0]):
+        name = "run.say"
+
+    monkeypatch.setattr(modules, "MODULES", (replace(dummy, handlers=(Run,)),))
+    with pytest.raises(DeboxError) as e:
+        debox.session()
+    assert e.value.code == "FACADE_NAME_CLASH"
+
+
+def test_session_closes_when_dropped(dummy):
+    import gc
+
+    tenants("acme")
+    s = debox.session()
+    d = s.dispatcher
+    del s
+    gc.collect()
+    assert d._closed

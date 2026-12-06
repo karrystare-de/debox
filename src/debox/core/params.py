@@ -108,6 +108,15 @@ def _coerce(value: str, annotation: Any) -> Any:
     return value
 
 
+def check_cli(text: str, annotation: Any) -> str | None:
+    """None if CLI text converts to `annotation`, else what was expected ('expected int')."""
+    return (
+        None
+        if check_type(_coerce(text, annotation), annotation)
+        else f"expected {_name(annotation)}"
+    )
+
+
 def _cli_hint(key: str, annotation: Any) -> str:
     cands = _candidates(annotation)
     if any(

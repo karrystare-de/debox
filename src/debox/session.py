@@ -6,6 +6,7 @@ import dataclasses
 import difflib
 import logging
 import warnings
+import weakref
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -17,7 +18,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import describe
 from debox.core.tenant import TenantContext, check_name, debox_home, resolve_tenant, tenant_statuses
-from debox.runtime import Dispatcher, NullRunStore, OperationInfo
+from debox.runtime import Dispatcher, NullRunStore, OperationInfo, operation_info
 
 log = logging.getLogger("debox.session")
 
@@ -26,7 +27,23 @@ log = logging.getLogger("debox.session")
 SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
 NAMES: dict[str, Callable[[], list[str]]] = {
     "tenants": lambda: sorted(tenant_statuses(debox_home())),
+    "active-tenants": lambda: sorted(
+        n for n, st in tenant_statuses(debox_home()).items() if st == "active"
+    ),
 }
+
+
+def operations() -> list[OperationInfo]:
+    """Every registered operation, without opening a session (CLI parser, completion)."""
+    return sorted(
+        (operation_info(h) for spec in modules.MODULES for h in spec.handlers),
+        key=lambda o: o.name,
+    )
+
+
+def _close(dispatcher: Dispatcher) -> None:
+    for issue in dispatcher.close():
+        log.warning("%s: %s", issue.code, issue.message)
 
 
 class Session:
@@ -52,10 +69,21 @@ class Session:
                 )
         self.context = context
         self.dispatcher = Dispatcher(context, configs, NullRunStore())
+        # closes the dispatcher when a session not used with `with` is dropped
+        self._finalizer = weakref.finalize(self, _close, self.dispatcher)
         self._facades: dict[str, Facade] = {}
         for spec in specs:
             self.dispatcher.register(spec)
-            self._facades.update(facade_for(spec, self.run))
+            facades = facade_for(spec, self.run)
+            clash = sorted(set(facades) & set(dir(Session)))
+            if clash:
+                raise DeboxError(
+                    ErrorCategory.INTERNAL,
+                    "FACADE_NAME_CLASH",
+                    f"command group {clash[0]!r} of module {spec.name!r} hides a Session attribute",
+                    f"Rename the `{clash[0]}.*` operations.",
+                )
+            self._facades.update(facades)
         self._ops: dict[str, OperationInfo] = {o.name: o for o in self.dispatcher.operations()}
 
     # -- running ----------------------------------------------------------------------
@@ -129,8 +157,7 @@ class Session:
         return f"<debox session: {where}; groups: {', '.join(sorted(self._facades))}>"
 
     def close(self) -> None:
-        for issue in self.dispatcher.close():
-            log.warning("%s: %s", issue.code, issue.message)
+        self._finalizer()
 
     def __enter__(self) -> Session:
         return self
@@ -155,6 +182,13 @@ def session(
         if exc.code != "TENANT_REQUIRED":
             raise
         context = None
-    if context is not None and environment is not None:
-        context = dataclasses.replace(context, environment=environment)
+    if environment is not None:
+        if context is None:
+            warnings.warn(
+                f"environment {environment!r} is ignored: no tenant is chosen "
+                "(pass a tenant or set DEBOX_TENANT)",
+                stacklevel=2,
+            )
+        else:
+            context = dataclasses.replace(context, environment=environment)
     return Session(context, configs)

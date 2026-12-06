@@ -82,7 +82,14 @@ def render(result: DispatchResult, *, as_json: bool, fields: list[FieldInfo]) ->
         return exit_code(result)
     if result.ok and result.report:
         print(plain(result.report))
-    lines = [x for w in result.warnings for x in issue_lines("warning", w, fields)]
+    lines = []
+    if result.status is Status.PARTIAL:
+        n = len(result.warnings)
+        lines.append(
+            f"warning PARTIAL: {result.operation} finished only partly"
+            + (f" ({n} warning{'s' * (n != 1)} below)" if n else "")
+        )
+    lines += [x for w in result.warnings for x in issue_lines("warning", w, fields)]
     lines += [x for e in result.errors for x in issue_lines("error", e, fields)]
     if lines:
         print("\n".join(lines), file=sys.stderr)

@@ -6,6 +6,7 @@ from debox.runtime.dispatcher import (
     NullRunStore,
     OperationInfo,
     RunStore,
+    operation_info,
 )
 from debox.runtime.handler import (
     Handler,
@@ -34,4 +35,5 @@ __all__ = [
     "Request",
     "RunStore",
     "SafetyTier",
+    "operation_info",
 ]

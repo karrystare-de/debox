@@ -126,3 +126,21 @@ def test_windows_reserved_names_refused(bad):
     with pytest.raises(DeboxError) as e:
         check_name(bad)
     assert e.value.code == "INVALID_NAME" and f"{bad}-1" in e.value.hint
+
+
+def test_hints_lead_with_the_fix():
+    home = debox_home()
+    with pytest.raises(DeboxError) as e:
+        resolve_tenant(home, None)
+    assert e.value.hint.startswith("Run: debox tenant create NAME")
+    with pytest.raises(DeboxError) as e:
+        resolve_tenant(home, "ghost")
+    assert e.value.hint.startswith("Run: debox tenant create NAME")
+    service.create(home, "acme")
+    service.create(home, "beta")
+    with pytest.raises(DeboxError) as e:
+        resolve_tenant(home, "acmee")
+    assert e.value.hint.startswith("Did you mean 'acme'? Tenants: acme, beta.")
+    with pytest.raises(DeboxError) as e:
+        resolve_tenant(home, "zzz")
+    assert e.value.hint.startswith("Tenants: acme, beta.")

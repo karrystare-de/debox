@@ -83,6 +83,31 @@ class Login(_Echo):
         return Outcome(report={"length": len(request.params.password)})
 
 
+@dataclass(frozen=True, kw_only=True)
+class CountParams(Params):
+    n: int = field(metadata={"help": "A number."})
+
+
+class Count(_Echo):
+    """Take a number."""
+
+    name = "echo.count"
+    params_cls = CountParams
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome(report={"n": request.params.n})
+
+
+class Doctor(_Echo):
+    """Check the echo module."""
+
+    name = "echo.doctor"
+    params_cls = Params
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome(warnings=(Issue("ECHO_STALE", "echo cache is stale", "Run: echo fix"),))
+
+
 _CATS = {
     "not_found": ErrorCategory.NOT_FOUND,
     "permission": ErrorCategory.PERMISSION,
@@ -100,11 +125,15 @@ class Fail(_Echo):
     def on_handle(self, request: Request) -> Outcome:
         kind = request.params.kind
         if kind == "partial":
-            return Outcome(Status.PARTIAL, report={"done": 1})
+            return Outcome(
+                Status.PARTIAL,
+                report={"done": 1},
+                warnings=(Issue("ECHO_SKIPPED", "1 item skipped", "retry it"),),
+            )
         raise DeboxError(_CATS[kind], "ECHO_" + kind.upper(), f"failed: {kind}", "try again")
 
 
-ECHO = ModuleSpec("echo", ModuleConfig, (Say, RowsOp, Fail, Login))
+ECHO = ModuleSpec("echo", ModuleConfig, (Say, RowsOp, Fail, Login, Count, Doctor))
 
 
 @pytest.fixture

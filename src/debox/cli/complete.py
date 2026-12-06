@@ -10,7 +10,9 @@ from debox.core.params import FieldInfo, describe
 from debox.runtime import OperationInfo
 from debox.session import NAMES
 
-GLOBAL_VALUES = {"--tenant": "tenants", "--environment": None}  # flag -> `complete` type
+GLOBAL_VALUES = {"--tenant": "active-tenants", "--environment": None}  # flag -> `complete` type
+TOP_COMMANDS = ["completion", "doctor"]
+NOT_ARTIFACTS = {"tenants", "active-tenants"}  # `complete` types that @last does not apply to
 GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
 SHELLS = ("bash", "zsh", "powershell")
 
@@ -18,13 +20,16 @@ SCRIPTS = {
     "bash": """\
 # debox completion for bash: add `eval "$(debox completion bash)"` to ~/.bashrc
 _debox() {
+    # copy the words before changing IFS: bash 3.2 joins a quoted array slice with IFS
+    local words=("${COMP_WORDS[@]:1:COMP_CWORD}")
     local IFS=$'\\n'
-    COMPREPLY=($(debox _complete "${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null))
+    COMPREPLY=($(debox _complete "${words[@]}" 2>/dev/null))
 }
 complete -o default -F _debox debox
 """,
     "zsh": """\
 # debox completion for zsh: add `eval "$(debox completion zsh)"` to ~/.zshrc (after compinit)
+(( $+functions[compdef] )) || { autoload -U compinit && compinit; }
 _debox() {
     local -a c
     c=("${(@f)$(debox _complete "${(@)words[2,CURRENT]}" 2>/dev/null)}")
@@ -69,7 +74,27 @@ def values(f: FieldInfo) -> list[str]:
     return [str(c) for c in f.choices] if f.choices else _names(f.complete)
 
 
+def _completions(f: FieldInfo) -> list[str]:
+    """Values to offer on Tab: choices, known names and, for artifact names, the shortcuts."""
+    words = values(f)
+    if f.complete and f.complete not in NOT_ARTIFACTS:
+        words += ["@last", "@last-run"]
+    return words
+
+
+def _join_equals(words: list[str]) -> list[str]:
+    """bash splits `--mode=lo` into `--mode`, `=`, `lo`: read that as `--mode lo`."""
+    if len(words) >= 2 and words[-1] == "=":
+        words = [*words[:-1], ""]
+    return [w for i, w in enumerate(words) if w != "=" or i == len(words) - 1]
+
+
 def candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
+    words = _join_equals(words)
+    cur = words[-1] if words else ""
+    if cur.startswith("--") and "=" in cur:  # zsh / PowerShell keep `--mode=lo` whole
+        name, _, part = cur.partition("=")
+        return [f"{name}={c}" for c in candidates([*words[:-1], name, part], ops)]
     try:
         return [c for c in _candidates(words, ops) if c.startswith(words[-1] if words else "")]
     except Exception:  # Tab must never print a traceback
@@ -91,7 +116,7 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
             rest.append(w)
     tree = groups(ops)
     if not rest:
-        return [*sorted(tree), "completion", *GLOBAL_FLAGS]
+        return [*sorted(tree), *TOP_COMMANDS, *GLOBAL_FLAGS]
     if rest[0] == "completion":
         return list(SHELLS) if len(rest) == 1 else []
     if rest[0] not in tree:
@@ -104,7 +129,7 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
     fields = describe(info.params_cls)
     takes_value = {flag(f): f for f in fields if not f.positional and not is_bool(f)}
     if prev in takes_value:
-        return values(takes_value[prev])
+        return _completions(takes_value[prev])
     if cur.startswith("-"):
         flags = [flag(f) for f in fields if not f.positional]
         flags += ["--no-" + flag(f)[2:] for f in fields if not f.positional and is_bool(f)]
@@ -118,4 +143,4 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
         else:
             used += 1
     positional = [f for f in fields if f.positional]
-    return values(positional[used]) if used < len(positional) else []
+    return _completions(positional[used]) if used < len(positional) else []

@@ -85,6 +85,18 @@ class OperationInfo:
     dry_run: bool  # params_cls takes `dry_run`
 
 
+def operation_info(h: type[Handler]) -> OperationInfo:
+    return OperationInfo(
+        h.name,
+        h.module,
+        h.safety_tier,
+        next(iter((h.__doc__ or "").strip().splitlines()), ""),
+        h.params_cls,
+        h.needs_tenant,
+        any(f.name == "dry_run" for f in dataclasses.fields(h.params_cls)),
+    )
+
+
 def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
     return DeboxError(category, code, message, hint)
 
@@ -157,18 +169,7 @@ class Dispatcher:
     def operations(self) -> list[OperationInfo]:
         """Every registered operation with its one-line help (for the CLI and completion)."""
         with self._lock:
-            return [
-                OperationInfo(
-                    h.name,
-                    h.module,
-                    h.safety_tier,
-                    next(iter((h.__doc__ or "").strip().splitlines()), ""),
-                    h.params_cls,
-                    h.needs_tenant,
-                    any(f.name == "dry_run" for f in dataclasses.fields(h.params_cls)),
-                )
-                for _, h in sorted(self._ops.items())
-            ]
+            return [operation_info(h) for _, h in sorted(self._ops.items())]
 
     # -- dispatch ---------------------------------------------------------------------
 

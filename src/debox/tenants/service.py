@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import difflib
 import os
 import sqlite3
 from datetime import UTC, datetime
@@ -10,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.core.tenant import check_name
+from debox.core.tenant import check_name, not_found_hint
 from debox.tenants.catalog import TenantCatalog
 
 _COLS = "name, display_name, status, created_at, archived_at"
@@ -30,13 +29,11 @@ def _existing(home: Path) -> TenantCatalog | None:
 
 
 def _not_found(name: str, names: list[str]) -> DeboxError:
-    close = difflib.get_close_matches(name.lower(), names, n=1)
     return DeboxError(
         ErrorCategory.NOT_FOUND,
         "TENANT_NOT_FOUND",
         f"tenant {name!r} does not exist",
-        (f"Did you mean {close[0]!r}?" if close else "debox tenant list")
-        + " (or set DEBOX_TENANT=NAME)",
+        not_found_hint(name, sorted(names)),
     )
 
 

@@ -21,7 +21,15 @@ def cell(value: Any) -> str:
         return "yes" if value else "no"
     if isinstance(value, Mapping | list | tuple):
         return json.dumps(value, default=str, separators=(",", ":"))
-    return str(value)
+    return visible(str(value))
+
+
+def visible(text: str) -> str:
+    """Control characters (newlines, ANSI escapes) as visible escapes, so a value cannot
+    break a table or recolor the terminal."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
 
 
 def _clip(text: str, width: int = TEXT_WIDTH) -> str:
@@ -54,7 +62,11 @@ def _html_table(header: list[str], body: list[list[Any]], more: int = 0) -> str:
 
 
 class Item(Mapping[str, Any]):
-    """One result record: a read-only mapping whose keys are also attributes."""
+    """One result record: a read-only mapping whose keys are also attributes.
+
+    `item.name` and `item["name"]` are the same. Keys that clash with mapping methods
+    (`items`, `keys`, `values`, `get`) or start with `_` are reachable only as
+    `item["items"]`."""
 
     def __init__(self, data: Mapping[str, Any], result: Any = None) -> None:
         self._data = dict(data)
@@ -103,6 +115,8 @@ class Rows(Sequence[dict[str, Any]]):
         return text_table(self._rows) if self._rows else "(no rows)"
 
     def _repr_html_(self) -> str:
+        if not self._rows:
+            return "<p>(no rows)</p>"
         cols = columns(self._rows)
         shown = self._rows[:HTML_ROWS]
         body = [[r.get(c) for c in cols] for r in shown]

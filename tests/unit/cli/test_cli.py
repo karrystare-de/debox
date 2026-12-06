@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import builtins
 import json
+import shutil
+import subprocess
 import sys
 
 import pytest
@@ -201,10 +203,20 @@ def test_completion_lists_operations_and_fields(dummy, acme, capsys):
     assert "--text" not in flags
     assert complete("echo", "say", "--mode", "") == ["loud", "soft"]
     assert complete("echo", "say", "hi", "--color", "r") == ["red"]
-    assert complete("echo", "say", "--lake", "") == []  # artifact names arrive with Task 13
+    # artifact names arrive with Task 13; the shortcuts are offered already
+    assert complete("echo", "say", "--lake", "") == ["@last", "@last-run"]
+    assert complete("echo", "say", "--mode", "=", "") == ["loud", "soft"]  # bash: --mode=
+    assert complete("echo", "say", "--mode", "=", "l") == ["loud"]
+    assert complete("echo", "say", "--mode=l") == ["--mode=loud"]  # zsh, PowerShell
     assert complete("tenant", "show", "") == ["acme"]
     assert complete("--tenant", "a") == ["acme"]
+    run(capsys, "tenant", "create", "old")
+    run(capsys, "tenant", "archive", "old")
+    assert complete("--tenant", "") == ["acme"]  # archived tenants are left out
+    assert complete("tenant", "unarchive", "") == ["acme", "old"]
     assert complete("--json", "tenant", "") == complete("tenant", "")
+    code, out, _ = run(capsys, "completion", "zsh")
+    assert "compinit" in out and "autoload -U compinit" in out
     for shell, word in (("bash", "complete -"), ("zsh", "compdef"), ("powershell", "Register-")):
         code, out, _ = run(capsys, "completion", shell)
         assert code == 0 and word in out and "_complete" in out
@@ -218,3 +230,106 @@ def test_hidden_tenant_command_resolves(capsys):
     assert run(capsys, "_tenant", "acme")[1] == "acme\n"
     code, _, err = run(capsys, "_tenant", "acmee")
     assert code == 3 and "Did you mean 'acme'?" in err
+
+
+def test_partial_prints_warning(dummy, acme, capsys):
+    code, out, err = run(capsys, "echo", "fail", "partial")
+    assert code == 5 and "done: 1" in out
+    assert "warning PARTIAL: " in err
+    assert "warning ECHO_SKIPPED: 1 item skipped" in err and "hint: retry it" in err
+
+
+def test_secret_dash_reads_stdin_when_not_a_tty(dummy, acme, no_tty, monkeypatch, capsys):
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("s3cret\n"))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    code, out, err = run(capsys, "echo", "login", "--password", "-")
+    assert code == 0, err
+    assert "length: 6" in out and "s3cret" not in out + err
+
+
+def test_secret_dash_uses_getpass_in_tty(dummy, acme, monkeypatch, capsys):
+    import getpass
+
+    tty(monkeypatch)
+    monkeypatch.setattr(getpass, "getpass", lambda p="": "abc")
+    code, out, _ = run(capsys, "echo", "login", "--password", "-")
+    assert code == 0 and "length: 3" in out
+
+
+def test_secret_help_explains_dash(dummy, capsys):
+    with pytest.raises(SystemExit):
+        main(["echo", "login", "--help"])
+    assert "pass - to type it hidden" in " ".join(capsys.readouterr().out.split())
+
+
+def test_json_without_command_prints_contract(capsys):
+    for argv in (["--json"], ["--json", "tenant"]):
+        code, out, _ = run(capsys, *argv)
+        data = json.loads(out)
+        assert code == 2 and data["errors"][0]["code"] == "INVALID_ARGS"
+        assert "debox" in data["errors"][0]["hint"] and "--help" in data["errors"][0]["hint"]
+
+
+def test_prompt_reasks_on_bad_answers(dummy, acme, monkeypatch, capsys):
+    tty(monkeypatch)
+    answers = iter(["hi", "9", "green", "2"])
+    monkeypatch.setattr(builtins, "input", lambda p="": next(answers))
+    code, out, err = run(capsys, "echo", "say")
+    assert code == 0, err
+    assert "color: blue" in out and next(answers, None) is None
+    answers2 = iter(["x", "3"])
+    monkeypatch.setattr(builtins, "input", lambda p="": next(answers2))
+    code, out, err = run(capsys, "echo", "count")
+    assert code == 0, err
+    assert "n: 3" in out and "got 'x'" in out
+
+
+def test_tenant_flag_on_tenant_commands_warns(capsys):
+    code, _, err = run(capsys, "--tenant", "acme", "tenant", "list")
+    assert code == 0 and "warning " in err and "--tenant has no effect" in err
+
+
+def test_plain_cells_escape_control_characters():
+    from debox.api.rows import cell
+
+    assert cell("a\nb\x1b[31mc") == "a\\nb\\x1b[31mc"
+
+
+def test_doctor_summarizes_checks(dummy, acme, capsys):
+    code, out, _ = run(capsys, "doctor")
+    assert code == 0
+    assert "echo.doctor" in out and "ECHO_STALE: echo cache is stale" in out
+    assert "hint: Run: echo fix" in out
+
+
+def test_doctor_without_checks(capsys):
+    code, out, _ = run(capsys, "doctor")
+    assert code == 0 and "no checks yet" in out
+
+
+def test_cli_builds_one_session(dummy, acme, monkeypatch, capsys):
+    from debox.runtime import Dispatcher
+
+    made = []
+    orig = Dispatcher.__init__
+    monkeypatch.setattr(
+        Dispatcher, "__init__", lambda self, *a, **k: made.append(1) or orig(self, *a, **k)
+    )
+    assert run(capsys, "echo", "say", "hi", "--color", "red")[0] == 0
+    assert run(capsys, "tenant", "list")[0] == 0
+    assert len(made) == 2
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+def test_bash_script_passes_each_word(capsys):
+    main(["completion", "bash"])
+    script = capsys.readouterr().out
+    probe = (
+        script
+        + 'debox() { shift; for w in "$@"; do echo "[$w]"; done; }\n'
+        + 'COMP_WORDS=(debox tenant ""); COMP_CWORD=2; _debox; printf "%s|" "${COMPREPLY[@]}"\n'
+    )
+    out = subprocess.run(["bash", "-c", probe], capture_output=True, text=True).stdout
+    assert out == "[tenant]|[]|"
