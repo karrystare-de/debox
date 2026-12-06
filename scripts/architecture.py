@@ -20,26 +20,25 @@ DRIVER_MODULES = {
 }
 
 
-def _imports(tree: ast.AST, pkg: list[str]) -> list[str]:
-    """Absolute dotted names imported by a file whose package is `debox.<pkg>`."""
-    names: list[str] = []
+def _imports(tree: ast.AST, pkg: list[str]) -> list[tuple[str, list[str]]]:
+    """(absolute module, imported names) pairs for a file in package `debox.<pkg>`.
+
+    A module of "" means a relative import that climbs past `debox`.
+    """
+    found: list[tuple[str, list[str]]] = []
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
-            names += [a.name for a in n.names]
+            found += [(a.name, []) for a in n.names]
         elif isinstance(n, ast.ImportFrom):
-            if n.level:
-                base = ["debox", *pkg][: len(pkg) + 1 - (n.level - 1)]
-                mod = ".".join([*base, *([n.module] if n.module else [])])
+            names = [a.name for a in n.names]
+            if n.level > len(pkg) + 1:
+                found.append(("", names))
+            elif n.level:
+                base = ["debox", *pkg][: len(pkg) + 2 - n.level]
+                found.append((".".join([*base, *([n.module] if n.module else [])]), names))
             elif n.module:
-                mod = n.module
-            else:
-                continue
-            names.append(mod)
-            if mod == "debox" or (
-                n.level and not n.module
-            ):  # `from debox import storage`, `from . import x`
-                names += [f"{mod}.{a.name}" for a in n.names]
-    return names
+                found.append((n.module, names))
+    return found
 
 
 def check(root: Path) -> list[str]:
@@ -50,22 +49,21 @@ def check(root: Path) -> list[str]:
             continue
         mod = rel.parts[0] if len(rel.parts) > 1 else rel.stem
         in_types = "types" in rel.parts[1:-1]
-        for name in _imports(ast.parse(f.read_text(encoding="utf-8")), list(rel.parts[:-1])):
+        pairs = _imports(ast.parse(f.read_text(encoding="utf-8")), list(rel.parts[:-1]))
+        for name, names in pairs:
             parts = name.split(".")
-            where = f"{rel.as_posix()}: imports {name}"
-            if parts[0] == "debox" and len(parts) > 1:
-                target = parts[1]
-                if mod in ROOTS:
-                    if (
-                        target not in CORE | ROOTS
-                        and len(parts) > 2
-                        and parts[2] not in {"cli", "facade"}
-                    ):
-                        out.append(
-                            f"{where} (fix: import only <module>.cli, <module>.facade or MODULE)"
-                        )
-                elif target != mod and target not in CORE:
-                    out.append(f"{where} (fix: reach other modules with context.dispatch(...))")
+            where = f"{rel.as_posix()}: imports {name or '.'}"
+            if not name:
+                out.append(f"{where} (relative import beyond the debox package)")
+            elif parts[0] == "debox" and len(parts) > 1 or name == "debox" and names:
+                # `from debox import b` imports module b; check it like `import debox.b`
+                whole = name == "debox"
+                for x in names if whole else [None]:
+                    tp = ["debox", x] if whole else parts
+                    if mod in ROOTS:
+                        out += _root_violations(where, tp, [x] if whole else names)
+                    elif tp[1] != mod and tp[1] not in CORE:
+                        out.append(f"{where} (fix: reach other modules with context.dispatch(...))")
             elif parts[0] in DRIVERS:
                 allowed = DRIVER_MODULES.get(parts[0])
                 if allowed is not None:
@@ -76,10 +74,22 @@ def check(root: Path) -> list[str]:
     return out
 
 
+def _root_violations(where: str, tp: list[str], names: list[str]) -> list[str]:
+    """cli/api/session/modules may touch a module only via its cli, facade or MODULE."""
+    if tp[1] in CORE | ROOTS:
+        return []
+    hint = "(fix: import only <module>.cli, <module>.facade or MODULE)"
+    if len(tp) == 2:
+        bad = [x for x in names if x not in {"cli", "facade", "MODULE"}]
+        return [f"{where} {hint}"] if bad else []
+    return [] if tp[2] in {"cli", "facade"} else [f"{where} {hint}"]
+
+
 if __name__ == "__main__":
     import sys
 
     problems = check(Path(__file__).parents[1] / "src" / "debox")
-    print("\n".join(problems))
+    if problems:
+        print("\n".join(problems))
     print(f"{len(problems)} import-boundary violation(s)")
     sys.exit(1 if problems else 0)

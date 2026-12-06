@@ -48,3 +48,7 @@ def test_affected_skips_missing_paths_and_falls_back():
     ]
     assert mod.affected(["src/debox/nomodule/x.py"], exists=only) == ["tests/unit"]
     assert mod.affected(["tests/unit/a/test_deleted.py"], exists=only) == ["tests/unit/a"]
+
+
+def test_affected_tests_unit_root_file_runs_all():
+    assert mod.affected(["tests/unit/conftest.py"], exists=ANY) == ["tests/unit"]

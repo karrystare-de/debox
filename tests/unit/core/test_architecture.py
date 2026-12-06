@@ -59,6 +59,31 @@ def test_architecture_checks_root_files(tmp_path):
     assert any("tool.py" in v for v in vs)
 
 
+def test_architecture_roots_check_imported_names(tmp_path):
+    bad = [
+        "from debox.a import handlers\n",
+        "from .a import h\n",
+        "from . import b\n",
+        "from debox import b\n",
+        "import debox.a.handlers\n",
+    ]
+    for i, src in enumerate(bad):
+        _write(tmp_path, f"session{'' if i == 0 else i}.py", src)
+    names = {f"session{'' if i == 0 else i}.py" for i in range(len(bad))}
+    flagged = {v.split(":")[0] for v in arch.check(tmp_path)}
+    assert flagged == names
+    for f in tmp_path.glob("session*.py"):
+        f.unlink()
+    _write(tmp_path, "cli.py", "from debox.a import MODULE, cli, facade\nfrom debox import core\n")
+    assert arch.check(tmp_path) == []
+
+
+def test_architecture_relative_import_beyond_package(tmp_path):
+    _write(tmp_path, "a/x.py", "from ... import q\n")
+    (v,) = arch.check(tmp_path)
+    assert "beyond the debox package" in v
+
+
 def test_architecture_output_has_fix_hints(tmp_path):
     _write(tmp_path, "a/x.py", "import debox.b.y\n")
     assert "context.dispatch" in arch.check(tmp_path)[0]

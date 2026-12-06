@@ -28,6 +28,8 @@ def affected(changed: list[str], exists: Callable[[str], bool] = lambda p: Path(
                 picked.add(f"tests/unit/{p[2]}")
             else:
                 return [ALL]  # a module without tests yet: be safe
+        elif p[:2] == ("tests", "unit") and len(p) == 3:
+            return [ALL]  # e.g. tests/unit/conftest.py
         elif p[:2] == ("tests", "unit") and len(p) > 3:
             if p[2] in CORE:
                 return [ALL]
