@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -21,6 +23,19 @@ def s3(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     with moto.mock_aws():
         yield boto3.client("s3", region_name="us-east-1", aws_access_key_id="testing",
                            aws_secret_access_key="testing")  # fmt: skip
+
+
+def next_clock_tick(limit: float = 1.0) -> None:
+    """Wait until the clock moves past the last write, for at most ``limit`` seconds.
+
+    moto orders the versions of a key by timestamp, and the Windows clock moves in steps of
+    2 to 16 ms, about as long as a moto call takes. A write right after another can get the
+    same timestamp; a delete marker then sorts as the older entry and the key looks undeleted.
+    """
+    start = datetime.now(UTC)
+    deadline = time.monotonic() + limit
+    while datetime.now(UTC) <= start and time.monotonic() < deadline:
+        time.sleep(0.0005)
 
 
 def put(client: Any, bucket: str, objects: dict[str, bytes | int], **bucket_args: Any) -> None:
