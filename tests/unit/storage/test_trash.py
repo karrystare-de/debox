@@ -530,3 +530,56 @@ def test_gc_removes_stale_copy_staging_but_keeps_backups(d):
     assert rep["copy_leftovers"] == 1 and rep["copy_backups"] == [str(work / "kept/b")]
     rep = ok(d.dispatch("storage.gc"))
     assert not (work / "stale").exists() and (work / "kept/b").exists()
+
+
+# -- review round 4 -------------------------------------------------------------------
+
+
+def test_gc_cleans_staging_whose_owner_is_gone(d):
+    work = debox_home() / "tenants/acme/temp/copy"
+    (work / "dead/s").mkdir(parents=True)
+    (work / "dead/lock").touch()  # a lock file nobody holds: the copy's process died
+    (work / "half.deleting/s").mkdir(parents=True)  # an earlier gc stopped halfway
+    (work / "fresh/s").mkdir(parents=True)
+    old = 1_000_000_000
+    for w in ("dead", "half.deleting"):
+        os.utime(work / w, (old, old))
+    assert ok(d.dispatch("storage.gc", dry_run=True))["copy_leftovers"] == 2
+    assert ok(d.dispatch("storage.gc"))["copy_leftovers"] == 2
+    assert [p.name for p in work.iterdir()] == ["fresh"]
+
+
+def test_gc_keeps_staging_that_is_locked(d):
+    from debox.storage.scopes import try_lock
+
+    work = debox_home() / "tenants/acme/temp/copy"
+    (work / "live/s").mkdir(parents=True)
+    held = try_lock(work / "live/lock")
+    os.utime(work / "live", (1_000_000_000, 1_000_000_000))
+    try:
+        assert try_lock(work / "live/lock") is None
+        rep = ok(d.dispatch("storage.gc"))
+    finally:
+        held.close()
+    assert rep["copy_leftovers"] == 0 and rep["copy_running"] == 1
+    assert (work / "live/s").is_dir()
+
+
+def test_gc_puts_back_staging_that_gained_a_backup(d, monkeypatch):
+    """The merge creates b/ after gc decided there was none: gc must not delete it."""
+    work = debox_home() / "tenants/acme/temp/copy"
+    (work / "racy/s").mkdir(parents=True)
+    os.utime(work / "racy", (1_000_000_000, 1_000_000_000))
+    real = os.rename
+
+    def rename(a, b, *args, **kw):
+        if str(a) == str(work / "racy"):
+            (work / "racy/b").mkdir()
+            (work / "racy/b/orig").write_bytes(b"original")
+        return real(a, b, *args, **kw)
+
+    monkeypatch.setattr(os, "rename", rename)
+    rep = ok(d.dispatch("storage.gc"))
+    monkeypatch.setattr(os, "rename", real)
+    assert (work / "racy/b/orig").read_bytes() == b"original"
+    assert rep["copy_leftovers"] == 0 and rep["copy_backups"] == [str(work / "racy/b")]

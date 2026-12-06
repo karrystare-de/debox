@@ -333,3 +333,137 @@ def test_staging_lives_in_temp_not_the_scope(d, tmp_path, monkeypatch):
     assert seen[:-1] == []
     assert str(staged).startswith(str(debox_home() / "tenants/acme/temp"))
     assert len(staged.name) <= 12
+
+
+# -- review round 4: gc and a running copy -------------------------------------------
+
+
+def _five(tmp_path) -> Path:
+    src = tmp_path / "f"
+    (src / "sub").mkdir(parents=True)
+    for n in ("x0", "x1", "x2", "x3", "sub/x4"):
+        (src / n).write_bytes(b"1")
+    return src
+
+
+def _at_third_source(monkeypatch, src: Path, act) -> None:
+    """Run `act` just before copy_in opens its third source file (two are staged)."""
+    import builtins
+
+    from debox.storage import reading
+
+    n = [0]
+
+    def op(p, *a, **k):
+        if str(p).startswith(str(src)):
+            n[0] += 1
+            if n[0] == 3:
+                act()
+        return builtins.open(p, *a, **k)
+
+    monkeypatch.setattr(reading, "open", op, raising=False)
+
+
+def _gc_copy_work() -> dict:
+    """gc's pass over copy staging, two hours from now (every folder counts as old)."""
+    from datetime import UTC, datetime, timedelta
+
+    from debox.core.tenant import resolve_tenant
+    from debox.storage import trash
+
+    tenant = resolve_tenant(debox_home(), "acme")
+    return trash._copy_work(tenant, datetime.now(UTC) + timedelta(hours=2), remove=True)
+
+
+def test_gc_leaves_a_running_copy(d, tmp_path, monkeypatch):
+    src = _five(tmp_path)
+    seen = []
+    _at_third_source(monkeypatch, src, lambda: seen.append(_gc_copy_work()))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    assert seen == [{"copy_leftovers": 0, "copy_running": 1}]
+    dest = files() / "proj/f"
+    assert rep["files"] == 5
+    assert sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()) == [
+        "sub/x4",
+        "x0",
+        "x1",
+        "x2",
+        "x3",
+    ]
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
+
+
+@pytest.mark.parametrize("lost", ["folder", "file"])
+def test_vanished_staging_fails_cleanly(d, tmp_path, monkeypatch, lost):
+    import shutil
+
+    src = _five(tmp_path)
+    copy = debox_home() / "tenants/acme/temp/copy"
+
+    def vanish():
+        (staged,) = copy.glob("*/s")
+        shutil.rmtree(staged) if lost == "folder" else (staged / "x0").unlink()
+
+    _at_third_source(monkeypatch, src, vanish)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_STAGING_LOST")
+    assert list((files() / "proj").iterdir()) == []  # nothing moved into the scope
+
+
+def test_gc_during_a_merge_keeps_the_originals(d, tmp_path, monkeypatch):
+    import os
+
+    src = tmp_path / "f"
+    src.mkdir()
+    (src / "a").write_bytes(b"old")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    (src / "a").write_bytes(b"new")
+    (src / "c").write_bytes(b"new")
+    real = os.replace
+    seen = []
+
+    def replace(a, b, *args, **kw):
+        if str(b).endswith(os.sep + "c"):
+            raise OSError("disk full")  # the merge fails after gc ran: roll back
+        out = real(a, b, *args, **kw)
+        if os.sep + "b" + os.sep in str(b) and not seen:  # the original just went to b/
+            seen.append(_gc_copy_work())
+        return out
+
+    monkeypatch.setattr(os, "replace", replace)
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True)
+    monkeypatch.setattr(os, "replace", real)
+    assert not res.ok and seen == [{"copy_leftovers": 0, "copy_running": 1}]
+    dest = files() / "proj/f"
+    assert sorted(p.name for p in dest.iterdir()) == ["a"]
+    assert (dest / "a").read_bytes() == b"old"
+
+
+def test_rollback_hint_names_the_destination_root(d, tmp_path, monkeypatch):
+    import os
+
+    src = tmp_path / "f"
+    (src / "sub").mkdir(parents=True)
+    (src / "sub/a").write_bytes(b"old")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    (src / "sub/a").write_bytes(b"new")
+    (src / "sub/c").write_bytes(b"new")
+    real = os.replace
+    dest = files() / "proj/f"
+
+    def replace(a, b, *args, **kw):
+        back = str(b) == str(dest / "sub/a") and os.sep + "b" + os.sep in str(a)
+        if str(b).endswith(os.sep + "c") or back:
+            raise OSError("disk full")  # the merge, then the put-back of sub/a
+        return real(a, b, *args, **kw)
+
+    monkeypatch.setattr(os, "replace", replace)
+    e = err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True),
+        "COPY_ROLLBACK_INCOMPLETE",
+    )
+    monkeypatch.setattr(os, "replace", real)
+    assert f"{dest} " in e.hint and str(dest / "sub") not in e.hint

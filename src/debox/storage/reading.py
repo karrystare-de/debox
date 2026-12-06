@@ -31,6 +31,7 @@ from debox.storage.scopes import (
     parse_age,
     resolve,
     scope_level,
+    try_lock,
     write_atomic,
 )
 
@@ -267,7 +268,7 @@ def _replace(a: Path, b: Path) -> None:
         raise busy_error(exc, b.name) or exc from exc
 
 
-def _put_back(done: list[tuple[Path, Path | None]], backup: Path) -> None:
+def _put_back(done: list[tuple[Path, Path | None]], backup: Path, dest: Path) -> None:
     """Undo a partial merge: every replaced file back, every added one gone. Keeps going
     past failures; if any file could not go back, the backup is kept and named."""
     failed = []
@@ -275,7 +276,7 @@ def _put_back(done: list[tuple[Path, Path | None]], backup: Path) -> None:
         try:
             if saved is None:
                 target.unlink(missing_ok=True)
-            elif saved.exists():
+            else:  # a missing backup counts as a failure: never a silent loss
                 os.replace(saved, target)
         except OSError:
             failed.append(target)
@@ -285,8 +286,8 @@ def _put_back(done: list[tuple[Path, Path | None]], backup: Path) -> None:
             "COPY_ROLLBACK_INCOMPLETE",
             f"the copy failed and {len(failed)} file(s) could not be put back; the originals "
             f"are kept in {backup}",
-            f"Move the files from {backup} back over {failed[0].parent} by hand (same "
-            "relative paths), then delete that folder.",
+            f"Move the files from {backup} back into {dest} by hand (same relative paths), "
+            f"then delete {backup.parent}.",
         )
 
 
@@ -319,7 +320,7 @@ def _merge_or_rename(
             done.append((target, saved))
             _replace(staged / rel, target)
     except BaseException:
-        _put_back(done, backup)
+        _put_back(done, backup, dest)
         for dirs in reversed(made):
             _undo_dirs(dirs)
         raise
@@ -336,6 +337,39 @@ def _work_dir(tenant: TenantContext, dest_parent: Path) -> Path:
         work = dest_parent / f"{WORK_PREFIX}{short}"
     work.mkdir(mode=0o700, parents=True)
     return work
+
+
+def _staging_lost(staged: Path) -> DeboxError:
+    return _err(
+        ErrorCategory.RESOURCE,
+        "COPY_STAGING_LOST",
+        f"the staging folder {staged} changed or vanished during the copy; nothing was "
+        "copied into the scope",
+        "Run the copy again, and leave temp/copy alone while a copy runs.",
+    )
+
+
+def _stage(pairs: list[tuple[Path, Path]], staged: Path, copy: Any, copied: Any) -> None:
+    """Copy every file under `staged`, which must exist throughout (it is never created
+    again here), then check that it holds exactly what was copied."""
+    try:
+        for s, r in pairs:
+            folder_ = staged
+            for part in r.parent.parts:  # not parents=True: that would recreate staged
+                folder_ = folder_ / part
+                folder_.mkdir(mode=0o700, exist_ok=True)
+            copy(s, staged / r)
+    except OSError:
+        if staged.is_dir():
+            raise
+        raise _staging_lost(staged) from None
+    held = [Path(d) / f for d, _, fs in os.walk(staged) for f in fs]
+    if (
+        not staged.is_dir()
+        or len(held) != len(pairs)
+        or sum(p.lstat().st_size for p in held) != copied()
+    ):
+        raise _staging_lost(staged)
 
 
 def copy_in(
@@ -396,17 +430,18 @@ def copy_in(
         made = _mkdirs(files, dest.parent)
         work = _work_dir(tenant, dest.parent)
         staged, backup = work / "s", work / "b"
+        lock = try_lock(work / "lock")  # held while the copy runs: gc leaves the folder
         keep = False
         try:
             staged.mkdir(mode=0o700)
-            for s, r in pairs:
-                (staged / r).parent.mkdir(parents=True, exist_ok=True)
-                copy(s, staged / r)
+            _stage(pairs, staged, copy, lambda: max_bytes - budget[0])
             _merge_or_rename(files, staged, dest, [r for _, r in pairs], backup, exists)
         except DeboxError as exc:
             keep = exc.code == "COPY_ROLLBACK_INCOMPLETE"  # the backup holds originals
             raise
         finally:
+            if lock:
+                lock.close()
             shutil.rmtree(staged, ignore_errors=True)
             if not keep:
                 shutil.rmtree(work, ignore_errors=True)

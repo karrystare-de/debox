@@ -50,6 +50,7 @@ from debox.storage.scopes import (
     parse_age,
     resolve,
     scope_level,
+    try_lock,
 )
 
 SCOPE_COLS = "id, name, kind, status, alias, classification, purpose, owner, created_at, updated_at"
@@ -688,21 +689,49 @@ def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[
     }
 
 
+def _running(work: Path) -> bool:
+    """A copy_in holds the OS lock on `lock` for as long as it runs."""
+    if not (work / "lock").is_file():
+        return False
+    fh = try_lock(work / "lock")
+    if fh is not None:
+        fh.close()
+    return fh is None
+
+
 def _copy_work(tenant: TenantContext, now: datetime, remove: bool) -> dict[str, Any]:
-    """copy_in's staging folders older than an hour (a crash left them). Ones holding a
-    backup (COPY_ROLLBACK_INCOMPLETE) keep originals: listed, never removed."""
+    """copy_in's staging folders a crash left: no running copy (its lock is free) and
+    older than an hour. Ones holding a backup (COPY_ROLLBACK_INCOMPLETE) keep originals:
+    listed, never removed. A folder is renamed to `<id>.deleting` before removal and
+    checked for a backup again, so a copy that got in between fails cleanly
+    (COPY_STAGING_LOST) and its backup is put back, not deleted."""
     root = tenant.temp / "copy"
-    old = [
-        w
-        for w in (sorted(root.iterdir()) if root.is_dir() else [])
-        if now.timestamp() - w.stat().st_mtime > 3600
-    ]
-    backups = [str(w / "b") for w in old if (w / "b").exists()]
-    stale = [w for w in old if not (w / "b").exists()]
-    if remove:
-        for w in stale:
-            shutil.rmtree(w, ignore_errors=True)
-    out: dict[str, Any] = {"copy_leftovers": len(stale)}
+    backups, stale, running = [], 0, 0
+    for w in sorted(root.iterdir()) if root.is_dir() else []:
+        with suppress(OSError):  # gone meanwhile, or busy on Windows: the next gc retries
+            if _running(w):
+                running += 1
+            elif now.timestamp() - w.stat().st_mtime <= 3600:
+                continue
+            elif not remove:
+                backups += [str(w / "b")] if (w / "b").exists() else []
+                stale += not (w / "b").exists()
+            else:
+                home = w.with_name(w.name.removesuffix(DELETING))
+                doomed = home.with_name(home.name + DELETING)
+                if not (w / "b").exists():
+                    os.rename(w, doomed)
+                    w = doomed
+                if (w / "b").exists():
+                    if w != home:
+                        os.rename(w, home)
+                    backups.append(str(home / "b"))
+                else:
+                    shutil.rmtree(doomed, ignore_errors=True)
+                    stale += 1
+    out: dict[str, Any] = {"copy_leftovers": stale}
+    if running:
+        out["copy_running"] = running
     if backups:
         out["copy_backups"] = backups
         out["note"] = "copy_backups hold originals from a failed copy_in: move them back by hand"
