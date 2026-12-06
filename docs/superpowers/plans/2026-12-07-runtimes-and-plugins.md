@@ -210,7 +210,7 @@ Additions:
     `debox completion bash` build.
 - [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/core -q` and ruff, then commit
   `Teach the checker, affected tests, README generator and CI about plugins`.
-- [ ] Step 6: Open **PR 4.1**.
+- [x] Step 6: Open **PR 4.1**.
 
 ### PR 4.2: core (planner, tickets, stand-ins, inline executor, fetch verbs, file params)
 
