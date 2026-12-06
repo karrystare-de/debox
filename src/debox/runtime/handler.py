@@ -1,0 +1,144 @@
+"""Handler base class and lifecycle.
+
+State machine::
+
+    CREATED --init()--> READY --shutdown()--> STOPPED
+             \\--on_init raises--> FAILED --shutdown()--> STOPPED
+
+Subclasses implement ``on_handle`` and optionally ``on_init`` / ``on_shutdown``; the
+Dispatcher calls ``init`` / ``handle`` / ``shutdown``, which enforce the transitions.
+``on_shutdown`` runs for every handler whose ``on_init`` ran, even if it failed, so it must
+tolerate a partial init.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
+
+from debox.contracts import DispatchResult, Issue, Status
+from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError
+from debox.core.params import Params
+from debox.core.tenant import TenantContext
+
+if TYPE_CHECKING:
+    from debox.runtime.dispatcher import Dispatcher
+
+HandlerError = DeboxError
+SafetyTier = Literal["S0", "S1", "S2"]
+
+
+class HandlerState(StrEnum):
+    CREATED = "created"
+    READY = "ready"
+    FAILED = "failed"
+    STOPPED = "stopped"
+
+
+class HandlerStateError(RuntimeError):
+    """A lifecycle method was called in a state that does not allow it."""
+
+
+@dataclass(frozen=True)
+class Request:
+    run_id: str
+    operation: str
+    params: Params
+    # In-process data (e.g. an Arrow table): never persisted, logged or serialized.
+    value: Any = field(default=None, compare=False, repr=False)
+    caller: str | None = None  # module of the handler that child-dispatched this run
+    parent_run_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What ``on_handle`` returns; the Dispatcher wraps it into a DispatchResult."""
+
+    status: Status = Status.SUCCESS
+    report: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    warnings: tuple[Issue, ...] = ()
+    errors: tuple[Issue, ...] = ()
+    metrics: Mapping[str, int | float] = field(default_factory=lambda: MappingProxyType({}))
+    value: Any = field(default=None, compare=False, repr=False)
+    classification: str | None = None
+    artifacts: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class HandlerContext:
+    """What a handler gets at init: its tenant (None for tenant commands), its module
+    config and child dispatch."""
+
+    tenant: TenantContext | None
+    config: ModuleConfig
+    module: str
+    dispatcher: Dispatcher = field(repr=False)
+
+    def dispatch(
+        self, operation: str, /, value: Any = None, check: bool = True, **params: Any
+    ) -> DispatchResult:
+        """Run another operation as a child of the current run (`caller` = this module).
+
+        A failed child raises its error as a DeboxError unless `check=False`.
+        """
+        res = self.dispatcher._child(self.module, operation, value, params)
+        return res.raise_for_error() if check else res
+
+
+class Handler(ABC):
+    """Base class for every operation. The docstring's first line is its one-line help."""
+
+    name: ClassVar[str]  # "<module>.<operation>"
+    module: ClassVar[str]
+    params_cls: ClassVar[type[Params]] = Params
+    safety_tier: ClassVar[SafetyTier]
+    needs_tenant: ClassVar[bool] = True  # False only for tenant commands
+
+    def __init__(self) -> None:
+        self.state = HandlerState.CREATED
+        self._context: HandlerContext | None = None
+
+    @property
+    def context(self) -> HandlerContext:
+        if self._context is None:
+            raise HandlerStateError(f"{self.name}: context is only available after init()")
+        return self._context
+
+    def init(self, context: HandlerContext) -> None:
+        if self.state is not HandlerState.CREATED:
+            raise HandlerStateError(f"{self.name}: cannot init while {self.state.value}")
+        self._context = context
+        try:
+            self.on_init(context)
+        except BaseException:
+            self.state = HandlerState.FAILED
+            raise
+        self.state = HandlerState.READY
+
+    def handle(self, request: Request) -> Outcome:
+        if self.state is not HandlerState.READY:
+            raise HandlerStateError(f"{self.name}: cannot handle while {self.state.value}")
+        return self.on_handle(request)
+
+    def shutdown(self) -> None:
+        """Idempotent; runs on_shutdown once if on_init ran (even if it failed)."""
+        if self.state in (HandlerState.STOPPED, HandlerState.CREATED):
+            self.state = HandlerState.STOPPED
+            return
+        self.state = HandlerState.STOPPED
+        self.on_shutdown()
+
+    def on_init(self, context: HandlerContext) -> None:  # noqa: B027 - optional hook
+        """Optional: check config and drivers, open long-lived resources."""
+
+    @abstractmethod
+    def on_handle(self, request: Request) -> Outcome:
+        """Do the work for one request."""
+
+    def on_shutdown(self) -> None:  # noqa: B027 - optional hook
+        """Optional: close resources. Must tolerate a partial init."""

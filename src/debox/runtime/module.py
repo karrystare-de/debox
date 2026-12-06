@@ -1,0 +1,19 @@
+"""ModuleSpec: what every module exports as `MODULE`."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from debox.core.config import ConnectorConfig, ModuleConfig
+from debox.runtime.handler import Handler
+
+
+@dataclass(frozen=True)
+class ModuleSpec:
+    name: str
+    config_cls: type[ModuleConfig]
+    handlers: tuple[type[Handler], ...]
+    owns_scope: bool = False
+    artifact_types: tuple[str, ...] = ()
+    connector_configs: Mapping[str, type[ConnectorConfig]] = field(default_factory=dict)
