@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Literal
+
+import pytest
+
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import FieldInfo, Params, describe, parse, sanitize
+
+
+@dataclass(frozen=True, kw_only=True)
+class P(Params):
+    table: str = field(metadata={"help": "Table name", "complete": "table", "positional": True})
+    limit: int = 10
+    ratio: float = 1.0
+    dry: bool = False
+    mode: Literal["a", "b"] = "a"
+    opts: Mapping[str, int] = field(default_factory=dict)
+    tags: list[str] | None = None
+    token: str = field(default="", metadata={"secret": True})
+    binds: tuple = ()
+    classification: str | None = field(default=None, metadata={"internal": True})
+
+
+def err(raw, **kw) -> DeboxError:
+    with pytest.raises(DeboxError) as e:
+        parse(P, raw, **kw)
+    assert e.value.code == "INVALID_PARAMS"
+    assert e.value.category is ErrorCategory.INVALID_INPUT
+    return e.value
+
+
+def test_unknown_key_hint():
+    e = err({"tabel": 1})
+    assert "unknown" in e.message and "tabel" in e.message
+    assert "did you mean `table`" in (e.hint or "").lower()
+
+
+def test_missing_required():
+    e = err({})
+    assert "table" in e.message and "required" in e.message
+    assert "table" in e.hint
+
+
+def test_all_problems_reported_without_echoing_values():
+    e = err({"limit": "s3cret", "bogus": 1, "mode": "c"})
+    assert all(s in e.message for s in ("limit", "bogus", "table", "mode"))
+    assert "s3cret" not in e.message + e.hint
+
+
+def test_cli_coercion():
+    p = parse(
+        P,
+        {"table": "t", "limit": "5", "ratio": "2.5", "dry": "yes", "tags": "none", "mode": "b"},
+        from_cli=True,
+    )
+    assert (p.limit, p.ratio, p.dry, p.tags, p.mode) == (5, 2.5, True, None, "b")
+    assert parse(P, {"table": "t", "dry": "0"}, from_cli=True).dry is False
+    err({"table": "t", "dry": "maybe"}, from_cli=True)
+    err({"table": "t", "limit": "5"})  # no coercion outside the CLI
+
+
+def test_json_mapping_from_cli():
+    p = parse(P, {"table": "t", "opts": '{"a": 1}', "tags": '["x", "y"]'}, from_cli=True)
+    assert p.opts == {"a": 1} and p.tags == ["x", "y"]
+    err({"table": "t", "opts": "{bad"}, from_cli=True)
+
+
+def test_literal_choices_in_describe():
+    info = {f.name: f for f in describe(P)}
+    assert info["mode"].choices == ("a", "b")
+    assert info["table"] == FieldInfo(
+        name="table",
+        type=str,
+        required=True,
+        default=None,
+        help="Table name",
+        choices=None,
+        secret=False,
+        complete="table",
+        positional=True,
+    )
+    assert info["limit"].required is False and info["limit"].default == 10
+    assert info["opts"].default == {}
+    assert info["token"].secret is True
+    assert "classification" not in info
+    assert list(info)[0] == "table"
+
+
+def test_sanitize_drops_secret_and_binds():
+    out = sanitize(parse(P, {"table": "t", "token": "pw", "binds": (1, 2)}))
+    assert out["token"] == "<redacted>" and out["binds"] == "<redacted>"
+    assert out["table"] == "t" and "pw" not in str(out)
+
+
+def test_internal_field_refused_at_top_level_allowed_for_child():
+    e = err({"table": "t", "classification": "public"})
+    assert "classification" in e.message
+    assert parse(P, {"table": "t", "classification": "public"}, caller="x").classification == (
+        "public"
+    )
