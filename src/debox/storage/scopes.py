@@ -1,0 +1,854 @@
+"""Scopes: named folders under the tenant's `files/`, one row each in `scopes` (ported from
+main's storage/scope.py). Every function takes the open catalog and the `files/` root."""
+
+from __future__ import annotations
+
+import difflib
+import os
+import re
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PureWindowsPath
+from types import MappingProxyType
+from typing import Any
+
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import new_id
+from debox.core.names import is_reserved
+from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
+from debox.storage import projects
+from debox.storage.catalog import StorageCatalog
+from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfig, lake_toml
+
+SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
+SEGMENT_RULE = "^[a-z0-9][a-z0-9_.-]{0,99}$"
+MAX_DEPTH = 8
+SEALED_KINDS = ("project", "lake")  # hold plain folders only: no child scopes
+ALIAS = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
+RESERVED_ALIASES = frozenset(
+    {"main", "memory", "temp", "scratch", "system", "information_schema", "pg_catalog"}
+)  # DuckDB schema names a lake alias would shadow
+LAKE_OWNER = "dataset"
+OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # written by file browsers
+LEVELS = ("public", "internal", "confidential", "restricted")
+AGE = re.compile(r"^(\d{1,5})([dhm])$")  # 5 digits: no date arithmetic overflows
+AGE_UNITS = {"d": "days", "h": "hours", "m": "minutes"}
+LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at"
+Cat = StorageCatalog
+
+
+def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
+    return DeboxError(category, code, message, hint)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+# -- names ----------------------------------------------------------------------------
+
+
+def _slug(segment: str) -> str:
+    s = re.sub(r"[^a-z0-9_.-]", "", re.sub(r"\s+", "-", segment.strip().lower()))
+    s = s.lstrip("_.-")[:100]
+    return s + "-1" if s and is_reserved(s) else s
+
+
+def check_scope(name: str) -> str:
+    parts = name.split("/")
+    bad = [p for p in parts if not SEGMENT.fullmatch(p) or is_reserved(p)]
+    if bad or len(parts) > MAX_DEPTH:
+        fix = "/".join(s for s in map(_slug, parts) if s).split("/")[:MAX_DEPTH]
+        if not bad:
+            why = f"{len(parts)} segments deep"
+        elif is_reserved(bad[0]):
+            why = f"segment {bad[0]!r} is a Windows reserved name"
+        else:
+            why = f"segment {bad[0]!r} breaks the rule"
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_NAME",
+            f"scope name {name!r} is not allowed: {why}",
+            f"Scope names are up to {MAX_DEPTH} '/'-separated segments matching {SEGMENT_RULE}, "
+            "and no Windows reserved names (con, nul, aux, com1...)"
+            + (f"; try {'/'.join(fix)!r}" if any(fix) else "")
+            + ".",
+        )
+    return name
+
+
+def _check_text(value: str | None, field: str) -> None:
+    if value and SURROGATE.search(value):
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"`{field}` is not valid Unicode (it has a lone surrogate)",
+            f"Fix the text of `{field}`.",
+        )
+
+
+def _free(base: str, taken: Callable[[str], bool], n: int = 3) -> list[str]:
+    """Up to n free names `base-2`, `base-3`, ..."""
+    out: list[str] = []
+    i = 2
+    while len(out) < n and i < 1000:
+        if not taken(cand := f"{base}-{i}"):
+            out.append(cand)
+        i += 1
+    return out
+
+
+def parse_age(text: str, field: str) -> timedelta:
+    """`7d`, `12h`, `30m` as a timedelta."""
+    m = AGE.fullmatch(text or "")
+    if not m:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"{field} {text!r} is not an age",
+            "Ages look like 7d, 12h or 30m (at most 5 digits).",
+        )
+    return timedelta(**{AGE_UNITS[m[2]]: int(m[1])})
+
+
+# -- rows and folders -----------------------------------------------------------------
+
+
+def folder(files: Path, name: str) -> Path:
+    return files.joinpath(*name.split("/"))
+
+
+def _subtree(cat: Cat, name: str) -> list[dict[str, Any]]:
+    return cat.rows(
+        "SELECT * FROM scopes WHERE name = ? OR substr(name, 1, ?) = ? ORDER BY name",
+        (name, len(name) + 1, name + "/"),
+    )
+
+
+def get(cat: Cat, name: str) -> dict[str, Any]:
+    row = cat.one("SELECT * FROM scopes WHERE name = ?", (name,))
+    if row is None:
+        names = [r["name"] for r in cat.rows("SELECT name FROM scopes ORDER BY name")]
+        near = difflib.get_close_matches(name, names, n=1)
+        raise _err(
+            ErrorCategory.NOT_FOUND,
+            "SCOPE_NOT_FOUND",
+            f"no scope {name!r}",
+            (f"Did you mean `{near[0]}`? " if near else "")
+            + ("Run: debox storage list" if names else f"Run: debox storage create {name}"),
+        )
+    return row
+
+
+def _exists(cat: Cat, files: Path, name: str) -> bool:
+    return (
+        bool(cat.one("SELECT 1 FROM scopes WHERE name = ?", (name,)))
+        or folder(files, name).exists()
+    )
+
+
+def _sealed_ancestor(cat: Cat, name: str) -> None:
+    parts = name.split("/")
+    for depth in range(1, len(parts)):
+        row = cat.one("SELECT kind FROM scopes WHERE name = ?", ("/".join(parts[:depth]),))
+        if row and row["kind"] in SEALED_KINDS:
+            sealed = "/".join(parts[:depth])
+            raise _err(
+                ErrorCategory.INVALID_INPUT,
+                "INSIDE_PROJECT",
+                f"{sealed} is a {row['kind']}; it holds plain folders, not scopes",
+                f"Pick a place outside {sealed}, or use a plain folder inside it.",
+            )
+
+
+def _check_inside(files: Path, path: Path) -> None:
+    """Refuse a path whose existing part resolves outside files/ (a linked folder)."""
+    cur = path
+    while not cur.exists() and cur != files:
+        cur = cur.parent
+    root = os.path.normcase(os.path.realpath(files))
+    real = os.path.normcase(os.path.realpath(cur))
+    if real != root and not real.startswith(root + os.sep):
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "PATH_OUTSIDE_SCOPE",
+            f"{path.name} resolves outside the tenant's files folder",
+            "Remove the link in the files folder, then retry.",
+        )
+
+
+def _mkdirs(files: Path, path: Path) -> list[Path]:
+    """Make path and its missing parents at 0700; returns what it made, outermost first."""
+    _check_inside(files, path)
+    rel = path.relative_to(files)
+    chain = [*(files / p for p in reversed(rel.parents) if p != Path(".")), path]
+    made = [p for p in chain if not p.exists()]
+    for p in made:
+        p.mkdir(mode=0o700)
+        p.chmod(0o700)  # mkdir's mode is masked by umask
+    return made
+
+
+def _missing_parents(cat: Cat, name: str) -> list[str]:
+    parts = name.split("/")
+    parents = ["/".join(parts[:depth]) for depth in range(1, len(parts))]
+    return [p for p in parents if not cat.one("SELECT 1 FROM scopes WHERE name = ?", (p,))]
+
+
+def _insert_parents(cat: Cat, name: str, now: str) -> list[str]:
+    """Parents exist as scopes too, so listing finds them (main's rule). Returns the new ones."""
+    made = _missing_parents(cat, name)
+    for parent in made:
+        cat.execute(
+            "INSERT INTO scopes (id, name, kind, created_at, updated_at) "
+            "VALUES (?, ?, 'folder', ?, ?)",
+            (new_id(), parent, now, now),
+        )
+    return made
+
+
+def _undo_dirs(made: list[Path]) -> None:
+    """Remove folders this call made, innermost first; ones that gained content stay."""
+    for p in reversed(made):
+        try:
+            p.rmdir()
+        except OSError:
+            break
+
+
+def describe(files: Path, row: Mapping[str, Any]) -> dict[str, Any]:
+    return {**row, "path": str(folder(files, row["name"]))}
+
+
+# -- owners and reserved names --------------------------------------------------------
+
+
+def _prefixes(name: str) -> list[str]:
+    parts = name.split("/")
+    return ["/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
+
+
+def owned_by(cat: Cat, name: str) -> dict[str, Any] | None:
+    """The owned scope `name` lies in (itself or an ancestor), or None."""
+    for prefix in _prefixes(name):
+        row = cat.one(
+            "SELECT name, kind, owner FROM scopes WHERE name = ? AND owner IS NOT NULL", (prefix,)
+        )
+        if row:
+            return row
+    return None
+
+
+def _owner_hint(owner: str) -> str:
+    if owner == LAKE_OWNER:
+        return "Lakes are written with debox dataset write"
+    return f"The {owner} scope is written by the {owner} module's operations (debox {owner} --help)"
+
+
+def owned_error(row: Mapping[str, Any], hint: str) -> DeboxError:
+    lake = row["kind"] == "lake"
+    return _err(
+        ErrorCategory.PERMISSION,
+        "LAKE_READ_ONLY" if lake else "SCOPE_OWNED",
+        f"{row['name']} is {'a lake' if lake else 'a module scope'} owned by the "
+        f"{row['owner']} module",
+        hint,
+    )
+
+
+def check_not_owned(cat: Cat, name: str, caller: str | None, whole_lake_ok: bool = False) -> None:
+    """Refuse touching `name` inside a scope another module owns. Users may still rename,
+    move, mark and trash a whole lake."""
+    row = owned_by(cat, name)
+    if row is None or row["owner"] == caller:
+        return
+    if whole_lake_ok and row["kind"] == "lake" and row["name"] == name:
+        return
+    raise owned_error(row, _owner_hint(row["owner"]) + ".")
+
+
+def check_reserved(
+    cat: Cat, files: Path, name: str, caller: str | None, reserved: Mapping[str, str]
+) -> None:
+    """A top-level name a scope-owning module will use (`reserved`: scope -> module) is not
+    for anyone else."""
+    top = name.split("/")[0]
+    if top in reserved and caller != reserved[top]:
+        free = _free(top, lambda n: n in reserved or _exists(cat, files, n))
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "SCOPE_RESERVED",
+            f"{top!r} is reserved for the {reserved[top]} module's scope",
+            f"Pick another name, e.g. {', '.join(free)}.",
+        )
+
+
+def ensure_module_scope(
+    cat: Cat, files: Path, module: str, name: str | None = None
+) -> dict[str, Any]:
+    name = name or module
+    check_scope(name)
+    with cat.transaction():
+        row = cat.one("SELECT * FROM scopes WHERE name = ?", (name,))
+        if row and row["owner"] != module:
+            free = _free(name, lambda n: _exists(cat, files, n))
+            raise _err(
+                ErrorCategory.CONFLICT,
+                "SCOPE_EXISTS",
+                f"a {row['kind']} scope already uses the name {name!r}, which the {module} "
+                "module needs for its own files",
+                f"Run: debox storage rename {name} {free[0]}",
+            )
+        if row is None:
+            now = _now()
+            cat.execute(
+                "INSERT INTO scopes (id, name, kind, owner, created_at, updated_at) "
+                "VALUES (?, ?, 'module', ?, ?, ?)",
+                (new_id(), name, module, now, now),
+            )
+            row = get(cat, name)
+        _mkdirs(files, folder(files, name))
+    return describe(files, row)
+
+
+# -- paths and writes -----------------------------------------------------------------
+
+
+def _link_on(files: Path, path: Path) -> Path | None:
+    """The first link on `path` between files/ and it (the cause of a surprising refusal)."""
+    p = Path(os.path.normpath(path))
+    while p != files and p.is_relative_to(files):
+        if p.is_symlink():
+            return p
+        p = p.parent
+    return None
+
+
+def _outside(rel: str, link: Path | None = None) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "PATH_OUTSIDE_SCOPE",
+        f"{rel!r} resolves outside the scope",
+        (f"{link.name!r} is a link that leads outside the scope; " if link else "")
+        + "Use a path relative to the scope, without '..', a drive or a link out of it.",
+    )
+
+
+def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:
+    """`rel` inside the scope's folder: its path, and the name of its real location under
+    files/ (`a/b/c`) for owner and scope lookups. Links are followed, so a scope folder
+    linked to a module scope, a lake or outside files/ cannot hide where a write lands."""
+    if Path(rel).is_absolute() or PureWindowsPath(rel).anchor:
+        raise _outside(rel)
+    base = folder(files, scope)
+    target = base / rel if rel else base
+    if path_in_other_tenant(tenant.root.parent.parent, tenant, target):
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "OTHER_TENANT_PATH",
+            f"{rel!r} is in another tenant's folder",
+            f"Open a session for that tenant; this one is {tenant.name!r}.",
+        )
+    # shortcut: links are checked here, not when the file is written, so a link swapped in
+    # between can still redirect the write; upgrade to O_NOFOLLOW opens or a re-check
+    # after writing if anything but the user can change links under files/.
+    real_base, real = os.path.realpath(base), os.path.realpath(target)
+    root, got = os.path.normcase(real_base), os.path.normcase(real)
+    if got != root and not got.startswith(root + os.sep):
+        raise _outside(rel, _link_on(files, target))
+    name = Path(os.path.relpath(real, os.path.realpath(files))).as_posix()
+    if name == ".." or name.startswith("../"):
+        raise _outside(rel, _link_on(files, target))
+    # Scope names are lower case: on a case-insensitive volume SALES/ is the lake sales/.
+    name = name.lower() if case_insensitive(files) else name
+    inner = os.path.relpath(real, real_base)
+    return (base if inner == "." else base / inner), name
+
+
+def gate(
+    cat: Cat, tenant: TenantContext, files: Path, scope: str, rel: str, caller: str | None,
+    *, write_path: bool = False,
+) -> tuple[Path, str]:  # fmt: skip
+    """The path for `rel` in `scope` and its real name, refused inside an owned scope or
+    lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
+    caller) a user scope; modules write into user scopes through write_file/write_parquet."""
+    get(cat, scope)
+    path, name = resolve(tenant, files, scope, rel)
+    link = _link_on(files, folder(files, scope) / rel)
+    if deepest_scope(cat, name) is None:  # e.g. a scope folder linked to files/ itself
+        raise _outside(rel, link)
+    row = owned_by(cat, name)
+    if row and not (write_path and row["owner"] == caller):
+        hint = _owner_hint(row["owner"])
+        if not write_path:
+            hint += "; the owning module writes there itself after storage.path(write=True)"
+        if link:
+            hint += f"; {link.name!r} is a link into it"
+        raise owned_error(row, hint + ".")
+    if write_path and row is None and caller is not None:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "SCOPE_NOT_OWNED",
+            f"{scope} is a user scope; the {caller} module gets write paths only in its own",
+            "Write into user scopes with storage.write_file / storage.write_parquet.",
+        )
+    return path, name
+
+
+def deepest_scope(cat: Cat, name: str) -> str | None:
+    """The deepest scope `name` lies in (itself or an ancestor), or None."""
+    for prefix in reversed(_prefixes(name)):
+        if cat.one("SELECT 1 FROM scopes WHERE name = ?", (prefix,)):
+            return prefix
+    return None
+
+
+def scope_level(cat: Cat, scope: str) -> str:
+    """The strictest level of the scope and its ancestors; `internal` when none is set."""
+    rows = [
+        cat.one("SELECT classification FROM scopes WHERE name = ?", (p,)) for p in _prefixes(scope)
+    ]
+    levels = [r["classification"] for r in rows if r and r["classification"]]
+    return max(levels, key=LEVELS.index) if levels else "internal"
+
+
+def check_classification(
+    cat: Cat, name: str, value: str, allow: str | None
+) -> dict[str, str] | None:
+    """None when the value fits the deepest scope holding `name`, the recorded override when
+    `allow` covers it."""
+    scope = deepest_scope(cat, name) or name
+    level = scope_level(cat, scope)
+    if LEVELS.index(value) <= LEVELS.index(level):
+        return None
+    if allow and LEVELS.index(allow) >= LEVELS.index(value):
+        return {"value": value, "scope": level, "allowed": allow}
+    raise _err(
+        ErrorCategory.PERMISSION,
+        "CLASSIFICATION_BLOCKED",
+        f"the data is {value}; {scope} holds data up to {level}",
+        f"Pass allow_classification={value} (--allow-classification {value}) for this write, "
+        f"or raise the scope: debox storage mark {scope} --classification {value}",
+    )
+
+
+def list_entries(tenant: TenantContext, files: Path, scope: str, prefix: str) -> list[str]:
+    """Completion: entries under `prefix`'s folder in the scope (folders end in `/`)."""
+    head = prefix.rpartition("/")[0]
+    try:
+        where, _ = resolve(tenant, files, scope, head)
+        entries = sorted(where.iterdir())
+    except (DeboxError, OSError):
+        return []
+    return [
+        f"{head}/{p.name}".lstrip("/") + ("/" if p.is_dir() else "")
+        for p in entries
+        if not p.name.startswith(".")
+    ]
+
+
+def mkdir(files: Path, path: Path) -> dict[str, Any]:
+    if path.exists() and not path.is_dir():
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "FILE_EXISTS",
+            f"{path.name} is a file",
+            "Pick another folder name.",
+        )
+    return {"path": str(path), "created": bool(_mkdirs(files, path))}
+
+
+def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path], None]) -> bool:
+    """Stage `write` in a temp file next to `path`, then os.replace it into place.
+    Returns whether a file was replaced."""
+    if path.is_dir() or (path.exists() and not overwrite):
+        stem, suffix = path.stem, path.suffix
+        free = _free(stem, lambda n: path.with_name(n + suffix).exists())
+        names = ", ".join(n + suffix for n in free)
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "FILE_EXISTS",
+            f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
+            ("" if path.is_dir() else "Pass --overwrite (overwrite=True) to replace it, or ")
+            + f"use a free name: {names}.",
+        )
+    # shortcut: exists-then-replace can overwrite a file created in between; use os.link
+    # for no-overwrite writes if two writers ever share a scope.
+    overwrote = path.exists()
+    made = _mkdirs(files, path.parent)
+    tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    except BaseException as exc:
+        tmp.unlink(missing_ok=True)
+        _undo_dirs(made)
+        if busy := busy_error(exc, path.name):
+            raise busy from exc
+        raise
+    return overwrote
+
+
+def busy_error(exc: BaseException, name: str) -> DeboxError | None:
+    """Windows refuses to replace or move a file another program holds open."""
+    if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in (5, 32):
+        return _err(
+            ErrorCategory.RESOURCE,
+            "RESOURCE_BUSY",
+            f"{name} is open in another program",
+            "Close the program using it and retry (Excel, an editor, a notebook, a DuckDB "
+            "or Delta handle).",
+        )
+    return None
+
+
+# -- lakes ----------------------------------------------------------------------------
+
+
+def default_alias(name: str) -> str:
+    """The last segment, dots made underscores: `work/2026.q3` -> `2026_q3`."""
+    return name.rsplit("/", 1)[-1].replace(".", "_")
+
+
+def _check_alias(cat: Cat, alias: str, scope: str) -> str:
+    if not ALIAS.fullmatch(alias) or alias in RESERVED_ALIASES:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_ALIAS",
+            f"lake alias {alias!r} is not allowed",
+            f"Aliases match {ALIAS.pattern} (no dots) and are not DuckDB names "
+            f"({', '.join(sorted(RESERVED_ALIASES))}); pass --alias NAME.",
+        )
+    other = cat.one("SELECT name FROM scopes WHERE alias = ? AND name != ?", (alias, scope))
+    if other:
+        free = _free(alias, lambda a: bool(cat.one("SELECT 1 FROM scopes WHERE alias = ?", (a,))))
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "ALIAS_TAKEN",
+            f"lake {other['name']} already uses the alias {alias!r}",
+            f"Pass --alias with a free name: {', '.join(free)}.",
+        )
+    return alias
+
+
+def _write_lake_toml(files: Path, row: Mapping[str, Any]) -> None:
+    root = folder(files, row["name"])
+    tmp = root / (LAKE_TOML + ".tmp")
+    tmp.write_text(lake_toml(row), encoding="utf-8")
+    os.replace(tmp, root / LAKE_TOML)
+
+
+# -- operations -----------------------------------------------------------------------
+
+
+def create(
+    cat: Cat,
+    files: Path,
+    name: str,
+    kind: str = "folder",
+    lake: LakeConfig | Mapping[str, Any] | None = None,
+    project: ProjectConfig | Mapping[str, Any] | None = None,
+    purpose: str | None = None,
+    classification: str | None = None,
+    alias: str | None = None,
+    *,
+    caller: str | None = None,
+    reserved: Mapping[str, str] = MappingProxyType({}),
+) -> dict[str, Any]:
+    check_scope(name)
+    wrong = [
+        n
+        for n, v, k in (
+            ("alias", alias, "lake"),
+            ("lake", lake, "lake"),
+            ("project", project, "project"),
+        )
+        if v is not None and kind != k
+    ]
+    if wrong:
+        k = "project" if wrong[0] == "project" else "lake"
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"`{wrong[0]}` is only for a {k}, not a {kind}",
+            f"Add --kind {k}, or drop `{wrong[0]}`.",
+        )
+    cfg: LakeConfig | ProjectConfig | None = None
+    if kind == "lake":
+        cfg = lake if isinstance(lake, LakeConfig) else LakeConfig.from_dict(lake or {})
+        alias = alias or cfg.alias or default_alias(name)
+    elif kind == "project":
+        cfg = (
+            project
+            if isinstance(project, ProjectConfig)
+            else ProjectConfig.from_dict(project or {})
+        )
+    purpose = purpose or (cfg.purpose if cfg else None)
+    classification = classification or (cfg.classification if cfg else None)
+    _check_text(purpose, "purpose")
+    root = folder(files, name)
+    with cat.transaction():
+        if cat.one("SELECT 1 FROM scopes WHERE name = ?", (name,)):
+            raise _err(
+                ErrorCategory.CONFLICT,
+                "SCOPE_EXISTS",
+                f"scope {name!r} already exists",
+                f"Run: debox storage show {name}, or pick a free name: "
+                + ", ".join(_free(name, lambda n: _exists(cat, files, n))),
+            )
+        _sealed_ancestor(cat, name)
+        check_not_owned(cat, name, caller)
+        check_reserved(cat, files, name, caller, reserved)
+        if kind == "lake":
+            _check_alias(cat, alias, name)
+            if root.is_dir() and any(p.name not in OS_LITTER for p in root.iterdir()):
+                raise _err(
+                    ErrorCategory.CONFLICT,
+                    "LAKE_FOLDER_NOT_EMPTY",
+                    f"{name} already holds files; a lake holds only tables",
+                    "Create the lake elsewhere and write the data in with dataset operations.",
+                )
+        now = _now()
+        _insert_parents(cat, name, now)
+        cat.execute(
+            "INSERT INTO scopes (id, name, kind, alias, classification, purpose, owner, "
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id(),
+                name,
+                kind,
+                alias if kind == "lake" else None,
+                classification,
+                purpose,
+                LAKE_OWNER if kind == "lake" else None,
+                now,
+                now,
+            ),
+        )
+        row = get(cat, name)
+        adopted = root.is_dir()
+        made = _mkdirs(files, root)
+        undo = None
+        extra: dict[str, Any] = {}
+        try:
+            root.chmod(0o700)
+            if kind == "lake":
+                _write_lake_toml(files, row)
+            if isinstance(cfg, ProjectConfig):
+                extra, undo = projects.scaffold(root, name, cfg)
+                cat.execute(
+                    "INSERT INTO project_state (scope, scaffold_commit) VALUES (?, ?)",
+                    (name, extra["scaffold_commit"]),
+                )
+                if cfg.secrets:
+                    extra["note"] = "; ".join(
+                        [
+                            *([extra["note"]] if "note" in extra else []),
+                            "its secrets run only once approved: debox storage "
+                            f"approve_secrets {name}",
+                        ]
+                    )
+        except BaseException:
+            if undo is not None:
+                undo()
+            (root / (LAKE_TOML + ".tmp")).unlink(missing_ok=True)
+            _undo_dirs(made)
+            raise
+    report = {**describe(files, row), **extra}
+    if adopted:
+        note = "the folder already existed; its existing files now belong to this scope"
+        report["note"] = "; ".join(x for x in (note, extra.get("note")) if x)
+        return {**report, "adopted": True}
+    return report
+
+
+def show(cat: Cat, files: Path, name: str) -> dict[str, Any]:
+    row = get(cat, name)
+    children = [r["name"] for r in _subtree(cat, name) if r["name"] != name]
+    return {**describe(files, row), "children": children}
+
+
+def list_scopes(
+    cat: Cat,
+    kind: str | None = None,
+    status: str | None = None,
+    under: str | None = None,
+) -> list[dict[str, Any]]:
+    where, args = [], []
+    for col, value in (("kind", kind), ("status", status)):
+        if value is not None:
+            where.append(f"{col} = ?")
+            args.append(value)
+    if under:
+        under = under.rstrip("/")
+        get(cat, under)
+        where.append("(name = ? OR substr(name, 1, ?) = ?)")
+        args += [under, len(under) + 1, under + "/"]
+    sql = f"SELECT {LIST_COLS} FROM scopes"
+    return cat.rows(
+        sql + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY name", args
+    )
+
+
+def mark(
+    cat: Cat,
+    files: Path,
+    name: str,
+    changes: Mapping[str, Any],
+    *,
+    caller: str | None = None,
+) -> dict[str, Any]:
+    _check_text(changes.get("purpose"), "purpose")
+    with cat.transaction():
+        row = get(cat, name)
+        check_not_owned(cat, name, caller, whole_lake_ok=True)
+        if "alias" in changes:
+            if row["kind"] != "lake":
+                raise _err(
+                    ErrorCategory.INVALID_INPUT,
+                    "NOT_A_LAKE",
+                    f"{name} is a {row['kind']}; only lakes have an alias",
+                    "Drop --alias.",
+                )
+            _check_alias(cat, changes["alias"], name)
+        sets = ", ".join(f"{k} = ?" for k in changes)
+        cat.execute(
+            f"UPDATE scopes SET {sets}, updated_at = ? WHERE name = ?",
+            (*changes.values(), _now(), name),
+        )
+        row = get(cat, name)
+        if row["kind"] == "lake":
+            _write_lake_toml(files, row)
+    return describe(files, row)
+
+
+def relocate(
+    cat: Cat,
+    files: Path,
+    name: str,
+    new: str,
+    *,
+    dry_run: bool = False,
+    under: str | None = None,
+    caller: str | None = None,
+    reserved: Mapping[str, str] = MappingProxyType({}),
+) -> dict[str, Any]:
+    """Move a scope and its children to `new`: rows and folder together, or neither.
+    `under` is set for `move` (hints and the did-you-mean note), None for `rename`."""
+    check_scope(new)
+    row = get(cat, name)
+    if new == name or new.startswith(name + "/"):
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"{name} cannot move to itself or inside itself",
+            "Pick a place outside the scope.",
+        )
+    moving = _subtree(cat, name)
+    pairs = [(r["name"], new + r["name"][len(name) :]) for r in moving]
+    deepest = max((to for _, to in pairs), key=lambda n: n.count("/"))
+    if deepest.count("/") >= MAX_DEPTH:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_NAME",
+            f"{deepest!r} would be {deepest.count('/') + 1} segments deep",
+            f"Scope names are at most {MAX_DEPTH} deep; pick a shallower place.",
+        )
+    owned = [r for r in moving if r["owner"] and r["kind"] != "lake"]
+    if owned:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "SCOPE_OWNED",
+            f"{owned[0]['name']} belongs to the {owned[0]['owner']} module",
+            "Module scopes are managed by their module; leave them where they are.",
+        )
+    _sealed_ancestor(cat, new)
+    check_not_owned(cat, name, caller, whole_lake_ok=True)
+    check_not_owned(cat, new, caller)
+    check_reserved(cat, files, new, caller, reserved)
+    if _exists(cat, files, new):
+        free = [f.rpartition("/")[2] for f in _free(new, lambda n: _exists(cat, files, n))]
+        hint = f"Free names: {', '.join(free)}. Run: debox storage rename {name} {free[0]}"
+        if under is not None:
+            renamed = f"{name.rpartition('/')[0]}/{free[0]}".lstrip("/")
+            hint += f", then: debox storage move {renamed} --under {under}"
+        raise _err(ErrorCategory.CONFLICT, "SCOPE_EXISTS", f"{new!r} already exists", hint)
+    creates = _missing_parents(cat, new)
+    report: dict[str, Any] = {
+        "from": name,
+        "to": new,
+        "count": len(pairs),
+        "creates": creates,
+        "moves": [{"from": a, "to": b} for a, b in pairs],
+    }
+    notes = []
+    if under and under in creates:
+        names = [r["name"] for r in cat.rows("SELECT name FROM scopes ORDER BY name")]
+        near = difflib.get_close_matches(under, names, n=1)
+        notes.append(
+            f"{under} did not exist and is created"
+            + (f"; Did you mean `{near[0]}`?" if near else "")
+        )
+    if row["kind"] == "lake":
+        notes.append(
+            f"the lake keeps its alias {row['alias']!r}; change it with: "
+            f"debox storage mark {new} --alias NAME"
+        )
+    if notes:
+        report["note"] = "; ".join(notes)
+    if dry_run:
+        return {**report, "dry_run": True}
+    src, dst = folder(files, name), folder(files, new)
+    _check_inside(files, src)
+    moved = False
+    made: list[Path] = []
+    try:
+        with cat.transaction():
+            now = _now()
+            _insert_parents(cat, new, now)
+            cat.execute(
+                "UPDATE scopes SET name = ? || substr(name, ?), updated_at = ? "
+                "WHERE name = ? OR substr(name, 1, ?) = ?",
+                (new, len(name) + 1, now, name, len(name) + 1, name + "/"),
+            )
+            made = _mkdirs(files, dst.parent)
+            if src.exists():
+                try:
+                    os.rename(src, dst)
+                except OSError as exc:
+                    raise _err(
+                        ErrorCategory.RESOURCE,
+                        "SCOPE_MOVE_FAILED",
+                        f"could not move {name} ({type(exc).__name__})",
+                        "Close files open in it (editors, notebooks), then retry.",
+                    ) from exc
+                moved = True
+            else:
+                made += _mkdirs(files, dst)
+    except BaseException:
+        if moved:
+            os.rename(dst, src)
+        _undo_dirs(made)
+        raise
+    return {**report, "path": str(dst)}
+
+
+def try_lock(path: Path) -> Any:
+    """An exclusive OS lock on `path` (created if missing): the open handle, or None when
+    someone else holds it. The OS drops the lock when the handle closes or its process
+    dies, so it never goes stale (no pid or heartbeat to judge). Close it to release."""
+    fh = open(path, "a+b")  # noqa: SIM115 (the caller keeps it open)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)  # flock: also excludes this process
+    except OSError:
+        fh.close()
+        return None
+    return fh

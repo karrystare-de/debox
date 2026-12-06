@@ -84,14 +84,19 @@ def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[
                 annotation=f.type,
             )
             for f in fields
-        ],
+        ]
+        + (
+            [inspect.Parameter("value", inspect.Parameter.KEYWORD_ONLY, default=None)]
+            if handler.takes_value
+            else []
+        ),
         return_annotation=Item | Rows,
     )
     head = (handler.__doc__ or operation).strip()
     args = [
         f"    {f.name}: {f.help or '-'}" + ("" if f.required else f" (default: {f.default!r})")
         for f in fields
-    ]
+    ] + (["    value: the data to write (in-process only)"] if handler.takes_value else [])
     method.__doc__ = head + ("\n\nParameters:\n" + "\n".join(args) if args else "")
     return method
 
@@ -99,7 +104,7 @@ def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[
 def facade_for(spec: ModuleSpec, run: Callable[..., Any]) -> dict[str, Facade]:
     """`{group: Facade}` for a module; `run(operation, **params)` executes a call."""
     groups: dict[str, dict[str, Callable[..., Any]]] = {}
-    for h in spec.handlers:
+    for h in (h for h in spec.handlers if not h.hidden):
         group, _, op = h.name.partition(".")
         groups.setdefault(group, {})[op] = _method(h.name, h, run)
     return {g: Facade(g, m) for g, m in groups.items()}

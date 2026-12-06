@@ -16,6 +16,7 @@ class ModuleSpec:
     config_cls: type[ModuleConfig]
     handlers: tuple[type[Handler], ...]
     owns_scope: bool = False
+    scope: str | None = None  # its scope's top-level name when owns_scope (default: name)
     artifact_types: tuple[str, ...] = ()
     connector_configs: Mapping[str, type[ConnectorConfig]] = MappingProxyType({})
 

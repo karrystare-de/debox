@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import difflib
 import logging
+import os
 import warnings
 import weakref
 from collections.abc import Callable, Mapping
@@ -23,20 +24,57 @@ from debox.runtime import Dispatcher, NullRunStore, OperationInfo, operation_inf
 log = logging.getLogger("debox.session")
 
 # Hooks later modules fill in (artifacts, runs): "@last" / "@last-run" -> fn(session, field's
-# `complete` type) -> the name or id; and `complete` type -> fn() -> names for completion.
+# `complete` type) -> the name or id; and `complete` type -> fn(values, prefix) -> names for
+# completion, where `values` are the params typed so far (plus "--tenant" when given) and
+# `prefix` the word being typed.
 SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
-NAMES: dict[str, Callable[[], list[str]]] = {
-    "tenants": lambda: sorted(tenant_statuses(debox_home())),
-    "active-tenants": lambda: sorted(
+
+
+def _report(operation: str, values: Mapping[str, str], **params: Any) -> Mapping[str, Any]:
+    """Run an operation quietly for completion, in the `--tenant` typed or the default
+    tenant: {} if it fails."""
+    try:
+        with session(values.get("--tenant")) as s:
+            res = s.dispatch(operation, **params)
+    except DeboxError:
+        return {}
+    return res.report if res.ok else {}
+
+
+def _scope_paths(values: Mapping[str, str], prefix: str) -> list[str]:
+    scope = values.get("scope")
+    report = _report("storage.complete_path", values, scope=scope, prefix=prefix)
+    return list(report.get("names", []))
+
+
+NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
+    "tenants": lambda values, prefix: sorted(tenant_statuses(debox_home())),
+    "active-tenants": lambda values, prefix: sorted(
         n for n, st in tenant_statuses(debox_home()).items() if st == "active"
     ),
+    "scope": lambda values, prefix: [
+        r["name"] for r in _report("storage.list", values).get("scopes", [])
+    ],
+    "scope_path": lambda values, prefix: (
+        _scope_paths(values, prefix) if values.get("scope") else []
+    ),
+    "task": lambda values, prefix: (
+        list(_report("storage.show", values, scope=values["scope"]).get("tasks", []))
+        if values.get("scope")
+        else []
+    ),
+    "trash": lambda values, prefix: [
+        r["trash_id"]
+        for r in _report("storage.trash_list", values).get("trash", [])
+        if r["kind"] != "stranded"
+    ],
 }
 
 
 def operations() -> list[OperationInfo]:
     """Every registered operation, without opening a session (CLI parser, completion)."""
     return sorted(
-        (operation_info(h) for spec in modules.MODULES for h in spec.handlers),
+        (operation_info(h) for spec in modules.MODULES for h in spec.handlers if not h.hidden),
         key=lambda o: o.name,
     )
 
@@ -89,7 +127,7 @@ class Session:
     # -- running ----------------------------------------------------------------------
 
     def operations(self) -> list[OperationInfo]:
-        return list(self._ops.values())
+        return [o for o in self._ops.values() if not o.hidden]
 
     def dispatch(
         self, operation: str, /, value: Any = None, *, from_cli: bool = False, **params: Any
@@ -169,11 +207,13 @@ class Session:
 def session(
     tenant: str | None = None, environment: str | None = None, **configs: ModuleConfig
 ) -> Session:
-    """Open a session. The tenant is `tenant`, else DEBOX_TENANT, else the only tenant.
+    """Open a session. The tenant is `tenant`, else DEBOX_TENANT, else the only tenant;
+    the environment is `environment`, else DEBOX_ENVIRONMENT.
 
     With no tenant chosen and none to pick, the session runs tenant commands only; other
     operations then fail with TENANT_REQUIRED and a hint. `configs` are per-module
     configs keyed by module name."""
+    environment = environment or os.environ.get("DEBOX_ENVIRONMENT") or None
     if environment is not None:
         check_name(environment, "environment")
     try:

@@ -49,7 +49,9 @@ def check(root: Path) -> list[str]:
             continue
         mod = rel.parts[0] if len(rel.parts) > 1 else rel.stem
         in_types = "types" in rel.parts[1:-1]
-        pairs = _imports(ast.parse(f.read_text(encoding="utf-8")), list(rel.parts[:-1]))
+        tree = ast.parse(f.read_text(encoding="utf-8"))
+        out += _bypasses(tree, rel.as_posix(), mod)
+        pairs = _imports(tree, list(rel.parts[:-1]))
         for name, names in pairs:
             parts = name.split(".")
             where = f"{rel.as_posix()}: imports {name or '.'}"
@@ -71,6 +73,30 @@ def check(root: Path) -> list[str]:
                         out.append(f"{where} (fix: use it only in {sorted(allowed)})")
                 elif not in_types:
                     out.append(f"{where} (fix: move it into <module>/types/<engine>/)")
+    return out
+
+
+def _bypasses(tree: ast.AST, where: str, mod: str) -> list[str]:
+    """Attribute uses that skip storage's gate or child dispatch."""
+    out: list[str] = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Attribute):
+            continue
+        if n.attr == "files_root" and mod not in {"storage", "core"}:
+            out.append(
+                f"{where}:{n.lineno}: uses files_root "
+                "(fix: get a path with context.dispatch('storage.path', ...))"
+            )
+        elif (n.attr == "_child" and mod != "runtime") or (
+            n.attr == "dispatch"
+            and isinstance(n.value, ast.Attribute)
+            and n.value.attr == "dispatcher"
+            and mod != "session"
+        ):
+            out.append(
+                f"{where}:{n.lineno}: calls the dispatcher directly "
+                "(fix: use context.dispatch(...), which sets the caller)"
+            )
     return out
 
 

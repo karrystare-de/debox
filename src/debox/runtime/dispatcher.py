@@ -83,6 +83,7 @@ class OperationInfo:
     params_cls: type[Params]
     needs_tenant: bool
     dry_run: bool  # params_cls takes `dry_run`
+    hidden: bool = False  # module-only operation
 
 
 def operation_info(h: type[Handler]) -> OperationInfo:
@@ -94,6 +95,7 @@ def operation_info(h: type[Handler]) -> OperationInfo:
         h.params_cls,
         h.needs_tenant,
         any(f.name == "dry_run" for f in dataclasses.fields(h.params_cls)),
+        h.hidden,
     )
 
 
@@ -165,6 +167,11 @@ class Dispatcher:
                 names.add(h.name)
             self._specs[spec.name] = spec
             self._ops.update({h.name: h for h in spec.handlers})
+
+    def modules(self) -> list[ModuleSpec]:
+        """Every registered module's spec (storage reads `owns_scope` from it)."""
+        with self._lock:
+            return list(self._specs.values())
 
     def operations(self) -> list[OperationInfo]:
         """Every registered operation with its one-line help (for the CLI and completion)."""

@@ -12,7 +12,14 @@ from debox.session import NAMES
 
 GLOBAL_VALUES = {"--tenant": "active-tenants", "--environment": None}  # flag -> `complete` type
 TOP_COMMANDS = ["completion", "doctor"]
-NOT_ARTIFACTS = {"tenants", "active-tenants"}  # `complete` types that @last does not apply to
+NOT_ARTIFACTS = {
+    "tenants",
+    "active-tenants",
+    "scope",
+    "scope_path",
+    "trash",
+    "task",
+}  # `complete` types that @last does not apply to
 GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
 SHELLS = ("bash", "zsh", "powershell")
 
@@ -65,18 +72,18 @@ def is_bool(f: FieldInfo) -> bool:
     return f.type is bool or bool in typing.get_args(f.type)
 
 
-def _names(kind: str | None) -> list[str]:
+def _names(kind: str | None, typed: dict[str, str] | None = None, prefix: str = "") -> list[str]:
     source = NAMES.get(kind) if kind else None
-    return source() if source else []
+    return source(typed or {}, prefix) if source else []
 
 
-def values(f: FieldInfo) -> list[str]:
-    return [str(c) for c in f.choices] if f.choices else _names(f.complete)
+def values(f: FieldInfo, typed: dict[str, str] | None = None, prefix: str = "") -> list[str]:
+    return [str(c) for c in f.choices] if f.choices else _names(f.complete, typed, prefix)
 
 
-def _completions(f: FieldInfo) -> list[str]:
+def _completions(f: FieldInfo, typed: dict[str, str] | None = None, prefix: str = "") -> list[str]:
     """Values to offer on Tab: choices, known names and, for artifact names, the shortcuts."""
-    words = values(f)
+    words = values(f, typed, prefix)
     if f.complete and f.complete not in NOT_ARTIFACTS:
         words += ["@last", "@last-run"]
     return words
@@ -106,12 +113,12 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
     prev = done[-1] if done else None
     if prev in GLOBAL_VALUES:
         return _names(GLOBAL_VALUES[prev])
-    rest, skip = [], False
+    rest, skip, given = [], None, {}
     for w in done:
         if skip:
-            skip = False
+            given[skip], skip = w, None
         elif w in GLOBAL_VALUES:
-            skip = True
+            skip = w
         elif w != "--json":
             rest.append(w)
     tree = groups(ops)
@@ -128,19 +135,22 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
         return []
     fields = describe(info.params_cls)
     takes_value = {flag(f): f for f in fields if not f.positional and not is_bool(f)}
+    positional = [f for f in fields if f.positional]
+    # params given so far (and "--tenant"), for completions that depend on them
+    typed: dict[str, str] = {k: v for k, v in given.items() if k == "--tenant"}
+    used, skip = 0, None
+    for w in rest[2:]:
+        if skip:
+            typed[skip.name], skip = w, None
+        elif w.startswith("-"):
+            skip = takes_value.get(w)
+        elif used < len(positional):
+            typed[positional[used].name] = w
+            used += 1
     if prev in takes_value:
-        return _completions(takes_value[prev])
+        return _completions(takes_value[prev], typed, cur)
     if cur.startswith("-"):
         flags = [flag(f) for f in fields if not f.positional]
         flags += ["--no-" + flag(f)[2:] for f in fields if not f.positional and is_bool(f)]
         return [*flags, "--json", "--tenant", "--environment", "--help"]
-    used, skip = 0, False
-    for w in rest[2:]:
-        if skip:
-            skip = False
-        elif w.startswith("-"):
-            skip = w in takes_value
-        else:
-            used += 1
-    positional = [f for f in fields if f.positional]
-    return _completions(positional[used]) if used < len(positional) else []
+    return _completions(positional[used], typed, cur) if used < len(positional) else []

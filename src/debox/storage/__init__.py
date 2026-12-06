@@ -1,0 +1,7 @@
+"""Storage module: scopes (folders, lakes, projects) under the tenant's files/."""
+
+from debox.runtime import ModuleSpec
+from debox.storage.configs import StorageConfig
+from debox.storage.handlers import HANDLERS
+
+MODULE = ModuleSpec("storage", StorageConfig, HANDLERS, owns_scope=False)

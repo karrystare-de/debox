@@ -17,7 +17,15 @@ import threading
 from collections.abc import Sequence
 
 import debox
-from debox.cli.complete import SCRIPTS, SHELLS, candidates, groups, is_bool, values
+from debox.cli.complete import (
+    GLOBAL_FLAGS,
+    SCRIPTS,
+    SHELLS,
+    candidates,
+    groups,
+    is_bool,
+    values,
+)
 from debox.cli.render import EXIT, exit_code, flag, issue_lines, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
@@ -44,6 +52,23 @@ class Parser(argparse.ArgumentParser):
             near = difflib.get_close_matches(m[1], re.findall(r"[\w.-]+", m[2]), n=1)
             hint = (f"Did you mean `{near[0]}`? " if near else "") + hint
         raise ArgError(message, hint)
+
+
+def _unknown_args(args: argparse.Namespace, extra: list[str]) -> None:
+    """Unknown arguments: suggest the operation's closest flag (`--dry_run` -> `--dry-run`)."""
+    info: OperationInfo | None = getattr(args, "info", None)
+    valid = list(GLOBAL_FLAGS)
+    if info is not None:
+        for f in describe(info.params_cls):
+            if not f.positional:
+                valid += [flag(f), "--no-" + flag(f)[2:]] if is_bool(f) else [flag(f)]
+    bad = next((x.split("=", 1)[0] for x in extra if x.startswith("-")), extra[0])
+    near = difflib.get_close_matches(bad.replace("_", "-"), valid, n=1)
+    where = " ".join(x for x in ("debox", args.command, getattr(args, "op", None)) if x)
+    raise ArgError(
+        f"unrecognized arguments: {' '.join(extra)}",
+        (f"Did you mean `{near[0]}`? " if near else "") + f"Run: {where} --help",
+    )
 
 
 def _globals(parser: argparse.ArgumentParser, *, top: bool) -> None:
@@ -82,7 +107,9 @@ def _add_field(p: argparse.ArgumentParser, f: FieldInfo) -> None:
             help=help_,
         )
     else:
-        meta = "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.upper()
+        meta = (
+            "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.rstrip("_").upper()
+        )
         p.add_argument(flag(f), dest=dest, default=argparse.SUPPRESS, metavar=meta, help=help_)
 
 
@@ -235,6 +262,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:1] == ["_tenant"]:
         return _resolve_tenant(argv[1:])
 
+    tail: list[str] | None = None  # `-- ARGS...`: passed as the operation's `args`
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, tail = argv[:cut], argv[cut + 1 :]
     as_json = "--json" in argv
     ops = operations()
     active: Session | None = None
@@ -243,7 +274,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         parser = build_parser(ops)
         try:
-            args = parser.parse_args(argv)
+            args, extra = parser.parse_known_args(argv)
+            if extra:
+                _unknown_args(args, extra)
         except ArgError as exc:
             err = DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_ARGS", exc.message, exc.hint)
             return render(_failed("debox", err), as_json=as_json, fields=[])
@@ -260,6 +293,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _usage(args.command, hint, args.json, args.group_parser)
         fields = describe(info.params_cls)
         raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+        if tail is not None:
+            if not any(f.name == "args" for f in fields):
+                err = DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_ARGS",
+                    f"{info.name} takes no arguments after --",
+                    f"Run: debox {args.command} {args.op} --help",
+                )
+                return render(_failed(info.name, err), as_json=args.json, fields=fields)
+            raw["args"] = json.dumps(tail)
         try:
             raw = _read_secrets(raw, fields)
             # tenant commands need no tenant
