@@ -15,7 +15,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import is_reserved
 from debox.storage.catalog import StorageCatalog
-from debox.storage.configs import LAKE_TOML, LakeConfig, ProjectConfig, lake_toml
+from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfig, lake_toml
 
 SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
 SEGMENT_RULE = "^[a-z0-9][a-z0-9_.-]{0,99}$"
@@ -53,7 +53,12 @@ def check_scope(name: str) -> str:
     bad = [p for p in parts if not SEGMENT.fullmatch(p) or is_reserved(p)]
     if bad or len(parts) > MAX_DEPTH:
         fix = "/".join(s for s in map(_slug, parts) if s).split("/")[:MAX_DEPTH]
-        why = f"{len(parts)} segments deep" if not bad else f"segment {bad[0]!r} breaks the rule"
+        if not bad:
+            why = f"{len(parts)} segments deep"
+        elif is_reserved(bad[0]):
+            why = f"segment {bad[0]!r} is a Windows reserved name"
+        else:
+            why = f"segment {bad[0]!r} breaks the rule"
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "INVALID_NAME",
@@ -64,6 +69,16 @@ def check_scope(name: str) -> str:
             + ".",
         )
     return name
+
+
+def _check_text(value: str | None, field: str) -> None:
+    if value and SURROGATE.search(value):
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"`{field}` is not valid Unicode (it has a lone surrogate)",
+            f"Fix the text of `{field}`.",
+        )
 
 
 def _free(base: str, taken: Callable[[str], bool], n: int = 3) -> list[str]:
@@ -155,15 +170,31 @@ def _mkdirs(files: Path, path: Path) -> list[Path]:
     return made
 
 
-def _insert_parents(cat: Cat, name: str, now: str) -> None:
-    """Parents exist as scopes too, so listing finds them (main's rule)."""
+def _missing_parents(cat: Cat, name: str) -> list[str]:
     parts = name.split("/")
-    for depth in range(1, len(parts)):
+    parents = ["/".join(parts[:depth]) for depth in range(1, len(parts))]
+    return [p for p in parents if not cat.one("SELECT 1 FROM scopes WHERE name = ?", (p,))]
+
+
+def _insert_parents(cat: Cat, name: str, now: str) -> list[str]:
+    """Parents exist as scopes too, so listing finds them (main's rule). Returns the new ones."""
+    made = _missing_parents(cat, name)
+    for parent in made:
         cat.execute(
-            "INSERT OR IGNORE INTO scopes (id, name, kind, created_at, updated_at) "
+            "INSERT INTO scopes (id, name, kind, created_at, updated_at) "
             "VALUES (?, ?, 'folder', ?, ?)",
-            (new_id(), "/".join(parts[:depth]), now, now),
+            (new_id(), parent, now, now),
         )
+    return made
+
+
+def _undo_dirs(made: list[Path]) -> None:
+    """Remove folders this call made, innermost first; ones that gained content stay."""
+    for p in reversed(made):
+        try:
+            p.rmdir()
+        except OSError:
+            break
 
 
 def describe(files: Path, row: Mapping[str, Any]) -> dict[str, Any]:
@@ -250,6 +281,7 @@ def create(
         )
     purpose = purpose or (cfg.purpose if cfg else None)
     classification = classification or (cfg.classification if cfg else None)
+    _check_text(purpose, "purpose")
     root = folder(files, name)
     with cat.transaction():
         if cat.one("SELECT 1 FROM scopes WHERE name = ?", (name,)):
@@ -288,16 +320,19 @@ def create(
             ),
         )
         row = get(cat, name)
+        adopted = root.is_dir()
         made = _mkdirs(files, root)
         try:
+            root.chmod(0o700)
             if kind == "lake":
                 _write_lake_toml(files, row)
         except BaseException:
-            for p in reversed(made):
-                for f in p.iterdir():
-                    f.unlink()
-                p.rmdir()
+            (root / (LAKE_TOML + ".tmp")).unlink(missing_ok=True)
+            _undo_dirs(made)
             raise
+    if adopted:
+        note = "the folder already existed; its existing files now belong to this scope"
+        return {**describe(files, row), "adopted": True, "note": note}
     return describe(files, row)
 
 
@@ -320,6 +355,7 @@ def list_scopes(
             args.append(value)
     if under:
         under = under.rstrip("/")
+        get(cat, under)
         where.append("(name = ? OR substr(name, 1, ?) = ?)")
         args += [under, len(under) + 1, under + "/"]
     sql = f"SELECT {LIST_COLS} FROM scopes"
@@ -334,6 +370,7 @@ def mark(
     name: str,
     changes: Mapping[str, Any],
 ) -> dict[str, Any]:
+    _check_text(changes.get("purpose"), "purpose")
     with cat.transaction():
         row = get(cat, name)
         if "alias" in changes:
@@ -356,10 +393,19 @@ def mark(
     return describe(files, row)
 
 
-def relocate(cat: Cat, files: Path, name: str, new: str, dry_run: bool = False) -> dict[str, Any]:
-    """Move a scope and its children to `new`: rows and folder together, or neither."""
+def relocate(
+    cat: Cat,
+    files: Path,
+    name: str,
+    new: str,
+    *,
+    dry_run: bool = False,
+    under: str | None = None,
+) -> dict[str, Any]:
+    """Move a scope and its children to `new`: rows and folder together, or neither.
+    `under` is set for `move` (hints and the did-you-mean note), None for `rename`."""
     check_scope(new)
-    get(cat, name)
+    row = get(cat, name)
     if new == name or new.startswith(name + "/"):
         raise _err(
             ErrorCategory.INVALID_INPUT,
@@ -368,6 +414,15 @@ def relocate(cat: Cat, files: Path, name: str, new: str, dry_run: bool = False) 
             "Pick a place outside the scope.",
         )
     moving = _subtree(cat, name)
+    pairs = [(r["name"], new + r["name"][len(name) :]) for r in moving]
+    deepest = max((to for _, to in pairs), key=lambda n: n.count("/"))
+    if deepest.count("/") >= MAX_DEPTH:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_NAME",
+            f"{deepest!r} would be {deepest.count('/') + 1} segments deep",
+            f"Scope names are at most {MAX_DEPTH} deep; pick a shallower place.",
+        )
     owned = [r for r in moving if r["owner"] and r["kind"] != "lake"]
     if owned:
         raise _err(
@@ -378,19 +433,41 @@ def relocate(cat: Cat, files: Path, name: str, new: str, dry_run: bool = False) 
         )
     _sealed_ancestor(cat, new)
     if _exists(cat, files, new):
-        names = [f.rpartition("/")[2] for f in _free(new, lambda n: _exists(cat, files, n))]
-        raise _err(
-            ErrorCategory.CONFLICT,
-            "SCOPE_EXISTS",
-            f"{new!r} already exists",
-            f"Free names: {', '.join(names)}. Run: debox storage rename {name} {names[0]}",
+        free = [f.rpartition("/")[2] for f in _free(new, lambda n: _exists(cat, files, n))]
+        hint = f"Free names: {', '.join(free)}. Run: debox storage rename {name} {free[0]}"
+        if under is not None:
+            renamed = f"{name.rpartition('/')[0]}/{free[0]}".lstrip("/")
+            hint += f", then: debox storage move {renamed} --under {under}"
+        raise _err(ErrorCategory.CONFLICT, "SCOPE_EXISTS", f"{new!r} already exists", hint)
+    creates = _missing_parents(cat, new)
+    report: dict[str, Any] = {
+        "from": name,
+        "to": new,
+        "count": len(pairs),
+        "creates": creates,
+        "moves": [{"from": a, "to": b} for a, b in pairs],
+    }
+    notes = []
+    if under and under in creates:
+        names = [r["name"] for r in cat.rows("SELECT name FROM scopes ORDER BY name")]
+        near = difflib.get_close_matches(under, names, n=1)
+        notes.append(
+            f"{under} did not exist and is created"
+            + (f"; Did you mean `{near[0]}`?" if near else "")
         )
-    report = {"from": name, "to": new, "moves": [r["name"] for r in moving]}
+    if row["kind"] == "lake":
+        notes.append(
+            f"the lake keeps its alias {row['alias']!r}; change it with: "
+            f"debox storage mark {new} --alias NAME"
+        )
+    if notes:
+        report["note"] = "; ".join(notes)
     if dry_run:
         return {**report, "dry_run": True}
     src, dst = folder(files, name), folder(files, new)
     _check_inside(files, src)
     moved = False
+    made: list[Path] = []
     try:
         with cat.transaction():
             now = _now()
@@ -400,7 +477,7 @@ def relocate(cat: Cat, files: Path, name: str, new: str, dry_run: bool = False) 
                 "WHERE name = ? OR substr(name, 1, ?) = ?",
                 (new, len(name) + 1, now, name, len(name) + 1, name + "/"),
             )
-            _mkdirs(files, dst.parent)
+            made = _mkdirs(files, dst.parent)
             if src.exists():
                 try:
                     os.rename(src, dst)
@@ -413,9 +490,10 @@ def relocate(cat: Cat, files: Path, name: str, new: str, dry_run: bool = False) 
                     ) from exc
                 moved = True
             else:
-                _mkdirs(files, dst)
+                made += _mkdirs(files, dst)
     except BaseException:
         if moved:
             os.rename(dst, src)
+        _undo_dirs(made)
         raise
     return {**report, "path": str(dst)}

@@ -16,7 +16,7 @@ LAKE_TOML = "lake.toml"
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 TASK_NAME = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 PYTHON = re.compile(r"^3\.\d{1,2}$")
-_SURROGATE = re.compile("[\ud800-\udfff]")
+SURROGATE = re.compile("[\ud800-\udfff]")
 # System variables `storage run` passes through to a project (Task 11); a project can't set them.
 ENV_ALLOW = frozenset(
     {
@@ -73,7 +73,7 @@ class ProjectConfig(Config):
         check_env_names(self.env, self.secrets)
         texts = (self.purpose or "", *self.dependencies, *self.tasks.values())
         texts += (*self.env.values(), *self.secrets.values())
-        if any(_SURROGATE.search(t) for t in texts):
+        if any(SURROGATE.search(t) for t in texts):
             raise _invalid("text must be valid Unicode (no lone surrogates)", "Fix the text.")
 
 

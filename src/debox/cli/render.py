@@ -71,6 +71,8 @@ def plain(report: Mapping[str, Any]) -> str:
     for k, v in report.items():
         if isinstance(v, list) and v and all(isinstance(r, Mapping) for r in v):
             lines += [f"{k}:", *("  " + x for x in text_table(v).splitlines())]
+        elif isinstance(v, list) and not any(isinstance(x, Mapping | list) for x in v):
+            lines.append(f"{k}: {', '.join(map(cell, v)) or '-'}")  # names read better bare
         else:
             lines.append(f"{k}: {cell(v)}")
     return "\n".join(lines)

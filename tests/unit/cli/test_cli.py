@@ -334,3 +334,9 @@ def test_bash_script_passes_each_word(capsys):
     )
     out = subprocess.run(["bash", "-c", probe], capture_output=True, text=True).stdout
     assert out == "[tenant]|[]|"
+
+
+def test_unknown_flag_suggests_closest(capsys, acme, dummy):
+    code, _, err = run(capsys, "echo", "say", "hi", "--color", "red", "--display_name", "x")
+    assert code == 2 and "Did you mean `--display-name`?" in err
+    assert "debox echo say --help" in err

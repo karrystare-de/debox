@@ -58,8 +58,10 @@ class MarkParams(Params):
     scope: str = field(metadata=_SCOPE)
     status: Status | None = field(default=None, metadata={"help": "New status."})
     alias: str | None = field(default=None, metadata={"help": "New lake alias."})
-    classification: Classification | None = field(default=None, metadata={"help": "New level."})
-    purpose: str | None = field(default=None, metadata={"help": "New purpose."})
+    classification: Classification | Literal[""] | None = field(
+        default=None, metadata={"help": "New level ('' clears it)."}
+    )
+    purpose: str | None = field(default=None, metadata={"help": "New purpose ('' clears it)."})
     kind: str | None = field(default=None, metadata={"help": "Not changeable; see the error."})
 
 
@@ -73,7 +75,10 @@ class RenameParams(Params):
 @dataclass(frozen=True, kw_only=True)
 class MoveParams(Params):
     scope: str = field(metadata=_SCOPE)
-    under: str = field(metadata={"help": "New parent scope ('' for the top).", "complete": "scope"})
+    under: str = field(
+        default="",
+        metadata={"help": "New parent scope (default: the top level).", "complete": "scope"},
+    )
     dry_run: bool = field(default=False, metadata={"help": "Only show what would move."})
 
 
@@ -140,6 +145,9 @@ class Mark(_Storage):
             )
         keys = ("status", "alias", "classification", "purpose")
         changes = {k: getattr(p, k) for k in keys if getattr(p, k) is not None}
+        for k in ("classification", "purpose"):  # '' clears an optional field
+            if changes.get(k) == "":
+                changes[k] = None
         if not changes:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
@@ -165,11 +173,13 @@ class Rename(_Storage):
                 f"To change the parent, run: debox storage move {p.scope} --under PARENT",
             )
         parent = p.scope.rpartition("/")[0]
-        return scopes.relocate(cat, files, p.scope, f"{parent}/{p.new}".lstrip("/"), p.dry_run)
+        return scopes.relocate(
+            cat, files, p.scope, f"{parent}/{p.new}".lstrip("/"), dry_run=p.dry_run
+        )
 
 
 class Move(_Storage):
-    """Move a scope under another one ('' for the top); child scopes move with it."""
+    """Move a scope under another one (default: the top level); child scopes move with it."""
 
     name = "storage.move"
     params_cls = MoveParams
@@ -177,7 +187,8 @@ class Move(_Storage):
     def run(self, cat, files, p):
         last = p.scope.rpartition("/")[2]
         under = p.under.strip("/")
-        return scopes.relocate(cat, files, p.scope, f"{under}/{last}".lstrip("/"), p.dry_run)
+        new = f"{under}/{last}".lstrip("/")
+        return scopes.relocate(cat, files, p.scope, new, dry_run=p.dry_run, under=under)
 
 
 HANDLERS = (Create, Show, ListScopes, Mark, Rename, Move)

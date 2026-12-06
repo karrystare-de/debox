@@ -179,7 +179,9 @@ def test_rename_carries_children(d):
     ok(d.dispatch("storage.create", scope="work/a/b"))
     (files() / "work" / "a" / "b" / "f.txt").write_text("x", encoding="utf-8")
     preview = ok(d.dispatch("storage.rename", scope="work", new="job", dry_run=True))
-    assert preview["moves"] == ["work", "work/a", "work/a/b"] and (files() / "work").is_dir()
+    assert [m["from"] for m in preview["moves"]] == ["work", "work/a", "work/a/b"]
+    assert preview["moves"][2]["to"] == "job/a/b" and preview["count"] == 3
+    assert (files() / "work").is_dir()
     report = ok(d.dispatch("storage.rename", scope="work", new="job"))
     assert report["to"] == "job" and report["path"] == str(files() / "job")
     assert (files() / "job" / "a" / "b" / "f.txt").read_text(encoding="utf-8") == "x"
@@ -260,7 +262,8 @@ def test_list_filters(d):
     assert names(kind="lake") == ["sales"]
     assert names(status="done") == ["work/a"]
     assert names(under="work") == ["work", "work/a"]
-    assert names(under="wo") == []
+    e = err(d.dispatch("storage.list", under="wrk"), "SCOPE_NOT_FOUND")
+    assert "work" in e.hint
 
 
 def test_operations_have_tiers_and_complete_scope_names():
@@ -316,3 +319,110 @@ def test_project_config_from_cli_json(d):
         project='{"python": "3.12", "dependencies": ["polars"]}',
     )
     assert ok(res)["kind"] == "project"
+
+
+# -- review fixes ---------------------------------------------------------------------
+
+
+def test_move_refuses_children_deeper_than_eight(d):
+    ok(d.dispatch("storage.create", scope="a/b/c/d/e/f/g/h"))
+    ok(d.dispatch("storage.create", scope="deep"))
+    e = err(d.dispatch("storage.move", scope="a", under="deep"), "INVALID_NAME")
+    assert "deep/a/b/c/d/e/f/g/h" in e.message
+    assert (files() / "a").is_dir() and not (files() / "deep" / "a").exists()
+
+
+def test_failed_move_removes_parent_folders_it_made(d, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+
+    def boom(*a):
+        raise PermissionError("locked")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "rename", boom)
+        err(d.dispatch("storage.move", scope="work", under="new/sub"), "SCOPE_MOVE_FAILED")
+    assert not (files() / "new").exists()
+    err(d.dispatch("storage.show", scope="new"), "SCOPE_NOT_FOUND")
+
+
+def test_create_adopts_a_hand_made_folder(d):
+    (files() / "hand").mkdir(mode=0o755)
+    (files() / "hand" / "f.txt").write_text("x", encoding="utf-8")
+    row = ok(d.dispatch("storage.create", scope="hand"))
+    assert row["adopted"] is True and "existing" in row["note"]
+    if sys.platform != "win32":
+        assert ((files() / "hand").stat().st_mode & 0o777) == 0o700
+    assert "adopted" not in ok(d.dispatch("storage.create", scope="fresh"))
+
+
+def test_lake_toml_failure_cleans_up(d, monkeypatch):
+    real = os.replace
+
+    def boom(src, dst):
+        if str(dst).endswith("lake.toml"):
+            raise PermissionError("locked")
+        return real(src, dst)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", boom)
+        res = d.dispatch("storage.create", scope="x/sales", kind="lake")
+    assert res.status is Status.FAILED
+    assert not (files() / "x").exists()
+    err(d.dispatch("storage.show", scope="x/sales"), "SCOPE_NOT_FOUND")
+
+
+def test_lone_surrogate_purpose_refused(d):
+    err(d.dispatch("storage.create", scope="w", purpose="bad\ud800"), "INVALID_PARAMS")
+    lake = LakeConfig(purpose="bad\ud800")
+    err(d.dispatch("storage.create", scope="l", kind="lake", lake=lake), "INVALID_PARAMS")
+    ok(d.dispatch("storage.create", scope="w"))
+    err(d.dispatch("storage.mark", scope="w", purpose="bad\ud800"), "INVALID_PARAMS")
+
+
+def test_move_conflict_hint_fits_move(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.create", scope="arch/work"))
+    e = err(d.dispatch("storage.move", scope="work", under="arch"), "SCOPE_EXISTS")
+    assert "debox storage rename work work-2" in e.hint
+    assert "debox storage move work-2 --under arch" in e.hint
+
+
+def test_reserved_name_message(d):
+    e = err(d.dispatch("storage.create", scope="data/con"), "INVALID_NAME")
+    assert "is a Windows reserved name" in e.message
+
+
+def test_move_lists_created_parents_and_suggests_close_names(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.create", scope="archive"))
+    plan = ok(d.dispatch("storage.move", scope="work", under="old/2026", dry_run=True))
+    assert plan["creates"] == ["old", "old/2026"]
+    res = ok(d.dispatch("storage.move", scope="work", under="archve"))
+    assert res["creates"] == ["archve"] and "Did you mean `archive`?" in res["note"]
+
+
+def test_mark_clears_with_empty_string(d):
+    ok(d.dispatch("storage.create", scope="w", purpose="p", classification="internal"))
+    row = ok(d.dispatch("storage.mark", scope="w", purpose="", classification=""))
+    assert row["purpose"] is None and row["classification"] is None
+    res = d.dispatch("storage.mark", from_cli=True, scope="w", classification="")
+    assert ok(res)["classification"] is None
+
+
+def test_move_defaults_to_top_level(d):
+    ok(d.dispatch("storage.create", scope="a/b"))
+    assert ok(d.dispatch("storage.move", scope="a/b"))["to"] == "b"
+
+
+def test_lake_rename_notes_alias(d):
+    ok(d.dispatch("storage.create", scope="sales", kind="lake"))
+    note = ok(d.dispatch("storage.rename", scope="sales", new="s2"))["note"]
+    assert "sales" in note and "storage mark s2 --alias" in note
+
+
+def test_move_report_renders_as_table(d):
+    from debox.cli.render import plain
+
+    ok(d.dispatch("storage.create", scope="work/a"))
+    text = plain(ok(d.dispatch("storage.rename", scope="work", new="job")))
+    assert "count: 2" in text and "[" not in text and "work/a" in text and "job/a" in text
