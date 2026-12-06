@@ -85,16 +85,16 @@ Requires [uv](https://docs.astral.sh/uv/). Python is pinned to 3.12 (`.python-ve
 and dependencies are locked in `uv.lock`.
 
 ```sh
-uv sync            # create .venv with the pinned interpreter and dev tools
+uv sync --all-packages --all-extras   # .venv with the pinned interpreter, main and every plugin
 uv run debox --version
 uv run pytest      # unit tests
 uv run ruff check . && uv run ruff format --check .
 ```
 
-Main installs only light dependencies (`pyarrow`, plus the `main` and `notebook` extras).
-Database drivers return as plugin extras (for example `debox-db[oracle]`), installed in a
-runtime. Disposable test
-databases run in Docker; tests that need them are marked `integration` and are skipped
+Main's base dependencies are `pyarrow` (and `tzdata` on Windows). The `main` extra adds what
+main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and `notebook` adds
+JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
+(for example `debox-db[oracle]`), installed in a runtime. Disposable test databases run in Docker; tests that need them are marked `integration` and are skipped
 unless selected. See [`connections/oracle/`](connections/oracle/README.md) for the Oracle tools.
 
 PostgreSQL works the same way with `--platform postgres` (a plugin extra, a later phase): start
@@ -283,7 +283,7 @@ It sets `DEBOX_HOME` to that folder and `DEBOX_TENANT`, points `TEMP`, `TMP` and
 `notebooks` scope (`files/notebooks/`, owned by the notebook module) until you press Ctrl-C.
 
 `debox notebook start [--port N]` starts it in the background instead (needs `uv sync
---extra notebook`, else `NOT_INSTALLED`): it prints the login URL with its token to the
+--extra main --extra notebook`, else `NOT_INSTALLED`): it prints the login URL with its token to the
 terminal only, while the result shows the URL without it; a second `start` reuses the running
 server (and says so if you asked for another port). `debox notebook list` shows the running servers (pid, port, URL) and `debox notebook
 stop` stops them. The server runs in debox's own environment with `DEBOX_HOME`,
@@ -423,8 +423,8 @@ headless. `debox nb reproduce PATH` re-runs a notebook in a fresh kernel.
 storage, mail, LDAP, Exchange, HTTP and gRPC APIs, message brokers, caches, ZooKeeper, Spark
 and Flink. Each one is a folder with `.env`, a script, `pyproject.toml` and a README, runnable
 with `uv run`. Fetch one as a ready-to-copy zip with the standalone CLI,
-`uv run --project toolkit kit fetch <tool>`. Through debox it returns as the `toolkit`
-plugin (`plugins/toolkit/`, a later phase). Both write `./dist/<tool>-slim.zip`. Box and package modes
+`uv run --project toolkit kit fetch <tool>`. `kit fetch` writes `./dist/<tool>-slim.zip`; the `toolkit` plugin
+(`plugins/toolkit/`, a later phase) will write the same file through debox. Box and package modes
 add uv, Python and the wheels for offline machines. See [toolkit/README.md](toolkit/README.md).
 
 ## Layout

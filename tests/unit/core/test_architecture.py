@@ -137,7 +137,7 @@ def test_architecture_flags_plugin_cross_import(tmp_path):
     _plugin(tmp_path, "a", "x.py", "from debox_b import MODULE\n")
     _plugin(tmp_path, "b", "__init__.py", "MODULE = 1\n")
     (v,) = _check_plugins(tmp_path)
-    assert "a/" in v and "debox_b" in v
+    assert v.startswith("plugins/a/src/debox_a/x.py: imports debox_b")
 
 
 def test_architecture_allows_plugin_self_core_and_relative(tmp_path):
@@ -161,13 +161,19 @@ def test_architecture_flags_driver_outside_plugin_types(tmp_path):
     _plugin(tmp_path, "a", "x.py", "import oracledb\n")
     _plugin(tmp_path, "a", "types/oracle/c.py", "import oracledb\n")
     (v,) = _check_plugins(tmp_path)
-    assert "a/x.py" in v and "oracledb" in v
+    assert v.startswith("plugins/a/src/debox_a/x.py: imports oracledb")
 
 
 def test_architecture_flags_keyring_in_any_plugin(tmp_path):
     _plugin(tmp_path, "a", "types/x/c.py", "import keyring\n")
     _plugin(tmp_path, "vault", "types/keyring/c.py", "import keyring\n")
-    assert len(_check_plugins(tmp_path)) == 2
+    vs = _check_plugins(tmp_path)
+    assert len(vs) == 2
+    assert all(
+        v.startswith(f"plugins/{n}/src/debox_{n}/") and "imports keyring" in v
+        for v, n in zip(vs, ["a", "vault"], strict=True)
+    )
+    assert all("secrets" in v and "vault" in v and "only in" not in v for v in vs)
 
 
 def test_architecture_limits_duckdb_to_dataset_and_pipeline_plugins(tmp_path):
@@ -176,7 +182,10 @@ def test_architecture_limits_duckdb_to_dataset_and_pipeline_plugins(tmp_path):
     _plugin(tmp_path, "pipeline", "x.py", "import duckdb\n")
     vs = _check_plugins(tmp_path)
     assert len(vs) == 3
-    assert all("a/types" in v or "pipeline/x.py" in v for v in vs)
+    assert all(
+        v.startswith(("plugins/a/src/debox_a/types/", "plugins/pipeline/src/debox_pipeline/x.py"))
+        for v in vs
+    )
 
 
 def test_architecture_flags_keyring_in_main_outside_vault_types(tmp_path):

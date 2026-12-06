@@ -33,7 +33,13 @@ help. Never import a driver there.
 - A plugin imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`. It
   reaches another module through `context.dispatch`.
 - Drivers (`oracledb`, `psycopg`, `paramiko`, `exchangelib`, `deltalake`, `duckdb`) are imported
-  only in `types/<engine>/`, lazily.
+  only in `types/<engine>/`, lazily. `scripts/architecture.py` enforces this:
+  - `deltalake` and `duckdb` only in the `dataset` and `pipeline` plugins;
+  - `keyring` never. It belongs to main's vault; a plugin gets secrets from the vault,
+    through the planner.
+- The README is generated above its notes markers. After you change `pyproject.toml` or an
+  operation, run `uv run python scripts/gen_plugin_readmes.py`. CI runs it with `--check` and
+  fails when a README differs.
 - A plugin that exists only for tests sets `[tool.debox] internal = true`. Main does not
   depend on it and `debox.modules` does not list it; tests register it.
 
@@ -78,6 +84,11 @@ a verb that makes no sense for it and never adds a synonym.
 - Unit tests live in `plugins/<name>/tests/` and use fake drivers: no network, no database.
 - Test an operation through the Dispatcher; drive a handler directly only for lifecycle and
   edge cases.
+- Tests import shared helpers with absolute imports from the repo root, for example
+  `from tests.unit.storage.storage_helpers import ...`. This works under
+  `--import-mode=importlib` because `pythonpath = ["."]`.
+- The root `conftest.py` gives every test, plugin tests included, a temporary `DEBOX_HOME` and
+  no `DEBOX_TENANT`.
 - Run one plugin with `uv run pytest plugins/<name>`. Set up the workspace first with
   `uv sync --all-packages --all-extras`.
 - Cover failure paths and check that no secret appears in output, errors or stored runs.

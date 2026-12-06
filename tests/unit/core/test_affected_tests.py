@@ -27,7 +27,7 @@ def test_affected_core_change_runs_all():
     assert mod.affected(["src/debox/core/catalog.py", "src/debox/storage/x.py"], **none) == [
         "tests/unit"
     ]
-    assert mod.affected(["tests/conftest.py"], **none) == ["tests/unit"]
+    assert mod.affected(["conftest.py"], **none) == ["tests/unit"]
     assert mod.affected(["pyproject.toml"], **none) == ["tests/unit"]
 
 
@@ -91,3 +91,10 @@ def test_affected_lockfile_runs_everything():
     plugins = ["plugins/echo/tests"]
     got = mod.affected(["uv.lock"], exists=ANY, plugin_tests=lambda: plugins)
     assert got == ["plugins/echo/tests", "tests/e2e", "tests/unit"]
+
+
+def test_no_base_selects_what_a_core_change_selects():
+    plugins = ["plugins/echo/tests"]
+    core = mod.affected(["src/debox/core/catalog.py"], exists=ANY, plugin_tests=lambda: plugins)
+    assert mod.everything_selection(exists=ANY, plugin_tests=lambda: plugins) == core
+    assert core == ["plugins/echo/tests", "tests/unit"]

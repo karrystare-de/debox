@@ -119,9 +119,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
   `tests/integration/` marked `integration` plus the engine marker (`oracle`, `postgres`,
   `sftp`). A toolkit tool's or utility's tests live in its own `tests/` folder
   (`toolkit/utils/<name>/tests/test_<name>.py`); the kit's own tests and the shared harness
-  (`tool_harness.py`) live in `toolkit/tests/`.
+  (`tool_harness.py`) live in `toolkit/tests/`. A plugin's tests live in `plugins/<name>/tests/`.
 - Unit tests need no network, no database and no driver: inject fake adapters or fake
-  drivers. Use `tmp_path` and a temporary `DEBOX_HOME`.
+  drivers. Use `tmp_path`; the root `conftest.py` gives every test a temporary `DEBOX_HOME`.
 - Test behaviour through the Dispatcher when you test an operation end to end; drive a
   handler directly only for lifecycle and edge cases.
 - Cover the failure paths: invalid input, refused permission, partial init, and that no

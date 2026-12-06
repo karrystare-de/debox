@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parents[3]
@@ -46,3 +47,13 @@ def test_plugin_readme_keeps_hand_written_notes(tmp_path):
 
 def test_repo_plugin_readmes_are_current():
     assert gen.sync(ROOT / "plugins", check=True) == []
+
+
+def test_check_names_the_fix_command(tmp_path, capsys, monkeypatch):
+    plugins = _copy_echo(tmp_path)
+    monkeypatch.setattr(gen, "PLUGINS", plugins)
+    monkeypatch.setattr(sys, "argv", ["gen_plugin_readmes.py", "--check"])
+    assert gen.main() == 1
+    out = capsys.readouterr().out
+    assert "plugins/echo/README.md: differs" in out
+    assert "uv run python scripts/gen_plugin_readmes.py" in out

@@ -18,6 +18,14 @@ def _plugin_tests() -> list[str]:
     return sorted(p.as_posix() for p in Path("plugins").glob("*/tests") if p.is_dir())
 
 
+def everything_selection(
+    exists: Callable[[str], bool] = lambda p: Path(p).exists(),
+    plugin_tests: Callable[[], list[str]] = _plugin_tests,
+) -> list[str]:
+    """What a core change selects: every unit test and every plugin's tests."""
+    return sorted(x for x in {ALL, *plugin_tests()} if exists(x))
+
+
 def affected(
     changed: list[str],
     exists: Callable[[str], bool] = lambda p: Path(p).exists(),
@@ -33,7 +41,7 @@ def affected(
         p = PurePosixPath(c).parts
         if c in {"pyproject.toml", "uv.lock"}:
             everything = True
-        elif c == "tests/conftest.py":
+        elif c == "conftest.py":
             core = True
         elif p[:1] == ("scripts",) and c.endswith(".py"):
             picked.add("tests/unit/core")
@@ -56,7 +64,7 @@ def affected(
             elif exists(f"tests/unit/{p[2]}"):
                 picked.add(f"tests/unit/{p[2]}")
     if everything or core:
-        picked = {x for x in picked if x == E2E} | {ALL, *plugin_tests()}
+        picked = {x for x in picked if x == E2E} | set(everything_selection(exists, plugin_tests))
     if everything:
         picked.add(E2E)
     return sorted(x for x in picked if exists(x))
@@ -85,8 +93,8 @@ def _changed() -> list[str] | None:
 if __name__ == "__main__":
     changed = _changed()
     if changed is None:
-        print(f"no base ref ({BASE}) found: selecting all unit tests", file=sys.stderr)
-        sel = [ALL]
+        print(f"no base ref ({BASE}) found: selecting all unit and plugin tests", file=sys.stderr)
+        sel = everything_selection()
     else:
         sel = affected(changed)
     if sel:

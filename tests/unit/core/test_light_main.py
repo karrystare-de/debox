@@ -48,11 +48,25 @@ def blocked_drivers():
         sys.modules.update(saved_modules)
 
 
+def _light_submodules(package: str) -> list[str]:
+    """Every module of the plugin outside `types/` (and tests), `__init__` excluded."""
+    folder = ROOT / "plugins" / package.removeprefix("debox_") / "src" / package
+    names = []
+    for f in sorted(folder.rglob("*.py")):
+        rel = f.relative_to(folder).with_suffix("")
+        if "types" in rel.parts or "tests" in rel.parts or rel.name == "__init__":
+            continue
+        names.append(".".join([package, *rel.parts]))
+    return names
+
+
 def test_plugins_import_without_drivers(blocked_drivers, capsys):
     packages = _plugin_packages()
     assert "debox_echo" in packages  # internal plugins count too
     for package in packages:
         assert importlib.import_module(package).MODULE.name
+        for submodule in _light_submodules(package):
+            importlib.import_module(submodule)
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("duckdb")
 

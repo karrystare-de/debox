@@ -59,20 +59,23 @@ def check(root: Path, plugins: Path | None = None) -> list[str]:
     for src in sorted(plugins.glob("*/src/debox_*")) if plugins else []:
         name = src.name.removeprefix(PLUGIN_PREFIX)
         for f in sorted(src.rglob("*.py")):
-            out += _check_file(f, f.relative_to(src), name, plugin=True, label=f"{name}/")
+            shown = f.relative_to(plugins.parent).as_posix()  # path from the repo root
+            out += _check_file(f, f.relative_to(src), name, plugin=True, shown=shown)
     return out
 
 
-def _check_file(f: Path, rel: Path, mod: str, *, plugin: bool, label: str = "") -> list[str]:
-    """`mod` is the module (or plugin) name; `rel` is relative to its package directory."""
+def _check_file(f: Path, rel: Path, mod: str, *, plugin: bool, shown: str = "") -> list[str]:
+    """`mod` is the module (or plugin) name; `rel` is relative to its package directory;
+    `shown` is the path to print (default: `rel`)."""
     out: list[str] = []
     in_types = "types" in rel.parts[1:-1] if not plugin else "types" in rel.parts[:-1]
     top = f"{PLUGIN_PREFIX}{mod}" if plugin else "debox"
     tree = ast.parse(f.read_text(encoding="utf-8"))
-    out += _bypasses(tree, label + rel.as_posix(), mod)
+    shown = shown or rel.as_posix()
+    out += _bypasses(tree, shown, mod)
     for name, names in _imports(tree, list(rel.parts[:-1]), top):
         parts = name.split(".")
-        where = f"{label}{rel.as_posix()}: imports {name or '.'}"
+        where = f"{shown}: imports {name or '.'}"
         if not name:
             out.append(f"{where} (relative import beyond the {top} package)")
         elif parts[0] == "debox" and len(parts) > 1 or name == "debox" and names:
@@ -96,8 +99,13 @@ def _check_file(f: Path, rel: Path, mod: str, *, plugin: bool, label: str = "") 
             allowed = DRIVER_MODULES.get(parts[0])
             if plugin and parts[0] in MAIN_ONLY:
                 allowed = set()  # keyring lives in main's vault; no plugin may use it
-            if allowed is not None and mod not in allowed:
-                out.append(f"{where} (fix: use it only in {sorted(allowed) or 'main'})")
+            if plugin and parts[0] in MAIN_ONLY:
+                out.append(
+                    f"{where} (fix: {parts[0]} belongs to main's vault; "
+                    "a plugin gets secrets from the vault, through the planner)"
+                )
+            elif allowed is not None and mod not in allowed:
+                out.append(f"{where} (fix: use it only in {sorted(allowed)})")
             elif not in_types and (plugin or allowed is None or parts[0] in TYPES_ONLY):
                 out.append(f"{where} (fix: move it into {mod}/types/<engine>/)")
     return out

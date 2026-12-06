@@ -88,9 +88,10 @@ def current_notes(text: str) -> str | None:
     return text[start + len(NOTES_BEGIN) : end]
 
 
-def sync(plugins: Path = PLUGINS, *, check: bool) -> list[str]:
+def sync(plugins: Path | None = None, *, check: bool) -> list[str]:
     """Names of plugins whose README differs (rewritten unless `check`)."""
     stale = []
+    plugins = plugins or PLUGINS
     for pyproject in sorted(plugins.glob("*/pyproject.toml")):
         name = pyproject.parent.name
         path = pyproject.parent / "README.md"
@@ -111,6 +112,8 @@ def main() -> int:
     stale = sync(check=args.check)
     for name in stale:
         print(f"plugins/{name}/README.md: {'differs' if args.check else 'updated'}")
+    if args.check and stale:
+        print("fix: run `uv run python scripts/gen_plugin_readmes.py` and commit the result")
     return 1 if args.check and stale else 0
 
 
