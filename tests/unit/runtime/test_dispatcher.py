@@ -606,7 +606,7 @@ def test_history_gets_scalar_history_keys_only():
 
         def on_handle(self, request):
             report = {"count": 2, "label": "ok", "long": "x" * 201, "lines": ["pw=1"], "x": 1}
-            return Outcome(report=report)
+            return Outcome(report=report, metrics={"rows": 3, "ratio": 0.5, "who": "pw=1"})
 
     seen = []
 
@@ -619,6 +619,7 @@ def test_history_gets_scalar_history_keys_only():
     res = d.dispatch("c.report")
     assert len(res.report) == 5  # the caller gets everything
     assert dict(seen[0].report) == {"count": 2, "label": "ok"}
+    assert dict(seen[0].metrics) == {"rows": 3, "ratio": 0.5}  # numbers only
 
 
 def test_unrecorded_operations_skip_the_store():

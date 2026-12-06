@@ -295,7 +295,7 @@ def test_doctor_reports_interrupted_runs(s, capsys):
     doc = s.dispatch("runs.doctor")
     assert doc.ok and doc.report["interrupted"] == 1 and doc.report["bytes"] > 0
     (w,) = doc.warnings
-    assert w.code == "RUNS_INTERRUPTED" and "debox runs gc" in w.hint
+    assert w.code == "RUNS_INTERRUPTED" and "debox runs gc" in w.hint and "--all" not in w.hint
     main(["doctor"])
     assert "runs.doctor" in capsys.readouterr().out
 

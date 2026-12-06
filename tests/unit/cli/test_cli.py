@@ -313,8 +313,13 @@ def test_doctor_without_checks(capsys, monkeypatch):
 
 
 def test_doctor_without_tenant_says_how_to_make_one(capsys):
-    code, out, _ = run(capsys, "doctor")  # runs.doctor needs a tenant
-    assert code == 2 and "runs.doctor" in out and "debox tenant create" in out
+    code, out, _ = run(capsys, "doctor")  # a fresh install: checks that need a tenant skip
+    assert code == 0 and "runs.doctor: skipped" in out and "debox tenant create" in out
+    assert "1 skipped" in out
+    code, out, _ = run(capsys, "--json", "doctor")
+    (res,) = json.loads(out)["doctors"]
+    assert code == 0 and res["status"] == "success"
+    assert res["warnings"][0]["code"] == "SKIPPED_NO_TENANT"
 
 
 def test_cli_builds_one_session(dummy, acme, monkeypatch, capsys):

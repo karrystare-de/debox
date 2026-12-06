@@ -323,7 +323,7 @@ class Doctor(_Runs):
                 Issue(
                     "RUNS_INTERRUPTED",
                     f"{stuck} run(s) never finished (their process ended)",
-                    "See them: debox runs list --status interrupted --all; old ones go with: "
+                    "See them: debox runs list --status interrupted; old ones go with: "
                     "debox runs gc",
                 )
             )

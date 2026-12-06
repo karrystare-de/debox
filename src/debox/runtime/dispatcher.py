@@ -440,7 +440,8 @@ def _for_history(result: DispatchResult, keys: tuple[str, ...]) -> DispatchResul
         )
 
     report = {k: result.report[k] for k in keys if k in result.report and short(result.report[k])}
-    return dataclasses.replace(result, report=report)
+    metrics = {k: v for k, v in result.metrics.items() if isinstance(v, bool | int | float)}
+    return dataclasses.replace(result, report=report, metrics=metrics)
 
 
 def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:
