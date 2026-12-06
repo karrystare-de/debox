@@ -5,23 +5,9 @@ name: SFTP integration
 # SFTP relies on (transfer handlers, runtime, dependencies), start it by
 # hand: Actions -> SFTP integration -> Run workflow, or
 # `gh workflow run sftp.yml --ref <branch>`.
+# Disabled: its integration tests were removed by the rewrite; re-enabled in Phase 6.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "src/debox/modules/transfer/types/sftp.py"
-      - "src/debox/modules/transfer/handlers.py"
-      - "connections/sftp/**"
-      - "tests/integration/sftp/**"
-      - ".github/workflows/sftp.yml"
-  pull_request:
-    paths:
-      - "src/debox/modules/transfer/types/sftp.py"
-      - "src/debox/modules/transfer/handlers.py"
-      - "connections/sftp/**"
-      - "tests/integration/sftp/**"
-      - ".github/workflows/sftp.yml"
 
 permissions:
   contents: read

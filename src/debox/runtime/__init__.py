@@ -1,16 +1,12 @@
-"""Handler dispatch runtime.
-
-Project rule: everything beyond unit tests and direct library calls runs through the
-Dispatcher, so it can see and manage what is active. Handlers have an explicit
-lifecycle (init, handle, shutdown) and an observable state.
-"""
+"""debox.runtime: handlers, the Dispatcher and ModuleSpec."""
 
 from debox.runtime.dispatcher import (
-    ActiveRun,
+    MAX_DEPTH,
     Dispatcher,
-    DispatcherClosedError,
-    DispatchResult,
-    HandlerInfo,
+    NullRunStore,
+    OperationInfo,
+    RunStore,
+    operation_info,
 )
 from debox.runtime.handler import (
     Handler,
@@ -20,19 +16,24 @@ from debox.runtime.handler import (
     HandlerStateError,
     Outcome,
     Request,
+    SafetyTier,
 )
+from debox.runtime.module import ModuleSpec
 
 __all__ = [
-    "ActiveRun",
-    "DispatchResult",
+    "MAX_DEPTH",
     "Dispatcher",
-    "DispatcherClosedError",
     "Handler",
     "HandlerContext",
     "HandlerError",
-    "HandlerInfo",
     "HandlerState",
     "HandlerStateError",
+    "ModuleSpec",
+    "NullRunStore",
+    "OperationInfo",
     "Outcome",
     "Request",
+    "RunStore",
+    "SafetyTier",
+    "operation_info",
 ]

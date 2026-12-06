@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import dataclasses
+import difflib
+import json
+import math
+import types
+import typing
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from debox.core.config import _hint, _hints, _name, check_type
+from debox.core.errors import DeboxError, ErrorCategory
+
+_TRUE = {"true", "yes", "1"}
+_FALSE = {"false", "no", "0"}
+_REDACTED = "<redacted>"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Params:
+    """Frozen base for operation params. Field metadata keys: help, secret, complete,
+    internal (child dispatch only), positional."""
+
+
+@dataclass(frozen=True)
+class FieldInfo:
+    name: str
+    type: Any
+    required: bool
+    default: Any
+    help: str
+    choices: tuple | None
+    secret: bool
+    complete: str | None
+    positional: bool = False
+
+
+def _required(f: dataclasses.Field) -> bool:
+    return f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+
+
+def describe(cls: type[Params]) -> list[FieldInfo]:
+    """Public fields in declaration order (internal fields are hidden)."""
+    hints = _hints(cls)
+    out = []
+    for f in dataclasses.fields(cls):
+        if f.metadata.get("internal"):
+            continue
+        ann = hints[f.name]
+        default = None if f.default is dataclasses.MISSING else f.default
+        if f.default_factory is not dataclasses.MISSING:
+            default = f.default_factory()
+        out.append(
+            FieldInfo(
+                name=f.name,
+                type=ann,
+                required=_required(f),
+                default=default,
+                help=f.metadata.get("help", ""),
+                choices=typing.get_args(ann) if typing.get_origin(ann) is Literal else None,
+                secret=bool(f.metadata.get("secret")),
+                complete=f.metadata.get("complete"),
+                positional=bool(f.metadata.get("positional")),
+            )
+        )
+    return out
+
+
+def _candidates(annotation: Any) -> list[Any]:
+    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+        return list(typing.get_args(annotation))
+    return [annotation]
+
+
+def _coerce(value: str, annotation: Any) -> Any:
+    """Best-effort CLI string -> annotated type; returns value unchanged if nothing fits."""
+    if check_type(value, annotation):  # so `str | None` keeps the word "none" as a string
+        return value
+    for a in _candidates(annotation):
+        if a is type(None) and value.lower() in ("none", "null"):
+            return None
+        if typing.get_origin(a) is Literal:
+            for lit in typing.get_args(a):
+                if str(lit) == value:
+                    return lit
+        origin = typing.get_origin(a) or a
+        try:
+            if a is bool and value.lower() in _TRUE | _FALSE:
+                return value.lower() in _TRUE
+            if a is int:
+                return int(value)
+            if a is float:
+                f = float(value)
+                if math.isfinite(f):  # nan/inf stay a str and fail the type check
+                    return f
+                continue
+            if isinstance(origin, type) and issubclass(
+                origin, Mapping | Sequence | set | frozenset
+            ):
+                parsed = json.loads(value)
+                if origin in (tuple, set, frozenset) and isinstance(parsed, list):
+                    parsed = origin(parsed)
+                return parsed
+        except ValueError:
+            continue
+    return value
+
+
+def check_cli(text: str, annotation: Any) -> str | None:
+    """None if CLI text converts to `annotation`, else what was expected ('expected int')."""
+    return (
+        None
+        if check_type(_coerce(text, annotation), annotation)
+        else f"expected {_name(annotation)}"
+    )
+
+
+def _cli_hint(key: str, annotation: Any) -> str:
+    cands = _candidates(annotation)
+    if any(
+        isinstance(typing.get_origin(a) or a, type)
+        and issubclass(typing.get_origin(a) or a, Mapping | Sequence | set | frozenset)
+        and a not in (str, bytes)
+        for a in cands
+    ):
+        return f'Pass `{key}` as JSON, e.g. --{key} \'["a", "b"]\' or --{key} \'{{"k": 1}}\'.'
+    if bool in cands:
+        return f"Set `{key}` to one of: true/false/yes/no/1/0."
+    if float in cands:
+        return f"Set `{key}` to a finite number (not nan or inf)."
+    return ""
+
+
+def parse[P: Params](
+    cls: type[P],
+    raw: Mapping[str, Any],
+    *,
+    from_cli: bool = False,
+    caller: str | None = None,
+) -> P:
+    """Build Params from raw input; report every problem at once, never echoing values."""
+    hints = _hints(cls)
+    fields = {f.name: f for f in dataclasses.fields(cls)}
+    allowed = [n for n, f in fields.items() if caller is not None or not f.metadata.get("internal")]
+    problems: list[str] = []
+    fixes: list[str] = []
+    values: dict[str, Any] = {}
+
+    for key, value in raw.items():
+        if key not in fields:
+            near = difflib.get_close_matches(str(key), allowed, n=1)
+            problems.append(f"unknown parameter `{key}`")
+            fixes.append(f"Did you mean `{near[0]}`?" if near else f"Remove `{key}`.")
+        elif key not in allowed:
+            problems.append(f"`{key}` is internal and cannot be set directly")
+            fixes.append(f"Remove `{key}`.")
+        else:
+            if from_cli and isinstance(value, str):
+                value = _coerce(value, hints[key])
+            if check_type(value, hints[key]):
+                values[key] = value
+            else:
+                problems.append(
+                    f"`{key}`: expected {_name(hints[key])}, got {type(value).__name__}"
+                )
+                fixes.append(_cli_hint(key, hints[key]) if from_cli else "")
+                fixes[-1] = fixes[-1] or _hint(value, hints[key], key)
+    for name in allowed:
+        if name not in raw and _required(fields[name]):
+            problems.append(f"missing required parameter `{name}`")
+            fixes.append(f"Pass `{name}` ({_name(hints[name])}).")
+    if problems:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"{cls.__name__}: " + "; ".join(problems),
+            hint=" ".join(fixes) + f" Valid parameters: {', '.join(allowed)}.",
+        )
+    return cls(**values)
+
+
+def sanitize(params: Params) -> dict[str, Any]:
+    """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>'."""
+    return {
+        f.name: _REDACTED
+        if f.metadata.get("secret") or f.name in ("binds", "values")
+        else getattr(params, f.name)
+        for f in dataclasses.fields(params)
+    }

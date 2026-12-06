@@ -1,326 +1,421 @@
-"""The Dispatcher: the single entry point that runs handlers and tracks what is active.
+"""The Dispatcher: the single entry point that runs handlers for one tenant.
 
-- Handlers are registered by operation name with a factory and created lazily.
-- Each handler is initialized once, on first dispatch, and reused until shutdown.
-- Every dispatch gets a run ID and is tracked as an active run while it executes.
-- Failures become a failed ExecutionResult with a category, never a raw traceback.
-- With a ``run_store`` attached, every run is recorded when it starts and when it ends
-  (or is interrupted), and handlers' ``context.progress(...)`` reports are recorded,
-  at most one per ``PROGRESS_INTERVAL``. A failing store never fails the run.
-- ``shutdown()`` stops handlers in reverse start order. Use the dispatcher as a
-  context manager so shutdown also happens on errors, KeyboardInterrupt and SystemExit.
+- Modules register their handlers through a ModuleSpec; handlers start lazily, once.
+- Params are parsed into the handler's `params_cls` before `on_handle`.
+- Refusals before a handler runs (unknown operation, bad params, archived tenant, ...) come
+  back as a failed result and are not recorded: nothing ran.
+- Runs are recorded through the injected RunStore; a failing store never fails the run.
+- Unexpected exceptions become INTERNAL with the exception type only: driver messages can
+  carry DSNs or bound values.
+- `close()` shuts down every handler whose init ran, newest first.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import difflib
 import logging
+import os
+import sys
 import threading
-import time
-import uuid
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from types import MappingProxyType
+import traceback
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Protocol
 
-from debox.contracts import ErrorCategory, ExecutionResult, Issue, Status, Target
-from debox.runtime.handler import (
-    Handler,
-    HandlerContext,
-    HandlerError,
-    HandlerState,
-    Outcome,
-    Request,
-)
+from debox.contracts import DispatchResult, Issue, Status
+from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import new_id
+from debox.core.params import Params, parse, sanitize
+from debox.core.tenant import TenantContext, debox_home, tenant_required, tenant_statuses
+from debox.runtime.handler import Handler, HandlerContext, Outcome, Request, SafetyTier
+from debox.runtime.module import ModuleSpec
 
 log = logging.getLogger("debox.dispatcher")
 
-HandlerFactory = Callable[[], Handler]
-PROGRESS_INTERVAL = timedelta(seconds=10)
+MAX_DEPTH = 8  # child dispatch nesting; deeper means a cycle
+SAFETY_TIERS = ("S0", "S1", "S2")
 
 
 class RunStore(Protocol):
-    """Persistent run history (``debox.runs.store.RunStore``)."""
+    """Run history (implemented by the `runs` module). `params` arrive already sanitized
+    (secret fields and binds redacted); in-process values never reach the store."""
 
     def started(
-        self, request: Request, *, safety_tier: str | None, attempt_of: str | None
+        self,
+        *,
+        run_id: str,
+        operation: str,
+        module: str,
+        safety_tier: str,
+        caller: str | None,
+        parent_run_id: str | None,
+        environment: str | None,
+        params: dict[str, Any],
     ) -> None: ...
 
-    def progress(self, run_id: str, counters: Mapping[str, int | float]) -> None: ...
-
-    def finished(self, result: ExecutionResult) -> None: ...
+    def finished(self, result: DispatchResult) -> None: ...
 
     def cancelled(self, run_id: str, reason: str) -> None: ...
 
 
-@dataclass(frozen=True)
-class DispatchResult:
-    result: ExecutionResult
-    report: Mapping[str, Any]
-    value: Any = field(default=None, compare=False, repr=False)  # in-process only
+class NullRunStore:
+    """Records nothing (tests, tenant commands)."""
+
+    def started(self, **run: Any) -> None:
+        pass
+
+    def finished(self, result: DispatchResult) -> None:
+        pass
+
+    def cancelled(self, run_id: str, reason: str) -> None:
+        pass
 
 
 @dataclass(frozen=True)
-class HandlerInfo:
+class OperationInfo:
     name: str
-    state: HandlerState
+    module: str
+    safety_tier: SafetyTier
+    help: str
+    params_cls: type[Params]
+    needs_tenant: bool
+    dry_run: bool  # params_cls takes `dry_run`
 
 
-@dataclass(frozen=True)
-class ActiveRun:
-    run_id: str
-    operation: str
-    started_at: datetime
+def operation_info(h: type[Handler]) -> OperationInfo:
+    return OperationInfo(
+        h.name,
+        h.module,
+        h.safety_tier,
+        next(iter((h.__doc__ or "").strip().splitlines()), ""),
+        h.params_cls,
+        h.needs_tenant,
+        any(f.name == "dry_run" for f in dataclasses.fields(h.params_cls)),
+    )
 
 
-class DispatcherClosedError(RuntimeError):
-    """dispatch() was called after shutdown()."""
+def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
+    return DeboxError(category, code, message, hint)
 
 
 class Dispatcher:
     def __init__(
         self,
-        settings: Mapping[str, Any] | None = None,
-        *,
-        logger: logging.Logger | None = None,
-        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-        new_run_id: Callable[[], str] = lambda: uuid.uuid4().hex,
-        run_store: RunStore | None = None,
+        tenant: TenantContext | None,
+        configs: Mapping[str, ModuleConfig],
+        run_store: RunStore,
     ) -> None:
-        self._settings = MappingProxyType(dict(settings or {}))
-        self._logger = logger or logging.getLogger("debox")
-        self._clock = clock
-        self._new_run_id = new_run_id
+        self.tenant = tenant
+        self._configs = dict(configs)
+        self._store = run_store
         self._lock = threading.RLock()
-        self._factories: dict[str, HandlerFactory] = {}
-        self._tiers: dict[str, str | None] = {}
-        self._handlers: dict[str, Handler] = {}  # insertion order == start order
-        self._runs: dict[str, ActiveRun] = {}
-        self._run_store = run_store
-        self._current: dict[str, str] = {}  # operation -> run_id (a handler runs one at a time)
-        self._last_progress: dict[str, datetime] = {}
+        self._specs: dict[str, ModuleSpec] = {}
+        self._ops: dict[str, type[Handler]] = {}
+        self._ready: dict[str, Handler] = {}
+        self._started: list[Handler] = []  # every handler whose init ran, in start order
+        self._failed: dict[str, Handler] = {}  # last failed init per operation
+        self._runs: ContextVar[tuple[str, ...]] = ContextVar(f"debox-runs-{id(self)}", default=())
         self._closed = False
 
     # -- registry ---------------------------------------------------------------------
 
-    def register(
-        self, name: str, factory: HandlerFactory, *, safety_tier: str | None = None
-    ) -> None:
+    def register(self, spec: ModuleSpec) -> None:
         with self._lock:
-            if name in self._factories:
-                raise ValueError(f"operation already registered: {name}")
-            self._factories[name] = factory
-            self._tiers[name] = safety_tier
+            if spec.name in self._specs:
+                raise _err(
+                    ErrorCategory.INTERNAL,
+                    "MODULE_EXISTS",
+                    f"module {spec.name!r} is already registered",
+                    "Register each module once per dispatcher.",
+                )
+            cfg = self._configs.get(spec.name)
+            if cfg is not None and not isinstance(cfg, spec.config_cls):
+                raise _err(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_CONFIG",
+                    f"config for module {spec.name!r} is a {type(cfg).__name__}",
+                    f"Pass a {spec.config_cls.__name__} for module `{spec.name}`.",
+                )
+            names = set()
+            for h in spec.handlers:
+                if getattr(h, "module", None) != spec.name:
+                    raise _err(
+                        ErrorCategory.INTERNAL,
+                        "HANDLER_MODULE_MISMATCH",
+                        f"handler {h.__name__} has module {getattr(h, 'module', None)!r}",
+                        f"Set `module = {spec.name!r}` on {h.__name__}.",
+                    )
+                if getattr(h, "safety_tier", None) not in SAFETY_TIERS:
+                    raise _err(
+                        ErrorCategory.INTERNAL,
+                        "INVALID_SAFETY_TIER",
+                        f"handler {h.__name__} has safety_tier {getattr(h, 'safety_tier', None)!r}",
+                        f"Set `safety_tier` to one of: {', '.join(SAFETY_TIERS)}.",
+                    )
+                if h.name in self._ops or h.name in names:
+                    raise _err(
+                        ErrorCategory.INTERNAL,
+                        "OPERATION_EXISTS",
+                        f"operation {h.name!r} is already registered",
+                        "Give each handler a unique `<module>.<operation>` name.",
+                    )
+                names.add(h.name)
+            self._specs[spec.name] = spec
+            self._ops.update({h.name: h for h in spec.handlers})
 
-    def register_handler(self, handler_cls: type[Handler]) -> None:
-        self.register(handler_cls.name, handler_cls, safety_tier=handler_cls.safety_tier)
-
-    def safety_tier(self, operation: str) -> str | None:
-        """The declared safety tier of a registered operation, without starting it."""
+    def operations(self) -> list[OperationInfo]:
+        """Every registered operation with its one-line help (for the CLI and completion)."""
         with self._lock:
-            return self._tiers.get(operation)
-
-    def operations(self) -> list[str]:
-        with self._lock:
-            return sorted(self._factories)
-
-    # -- monitoring -------------------------------------------------------------------
-
-    def handlers(self) -> list[HandlerInfo]:
-        with self._lock:
-            return [HandlerInfo(name, h.state) for name, h in self._handlers.items()]
-
-    def active_runs(self) -> list[ActiveRun]:
-        with self._lock:
-            return list(self._runs.values())
-
-    @property
-    def closed(self) -> bool:
-        return self._closed
+            return [operation_info(h) for _, h in sorted(self._ops.items())]
 
     # -- dispatch ---------------------------------------------------------------------
 
     def dispatch(
+        self, operation: str, /, value: Any = None, *, from_cli: bool = False, **raw: Any
+    ) -> DispatchResult:
+        """Run `operation` with keyword params. `value` is in-process input (e.g. an Arrow
+        table) that is never recorded. Never raises DeboxError: failures are in the result.
+
+        Top-level calls have no caller; only child dispatch (`HandlerContext.dispatch`) sets
+        one, so a caller cannot be forged from outside a handler."""
+        return self._dispatch(operation, value, None, None, from_cli, raw)
+
+    def _dispatch(
         self,
         operation: str,
-        params: Mapping[str, Any] | None = None,
-        *,
-        target: Target | None = None,
-        attempt_of: str | None = None,
-        value: Any = None,
+        value: Any,
+        caller: str | None,
+        parent_run_id: str | None,
+        from_cli: bool,
+        raw: dict[str, Any],
     ) -> DispatchResult:
-        """Run ``operation``. ``attempt_of`` links a retry to the run it repeats; ``value``
-        is in-process input (e.g. an Arrow table) that is never recorded."""
-        run_id = self._new_run_id()
-        started_at = self._clock()
-        t0 = time.monotonic()
-        request = Request(operation, run_id, MappingProxyType(dict(params or {})), target, value)
-
-        def finish(outcome: Outcome, version: str) -> DispatchResult:
-            result = ExecutionResult(
-                tool=operation,
-                tool_version=version,
-                run_id=run_id,
-                status=outcome.status,
-                started_at=started_at,
-                duration_ms=int((time.monotonic() - t0) * 1000),
-                target=outcome.target or target,
-                metrics=dict(outcome.metrics),
-                warnings=outcome.warnings,
-                errors=outcome.errors,
-                artifacts=outcome.artifacts,
-                safety_tier=self.safety_tier(operation),
-            )
-            return DispatchResult(result, MappingProxyType(dict(outcome.report)), outcome.value)
-
-        with self._lock:
-            if self._closed:
-                raise DispatcherClosedError("dispatcher has been shut down")
-            self._runs[run_id] = ActiveRun(run_id, operation, started_at)
+        run_id = new_id()
+        runs = self._runs.get()
+        try:
+            cls = self._preflight(operation, depth=len(runs))
+            params = parse(cls.params_cls, raw, from_cli=from_cli, caller=caller)
+        except DeboxError as exc:
+            return DispatchResult(run_id, operation, Status.FAILED, errors=(Issue.from_error(exc),))
+        request = Request(run_id, operation, params, value, caller, parent_run_id)
         self._record(
-            "started", request, safety_tier=self.safety_tier(operation), attempt_of=attempt_of
+            "started",
+            run_id=run_id,
+            operation=operation,
+            module=cls.module,
+            safety_tier=cls.safety_tier,
+            caller=caller,
+            parent_run_id=parent_run_id,
+            environment=self.tenant.environment if self.tenant else None,
+            params=sanitize(params),
         )
+        token = self._runs.set((*runs, run_id))
         try:
             try:
-                handler = self._acquire(operation)
-            except HandlerError as exc:
-                out = finish(_failed(exc.to_issue()), _version_of(self._factories.get(operation)))
-                self._record("finished", out.result)
-                return out
-            with self._lock:
-                self._current[operation] = run_id
-            try:
-                outcome = handler.handle(request)
-            except HandlerError as exc:
-                outcome = _failed(exc.to_issue())
-            except Exception as exc:  # unexpected bug in a handler
-                self._logger.debug("unhandled error in %s", operation, exc_info=True)
-                outcome = _failed(_unexpected(exc, "handle"))
-            out = finish(outcome, handler.version)
-            self._record("finished", out.result)
-            return out
+                outcome = self._acquire(cls).handle(request)
+                if not isinstance(outcome, Outcome):
+                    raise TypeError("on_handle must return an Outcome")
+            except DeboxError as exc:
+                outcome = Outcome(Status.FAILED, errors=(Issue.from_error(exc),))
+            except Exception as exc:  # a bug in a handler: report the type only
+                _debug_trace(exc, operation, run_id)
+                outcome = Outcome(
+                    Status.FAILED,
+                    errors=(
+                        Issue(
+                            "UNEXPECTED_ERROR",
+                            f"{type(exc).__name__} in {operation}",
+                            f"This is a bug in debox; report it with run id {run_id}.",
+                            ErrorCategory.INTERNAL,
+                        ),
+                    ),
+                )
+            result = _result(run_id, operation, outcome)
+            self._record("finished", result)
+            return result
         except BaseException as exc:  # Ctrl-C, SIGTERM: the run did not finish
             self._record("cancelled", run_id, type(exc).__name__)
             raise
         finally:
-            with self._lock:
-                self._runs.pop(run_id, None)
-                if self._current.get(operation) == run_id:
-                    del self._current[operation]
-                self._last_progress.pop(run_id, None)
+            self._runs.reset(token)
 
-    def _record(self, event: str, *args: Any, **kwargs: Any) -> None:
-        if self._run_store is None:
-            return
-        try:
-            getattr(self._run_store, event)(*args, **kwargs)
-        except Exception as exc:  # history must never break the run itself
-            self._logger.warning("run history: %s failed (%s)", event, type(exc).__name__)
-            self._logger.debug("run history failure", exc_info=True)
+    def _child(
+        self, module: str, operation: str, value: Any, params: dict[str, Any]
+    ) -> DispatchResult:
+        runs = self._runs.get()
+        parent = runs[-1] if runs else None
+        return self._dispatch(operation, value, module, parent, False, params)
 
-    def _progress(self, operation: str, counters: Mapping[str, int | float]) -> None:
-        now = self._clock()
-        with self._lock:
-            run_id = self._current.get(operation)
-            if run_id is None:
-                return
-            last = self._last_progress.get(run_id)
-            if last is not None and now - last < PROGRESS_INTERVAL:
-                return
-            self._last_progress[run_id] = now
-        self._record("progress", run_id, dict(counters))
-
-    def _acquire(self, operation: str) -> Handler:
-        """Return an initialized handler, creating and initializing it on first use."""
-        with self._lock:
-            handler = self._handlers.get(operation)
-            if handler is not None and handler.state is HandlerState.READY:
-                return handler
-            if handler is not None:
-                # BUSY (re-entrant/concurrent use) or a terminal state.
-                raise HandlerError(
-                    ErrorCategory.EXECUTION,
-                    "HANDLER_UNAVAILABLE",
-                    f"handler {operation} is {handler.state.value}",
-                )
-            factory = self._factories.get(operation)
-            if factory is None:
-                raise HandlerError(
-                    ErrorCategory.UNSUPPORTED,
-                    "UNKNOWN_OPERATION",
-                    f"unknown operation {operation!r}",
-                )
-            handler = factory()
-            self._handlers[operation] = handler
-            context = HandlerContext(
-                settings=self._settings,
-                logger=self._logger.getChild(operation),
-                progress=lambda **counters: self._progress(operation, counters),
+    def _check_open(self) -> None:
+        if self._closed:
+            raise _err(
+                ErrorCategory.INTERNAL,
+                "DISPATCHER_CLOSED",
+                "this dispatcher has been closed",
+                "Open a new session.",
             )
+
+    def _preflight(self, operation: str, depth: int) -> type[Handler]:
+        self._check_open()
+        cls = self._ops.get(operation)
+        if cls is None:
+            raise self._unknown(operation)
+        if cls.needs_tenant and self.tenant is None:
+            raise tenant_required(sorted(tenant_statuses(debox_home())))
+        if cls.needs_tenant and self.tenant.archived and cls.safety_tier != "S0":
+            raise _err(
+                ErrorCategory.PERMISSION,
+                "TENANT_ARCHIVED",
+                f"tenant {self.tenant.name!r} is archived; {operation} would change it",
+                f"debox tenant unarchive {self.tenant.name}",
+            )
+        if depth > MAX_DEPTH:
+            raise _err(
+                ErrorCategory.INTERNAL,
+                "DISPATCH_TOO_DEEP",
+                f"{operation}: child dispatch nested deeper than {MAX_DEPTH}",
+                "An operation probably calls itself in a cycle; check its child dispatches.",
+            )
+        return cls
+
+    def _unknown(self, operation: str) -> DeboxError:
+        mod = operation.split(".")[0]
+        names = sorted(self._ops)
+        mods = sorted({n.split(".")[0] for n in names})
+        ops = [n for n in names if n.split(".")[0] == mod]
+        # within the module first, then over every full name ("bb.child", "echo")
+        near = difflib.get_close_matches(operation, ops, n=1) or difflib.get_close_matches(
+            operation, names, n=1
+        )
+        listing = (
+            f"Operations in `{mod}`: {', '.join(ops)}."
+            if ops
+            else f"Modules: {', '.join(mods) or '(none registered)'}."
+        )
+        return _err(
+            ErrorCategory.NOT_FOUND,
+            "UNKNOWN_OPERATION",
+            f"unknown operation {operation!r}",
+            (f"Did you mean `{near[0]}`? " if near else "") + listing,
+        )
+
+    def _acquire(self, cls: type[Handler]) -> Handler:
+        """The handler for `cls`, initialized on first use. A failed init is retried on the
+        next dispatch with a fresh instance; the failed one is still shut down at close()."""
+        # shortcut: one dispatcher lock is held during on_init, so a slow init blocks other
+        # threads, and an init that waits on a thread which dispatches deadlocks; upgrade to
+        # per-operation init locks when sessions are used from several threads.
+        with self._lock:
+            self._check_open()  # close() may have run since preflight
+            handler = self._ready.get(cls.name)
+            if handler is not None:
+                return handler
+            failed = self._failed.pop(cls.name, None)
+            if failed is not None:  # retry: release the previous failed attempt first
+                self._started.remove(failed)
+                try:
+                    failed.shutdown()
+                except Exception as exc:
+                    log.warning("shutdown of failed %s: %s", cls.name, type(exc).__name__)
+            config = self._configs.get(cls.module)
+            if config is None:
+                config = self._specs[cls.module].config_cls()
+            handler = cls()
+            self._started.append(handler)
             try:
-                handler.init(context)
-            except HandlerError:
-                # Drop it so a later dispatch can retry (e.g. after a driver is installed).
-                del self._handlers[operation]
+                handler.init(HandlerContext(self.tenant, config, cls.module, self))
+            except DeboxError:
+                self._failed[cls.name] = handler
                 raise
             except Exception as exc:
-                del self._handlers[operation]
-                self._logger.debug("init failed for %s", operation, exc_info=True)
-                issue = _unexpected(exc, "init")
-                raise HandlerError(ErrorCategory.EXECUTION, issue.code, issue.message) from exc
-            except BaseException:
-                del self._handlers[operation]
-                raise
-            log.debug("started handler %s", operation)
+                self._failed[cls.name] = handler
+                _debug_trace(exc, cls.name, "init")
+                raise _err(
+                    ErrorCategory.INTERNAL,
+                    "HANDLER_INIT_FAILED",
+                    f"{type(exc).__name__} while starting {cls.name}",
+                    "Check the module's config and drivers (debox doctor), then retry.",
+                ) from exc
+            self._ready[cls.name] = handler
             return handler
+
+    def _record(self, event: str, *args: Any, **kwargs: Any) -> None:
+        try:
+            getattr(self._store, event)(*args, **kwargs)
+        except Exception as exc:  # history must never break the run itself
+            log.warning("run history: %s failed (%s)", event, type(exc).__name__)
 
     # -- shutdown ---------------------------------------------------------------------
 
-    def shutdown(self) -> list[Issue]:
-        """Stop every started handler, newest first. Returns problems; never raises Exception."""
+    def close(self) -> list[Issue]:
+        """Shut down every started handler, newest first. Idempotent; returns problems."""
         with self._lock:
             self._closed = True
-            handlers = list(reversed(self._handlers.items()))
-        problems: list[Issue] = []
-        for name, handler in handlers:
+            handlers, self._started = self._started[::-1], []
+            self._ready.clear()
+            self._failed.clear()
+        problems = []
+        interrupted: BaseException | None = None
+        for h in handlers:
             try:
-                handler.shutdown()
+                h.shutdown()
             except Exception as exc:
-                self._logger.debug("shutdown failed for %s", name, exc_info=True)
                 problems.append(
                     Issue(
                         "SHUTDOWN_FAILED",
-                        f"{name}: {type(exc).__name__} during shutdown",
-                        ErrorCategory.EXECUTION,
+                        f"{h.name}: {type(exc).__name__} during shutdown",
+                        "Resources may still be open; restart the process if files stay locked.",
+                        ErrorCategory.INTERNAL,
                     )
                 )
+            except BaseException as exc:  # Ctrl-C: still shut down the rest, then re-raise
+                interrupted = interrupted or exc
+        if interrupted is not None:
+            raise interrupted
         return problems
 
     def __enter__(self) -> Dispatcher:
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        for issue in self.shutdown():
-            self._logger.warning("%s", issue.message)
+        for issue in self.close():
+            log.warning("%s", issue.message)
 
 
-def _failed(issue: Issue) -> Outcome:
-    return Outcome(status=Status.FAILED, errors=(issue,))
+def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
+    """With DEBOX_DEBUG=1, print where an unexpected error happened: file:line and function
+    names only, never the exception message or locals (they can carry secrets)."""
+    if os.environ.get("DEBOX_DEBUG") != "1":
+        return
+    lines = [f"debox: {type(exc).__name__} in {operation} (run {run_id})"]
+    lines += [
+        f"  {f.filename}:{f.lineno} in {f.name}" for f in traceback.extract_tb(exc.__traceback__)
+    ]
+    print("\n".join(lines), file=sys.stderr)
 
 
-def _unexpected(exc: Exception, phase: str) -> Issue:
-    # Only the exception type: messages from drivers can carry DSNs or bind values.
-    return Issue(
-        "UNHANDLED_EXCEPTION",
-        f"{type(exc).__name__} during {phase}",
-        ErrorCategory.EXECUTION,
+def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:
+    errors = o.errors
+    if o.status is Status.FAILED and not errors:
+        errors = (
+            Issue(
+                "FAILED_WITHOUT_ERROR",
+                f"{operation} failed without saying why",
+                f"This is a bug in debox; report it with run id {run_id}.",
+                ErrorCategory.INTERNAL,
+            ),
+        )
+    return DispatchResult(
+        run_id,
+        operation,
+        o.status,
+        report=o.report,
+        warnings=o.warnings,
+        errors=errors,
+        metrics=o.metrics,
+        value=o.value,
+        classification=o.classification,
+        artifacts=o.artifacts,
     )
-
-
-def _version_of(factory: HandlerFactory | None) -> str:
-    version = getattr(factory, "version", None)
-    if isinstance(version, str):
-        return version
-    from debox import __version__
-
-    return __version__

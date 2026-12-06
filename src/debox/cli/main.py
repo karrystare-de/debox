@@ -1,0 +1,284 @@
+"""`debox [--tenant T] [--environment E] [--json] <group> <operation> [args]`.
+
+Commands are generated from every registered operation's Params. Everything runs through
+a Session (one Dispatcher), which is always closed, also on Ctrl-C and SIGTERM."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import difflib
+import getpass
+import json
+import re
+import signal
+import sys
+import threading
+from collections.abc import Sequence
+
+import debox
+from debox.cli.complete import SCRIPTS, SHELLS, candidates, groups, is_bool, values
+from debox.cli.render import EXIT, exit_code, flag, issue_lines, render
+from debox.contracts import DispatchResult, Issue, Status
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import new_id
+from debox.core.params import FieldInfo, check_cli, describe
+from debox.core.tenant import debox_home, resolve_tenant
+from debox.runtime import OperationInfo
+from debox.session import Session, operations, session
+
+PREFIX = "p_"  # argparse dest of a field, so fields never clash with global options
+
+
+class ArgError(Exception):
+    def __init__(self, message: str, hint: str) -> None:
+        super().__init__(message)
+        self.message, self.hint = message, hint
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str):  # argparse would print usage; we print a fix instead
+        hint = f"Run: {self.prog} --help"
+        m = re.search(r"invalid choice: '([^']*)' \(choose from (.*)\)", message)
+        if m:
+            near = difflib.get_close_matches(m[1], re.findall(r"[\w.-]+", m[2]), n=1)
+            hint = (f"Did you mean `{near[0]}`? " if near else "") + hint
+        raise ArgError(message, hint)
+
+
+def _globals(parser: argparse.ArgumentParser, *, top: bool) -> None:
+    # below the top level, SUPPRESS keeps a subcommand from resetting the top-level value
+    d = (lambda v: v) if top else (lambda v: argparse.SUPPRESS)
+    parser.add_argument(
+        "--tenant", default=d(None), help="tenant (default: DEBOX_TENANT, else the only one)"
+    )
+    parser.add_argument("--environment", default=d(None), help="environment, e.g. dev or prod")
+    parser.add_argument(
+        "--json", action="store_true", default=d(False), help="print the result contract as JSON"
+    )
+
+
+def _field_help(f: FieldInfo) -> str:
+    text = f.help or ""
+    if f.secret:
+        text += " (secret: pass - to type it hidden)"
+    if f.required and not f.positional:
+        text += " (required)"
+    elif not f.required and f.default is not None:
+        text += f" (default: {f.default})"
+    return text.strip()
+
+
+def _add_field(p: argparse.ArgumentParser, f: FieldInfo) -> None:
+    dest, help_ = PREFIX + f.name, _field_help(f)
+    if f.positional:
+        p.add_argument(dest, nargs="?", default=argparse.SUPPRESS, metavar=flag(f), help=help_)
+    elif is_bool(f):
+        p.add_argument(
+            flag(f),
+            dest=dest,
+            action=argparse.BooleanOptionalAction,
+            default=argparse.SUPPRESS,
+            help=help_,
+        )
+    else:
+        meta = "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.upper()
+        p.add_argument(flag(f), dest=dest, default=argparse.SUPPRESS, metavar=meta, help=help_)
+
+
+def build_parser(ops: list[OperationInfo]) -> Parser:
+    parser = Parser(prog="debox", description="debox: a personal data engineering workbench.")
+    parser.add_argument("--version", action="version", version=f"debox {debox.__version__}")
+    _globals(parser, top=True)
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+    for group, members in groups(ops).items():
+        gp = sub.add_parser(group, help=", ".join(sorted(members)))
+        gp.set_defaults(group_parser=gp)
+        _globals(gp, top=False)
+        opsub = gp.add_subparsers(dest="op", metavar="OPERATION")
+        for name, info in sorted(members.items()):
+            op = opsub.add_parser(name, help=info.help, description=info.help)
+            op.set_defaults(info=info)
+            _globals(op, top=False)
+            for f in describe(info.params_cls):
+                _add_field(op, f)
+    doc = sub.add_parser("doctor", help="run every module's checks and print the fixes")
+    _globals(doc, top=False)
+    comp = sub.add_parser("completion", help="print a shell completion script")
+    comp.add_argument("shell", choices=SHELLS)
+    return parser
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _prompt(f: FieldInfo) -> str | None:
+    """Ask for one missing value until it fits; choices and known names are numbered.
+    Enter (or end of input) skips, and the operation then reports what is missing."""
+    options = values(f)
+    for i, o in enumerate(options, 1):
+        print(f"  {i}) {o}")
+    label = f.name + (f" ({f.help.rstrip('.')})" if f.help else "") + ": "
+    while True:
+        try:
+            answer = getpass.getpass(label) if f.secret else input(label).strip()
+        except EOFError:
+            return None
+        if not answer:
+            return None
+        if options and answer.isdigit() and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1]
+        if f.choices and answer not in options:
+            print(f"  pick 1-{len(options)} or one of: {', '.join(options)}")
+            continue
+        problem = None if f.secret else check_cli(answer, f.type)
+        if problem is None:
+            return answer
+        print(f"  {problem}, got {answer!r}; try again")  # never for secrets
+
+
+def _read_secrets(raw: dict, fields: list[FieldInfo]) -> dict:
+    """`--password -`: type the secret hidden (TTY) or read one line from stdin."""
+    used = False
+    for f in fields:
+        if not (f.secret and raw.get(f.name) == "-"):
+            continue
+        if sys.stdin.isatty():
+            raw[f.name] = getpass.getpass(f"{f.name}: ")
+            continue
+        if used:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "STDIN_USED",
+                f"`{f.name}`: stdin already gave another secret",
+                "Read only one secret from stdin; pass the others in a terminal.",
+            )
+        used = True
+        line = sys.stdin.readline()
+        if not line:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "STDIN_EMPTY",
+                f"`{f.name}`: nothing to read on stdin",
+                f"Pipe the secret in, e.g. `... --{f.name.replace('_', '-')} - < file`.",
+            )
+        raw[f.name] = line.rstrip("\r\n")
+    return raw
+
+
+def _failed(operation: str, exc: DeboxError) -> DispatchResult:
+    return DispatchResult(new_id(), operation, Status.FAILED, errors=(Issue.from_error(exc),))
+
+
+def _usage(operation: str, hint: str, as_json: bool, help_of: argparse.ArgumentParser) -> int:
+    if not as_json:
+        help_of.print_help(sys.stderr)
+        return 2
+    err = DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_ARGS", "no command given", hint)
+    return render(_failed(operation, err), as_json=True, fields=[])
+
+
+def _resolve_tenant(argv: list[str]) -> int:
+    """Hidden `debox _tenant [NAME]`: print the tenant a session would use (run scripts)."""
+    try:
+        print(resolve_tenant(debox_home(), argv[0] if argv else None).name)
+        return 0
+    except DeboxError as exc:
+        print("\n".join(issue_lines("error", Issue.from_error(exc), [])), file=sys.stderr)
+        return EXIT.get(exc.category, 1)
+
+
+def _doctor(args: argparse.Namespace, ops: list[OperationInfo]) -> int:
+    """Run every `<module>.doctor` operation and print one summary with the fixes."""
+    checks = [o for o in ops if o.name.endswith(".doctor")]
+    if not checks:
+        print(json.dumps({"doctors": []}) if args.json else "no checks yet")
+        return 0
+    try:
+        s = session(args.tenant, args.environment)
+    except DeboxError as exc:
+        return render(_failed("doctor", exc), as_json=args.json, fields=[])
+    with s:
+        results = [s.dispatch(o.name) for o in checks]
+    if args.json:
+        print(json.dumps({"doctors": [r.to_dict() for r in results]}, indent=2, default=str))
+    else:
+        for r in results:
+            clean = r.status is Status.SUCCESS and not r.warnings
+            print(f"{r.operation}: {'ok' if clean else r.status.value}")
+            for kind, issues in (("error", r.errors), ("warning", r.warnings)):
+                for issue in issues:
+                    print("\n".join("  " + x for x in issue_lines(kind, issue, [])))
+        found = sum(1 for r in results if r.status is not Status.SUCCESS or r.warnings)
+        print(f"{len(results)} checks, {found} with findings")
+    return max(exit_code(r) for r in results)
+
+
+def _raise_on_sigterm(signum: int, frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+TENANT_IGNORED = Issue(
+    "TENANT_FLAG_IGNORED",
+    "--tenant has no effect on tenant commands",
+    "Tenant commands take the tenant as an argument, e.g. debox tenant show NAME.",
+)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["_complete"]:
+        words = [w if w != '""' else "" for w in argv[1:]]  # PowerShell passes '' as ""
+        print("\n".join(candidates(words, operations())))
+        return 0
+    if argv[:1] == ["_tenant"]:
+        return _resolve_tenant(argv[1:])
+
+    as_json = "--json" in argv
+    ops = operations()
+    active: Session | None = None
+    on_main = threading.current_thread() is threading.main_thread()  # signal needs it
+    previous = signal.signal(signal.SIGTERM, _raise_on_sigterm) if on_main else None
+    try:
+        parser = build_parser(ops)
+        try:
+            args = parser.parse_args(argv)
+        except ArgError as exc:
+            err = DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_ARGS", exc.message, exc.hint)
+            return render(_failed("debox", err), as_json=as_json, fields=[])
+        if args.command is None:
+            return _usage("debox", "Run: debox --help", args.json, parser)
+        if args.command == "completion":
+            print(SCRIPTS[args.shell], end="")
+            return 0
+        if args.command == "doctor":
+            return _doctor(args, ops)
+        info: OperationInfo | None = getattr(args, "info", None)
+        if info is None:
+            hint = f"Run: debox {args.command} --help"
+            return _usage(args.command, hint, args.json, args.group_parser)
+        fields = describe(info.params_cls)
+        raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+        try:
+            raw = _read_secrets(raw, fields)
+            # tenant commands need no tenant
+            active = session(args.tenant, args.environment) if info.needs_tenant else Session(None)
+        except DeboxError as exc:
+            return render(_failed(info.name, exc), as_json=args.json, fields=fields)
+        if not args.json and _interactive():
+            for f in fields:
+                if f.required and f.name not in raw and (answer := _prompt(f)) is not None:
+                    raw[f.name] = answer
+        result = active.dispatch(info.name, from_cli=True, **raw)
+        if args.tenant and not info.needs_tenant:
+            result = dataclasses.replace(result, warnings=(TENANT_IGNORED, *result.warnings))
+        return render(result, as_json=args.json, fields=fields)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+    finally:
+        if on_main:
+            signal.signal(signal.SIGTERM, previous)
+        if active is not None:
+            active.close()

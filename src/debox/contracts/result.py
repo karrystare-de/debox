@@ -1,33 +1,19 @@
-"""Structured execution result (docs/integration-workflows-and-contracts.md).
-
-Every tool can emit one of these on request. It preserves status, target reference,
-warnings, metrics and artifact paths; a partial result is still useful.
-"""
+"""The result contract every dispatch returns. Versioned: readers ignore unknown fields
+and reject other schema versions."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Self
 
-from debox.contracts._codec import (
-    as_mapping,
-    check,
-    check_schema_version,
-    format_timestamp,
-    optional,
-    parse_timestamp,
-    require,
-)
-from debox.contracts.errors import ContractError, ErrorCategory, ExitCode
+from debox.contracts.issue import Issue, field_of
+from debox.core.errors import DeboxError, ErrorCategory
 
 RESULT_SCHEMA_VERSION = 1
-
-# Execution safety tiers (docs/proposal/design-review-and-open-questions.md): S0 local only,
-# S1 metadata read, S2 bounded data read, S3 expensive read, S4 state change, S5 destructive.
-SAFETY_TIERS = frozenset({"S0", "S1", "S2", "S3", "S4", "S5"})
 
 
 class Status(StrEnum):
@@ -37,192 +23,97 @@ class Status(StrEnum):
 
 
 @dataclass(frozen=True)
-class Target:
-    """What the operation ran against. Holds a profile reference, never credentials."""
-
-    platform: str
-    profile: str | None = None
-    catalog: str | None = None
-    schema: str | None = None
-    name: str | None = None
-    object_type: str | None = None
-    user: str | None = None  # the authorization identity the operation ran as
-
-    def to_dict(self) -> dict[str, Any]:
-        return {k: v for k, v in self.__dict__.items() if v is not None}
-
-    @classmethod
-    def from_dict(cls, data: Any) -> Target:
-        where = "target"
-        data = as_mapping(data, where)
-        return cls(
-            platform=require(data, "platform", str, where),
-            **{
-                key: optional(data, key, str, where)
-                for key in ("profile", "catalog", "schema", "name", "object_type", "user")
-            },
-        )
-
-
-@dataclass(frozen=True)
-class Issue:
-    """A warning or error. Errors carry a category that maps to an exit code."""
-
-    code: str
-    message: str
-    category: ErrorCategory | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"code": self.code, "message": self.message}
-        if self.category is not None:
-            out["category"] = self.category.value
-        return out
-
-    @classmethod
-    def from_dict(cls, data: Any, where: str = "issue") -> Issue:
-        data = as_mapping(data, where)
-        raw_category = optional(data, "category", str, where)
-        try:
-            category = ErrorCategory(raw_category) if raw_category is not None else None
-        except ValueError as exc:
-            raise ContractError(f"{where}.category: unknown value {raw_category!r}") from exc
-        return cls(
-            code=require(data, "code", str, where),
-            message=require(data, "message", str, where),
-            category=category,
-        )
-
-
-@dataclass(frozen=True)
-class Artifact:
-    """A file produced by the run. Paths are relative to the run's artifact directory."""
-
-    type: str
-    format: str
-    path: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"type": self.type, "format": self.format, "path": self.path}
-
-    @classmethod
-    def from_dict(cls, data: Any, where: str = "artifact") -> Artifact:
-        data = as_mapping(data, where)
-        path = require(data, "path", str, where)
-        if path.startswith("/") or ".." in path.split("/"):
-            raise ContractError(f"{where}.path: must be relative and stay inside the run directory")
-        return cls(
-            type=require(data, "type", str, where),
-            format=require(data, "format", str, where),
-            path=path,
-        )
-
-
-@dataclass(frozen=True)
-class ExecutionResult:
-    tool: str
-    tool_version: str
+class DispatchResult:
     run_id: str
+    operation: str
     status: Status
-    started_at: datetime
-    duration_ms: int
-    target: Target | None = None
-    metrics: dict[str, int | float] = field(default_factory=dict)
+    report: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     warnings: tuple[Issue, ...] = ()
     errors: tuple[Issue, ...] = ()
-    artifacts: tuple[Artifact, ...] = ()
-    safety_tier: str | None = None
+    metrics: Mapping[str, int | float] = field(default_factory=lambda: MappingProxyType({}))
+    # In-process data (e.g. an Arrow table): never persisted, logged or serialized.
+    value: Any = field(default=None, compare=False, repr=False)
     classification: str | None = None
+    artifacts: tuple[str, ...] = ()  # ids of the artifacts the run touched
     schema_version: int = RESULT_SCHEMA_VERSION
 
-    def __post_init__(self) -> None:
-        if self.safety_tier is not None and self.safety_tier not in SAFETY_TIERS:
-            raise ContractError(f"safety_tier must be one of S0..S5, got {self.safety_tier!r}")
-        if self.duration_ms < 0:
-            raise ContractError("duration_ms must be >= 0")
-        if self.status is Status.FAILED and not self.errors:
-            raise ContractError("a failed result must include at least one error")
-        for issue in self.errors:
-            if issue.category is None:
-                raise ContractError(f"error {issue.code!r} must have a category")
+    def __post_init__(self) -> None:  # read-only copies: a result never changes after the fact
+        object.__setattr__(self, "report", MappingProxyType(dict(self.report)))
+        object.__setattr__(self, "metrics", MappingProxyType(dict(self.metrics)))
 
     @property
-    def exit_code(self) -> ExitCode:
-        """Process exit status: the first error's category decides; partial results exit 0."""
+    def ok(self) -> bool:
+        return self.status is not Status.FAILED
+
+    def raise_for_error(self) -> Self:
+        """Raise the first error as a DeboxError if the run failed; else return self."""
         if self.status is Status.FAILED:
-            category = self.errors[0].category
-            assert category is not None  # enforced in __post_init__
-            return ExitCode.for_category(category)
-        return ExitCode.OK
+            e = self.errors[0] if self.errors else None
+            if e is None:
+                raise DeboxError(
+                    ErrorCategory.INTERNAL,
+                    "FAILED",
+                    f"{self.operation} failed without saying why",
+                    "This is a bug in debox; please report it.",
+                )
+            raise DeboxError(e.category or ErrorCategory.INTERNAL, e.code, e.message, e.hint)
+        return self
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+        return {
             "schema_version": self.schema_version,
-            "tool": self.tool,
-            "tool_version": self.tool_version,
             "run_id": self.run_id,
+            "operation": self.operation,
             "status": self.status.value,
-            "started_at": format_timestamp(self.started_at),
-            "duration_ms": self.duration_ms,
+            "report": dict(self.report),
+            "warnings": [w.to_dict() for w in self.warnings],
+            "errors": [e.to_dict() for e in self.errors],
+            "metrics": dict(self.metrics),
+            "classification": self.classification,
+            "artifacts": list(self.artifacts),
         }
-        if self.target is not None:
-            out["target"] = self.target.to_dict()
-        # Additive fields: omitted when unset so older readers and fixtures are unaffected.
-        if self.safety_tier is not None:
-            out["safety_tier"] = self.safety_tier
-        if self.classification is not None:
-            out["classification"] = self.classification
-        out["metrics"] = dict(self.metrics)
-        out["warnings"] = [w.to_dict() for w in self.warnings]
-        out["errors"] = [e.to_dict() for e in self.errors]
-        out["artifacts"] = [a.to_dict() for a in self.artifacts]
-        return out
 
     def to_json(self, *, indent: int | None = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, sort_keys=False)
+        return json.dumps(self.to_dict(), indent=indent, default=str)
 
     @classmethod
-    def from_dict(cls, data: Any) -> ExecutionResult:
-        where = "result"
-        data = as_mapping(data, where)
-        check_schema_version(data, RESULT_SCHEMA_VERSION, where)
-        raw_status = require(data, "status", str, where)
+    def from_dict(cls, data: Any) -> DispatchResult:
+        w = "result"
+        version = field_of(data, "schema_version", int, w)
+        if version != RESULT_SCHEMA_VERSION:
+            raise DeboxError(
+                ErrorCategory.UNSUPPORTED,
+                "UNSUPPORTED_SCHEMA_VERSION",
+                f"result schema version {version} is not supported "
+                f"(this debox reads {RESULT_SCHEMA_VERSION})",
+                "Upgrade debox to read results written by a newer version.",
+            )
         try:
-            status = Status(raw_status)
-        except ValueError as exc:
-            raise ContractError(f"{where}.status: unknown value {raw_status!r}") from exc
-        metrics = optional(data, "metrics", dict, where, default={})
-        for key, value in metrics.items():
-            check(value, (int, float), f"{where}.metrics.{key}")
-        target = data.get("target")
+            status = Status(field_of(data, "status", str, w))
+        except ValueError:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_CONTRACT",
+                f"{w}: unknown status",
+                f"Use one of: {', '.join(Status)}.",
+            ) from None
         return cls(
-            tool=require(data, "tool", str, where),
-            tool_version=require(data, "tool_version", str, where),
-            run_id=require(data, "run_id", str, where),
+            run_id=field_of(data, "run_id", str, w),
+            operation=field_of(data, "operation", str, w),
             status=status,
-            started_at=parse_timestamp(require(data, "started_at", str, where), where),
-            duration_ms=require(data, "duration_ms", int, where),
-            target=Target.from_dict(target) if target is not None else None,
-            metrics=metrics,
+            report=field_of(data, "report", dict, w, {}),
             warnings=tuple(
-                Issue.from_dict(w, f"{where}.warnings[{i}]")
-                for i, w in enumerate(optional(data, "warnings", list, where, default=[]))
+                Issue.from_dict(x, f"{w}.warnings[{i}]")
+                for i, x in enumerate(field_of(data, "warnings", list, w, []))
             ),
             errors=tuple(
-                Issue.from_dict(e, f"{where}.errors[{i}]")
-                for i, e in enumerate(optional(data, "errors", list, where, default=[]))
+                Issue.from_dict(x, f"{w}.errors[{i}]")
+                for i, x in enumerate(field_of(data, "errors", list, w, []))
             ),
-            artifacts=tuple(
-                Artifact.from_dict(a, f"{where}.artifacts[{i}]")
-                for i, a in enumerate(optional(data, "artifacts", list, where, default=[]))
-            ),
-            safety_tier=optional(data, "safety_tier", str, where),
-            classification=optional(data, "classification", str, where),
+            metrics=field_of(data, "metrics", dict, w, {}),
+            classification=field_of(data, "classification", (str, type(None)), w, None),
+            artifacts=tuple(field_of(data, "artifacts", list, w, [])),
         )
 
-    @classmethod
-    def from_json(cls, text: str) -> ExecutionResult:
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ContractError(f"result: invalid JSON: {exc}") from exc
-        return cls.from_dict(data)
+
+ExecutionResult = DispatchResult  # the name the spec uses
