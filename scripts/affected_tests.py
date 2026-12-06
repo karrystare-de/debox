@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 CORE = {"core", "runtime", "contracts"}
-BASE = "rewrite/foundation"
+BASE = "main"
 ALL = "tests/unit"
 
 

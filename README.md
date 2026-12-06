@@ -1,16 +1,18 @@
 # debox
 
-> **Rewrite in progress.** debox is being rebuilt on branch `rewrite/foundation`; each phase lands through a `phase/*` branch. The design is
-> in [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
-> The text below describes the old code (still readable with `git show main:<path>`) and is
-> rewritten in the final PR.
+> **Rewrite in progress.** debox is being rebuilt phase by phase on `main`: phases 1–3 have
+> landed, and each later phase gets its own branch cut from `main` and merges back through a PR.
+> The design is in [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
+> Most of the text below still describes the old code (readable with
+> `git show dc3289409f21:<path>`, the last commit before the rewrite merged) and is rewritten in
+> the final phase.
 
 A portable data engineering toolbox: small, independently useful CLI tools and Python
 libraries that share versioned, machine-readable contracts. Design: [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
 
 ## CLI and Python session (rewrite)
 
-What works on the rewrite branch today: tenants, the generated CLI and the Python session.
+What works on `main` today: tenants, the generated CLI and the Python session.
 Other commands in this README are from the old code and come back phase by phase.
 
 ```sh

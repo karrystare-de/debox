@@ -16,7 +16,7 @@ request in the conversation conflicts with it, ask, then do what the person says
 ## Architecture rules (never break these)
 
 Design: `docs/superpowers/specs/2026-12-06-foundation-design.md`. The old code stays readable
-with `git show main:<path>`.
+with `git show dc3289409f21:<path>` (the last commit before the rewrite merged into `main`).
 
 - **Every call goes through a handler and the Dispatcher** (CLI, notebooks, scripts, sessions).
   Only unit tests may drive a handler or internals directly.
