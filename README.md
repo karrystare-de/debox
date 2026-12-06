@@ -1,5 +1,10 @@
 # debox
 
+> **Rewrite in progress.** debox is being rebuilt on branch `rewrite/foundation`. The design is
+> in [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
+> The text below describes the old code (still readable with `git show main:<path>`) and is
+> rewritten in the final PR.
+
 A portable data engineering toolbox: small, independently useful CLI tools and Python
 libraries that share versioned, machine-readable contracts. Design docs live in
 [`docs/proposal/`](docs/proposal/design-proposal.md).

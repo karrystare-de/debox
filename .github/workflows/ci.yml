@@ -57,5 +57,4 @@ jobs:
           uv run ruff format --check .
       - name: Unit tests
         run: uv run pytest -m "not integration"
-      - name: CLI smoke test
-        run: uv run debox --version
+      # The CLI smoke test returns with the CLI (rewrite Task 7).
