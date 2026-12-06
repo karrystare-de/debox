@@ -65,6 +65,20 @@ Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
 A runtime handler may implement `plan(params, planner)` to say which features and profiles a
 call needs before it runs. It runs in main and uses only the light part.
 
+In the runtime, a call gets only what its plan declared. Plugin code still calls
+`context.dispatch(...)`, and each child call is handled by the plan:
+
+- `planner.ask(op, ...)`: a main-side read, run now; the runtime gets the same report back.
+- `planner.child(op, ...)`: a runtime operation the call may run in the runtime.
+- `planner.defer(op, ...)`: a main-side write. In the runtime it returns
+  `{"deferred": True}` (plus any ids it allocated) at once; main applies it after the call,
+  in order. A failed write makes the call `partial`.
+
+Any other child call fails with `NOT_GRANTED`, and its hint names the operation to declare.
+Params must match the planned call; a param left out matches its default. A field with
+`complete="profile"` is planned for you: its `vault.resolve` and `vault.secret` answers are
+in the ticket.
+
 ## The same verbs for every module that connects to something
 
 db, httpapi, transfer and mail use the same verbs with the same meaning. A module leaves out
@@ -89,6 +103,19 @@ a verb that makes no sense for it and never adds a synonym.
   `--import-mode=importlib` because `pythonpath = ["."]`.
 - The root `conftest.py` gives every test, plugin tests included, a temporary `DEBOX_HOME` and
   no `DEBOX_TENANT`.
+- Run runtime operations through `debox.testing.inline_session(modules=(MODULE,))`. It takes
+  the same path as a real runtime (plan, ticket, stand-ins, effects, run history) in this
+  process, so a child call missing from `plan()` fails with `NOT_GRANTED` in the test too:
+
+  ```python
+  import debox_echo
+  from debox.testing import inline_session
+
+
+  def test_say():
+      with inline_session(modules=(debox_echo.MODULE,)) as s:
+          assert s.echo.say(text="hi")["text"] == "hi"
+  ```
 - Run one plugin with `uv run pytest plugins/<name>`. Set up the workspace first with
   `uv sync --all-packages --all-extras`.
 - Cover failure paths and check that no secret appears in output, errors or stored runs.

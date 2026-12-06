@@ -6,15 +6,25 @@ from pathlib import Path
 import debox_echo
 from debox.core.config import ModuleConfig
 from debox.runtime import Dispatcher, NullRunStore
+from debox.testing import inline_session
 
 
 def test_echo_plugin_registers():
     d = Dispatcher(None, {}, NullRunStore())
     d.register(debox_echo.MODULE)
-    (op,) = (o for o in d.operations() if o.name == "echo.say")
-    assert op.runs_in == "runtime"
-    assert op.module == "echo"
+    ops = {o.name: o for o in d.operations()}
+    assert {"echo.say", "echo.ask_path", "echo.register", "echo.sneak", "echo.nested"} <= set(ops)
+    assert all(o.runs_in == "runtime" for o in ops.values())
+    assert ops["echo.say"].module == "echo"
     assert debox_echo.MODULE.config_cls is ModuleConfig
+    assert debox_echo.MODULE.artifact_types == ("echo",)
+
+
+def test_echo_runs_through_the_ticket_path():
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        assert s.echo.say(text="hi")["text"] == "hi"
+        assert s.echo.nested(text="yo")["said"] == "yo"
+        assert s.echo.register(name="r1")["deferred"] is True
 
 
 def test_plugin_tests_get_a_temporary_home(tmp_path):

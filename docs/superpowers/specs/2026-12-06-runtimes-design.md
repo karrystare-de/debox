@@ -405,6 +405,19 @@ exception: a deferred write may grant a folder (`path_under=`) instead of one pa
 operation whose file names are only known at run time (downloads, attachments) can write any
 file under that folder.
 
+How matching works:
+- Calls are compared as `call_of(caller, operation, parsed params)`, so a param left out at
+  run time matches its default in the plan.
+- A folder grant matches only `storage.write_file`. Its `path` must name a file inside the
+  folder: relative, no `..`, and backslashes count as separators. A `from_file` must be a file
+  staged inside the ticket's own temp scope. Every other param must match the plan.
+- An operation the runtime has no handler for is `NOT_GRANTED` too, never
+  `UNKNOWN_OPERATION`.
+- A deferred write cannot carry an in-process value (`VALUE_NOT_DEFERRABLE`): the runtime
+  stages the data in its temp scope and passes `from_file`.
+- Stand-ins are not recorded in the runtime's run history. Main records the real calls: the
+  questions when it plans, and the writes when it applies them.
+
 ### Results, effects and run history
 
 The result envelope (`debox.contracts.RuntimeResult`, schema version 1) holds:
@@ -419,8 +432,10 @@ When the worker exits, main:
    it started for it. Anything else is refused with `TICKET_MISMATCH`.
 2. **Applies the effects in order,** each as a child dispatch from the effect's module, through
    the normal gates, and only those the ticket allowed. A failed effect makes the call
-   PARTIAL, with the effect's error. The existing `ARTIFACT_MISSING` / `artifacts.doctor`
-   path covers a registration that failed after a Delta commit.
+   PARTIAL, with the effect's error. The effects after it are not applied, since they may
+   depend on it; an `EFFECTS_SKIPPED` warning says how many. The applied effects' reports go
+   in the call's report as `effects`, in order. The existing `ARTIFACT_MISSING` /
+   `artifacts.doctor` path covers a registration that failed after a Delta commit.
 3. **Records the child runs** under the parent run, with `caller` and `parent_run_id`, as if
    they had run in main.
 4. **Returns the outcome.** The value is read from its Arrow IPC file (memory-mapped). Storage

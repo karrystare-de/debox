@@ -15,9 +15,10 @@ from debox.cli import main
 from debox.core import catalog as core_catalog
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import new_id
 from debox.core.params import Params
-from debox.runs.catalog import RunCatalog, iso, pid_alive
-from debox.runtime import Handler, ModuleSpec, Outcome, Request
+from debox.runs.catalog import RunCatalog, RunHistory, iso, pid_alive
+from debox.runtime import BufferedRunStore, Dispatcher, Handler, ModuleSpec, Outcome, Request
 
 MARKER = "SECRET-MARKER-7Q"
 
@@ -145,6 +146,31 @@ def test_child_runs_linked(s):
     child = show(s, kids[0]["run_id"])
     assert child["parent_run_id"] == top.run_id and child["caller"] == "probe"
     assert show(s, kids[2]["run_id"])["parent_run_id"] == kids[1]["run_id"]
+
+
+def test_imported_runs_hang_under_the_call(s):
+    top = s.dispatch("probe.ok", text="top")
+    buffered = BufferedRunStore()  # what a runtime sends back
+    with Dispatcher(s.context, {}, buffered) as d:
+        d.register(PROBE)
+        assert d.dispatch("probe.parent").ok
+        assert d.dispatch("probe.ok", token=MARKER).ok
+    records = list(buffered.records())
+    records[0] = {**records[0], "parent_run_id": records[-1]["run_id"]}  # a later run: no loop
+    RunHistory(s.context).imported(records, top.run_id)
+    kids = [k["operation"] for k in show(s, top.run_id)["children"]]
+    assert kids == ["probe.parent", "  probe.ok", "  probe.nest", "    probe.ok", "probe.ok"]
+    nested = show(s, records[1]["run_id"])
+    assert (nested["status"], nested["caller"]) == ("success", "probe")
+    assert nested["result"]["summary"] == {"text": "child"}
+    assert MARKER.encode() not in catalog_bytes(s)
+
+    # a damaged record: none of the batch is recorded
+    good = {**records[1], "run_id": new_id()}
+    with pytest.raises(DeboxError) as ei:
+        RunHistory(s.context).imported([good, {**good, "run_id": new_id(), "status": "odd"}], "X")
+    assert ei.value.code == "INVALID_CONTRACT" and ei.value.hint
+    assert len(runs(s, all=True)) == 6
 
 
 def test_params_sanitized_no_bind_values(s):

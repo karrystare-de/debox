@@ -1,0 +1,188 @@
+"""Grants: inside a runtime, a child call runs, is answered or is deferred only as the
+ticket allows; anything else is NOT_GRANTED."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+import debox_echo
+from debox import modules
+from debox.artifacts.handlers import RegisterParams
+from debox.contracts import (
+    Answer,
+    Call,
+    DeferredGrant,
+    DispatchResult,
+    Effect,
+    RuntimeResult,
+    Status,
+    Ticket,
+)
+from debox.core.errors import DeboxError
+from debox.core.ids import new_id
+from debox.core.tenant import TenantContext
+from debox.runs.catalog import RunCatalog
+from debox.runtime import Grants, TicketRun, apply_result, call_of
+from debox.storage.handlers import PathParams, WriteFileParams
+from debox.testing import inline_session
+
+
+def make_ticket(operation: str, params: dict, temp: Path, **grants) -> Ticket:
+    return Ticket(
+        ticket_id=new_id(),
+        debox_version="0.0.0",
+        plugin_versions={},
+        tenant="t",
+        environment="",
+        run_id=new_id(),
+        operation=operation,
+        params=params,
+        configs={},
+        features=(operation.split(".")[0],),
+        answers=grants.get("answers", ()),
+        children=grants.get("children", ()),
+        deferred=grants.get("deferred", ()),
+        temp=str(temp),
+        value_in=None,
+        runtime=None,
+    )
+
+
+WORKER_MODULES = (*modules.MODULES, debox_echo.MODULE)
+
+
+@pytest.fixture
+def s():
+    with inline_session(modules=(debox_echo.MODULE,)) as session:
+        yield session
+
+
+def test_child_not_in_ticket_not_granted_with_hint(s):
+    # a main read, a runtime operation, and an operation no module has (never UNKNOWN_OPERATION)
+    for op in ("storage.list", "echo.say", "nope.missing"):
+        res = s.dispatch("echo.sneak", operation=op)
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "NOT_GRANTED", (op, e)
+        assert f"`{op}`" in e.hint and "declare it in `echo`'s plan()" in e.hint
+
+
+def test_answer_returned_from_ticket_exactly(s, tmp_path):
+    # through the session: the plugin gets what main's storage.path answered while planning
+    s.dispatch("storage.create", scope="work").raise_for_error()
+    res = s.dispatch("echo.ask_path", scope="work")
+    assert res.status is Status.SUCCESS, res.errors
+    assert res.report["path"] == s.dispatch("storage.path", scope="work").report["path"]
+
+    # a ticket made by hand: the stored report comes back unchanged
+    stored = {"path": "/answered", "nested": {"n": [1, 2]}}
+    answer = Answer(call_of("echo", "storage.path", PathParams(scope="work")), stored)
+    ticket = make_ticket("echo.ask_path", {"scope": "work"}, tmp_path, answers=(answer,))
+    out = TicketRun(ticket, WORKER_MODULES).result().outcome
+    assert out["status"] == "success" and out["report"] == stored
+
+    # the same operation with other params is not the planned call
+    other = make_ticket("echo.ask_path", {"scope": "elsewhere"}, tmp_path, answers=(answer,))
+    out = TicketRun(other, WORKER_MODULES).result().outcome
+    assert out["status"] == "failed"
+    assert [e["code"] for e in out["errors"]] == ["NOT_GRANTED"]
+
+
+def test_deferred_path_under_matches_only_inside_folder(tmp_path):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    staged = temp / "a.csv"
+    staged.write_bytes(b"x")
+    outside = tmp_path / "secret.txt"
+    outside.write_bytes(b"x")
+
+    def call(path: str, **kw) -> dict:
+        return dict(
+            call_of("dl", "storage.write_file", WriteFileParams(scope="in", path=path, **kw)).params
+        )
+
+    planned = Call("dl", "storage.write_file", call("out"))
+    grant = DeferredGrant(planned, path_under="out", ids={"batch": "B1"})
+    grants = Grants.from_ticket(make_ticket("dl.get", {}, temp, deferred=(grant,)))
+    for ok in (
+        call("out/a.csv"),
+        call("out/sub/./b.csv"),
+        call("out/a.csv", from_file=str(staged)),
+    ):
+        assert grants.match("dl", "storage.write_file", ok) == "deferred"
+    refused = [
+        call("out/../x"),
+        call("out/..\\x"),
+        call("other/a.csv"),
+        call("/out/a.csv"),
+        call("C:/out/a.csv"),
+        call("out"),  # the folder itself is no file inside it
+        call("out/a.csv", overwrite=True),  # every other param must still match
+        call("out/a.csv", from_file=str(outside)),  # only a file staged in the call's temp
+        call("out/a.csv", from_file="a.csv"),
+        call("out/a.csv", from_file=str(temp / "a\x00.csv")),  # no file can have this name
+    ]
+    for params in refused:
+        with pytest.raises(DeboxError) as ei:
+            grants.match("dl", "storage.write_file", params)
+        assert ei.value.code == "NOT_GRANTED", params
+    with pytest.raises(DeboxError):  # another module's call
+        grants.match("other", "storage.write_file", call("out/a.csv"))
+
+
+def test_runtime_tenant_cannot_open_catalog(tmp_path):
+    t = TenantContext.for_runtime("acme", "dev", tmp_path)
+    assert (t.name, t.environment, t.temp) == ("acme", "dev", tmp_path)
+    with pytest.raises(DeboxError) as e1:
+        t.catalog_path("runs")
+    assert e1.value.code == "NOT_GRANTED" and "plan()" in e1.value.hint
+    with pytest.raises(DeboxError) as e2:
+        _ = t.files_root
+    assert e2.value.code == "NOT_GRANTED" and e2.value.hint
+    with pytest.raises(DeboxError) as e3:
+        RunCatalog.for_tenant(t)
+    assert e3.value.code == "NOT_GRANTED"
+    assert not any(tmp_path.iterdir())  # nothing was created
+
+
+def test_foreign_result_refused(s, tmp_path):
+    params = call_of("echo", "artifacts.register", RegisterParams(type="echo", name="a")).params
+    granted = DeferredGrant(Call("echo", "artifacts.register", params))
+    ticket = make_ticket("echo.register", {"name": "a"}, tmp_path, deferred=(granted,))
+    outcome = DispatchResult(ticket.run_id, "echo.register", Status.SUCCESS).to_dict()
+    effect = Effect("echo", "artifacts.register", params)
+    ctx = s.dispatcher.context_for("runtimes")
+
+    foreign = RuntimeResult(ticket_id=new_id(), outcome=outcome, effects=(effect,))
+    with pytest.raises(DeboxError) as ei:
+        apply_result(ctx, ticket, foreign)
+    assert ei.value.code == "TICKET_MISMATCH" and ei.value.hint
+    assert s.dispatch("artifacts.find", status="all").report["artifacts"] == []
+
+    # the right ticket, but an effect it never granted
+    stray = call_of("echo", "artifacts.register", RegisterParams(type="echo", name="b")).params
+    out = apply_result(
+        ctx,
+        ticket,
+        RuntimeResult(
+            ticket.ticket_id, outcome, effects=(Effect("echo", "artifacts.register", stray),)
+        ),
+    )
+    assert out.status is Status.PARTIAL
+    assert [e.code for e in out.errors] == ["NOT_GRANTED"]
+    assert s.dispatch("artifacts.find", status="all").report["artifacts"] == []
+
+
+def test_ticket_runs_once_and_needs_a_temp(tmp_path):
+    run = TicketRun(make_ticket("echo.say", {"text": "hi"}, tmp_path), WORKER_MODULES)
+    assert run.result().outcome["report"] == {"text": "hi"}
+    with pytest.raises(DeboxError) as e1:
+        run.result()
+    assert e1.value.code == "TICKET_USED" and e1.value.hint
+    no_temp = make_ticket("echo.say", {"text": "hi"}, tmp_path)
+    no_temp = Ticket.from_dict({**no_temp.to_dict(), "temp": ""})
+    with pytest.raises(DeboxError) as e2:
+        TicketRun(no_temp, WORKER_MODULES).result()
+    assert e2.value.code == "TICKET_WITHOUT_TEMP" and e2.value.hint

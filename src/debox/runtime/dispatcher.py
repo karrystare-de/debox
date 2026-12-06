@@ -8,7 +8,13 @@
   it adds a RUN_NOT_RECORDED warning. Handlers with `recorded = False` are not recorded.
 - Unexpected exceptions become INTERNAL with the exception type only: driver messages can
   carry DSNs or bound values.
-- `close()` shuts down every handler whose init ran, newest first.
+- A `runs_in="runtime"` operation goes to the executor that one module provides
+  (`ModuleSpec.executor`); without one it is refused with NO_EXECUTOR. The run is recorded
+  here as usual.
+- Worker mode (`grants=`, inside a runtime): runtime operations run in-process, and a child
+  call runs only as the ticket allows (`Grants`); anything else is NOT_GRANTED. The ticket's
+  own call takes the ticket's run id and is not recorded here: main records it.
+- `close()` closes the executor, then shuts down every handler whose init ran, newest first.
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ import os
 import sys
 import threading
 import traceback
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -31,6 +37,8 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse, sanitize
 from debox.core.tenant import TenantContext, debox_home, tenant_required, tenant_statuses
+from debox.runtime.executor import Executor, RuntimeCall
+from debox.runtime.grants import Grants, not_granted
 from debox.runtime.handler import (
     Handler,
     HandlerContext,
@@ -40,6 +48,7 @@ from debox.runtime.handler import (
     SafetyTier,
 )
 from debox.runtime.module import ModuleSpec
+from debox.runtime.planner import call_of
 
 log = logging.getLogger("debox.dispatcher")
 
@@ -69,6 +78,11 @@ class RunStore(Protocol):
 
     def cancelled(self, run_id: str, reason: str) -> None: ...
 
+    def imported(self, records: Sequence[Mapping[str, Any]], parent_run_id: str) -> None:
+        """Runs that ran in a runtime (records from `BufferedRunStore`, sanitized there),
+        recorded under `parent_run_id` as if they had run here."""
+        ...
+
 
 class NullRunStore:
     """Records nothing (tests, tenant commands)."""
@@ -80,6 +94,9 @@ class NullRunStore:
         pass
 
     def cancelled(self, run_id: str, reason: str) -> None:
+        pass
+
+    def imported(self, records: Sequence[Mapping[str, Any]], parent_run_id: str) -> None:
         pass
 
 
@@ -114,16 +131,32 @@ def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxEr
     return DeboxError(category, code, message, hint)
 
 
+def _no_executor(cls: type[Handler] | None) -> DeboxError:
+    what = f"{cls.name} runs" if cls else "this operation runs"
+    return _err(
+        ErrorCategory.UNSUPPORTED,
+        "NO_EXECUTOR",
+        f"{what} in a runtime, and no module here provides one",
+        "Run it from a session that has an executor: use debox.session(), which registers "
+        "runtimes (in a test, debox.testing.inline_session).",
+    )
+
+
 class Dispatcher:
     def __init__(
         self,
         tenant: TenantContext | None,
         configs: Mapping[str, ModuleConfig],
         run_store: RunStore,
+        *,
+        grants: Grants | None = None,
     ) -> None:
         self.tenant = tenant
+        self.session_id = new_id()
         self._configs = dict(configs)
         self._store = run_store
+        self._grants = grants  # worker mode: inside a runtime, for one ticket
+        self._executor: Executor | None = None
         self._lock = threading.RLock()
         self._specs: dict[str, ModuleSpec] = {}
         self._ops: dict[str, type[Handler]] = {}
@@ -207,11 +240,12 @@ class Dispatcher:
             return next((s.name for s in self._specs.values() if s.executor is not None), None)
 
     def handler_for(self, operation: str) -> type[Handler]:
-        """The handler class of `operation`; raises UNKNOWN_OPERATION (with a suggestion)."""
+        """The handler class of `operation`; raises UNKNOWN_OPERATION (with a suggestion),
+        or NOT_GRANTED in worker mode."""
         self._check_open()
         cls = self._ops.get(operation)
         if cls is None:
-            raise self._unknown(operation)
+            raise self._unknown(operation, None)
         return cls
 
     def context_for(self, module: str) -> HandlerContext:
@@ -256,15 +290,22 @@ class Dispatcher:
         from_cli: bool,
         raw: dict[str, Any],
     ) -> DispatchResult:
-        run_id = new_id()
+        ticket_call = self._grants is not None and caller is None  # main records this run
+        run_id = self._grants.run_id if ticket_call else new_id()
         runs = self._runs.get()
         try:
-            cls = self._preflight(operation, depth=len(runs))
-            params = parse(cls.params_cls, raw, from_cli=from_cli, caller=caller)
+            cls = self._preflight(operation, depth=len(runs), caller=caller)
+            if self._grants is not None:
+                self._granted(cls, caller, operation, None)  # before params: a clearer refusal
+            # main parsed the ticket's call already (with its caller): internal fields stand
+            trusted = caller or (self._grants.module if ticket_call else None)
+            params = parse(cls.params_cls, raw, from_cli=from_cli, caller=trusted)
+            if self._grants is not None:
+                self._granted(cls, caller, operation, params)
         except DeboxError as exc:
             return DispatchResult(run_id, operation, Status.FAILED, errors=(Issue.from_error(exc),))
         request = Request(run_id, operation, params, value, caller, parent_run_id)
-        record = cls.recorded
+        record = cls.recorded and not ticket_call
         note = None
         if record:
             note = self._record(
@@ -281,7 +322,7 @@ class Dispatcher:
         token = self._runs.set((*runs, run_id))
         try:
             try:
-                outcome = self._acquire(cls).handle(request)
+                outcome = self._run(cls, request)
                 if not isinstance(outcome, Outcome):
                     raise TypeError("on_handle must return an Outcome")
             except DeboxError as exc:
@@ -323,6 +364,42 @@ class Dispatcher:
         parent = runs[-1] if runs else None
         return self._dispatch(operation, value, module, parent, False, params)
 
+    def _run(self, cls: type[Handler], request: Request) -> Outcome:
+        if cls.runs_in == "runtime" and self._grants is None:
+            call = RuntimeCall(request, cls, dict(self._configs))
+            return self._executor_for_call().execute(call)
+        return self._acquire(cls).handle(request)
+
+    def _executor_for_call(self) -> Executor:
+        """The executor, built on the first runtime call from its module's context."""
+        with self._lock:
+            self._check_open()
+            if self._executor is None:
+                module = self.executor_module()
+                if module is None:  # preflight checked; only a racing registry gets here
+                    raise _no_executor(None)
+                self._executor = self._specs[module].executor(self.context_for(module))
+            return self._executor
+
+    def _granted(
+        self, cls: type[Handler], caller: str | None, operation: str, params: Params | None
+    ) -> None:
+        """Worker mode: refuse what the ticket does not allow (NOT_GRANTED). The top-level
+        call is the ticket's own; a child runs a runtime handler only as a granted `child`,
+        and a main-side stand-in only as a granted answer or deferred write."""
+        grants = self._grants
+        if caller is None:
+            if operation != grants.operation:
+                raise not_granted(grants.module, operation)
+        elif params is None:
+            if not grants.names(caller, operation):
+                raise not_granted(caller, operation)
+        else:
+            call = call_of(caller, operation, params)
+            kind = grants.match(call.module, call.operation, call.params)
+            if (kind == "child") != (cls.runs_in == "runtime"):
+                raise not_granted(caller, operation)
+
     def _check_open(self) -> None:
         if self._closed:
             raise _err(
@@ -332,11 +409,11 @@ class Dispatcher:
                 "Open a new session.",
             )
 
-    def _preflight(self, operation: str, depth: int) -> type[Handler]:
+    def _preflight(self, operation: str, depth: int, caller: str | None = None) -> type[Handler]:
         self._check_open()
         cls = self._ops.get(operation)
         if cls is None:
-            raise self._unknown(operation)
+            raise self._unknown(operation, caller)
         if cls.needs_tenant and self.tenant is None:
             raise tenant_required(sorted(tenant_statuses(debox_home())))
         if cls.needs_tenant and self.tenant.archived and cls.safety_tier != "S0":
@@ -353,9 +430,13 @@ class Dispatcher:
                 f"{operation}: child dispatch nested deeper than {MAX_DEPTH}",
                 "An operation probably calls itself in a cycle; check its child dispatches.",
             )
+        if cls.runs_in == "runtime" and self._grants is None and self.executor_module() is None:
+            raise _no_executor(cls)
         return cls
 
-    def _unknown(self, operation: str) -> DeboxError:
+    def _unknown(self, operation: str, caller: str | None) -> DeboxError:
+        if self._grants is not None:  # a runtime has only what the ticket needs
+            return not_granted(caller or self._grants.module, operation)
         mod = operation.split(".")[0]
         names = sorted(self._ops)
         mods = sorted({n.split(".")[0] for n in names})
@@ -437,17 +518,42 @@ class Dispatcher:
                 hint,
             )
 
+    def record_imported(
+        self, records: Sequence[Mapping[str, Any]], parent_run_id: str
+    ) -> Issue | None:
+        """Record runs that ran in a runtime under `parent_run_id`; a failing store gives a
+        RUN_NOT_RECORDED note instead of an error."""
+        if not records:
+            return None
+        return self._record("imported", [dict(r) for r in records], parent_run_id)
+
     # -- shutdown ---------------------------------------------------------------------
 
     def close(self) -> list[Issue]:
-        """Shut down every started handler, newest first. Idempotent; returns problems."""
+        """Close the executor, then shut down every started handler, newest first.
+        Idempotent; returns problems."""
         with self._lock:
             self._closed = True
+            executor, self._executor = self._executor, None
             handlers, self._started = self._started[::-1], []
             self._ready.clear()
             self._failed.clear()
         problems = []
         interrupted: BaseException | None = None
+        if executor is not None:
+            try:
+                executor.close()
+            except Exception as exc:
+                problems.append(
+                    Issue(
+                        "SHUTDOWN_FAILED",
+                        f"executor: {type(exc).__name__} during shutdown",
+                        "Runtime processes may still run; restart the process if they stay.",
+                        ErrorCategory.INTERNAL,
+                    )
+                )
+            except BaseException as exc:  # Ctrl-C: still shut down the handlers, then re-raise
+                interrupted = exc
         for h in handlers:
             try:
                 h.shutdown()

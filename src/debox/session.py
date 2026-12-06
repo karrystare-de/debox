@@ -8,7 +8,7 @@ import logging
 import os
 import warnings
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from debox import modules
@@ -19,7 +19,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import describe
 from debox.core.tenant import TenantContext, check_name, debox_home, resolve_tenant, tenant_statuses
-from debox.runtime import Dispatcher, NullRunStore, OperationInfo, operation_info
+from debox.runtime import Dispatcher, ModuleSpec, NullRunStore, OperationInfo, operation_info
 
 log = logging.getLogger("debox.session")
 
@@ -162,8 +162,10 @@ class Session:
         configs: Mapping[str, ModuleConfig] | None = None,
         *,
         record: bool = True,
+        _extra_modules: Sequence[ModuleSpec] = (),
     ) -> None:
-        specs = modules.MODULES
+        # `_extra_modules`: registered after debox.modules (debox.testing.inline_session)
+        specs = (*modules.MODULES, *_extra_modules)
         configs = dict(configs or {})
         names = [s.name for s in specs]
         for key in configs:

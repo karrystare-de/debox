@@ -4,7 +4,8 @@ A row is written as `running` when the run starts and updated when it ends. A pr
 dies mid-run leaves `running` behind; readers show such a row as `interrupted` once its
 process (`pid`) is gone. Failed runs keep error codes and categories only: messages and
 hints can quote values, and only the handler's scalar `history_keys` of a report arrive
-(as `summary`). Params arrive sanitized from the Dispatcher."""
+(as `summary`). Params arrive sanitized from the Dispatcher. Runs that ran inside a runtime
+arrive in one batch after the call (`imported`), sanitized there, and hang under its run."""
 
 from __future__ import annotations
 
@@ -16,7 +17,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from debox.contracts import DispatchResult, Issue
+from debox.contracts.issue import field_of
 from debox.core.catalog import Catalog
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import TenantContext
 
 MIGRATIONS = (
@@ -42,6 +45,7 @@ MIGRATIONS = (
     CREATE INDEX runs_parent ON runs (parent_run_id)
     """,
 )
+STATUSES = ("running", "success", "partial", "failed", "cancelled")
 MAX_JSON_BYTES = 64 * 1024  # stored params larger than this keep a marker only
 LONG = timedelta(hours=24)  # doctor flags live runs older than this (stuck, or long work)
 
@@ -67,6 +71,64 @@ def _fit(value: Any) -> Any:
 
 def _codes(issues: Sequence[Issue]) -> list[dict[str, Any]]:
     return [{"code": i.code, "category": i.category and i.category.value} for i in issues]
+
+
+def _body(result: DispatchResult) -> dict[str, Any]:
+    """What history keeps of a finished run: codes, never messages."""
+    return {
+        "status": result.status.value,
+        "summary": dict(result.report),  # the Dispatcher kept short scalars only
+        "warnings": _codes(result.warnings),
+        "errors": _codes(result.errors),
+        "metrics": dict(result.metrics),
+        "classification": result.classification,
+    }
+
+
+def _imported_row(record: Mapping[str, Any], parent: str, earlier: set[str]) -> tuple[Any, ...]:
+    """One runtime run as a `runs` row. A runtime is another process: check every field.
+    Its parent must be a run imported before it (runs start after their parent), else the
+    call's run `parent`: so every imported run hangs under the call, and none in a loop."""
+    r, w = dict(record), "imported run"
+
+    def text(key: str) -> str:
+        return field_of(r, key, str, w)
+
+    def maybe(key: str) -> str | None:
+        return field_of(r, key, (str, type(None)), w, None)
+
+    status = text("status")
+    if status not in STATUSES:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_CONTRACT",
+            f"{w}: unknown status",
+            f"Use one of: {', '.join(STATUSES)}.",
+        )
+    raw = field_of(r, "result", (dict, type(None)), w, None)
+    result = DispatchResult.from_dict(raw) if raw is not None else None
+    if result is not None:
+        body: dict[str, Any] | None = _body(result)
+    elif status == "cancelled":
+        body = {"status": "cancelled", "reason": maybe("reason")}
+    else:
+        body = None
+    run_parent = maybe("parent_run_id")
+    return (
+        text("run_id"),
+        text("operation"),
+        text("module"),
+        text("safety_tier"),
+        maybe("environment"),
+        run_parent if run_parent in earlier else parent,
+        maybe("caller"),
+        status,
+        text("started_at"),
+        maybe("finished_at"),
+        json.dumps(_fit(field_of(r, "params", dict, w)), default=str),
+        json.dumps(body, default=str) if body is not None else None,
+        json.dumps(list(result.artifacts) if result else []),
+    )
 
 
 class RunHistory:
@@ -111,14 +173,7 @@ class RunHistory:
         )
 
     def finished(self, result: DispatchResult) -> None:
-        body = {
-            "status": result.status.value,
-            "summary": dict(result.report),  # the Dispatcher kept short scalars only
-            "warnings": _codes(result.warnings),
-            "errors": _codes(result.errors),
-            "metrics": dict(result.metrics),
-            "classification": result.classification,
-        }
+        body = _body(result)
         self._write(
             "UPDATE runs SET status = ?, finished_at = ?, result_json = ?, artifacts_json = ? "
             "WHERE id = ?",
@@ -136,6 +191,27 @@ class RunHistory:
             "UPDATE runs SET status = 'cancelled', finished_at = ?, result_json = ? WHERE id = ?",
             (now(), json.dumps({"status": "cancelled", "reason": reason}), run_id),
         )
+
+    def imported(self, records: Sequence[Mapping[str, Any]], parent_run_id: str) -> None:
+        """Runs that ran inside a runtime (records of `BufferedRunStore`), all or none,
+        under `parent_run_id`. They keep no process id: one left `running` reads as
+        interrupted."""
+        earlier: set[str] = set()
+        rows = []
+        for record in records:  # in the order they started
+            rows.append(_imported_row(record, parent_run_id, earlier))
+            earlier.add(rows[-1][0])
+        if not rows:
+            return
+        with RunCatalog.for_tenant(self.tenant) as cat, cat.transaction():
+            for row in rows:
+                cat.execute(
+                    "INSERT INTO runs (id, operation, module, safety_tier, environment, "
+                    "parent_run_id, caller, status, pid, started_at, finished_at, params_json, "
+                    "result_json, artifacts_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
+                    row,
+                )
 
 
 def status_of(row: Mapping[str, Any]) -> str:

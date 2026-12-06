@@ -13,6 +13,8 @@ here shows answers, params or reports, and error messages never carry values. Ex
 from __future__ import annotations
 
 import dataclasses
+import types
+import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
@@ -20,28 +22,72 @@ from pathlib import PurePath
 from typing import Any
 
 from debox.contracts import Answer, Call, DeferredGrant, Ticket
+from debox.core.config import check_type
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse
 from debox.runtime.handler import Handler, HandlerContext
 
 
-def _json(value: Any) -> Any:
+def to_json(value: Any) -> Any:
+    """`value` with JSON types only: mappings, lists (from tuples and sorted sets), paths as
+    text. Other values pass through unchanged."""
     if isinstance(value, Mapping):
-        return {str(k): _json(v) for k, v in value.items()}
+        return {str(k): to_json(v) for k, v in value.items()}
     if isinstance(value, (set, frozenset)):  # sorted: the same call always has the same key
-        return sorted((_json(v) for v in value), key=repr)
+        return sorted((to_json(v) for v in value), key=repr)
     if isinstance(value, (list, tuple)):
-        return [_json(v) for v in value]
+        return [to_json(v) for v in value]
     if isinstance(value, PurePath):
         return str(value)
+    return value
+
+
+def fields_to_json(obj: Any) -> dict[str, Any]:
+    """Every field of a dataclass instance (Params, a Config), defaults too, as JSON values."""
+    return to_json(dataclasses.asdict(obj))
+
+
+def fields_from_json(cls: type, data: Mapping[str, Any]) -> dict[str, Any]:
+    """The inverse of `fields_to_json` for dataclass `cls`: lists back to the tuples and sets
+    its fields declare, text back to paths, objects back to nested dataclasses. Unknown keys
+    and values that fit nothing pass through, so `parse` reports them."""
+    hints = typing.get_type_hints(cls)
+    return {k: _revive(v, hints[k]) if k in hints else v for k, v in data.items()}
+
+
+def _revive(value: Any, annotation: Any) -> Any:
+    if check_type(value, annotation):
+        return value
+    union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
+    for a in typing.get_args(annotation) if union else (annotation,):
+        origin, args = typing.get_origin(a) or a, typing.get_args(a)
+        if isinstance(value, list) and origin in (tuple, list, set, frozenset):
+            if origin is tuple and args and args[-1] is not Ellipsis:
+                if len(args) != len(value):
+                    continue
+                items = [_revive(v, t) for v, t in zip(value, args, strict=True)]
+            else:
+                items = [_revive(v, args[0]) for v in value] if args else value
+            candidate = origin(items)
+        elif isinstance(value, dict) and dataclasses.is_dataclass(origin):
+            try:
+                candidate = origin(**fields_from_json(origin, value))
+            except (TypeError, DeboxError):  # not this dataclass: try the next type
+                continue
+        elif isinstance(value, str) and isinstance(origin, type) and issubclass(origin, PurePath):
+            candidate = origin(value)
+        else:
+            continue
+        if check_type(candidate, a):
+            return candidate
     return value
 
 
 def call_of(caller: str, operation: str, params: Params) -> Call:
     """The `Call` for `operation` made by module `caller`, with every param (defaults too) as
     JSON values. Planning and run-time grants both build calls with this, so they match."""
-    return Call(caller, operation, _json(dataclasses.asdict(params)))
+    return Call(caller, operation, fields_to_json(params))
 
 
 def _debox_version() -> str:

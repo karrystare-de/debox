@@ -435,7 +435,8 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `plugins/<name>/` | One plugin per folder (`debox-<name>`), a uv workspace member; see [plugins/README.md](plugins/README.md) |
 | `plugins/echo/` | Test fixture plugin that proves runtime routing; never installed for users |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
-| `src/debox/runtime/` | Handler base class (lifecycle and state) and the Dispatcher |
+| `src/debox/runtime/` | Handler base class (lifecycle and state), the Dispatcher, and the ticket path to runtimes: planner, grants, stand-ins, effects and the inline executor |
+| `src/debox/testing.py` | `inline_session()`: a session that runs runtime operations in-process, for plugin tests |
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
@@ -469,6 +470,11 @@ Every operation is a handler, and every call (CLI, notebook or script) runs thro
 Dispatcher, which initializes handlers on first use, tracks active handlers and runs, turns
 failures into a structured result, and shuts everything down at the end, including on
 Ctrl-C. See [`CLAUDE.md`](CLAUDE.md) for the rules.
+
+An operation with `runs_in="runtime"` is not run by its handler in main. The Dispatcher hands
+it to the executor one module provides: main plans the call, the runtime runs it with only
+what its single-use ticket grants, and main applies the writes it deferred and records its
+child runs. Tests run the same path in-process with `debox.testing.inline_session()`.
 
 ```sh
 uv run debox operations          # report on stdout, status on stderr
