@@ -70,10 +70,12 @@ def plain(report: Mapping[str, Any]) -> str:
             return text_table(only) if only else f"(no {key})"
     lines = []
     for k, v in report.items():
-        if isinstance(v, list) and v and all(isinstance(r, Mapping) for r in v):
+        if isinstance(v, Mapping | list | tuple) and not v:
+            lines.append(f"{k}: none")  # JSON keeps the empty container; plain says so
+        elif isinstance(v, list) and v and all(isinstance(r, Mapping) for r in v):
             lines += [f"{k}:", *("  " + x for x in text_table(v).splitlines())]
         elif isinstance(v, list) and not any(isinstance(x, Mapping | list) for x in v):
-            lines.append(f"{k}: {', '.join(map(cell, v)) or '-'}")  # names read better bare
+            lines.append(f"{k}: {', '.join(map(cell, v))}")  # names read better bare
         else:
             lines.append(f"{k}: {cell(v)}")
     return "\n".join(lines)

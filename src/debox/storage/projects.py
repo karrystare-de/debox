@@ -268,14 +268,14 @@ def show(cat: Any, root: Path, scope: str) -> dict[str, Any]:
     """What `storage show` adds for a project: tasks, secrets asked for and approved, the
     scaffold commit, branch and HEAD, and how much unsaved work there is."""
     state = cat.one("SELECT * FROM project_state WHERE scope = ?", (scope,)) or {}
-    out: dict[str, Any] = {"tasks": "none", "secrets_requested": "none"}
+    out: dict[str, Any] = {"tasks": [], "secrets_requested": {}}
     try:
         settings_ = settings(root)
-        out["tasks"] = sorted(settings_["tasks"]) or "none"
-        out["secrets_requested"] = settings_["secrets"] or "none"
+        out["tasks"] = sorted(settings_["tasks"])
+        out["secrets_requested"] = settings_["secrets"]
     except DeboxError as exc:
         out["settings_error"] = exc.message
-    out["secrets_approved"] = approvals(state.get("approved_secrets")) or "none"
+    out["secrets_approved"] = approvals(state.get("approved_secrets"))
     out["scaffold_commit"] = state.get("scaffold_commit")
     out.update(git_state(root))
     work, redo = unsaved_work(root, state.get("scaffold_commit"))

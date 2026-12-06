@@ -340,3 +340,9 @@ def test_unknown_flag_suggests_closest(capsys, acme, dummy):
     code, _, err = run(capsys, "echo", "say", "hi", "--color", "red", "--display_name", "x")
     assert code == 2 and "Did you mean `--display-name`?" in err
     assert "debox echo say --help" in err
+
+
+def test_plain_shows_empty_containers_as_none():
+    from debox.cli.render import plain
+
+    assert plain({"a": [], "b": {}, "c": [1], "d": None}) == "a: none\nb: none\nc: 1\nd: -"

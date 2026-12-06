@@ -513,7 +513,7 @@ def test_show_project_details(d):
     ok(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG))
     rep = ok(d.dispatch("storage.show", scope="p"))
     assert rep["tasks"] == ["fail", "show"]
-    assert rep["secrets_requested"] == {"API": "fx-api"} and rep["secrets_approved"] == "none"
+    assert rep["secrets_requested"] == {"API": "fx-api"} and rep["secrets_approved"] == {}
     assert rep["scaffold_commit"] and rep["head"] == rep["scaffold_commit"]
     assert rep["branch"] and rep["unsaved"] == 0
     (files() / "p/x.py").write_text("1\n", encoding="utf-8")
@@ -582,8 +582,14 @@ def test_trash_names_rebuildable_items(d):
 
 
 @GIT
-def test_show_project_says_none(d):
+def test_show_project_empties_keep_types_and_print_none(d, capsys):
+    from debox.cli.main import main
+
     ok(d.dispatch("storage.create", scope="p", kind="project"))
     rep = ok(d.dispatch("storage.show", scope="p"))
-    assert rep["tasks"] == "none" and rep["secrets_requested"] == "none"
-    assert rep["secrets_approved"] == "none"
+    assert rep["tasks"] == [] and rep["secrets_requested"] == {} and rep["secrets_approved"] == {}
+    capsys.readouterr()
+    assert main(["storage", "show", "p"]) == 0
+    out = capsys.readouterr().out
+    for key in ("tasks", "secrets_requested", "secrets_approved"):
+        assert f"{key}: none" in out
