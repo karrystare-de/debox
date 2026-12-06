@@ -216,9 +216,18 @@ class Dispatcher:
 
     def context_for(self, module: str) -> HandlerContext:
         """A context for `module` (its config, this tenant), for planning on its behalf."""
-        config = self._configs.get(module)
-        if config is None:
-            config = self._specs[module].config_cls()
+        with self._lock:
+            spec = self._specs.get(module)
+            if spec is None:
+                near = difflib.get_close_matches(module, sorted(self._specs), n=1)
+                raise _err(
+                    ErrorCategory.NOT_FOUND,
+                    "UNKNOWN_MODULE",
+                    f"unknown module {module!r}",
+                    (f"Did you mean `{near[0]}`? " if near else "")
+                    + f"Modules: {', '.join(sorted(self._specs)) or '(none registered)'}.",
+                )
+            config = self._configs.get(module) or spec.config_cls()
         return HandlerContext(self.tenant, config, module, self)
 
     def operations(self) -> list[OperationInfo]:

@@ -107,6 +107,8 @@ class _State:
     deferred: list[DeferredGrant] = field(default_factory=list)
     runtime: str | None = None
     made_for: str | None = None
+    profiles: set[str] = field(default_factory=set)
+    chain: list[str] = field(default_factory=list)  # operations being planned, outermost first
 
 
 class Planner:
@@ -160,12 +162,25 @@ class Planner:
         )
 
     def _plan_handler(self, handler: type[Handler], params: Params) -> None:
-        self.feature(handler.module)
-        for f in dataclasses.fields(params):
-            value = getattr(params, f.name)
-            if f.metadata.get("complete") == "profile" and value is not None:
-                self.profile(value)
-        handler.plan(params, self)
+        chain = self._state.chain
+        if handler.name in chain:
+            loop = " → ".join([*chain[chain.index(handler.name) :], handler.name])
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "PLAN_CYCLE",
+                f"planning {handler.name} loops back to itself",
+                f"{loop}: remove the child call that loops.",
+            )
+        chain.append(handler.name)
+        try:
+            self.feature(handler.module)
+            for f in dataclasses.fields(params):
+                value = getattr(params, f.name)
+                if f.metadata.get("complete") == "profile" and value is not None:
+                    self.profile(value)
+            handler.plan(params, self)
+        finally:
+            chain.pop()
 
     def _for_module(self, module: str) -> Planner:
         """A planner for a child's module that adds to this plan."""
@@ -188,12 +203,27 @@ class Planner:
         """Resolve a connection profile (and fetch its secret, except when explaining); adds
         the `<module>[<platform>]` feature. Returns the profile's report (never the secret)."""
         report = self.ask("vault.resolve", name=name)
+        if name in self._state.profiles:
+            return report
         platform = report.get("platform")
-        for spec in self.context.dispatcher.modules():
-            if platform in spec.connector_configs:
-                self.feature(f"{spec.name}[{platform}]")
+        owners = [s for s in self.context.dispatcher.modules() if platform in s.connector_configs]
+        if not owners:
+            owned = sorted(
+                {p for s in self.context.dispatcher.modules() for p in s.connector_configs}
+            )
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "PROFILE_PLATFORM_UNOWNED",
+                f"profile {name!r} has platform {platform!r}, which no installed plugin provides",
+                "Install or enable the plugin that provides this platform, or fix the "
+                "profile's platform."
+                + (f" Platforms available: {', '.join(owned)}." if owned else ""),
+            )
+        for spec in owners:
+            self.feature(f"{spec.name}[{platform}]")
         if not self.explain:
             self.ask("vault.secret", name=name)
+        self._state.profiles.add(name)
         return report
 
     def ask(self, operation: str, **params: Any) -> Mapping[str, Any]:

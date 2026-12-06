@@ -314,3 +314,156 @@ def test_ticket_fills_fields_and_hides_secret():
 
 def test_plan_type_is_exported():
     assert Plan
+
+
+# -- fix round 1 ----------------------------------------------------------------------
+
+
+class _Loop(Handler):
+    """Children itself."""
+
+    name = "cyc.loop"
+    module = "cyc"
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("cyc.loop")
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+class _Ping(Handler):
+    """Children pong."""
+
+    name = "cyc.ping"
+    module = "cyc"
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("cyc.pong")
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+class _Pong(_Ping):
+    """Children ping."""
+
+    name = "cyc.pong"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("cyc.ping")
+
+
+class _Twice(Handler):
+    """Children the same leaf twice."""
+
+    name = "cyc.twice"
+    module = "cyc"
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("cyc.left")
+        planner.child("cyc.right")
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+class _Left(_Twice):
+    """Left."""
+
+    name = "cyc.left"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("cyc.leaf")
+
+
+class _Right(_Left):
+    """Right."""
+
+    name = "cyc.right"
+
+
+class _Leaf(_Twice):
+    """No profile fields, no plan hook."""
+
+    name = "cyc.leaf"
+    plan = Handler.plan
+
+
+def make_extra() -> Dispatcher:
+    d = make()
+    d.register(ModuleSpec("cyc", ModuleConfig, (_Loop, _Ping, _Pong, _Twice, _Left, _Right, _Leaf)))
+    return d
+
+
+def test_unowned_platform_refused_before_secret():
+    d = make()
+
+    class R(Resolve):
+        name = "vault.resolve"
+
+        def on_handle(self, request):
+            SEEN.append((self.name, request.caller))
+            return Outcome(report={"platform": "mystery"})
+
+    d2 = Dispatcher(d.tenant, {}, NullRunStore())
+    for spec in (FAKE, ModuleSpec("vault", ModuleConfig, (R, Secret)), STORAGE):
+        d2.register(spec)
+    with pytest.raises(DeboxError) as ei:
+        planner(d2).profile("prod")
+    assert ei.value.code == "PROFILE_PLATFORM_UNOWNED"
+    assert "prod" in ei.value.message and "mystery" in ei.value.message
+    assert "oracle" in ei.value.hint
+    assert ("vault.secret", "fake") not in SEEN
+
+
+def test_plan_cycle_self_and_two_step():
+    d = make_extra()
+    p = Planner(d.context_for("cyc"), run_id="R", temp_scope=None)
+    with pytest.raises(DeboxError) as e1:
+        p.plan(_Loop, Params())
+    assert e1.value.code == "PLAN_CYCLE"
+    assert "cyc.loop" in e1.value.hint
+    with pytest.raises(DeboxError) as e2:
+        Planner(d.context_for("cyc"), run_id="R", temp_scope=None).plan(_Ping, Params())
+    assert e2.value.code == "PLAN_CYCLE"
+    assert "cyc.ping" in e2.value.hint and "cyc.pong" in e2.value.hint
+
+
+def test_same_child_twice_by_siblings_is_not_a_cycle():
+    d = make_extra()
+    plan = Planner(d.context_for("cyc"), run_id="R", temp_scope=None).plan(_Twice, Params())
+    assert [c.operation for c in plan.children].count("cyc.leaf") == 1
+
+
+def test_profile_twice_fetches_secret_once():
+    p = planner(make())
+    p.profile("prod")
+    p.profile("prod")
+    assert [o for o, _ in SEEN].count("vault.secret") == 1
+
+
+def test_context_for_unknown_module_is_a_deboxerror():
+    with pytest.raises(DeboxError) as ei:
+        make().context_for("nope")
+    assert ei.value.code == "UNKNOWN_MODULE" and ei.value.hint
+
+
+def test_not_executor_hint_without_any_executor():
+    d2 = Dispatcher(make().tenant, {}, NullRunStore())
+    d2.register(ModuleSpec("fake", ModuleConfig, (Refuser,)))
+    d2.register(STORAGE)
+    res = d2.dispatch("fake.refuse")
+    assert res.errors[0].code == "NOT_EXECUTOR"
+    assert res.errors[0].hint and "executor is" not in res.errors[0].hint

@@ -214,6 +214,17 @@ plugin's light part, and goes through the normal gates.
   `planner.profile` automatically, and the plugin's base `run` feature is always added. A
   `dry_run=True` call is planned with no write answers and no deferred writes, so it cannot
   write by construction.
+- **Explain mode.** `Planner.for_explain` plans like a dry run: a write ask is refused, no
+  grant is deferred, and no secret is fetched. `profile` still resolves the profile.
+- **Planner errors.** Each one has a hint that says how to fix it:
+  - `NOT_EXECUTOR`: a module other than the executor's called `dispatch_for`;
+  - `EXECUTOR_EXISTS`: a second module tried to provide the executor;
+  - `NOT_A_RUNTIME_OPERATION`: `child` was given an operation that runs in main;
+  - `PLAN_WRITE_IN_DRY_RUN`: `ask` was given `write=True` in a dry run or explain;
+  - `PROFILE_PLATFORM_UNOWNED`: the profile's platform is not in any plugin's
+    `connector_configs`. It is raised before the secret is fetched;
+  - `PLAN_CYCLE`: `child` calls loop back to an operation already being planned.
+  The same child planned twice by siblings is fine. A profile planned twice is fetched once.
 - **The ticket** (`debox.contracts.Ticket`, schema version 1) holds:
   - `ticket_id` (a ULID);
   - the debox version and the plugin versions main runs;
