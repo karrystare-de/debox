@@ -24,7 +24,9 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 - **Every call goes through a handler and the Dispatcher** (CLI, notebooks, scripts, sessions).
   Only unit tests may drive a handler or internals directly.
 - **Handlers have a lifecycle.** Subclass `debox.runtime.Handler`, give it a stable
-  `<module>.<operation>` name, a `params_cls`, a `safety_tier` and a `module`. Implement
+  `<module>.<operation>` name, a `params_cls`, a `safety_tier`, a `module` and `runs_in`
+  (`"main"` by default; `"runtime"` for anything that touches a driver, a Delta table or a
+  remote system; `register` refuses other values with `INVALID_RUNS_IN`). Implement
   `on_init`, `on_handle` and `on_shutdown` (it must tolerate a partial init). Never call the
   hooks yourself. Raise `HandlerError` for expected failures; give it a `hint` that says how to fix it.
 - **Params and configs are typed.** Every operation takes keyword-only `Params`
@@ -40,7 +42,17 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 ## Core packages and modules
 
 - Core packages: `debox.core` (catalog, config, params, tenant, ids), `debox.runtime`
-  (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a module may import.
+  (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a
+  module or plugin may import.
+- The repository is a uv workspace (`[tool.uv.workspace] members = ["plugins/*"]`). The managing
+  modules (tenants, storage, notebook, runs, artifacts, vault, runtimes) live in `src/debox/`;
+  every other feature is a **plugin**, `plugins/<name>/` (package `debox-<name>`, import name
+  `debox_<name>`). Read `plugins/README.md` before you add or change one. Plugins that exist
+  only for tests carry `[tool.debox] internal = true` (`plugins/echo/`).
+- **Main's environment is light.** Base dependencies are `pyarrow` and `tzdata` (Windows only).
+  The `main` extra adds what main itself uses (duckdb, keyring, requests, cryptography,
+  defusedxml) and `notebook` adds JupyterLab. Runtimes install `debox` with no extras plus the
+  plugin features a call needs. Drivers live in plugin extras, never in main's.
 - A module lives in `src/debox/<module>/` and exports `MODULE` (a `ModuleSpec`: name,
   `config_cls`, `handlers`, `owns_scope`, `artifact_types`, `connector_configs`). Engines live in
   `<module>/types/<engine>/`.
@@ -48,12 +60,16 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 
 ## Import boundary (enforced by `tests/unit/core/test_architecture.py`)
 
-- A module imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`. Another
-  module is reached through child dispatch (`context.dispatch`), never by import.
+- A module or plugin imports only itself, `debox.core.*`, `debox.runtime` and
+  `debox.contracts`. Another module is reached through child dispatch (`context.dispatch`),
+  never by import. A plugin's light part (everything outside `types/`) imports with only
+  `debox` installed.
 - Drivers (`oracledb psycopg paramiko exchangelib keyring deltalake duckdb`) are imported only in
-  `<module>/types/<engine>/`. `keyring` only in `vault`; `deltalake` and `duckdb` only in
+  `<module>/types/<engine>/` (in a plugin: `plugins/<name>/src/debox_<name>/types/<engine>/`).
+  `keyring` only in `vault`; `deltalake` and `duckdb` only in
   `dataset` and `pipeline`. Import drivers lazily.
-- `debox.cli` and `debox.api` import only each module's `cli` and `facade` submodules and `MODULE`.
+- `debox.cli` and `debox.api` import only each module's `cli` and `facade` submodules and `MODULE`
+  (a plugin's too, through `debox.modules`).
 - The checker is `scripts/architecture.py`; run it with `uv run python scripts/architecture.py`.
 
 ## Quality of life is a requirement

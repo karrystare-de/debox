@@ -26,5 +26,5 @@ set "TEMP=%DEBOX_HOME%\tenants\%DEBOX_TENANT%\temp"
 set "TMP=%TEMP%"
 set "TMPDIR=%TEMP%"
 if not exist "%TEMP%" mkdir "%TEMP%"
-uv run --project "%DEBOX_SRC%." --extra data --extra notebook debox notebook start --wait
+uv run --project "%DEBOX_SRC%." --extra main --extra notebook debox notebook start --wait
 exit /b %ERRORLEVEL%

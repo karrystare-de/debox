@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from storage_helpers import d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
+from tests.unit.storage.storage_helpers import d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
 
 from debox.core.tenant import debox_home
 from debox.storage.configs import StorageConfig

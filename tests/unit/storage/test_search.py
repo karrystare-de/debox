@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 
 import pytest
-from storage_helpers import d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
+from tests.unit.storage.storage_helpers import d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
 
 from debox.storage import reading
 

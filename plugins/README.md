@@ -1,0 +1,83 @@
+# Plugins
+
+A plugin is one feature of debox in its own package: `plugins/<name>/`, installed as
+`debox-<name>`. The repository is a uv workspace, so every folder under `plugins/` is a
+member. This page is the guide for writing one. Copy the closest existing plugin (`echo` is
+the smallest) instead of starting from nothing.
+
+## Layout
+
+```
+plugins/<name>/
+  pyproject.toml     name "debox-<name>"; base dependency: debox only (a workspace source)
+                     [project.optional-dependencies]: `run` (execution dependencies) and one
+                     extra per engine, named after its platform (`oracle`, `postgres`, `sftp`)
+                     [tool.debox]: title, summary, module, tags, features (extra -> help)
+  README.md          generated above the notes markers, hand-written below
+  src/debox_<name>/
+    __init__.py      MODULE = ModuleSpec(...)
+    configs.py       module config and connector configs (light)
+    params.py        Params classes (light)
+    handlers.py      handlers with `runs_in` and `plan()` (light: no driver at import time)
+    cli.py, facade.py
+    types/<engine>/  driver code, imported lazily inside on_init or on_handle
+  tests/             unit tests with fake drivers, never shipped
+```
+
+## The light part
+
+Everything outside `types/` is the light part. It imports with only `debox` installed, because
+main imports every plugin's `MODULE`, `cli` and `facade` to build the CLI, completion and
+help. Never import a driver there.
+
+- A plugin imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`. It
+  reaches another module through `context.dispatch`.
+- Drivers (`oracledb`, `psycopg`, `paramiko`, `exchangelib`, `deltalake`, `duckdb`) are imported
+  only in `types/<engine>/`, lazily.
+- A plugin that exists only for tests sets `[tool.debox] internal = true`. Main does not
+  depend on it and `debox.modules` does not list it; tests register it.
+
+## Features
+
+- The base feature `<plugin>` installs the plugin with its `run` extra. A plugin with no
+  execution dependencies has an empty `run` extra.
+- An engine feature is `<plugin>[<platform>]`. A profile's platform names the feature directly;
+  the plugin whose `ModuleSpec.connector_configs` contains that platform owns it.
+- Every dependency has a lower bound and a cap on the next major.
+
+## `runs_in`
+
+Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
+
+- `main`: needs nothing beyond main's own dependencies (catalog operations).
+- `runtime`: touches a driver, a Delta table or a remote system.
+
+`Dispatcher.register` refuses anything else with `INVALID_RUNS_IN`.
+
+## `plan()`
+
+A runtime handler may implement `plan(params, planner)` to say which features and profiles a
+call needs before it runs. It runs in main and uses only the light part.
+
+## The same verbs for every module that connects to something
+
+db, httpapi, transfer and mail use the same verbs with the same meaning. A module leaves out
+a verb that makes no sense for it and never adds a synonym.
+
+| Operation | Runs in | Tier | Gives |
+|---|---|---|---|
+| `connector_schema(platform)` | main, hidden | S0 | the `ConnectorConfig` fields, so `vault.add` and `vault.edit` can check connector values without importing the plugin |
+| `probe(profile)` | runtime | S0 | logs in, runs one trivial call, and says what the login may do |
+| `list(profile, ...)` | runtime | S0 | what exists at the source: tables, remote files, messages (a report) |
+| `show(profile, ...)` | runtime | S0 | one thing in detail: columns, DDL, a file's details (a report) |
+| `fetch_one`, `fetch_many`, `fetch_all` | runtime | S0 | Arrow |
+| `download(..., +FileTarget)` | runtime | S1 | files in a scope |
+
+## Tests
+
+- Unit tests live in `plugins/<name>/tests/` and use fake drivers: no network, no database.
+- Test an operation through the Dispatcher; drive a handler directly only for lifecycle and
+  edge cases.
+- Run one plugin with `uv run pytest plugins/<name>`. Set up the workspace first with
+  `uv sync --all-packages --all-extras`.
+- Cover failure paths and check that no secret appears in output, errors or stored runs.
