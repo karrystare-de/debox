@@ -10,31 +10,55 @@ from pathlib import Path, PurePosixPath
 CORE = {"core", "runtime", "contracts"}
 BASE = "main"
 ALL = "tests/unit"
+E2E = "tests/e2e"
+E2E_MODULES = {"runtimes", "storage"}  # their changes can break a real runtime round trip
 
 
-def affected(changed: list[str], exists: Callable[[str], bool] = lambda p: Path(p).exists()):
-    """Test paths a change can affect; only paths that exist (pytest exits 4 on others)."""
+def _plugin_tests() -> list[str]:
+    return sorted(p.as_posix() for p in Path("plugins").glob("*/tests") if p.is_dir())
+
+
+def affected(
+    changed: list[str],
+    exists: Callable[[str], bool] = lambda p: Path(p).exists(),
+    plugin_tests: Callable[[], list[str]] = _plugin_tests,
+):
+    """Test paths a change can affect; only paths that exist (pytest exits 4 on others).
+
+    `tests/e2e` is checked with `exists` like every other path: it is added for the changes it
+    covers and silently left out until the folder exists."""
     picked: set[str] = set()
+    everything = core = False
     for c in changed:
         p = PurePosixPath(c).parts
-        if c in {"tests/conftest.py", "pyproject.toml"}:
-            return [ALL]
-        if p[:1] == ("scripts",) and c.endswith(".py"):
+        if c in {"pyproject.toml", "uv.lock"}:
+            everything = True
+        elif c == "tests/conftest.py":
+            core = True
+        elif p[:1] == ("scripts",) and c.endswith(".py"):
             picked.add("tests/unit/core")
+        elif p[:1] == ("plugins",) and len(p) > 2:
+            picked.add(f"plugins/{p[1]}/tests")
         elif p[:2] == ("src", "debox") and len(p) > 2:
             if len(p) == 3 or p[2] in CORE:  # root files (__init__, cli, session...) and core
-                return [ALL]
-            if exists(f"tests/unit/{p[2]}"):
+                core = True
+            elif exists(f"tests/unit/{p[2]}"):
                 picked.add(f"tests/unit/{p[2]}")
             else:
-                return [ALL]  # a module without tests yet: be safe
+                core = True  # a module without tests yet: be safe
+            if len(p) > 3 and p[2] in E2E_MODULES:
+                picked.add(E2E)
         elif p[:2] == ("tests", "unit") and len(p) == 3:
-            return [ALL]  # e.g. tests/unit/conftest.py
+            core = True  # e.g. tests/unit/conftest.py
         elif p[:2] == ("tests", "unit") and len(p) > 3:
             if p[2] in CORE:
-                return [ALL]
-            if exists(f"tests/unit/{p[2]}"):
+                core = True
+            elif exists(f"tests/unit/{p[2]}"):
                 picked.add(f"tests/unit/{p[2]}")
+    if everything or core:
+        picked = {x for x in picked if x == E2E} | {ALL, *plugin_tests()}
+    if everything:
+        picked.add(E2E)
     return sorted(x for x in picked if exists(x))
 
 

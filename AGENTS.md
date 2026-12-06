@@ -132,7 +132,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
   (`tests/unit/<module>/` for `src/debox/<module>/`), and a module depends only on itself and
   the core packages (`core`, `runtime`, `contracts`), so:
   - a change inside one module runs that module's tests (`uv run pytest tests/unit/<module>`);
-  - a change to a core package runs every unit test, because everything depends on it;
+  - a change inside a plugin runs that plugin's tests (`plugins/<name>/tests`);
+  - a change to a core package runs every unit test and every plugin's tests, because
+    everything depends on it;
   - a change to tests only runs the tests you changed.
 
   `uv run python scripts/affected_tests.py` prints this selection from `git diff` against the
@@ -213,8 +215,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
 ## Checks
 
 ```sh
-uv sync
+uv sync --all-packages --all-extras                                            # main plus every plugin
 uv run ruff check . && uv run ruff format --check .
+uv run python scripts/architecture.py && uv run python scripts/gen_plugin_readmes.py --check
 sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration" $sel   # local: affected tests only
 uv run pytest -m "not integration"                                             # full suite: CI, or before the final PR
 # toolkit changes, from toolkit/ (all tests, or only the items you changed):
