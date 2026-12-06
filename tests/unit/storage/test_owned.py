@@ -511,7 +511,7 @@ def test_link_refusals_name_the_link(d, tmp_path):
     assert "'ln-mod' is a link" in e.hint
 
 
-def test_completion_honours_tenant_and_skips_shortcuts(d, capsys):
+def test_completion_honours_tenant_and_offers_last(d, capsys):
     from debox.cli.main import main
 
     service.create(debox_home(), "other")  # two tenants: no default tenant
@@ -522,8 +522,8 @@ def test_completion_honours_tenant_and_skips_shortcuts(d, capsys):
         assert main(["_complete", *words]) == 0
         return capsys.readouterr().out.split()
 
-    assert complete("storage", "show", "") == []
-    assert complete("--tenant", "acme", "storage", "show", "") == ["work"]
+    assert complete("storage", "show", "") == ["@last"]  # no default tenant: no names
+    assert complete("--tenant", "acme", "storage", "show", "") == ["work", "@last"]
     assert complete("--tenant", "acme", "storage", "write_file", "work", "") == ["c.txt"]
 
 

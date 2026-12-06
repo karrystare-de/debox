@@ -121,3 +121,100 @@ def test_doctor_repairs_missing(s, monkeypatch):
         assert ok(t.dispatch("artifacts.get", type="scope", name="legacy/a"))["module"] == "storage"
         clean = t.dispatch("artifacts.doctor")
         assert clean.report["missing"] == 0 and not clean.warnings
+
+
+def _fail_nth(n):
+    """A Register.run that fails on its n-th call and works otherwise."""
+    from debox.artifacts import handlers
+
+    real, calls = handlers.Register.run, []
+
+    def run(self, cat, p, r):
+        calls.append(p.name)
+        if len(calls) == n:
+            raise DeboxError(ErrorCategory.RESOURCE, "CATALOG_BUSY", "busy", "retry")
+        return real(self, cat, p, r)
+
+    return run
+
+
+def test_second_registration_failing_removes_the_first(s, monkeypatch):
+    from debox.artifacts import handlers
+
+    with monkeypatch.context() as m:
+        m.setattr(handlers.Register, "run", _fail_nth(2))  # `work` registers, `work/q3` fails
+        res = s.dispatch("storage.create", scope="work/q3")
+    assert res.errors[0].code == "CATALOG_BUSY"
+    assert ok(s.dispatch("artifacts.find", status="all"))["artifacts"] == []
+    assert ok(s.dispatch("storage.list"))["scopes"] == []
+    ok(s.dispatch("storage.create", scope="work/q3"))
+
+
+def test_crash_orphan_is_taken_over(s):
+    from debox.storage.catalog import StorageCatalog
+
+    old = ok(s.dispatch("storage.create", scope="work"))["artifact_id"]
+    with StorageCatalog.for_tenant(s.context) as cat:  # a crash after the artifact's commit
+        cat.execute("DELETE FROM scopes WHERE name = 'work'")
+    new = ok(s.dispatch("storage.create", scope="work"))["artifact_id"]
+    assert new != old and art(s, new)["status"] == "active"
+    assert art(s, old)["status"] == "archived"
+    # a live scope's artifact is never taken over: rename it away, then clash on purpose
+    live = ok(s.dispatch("storage.create", scope="live"))["artifact_id"]
+    with StorageCatalog.for_tenant(s.context) as cat:
+        cat.execute("UPDATE scopes SET name = 'moved' WHERE name = 'live'")
+    e = s.dispatch("storage.create", scope="live")
+    assert e.errors[0].code == "ARTIFACT_EXISTS" and live in e.errors[0].hint
+    assert art(s, live)["status"] == "active"
+
+
+def test_restore_as_after_name_reused(s):
+    first = ok(s.dispatch("storage.create", scope="a"))["artifact_id"]
+    tid = ok(s.dispatch("storage.trash", scope="a"))["trash_id"]
+    ok(s.dispatch("storage.create", scope="a"))
+    res = s.dispatch("storage.restore", trash_id=tid, as_="b")
+    assert res.ok and not res.warnings, res.warnings
+    got = art(s, first)
+    assert (got["name"], got["status"]) == ("b", "active")
+    # an archived artifact of a live scope: doctor reports it, repair reactivates it
+    ok(s.dispatch("artifacts.set_status", id=first, status="archived"))
+    doc = s.dispatch("artifacts.doctor")
+    assert doc.report["inactive"] == 1 and any(w.code == "ARTIFACT_INACTIVE" for w in doc.warnings)
+    ok(s.dispatch("artifacts.doctor", repair=True))
+    assert art(s, first)["status"] == "active"
+
+
+def test_mark_syncs_classification_and_purpose(s, monkeypatch):
+    from debox.artifacts import handlers
+
+    aid = ok(s.dispatch("storage.create", scope="work"))["artifact_id"]
+    ok(s.dispatch("storage.mark", scope="work", classification="confidential", purpose="Q3"))
+    got = art(s, aid)
+    assert (got["classification"], got["description"]) == ("confidential", "Q3")
+
+    def boom(self, cat, p, r):
+        raise DeboxError(ErrorCategory.RESOURCE, "CATALOG_BUSY", "busy", "retry")
+
+    with monkeypatch.context() as m:
+        m.setattr(handlers.SetClassification, "run", boom)
+        res = s.dispatch("storage.mark", scope="work", classification="public")
+    assert [w.code for w in res.warnings] == ["ARTIFACT_MISSING"]
+    doc = s.dispatch("artifacts.doctor")
+    assert doc.report["stale_names"] == 1
+    (row,) = doc.report["scopes"]
+    assert (row["problem"], row["name"]) == ("stale", "work")
+    ok(s.dispatch("artifacts.doctor", repair=True))
+    assert art(s, aid)["classification"] == "public"
+
+
+def test_module_scope_folder_failure_removes_its_artifact(s, monkeypatch):
+    from debox.storage import scopes
+
+    def no_folder(files, path):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(scopes, "_mkdirs", no_folder)
+        assert not s.dispatch("notebook.list").ok  # its init could not make the scope
+    assert ok(s.dispatch("artifacts.find", status="all"))["artifacts"] == []
+    assert ok(s.dispatch("storage.list"))["scopes"] == []

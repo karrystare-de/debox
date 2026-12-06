@@ -6,12 +6,14 @@ import difflib
 import json
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from debox.contracts import Issue
+from debox.contracts import Status as ResultStatus
 from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
@@ -257,8 +259,16 @@ class _Storage(Handler):
     safety_tier = "S1"
 
     def on_handle(self, request: Request) -> Outcome:
-        with StorageCatalog.for_tenant(self.context.tenant) as cat:
-            report = self.run(cat, self.context.tenant.files_root, request.params, request)
+        try:
+            with StorageCatalog.for_tenant(self.context.tenant) as cat:
+                report = self.run(cat, self.context.tenant.files_root, request.params, request)
+        except DeboxError as exc:
+            left = getattr(exc, WARNINGS, ())
+            if not left:
+                raise
+            return Outcome(
+                ResultStatus.FAILED, errors=(Issue.from_error(exc),), warnings=tuple(left)
+            )
         warnings = tuple(report.pop(WARNINGS, ()))
         touched = (report["artifact_id"],) if "artifact_id" in report else ()
         return Outcome(report=report, warnings=warnings, artifacts=touched)
@@ -268,9 +278,53 @@ class _Storage(Handler):
     def registry(self) -> bool:
         return any(o.name == "artifacts.register" for o in self.context.dispatcher.operations())
 
-    def register(self, row: dict[str, Any]) -> None:
+    @contextmanager
+    def registering(self, cat: StorageCatalog) -> Iterator[Callable[[dict], None] | None]:
+        """`register(row)` for scopes made in one storage transaction (None without the
+        registry). If the step fails, the artifacts it registered are removed again, so
+        the rolled-back scopes leave none behind (best effort: what stays is a warning)."""
+        if not self.registry():
+            yield None
+            return
+        done: list[str] = []
+        try:
+            yield lambda row: self.register(cat, row, done)
+        except BaseException as exc:
+            left = []
+            for aid in done:
+                try:
+                    self.context.dispatch("artifacts.remove", id=aid)
+                except DeboxError:
+                    left.append(aid)
+            if left and isinstance(exc, DeboxError):
+                setattr(exc, WARNINGS, [_left_behind(left)])
+            raise
+
+    def register(self, cat: StorageCatalog, row: dict[str, Any], done: list[str]) -> None:
         op, params = _registration(row)
-        self.context.dispatch(op, **params)
+        try:
+            res = self.context.dispatch(op, **params)
+        except DeboxError as exc:
+            if exc.code != "ARTIFACT_EXISTS" or not self.take_over(cat, params):
+                raise
+            res = self.context.dispatch(op, **params)
+        if "note" not in res.report:  # new, not "already registered"
+            done.append(row["id"])
+
+    def take_over(self, cat: StorageCatalog, params: dict[str, Any]) -> bool:
+        """The name is held by an orphan (doctor's rule: an active storage artifact whose id
+        is no scope), left by a crash between the two commits: archive it."""
+        got = self.context.dispatch(
+            "artifacts.get", type=params["type"], name=params["name"], check=False
+        )
+        other = got.report if got.ok else {}
+        if other.get("module") != "storage" or other.get("status") != "active":
+            return False
+        if cat.one("SELECT 1 FROM scopes WHERE id = ?", (other["id"],)):
+            return False
+        op, args = _status(other["id"], "archived")
+        self.context.dispatch(op, **args)
+        return True
 
     def sync(self, report: dict[str, Any], steps: list[tuple[str, dict[str, Any]]]) -> None:
         """Artifact updates after the scope change committed: a failure cannot be undone
@@ -320,20 +374,24 @@ class Create(_Storage):
     params_cls = CreateParams
 
     def run(self, cat, files, p, r):
-        return scopes.create(
-            cat,
-            files,
-            p.scope,
-            p.kind,
-            p.lake,
-            p.project,
-            p.purpose,
-            p.classification,
-            p.alias,
-            caller=r.caller,
-            reserved=self.reserved(),
-            register=self.register if self.registry() else None,
-        ) | ({"artifact_id": scopes.get(cat, p.scope)["id"]} if self.registry() else {})
+        with self.registering(cat) as register:
+            report = scopes.create(
+                cat,
+                files,
+                p.scope,
+                p.kind,
+                p.lake,
+                p.project,
+                p.purpose,
+                p.classification,
+                p.alias,
+                caller=r.caller,
+                reserved=self.reserved(),
+                register=register,
+            )
+        if register:
+            report["artifact_id"] = scopes.get(cat, p.scope)["id"]
+        return report
 
 
 class Show(_Storage):
@@ -364,6 +422,7 @@ class Mark(_Storage):
     """Set a scope's status, classification or purpose, or a lake's alias."""
 
     name = "storage.mark"
+    history_keys = ("artifact_id",)
     params_cls = MarkParams
 
     def run(self, cat, files, p, r):
@@ -387,7 +446,18 @@ class Mark(_Storage):
                 "nothing to change",
                 "Pass --status, --alias, --classification or --purpose.",
             )
-        return scopes.mark(cat, files, p.scope, changes, caller=r.caller)
+        report = scopes.mark(cat, files, p.scope, changes, caller=r.caller)
+        if self.registry():
+            steps = []
+            if "classification" in changes:
+                level = {"id": report["id"], "level": report["classification"]}
+                steps.append(("artifacts.set_classification", level))
+            if "purpose" in changes:
+                text = {"id": report["id"], "text": report["purpose"] or ""}
+                steps.append(("artifacts.describe", text))
+            self.sync(report, steps)
+            report["artifact_id"] = report["id"]
+        return report
 
 
 class Rename(_Storage):
@@ -469,8 +539,8 @@ class EnsureModuleScope(_Storage):
                 "for your own folders run: debox storage create NAME",
             )
         name = {m: s for s, m in self.reserved().items()}.get(p.module)
-        register = self.register if self.registry() else None
-        return scopes.ensure_module_scope(cat, files, p.module, name, register)
+        with self.registering(cat) as register:
+            return scopes.ensure_module_scope(cat, files, p.module, name, register)
 
 
 class ResolvePath(_Storage):
@@ -629,7 +699,8 @@ class WriteParquet(_Write):
 
 
 class Trash(_Storage):
-    """Move a file, folder or whole scope to the trash; prints the restore command."""
+    """Move a file, folder or whole scope to the trash (its artifacts are archived); prints
+    the restore command."""
 
     name = "storage.trash"
     history_keys = ("trash_id", "kind", "bytes", "dry_run", "artifact_id")
@@ -656,7 +727,8 @@ class Trash(_Storage):
 
 
 class Restore(_Storage):
-    """Put a trashed item back where it was (or under --as NAME)."""
+    """Put a trashed item back where it was (or under --as NAME); a scope's artifacts are
+    set active again, whatever status they had."""
 
     name = "storage.restore"
     history_keys = ("trash_id", "kind", "artifact_id")
@@ -678,8 +750,8 @@ class Restore(_Storage):
             return report
         rows = self.subtree(cat, report["scope"])
         steps = self.ancestors(cat, report["scope"])
-        for x in rows:  # active again, under the name it came back as
-            steps += [_status(x["id"], "active"), ("artifacts.rename", _named(x))]
+        for x in rows:  # renamed first: its old name may belong to a newer scope by now
+            steps += [("artifacts.rename", _named(x)), _status(x["id"], "active")]
         self.sync(report, steps)
         return {**report, "artifact_id": rows[0]["id"]}
 
@@ -986,7 +1058,17 @@ def _invalid(message: str, hint: str) -> DeboxError:
     return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
 
-WARNINGS = "_warnings"  # popped from the report into Outcome.warnings
+WARNINGS = "_warnings"  # popped from the report (or a failed run's error) into warnings
+
+
+def _left_behind(ids: list[str]) -> Issue:
+    return Issue(
+        "ARTIFACT_ORPHANED",
+        f"the scope was undone, but {len(ids)} of its artifacts could not be removed",
+        "Run: debox artifacts doctor --repair",
+    )
+
+
 ARTIFACT_TYPES = {"folder": "scope", "module": "scope", "project": "project", "lake": "lake"}
 
 

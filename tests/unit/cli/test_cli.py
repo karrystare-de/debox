@@ -204,7 +204,7 @@ def test_completion_lists_operations_and_fields(dummy, acme, capsys):
     assert complete("echo", "say", "--mode", "") == ["loud", "soft"]
     assert complete("echo", "say", "hi", "--color", "r") == ["red"]
     # artifact names arrive with Task 13; the shortcuts are offered already
-    assert complete("echo", "say", "--lake", "") == ["@last", "@last-run"]
+    assert complete("echo", "say", "--lake", "") == ["@last"]  # @last-run only for runs
     assert complete("echo", "say", "--mode", "=", "") == ["loud", "soft"]  # bash: --mode=
     assert complete("echo", "say", "--mode", "=", "l") == ["loud"]
     assert complete("echo", "say", "--mode=l") == ["--mode=loud"]  # zsh, PowerShell

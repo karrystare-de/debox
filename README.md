@@ -36,9 +36,11 @@ renames or removes it. Links go to another artifact or to a run (`run:RUN_ID`).
 ```sh
 uv run debox artifacts find --text finance            # name, description, tags; any case
 uv run debox artifacts get work/q3                    # an id, its first characters or a name
-uv run debox artifacts tag @last --tags finance,q3
+uv run debox artifacts tag @last finance,q3
 uv run debox artifacts link sales derived_from work/q3
 uv run debox artifacts related work/q3 --depth 2     # links both ways as a small tree
+uv run debox artifacts unlink sales derived_from work/q3   # or a link id prefix
+uv run debox artifacts doctor                        # lists what --repair would fix
 uv run debox artifacts doctor --repair               # drop broken links, sync scopes
 ```
 

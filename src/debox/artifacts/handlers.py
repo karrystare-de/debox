@@ -10,7 +10,6 @@ from __future__ import annotations
 import difflib
 import json
 import sqlite3
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -38,6 +37,7 @@ LinkType = Literal[
 # storage scope kind -> artifact type (doctor re-registers scopes from storage.list)
 SCOPE_TYPES = {"folder": "scope", "module": "scope", "project": "project", "lake": "lake"}
 RUN = "run:"
+STORAGE = "storage"
 RECENT_RUNS = 500  # shortcut: recent scans this many runs; upgrade to an index if it misses
 
 _ID = {
@@ -45,7 +45,7 @@ _ID = {
     "positional": True,
     "complete": "artifact",
 }
-_TAGS = {"help": "Tags: comma-separated (a, b) or a JSON list."}
+_TAGS = {"help": "Tags: comma-separated (a,b) or a JSON list.", "positional": True}
 _REPAIR = "Run: debox artifacts doctor --repair"
 
 
@@ -131,6 +131,13 @@ def resolve(cat: ArtifactCatalog, ref: str) -> dict[str, Any]:
     )
 
 
+def live_scopes(context: Any) -> list[dict[str, Any]]:
+    """Storage's scopes (child dispatch), or none when storage is not registered."""
+    if not any(o.name == "storage.list" for o in context.dispatcher.operations()):
+        return []
+    return context.dispatch("storage.list").report["scopes"]
+
+
 def _owned(row: dict[str, Any], caller: str | None) -> None:
     if caller != row["module"]:
         raise _err(
@@ -148,14 +155,29 @@ def _write(cat: ArtifactCatalog, sql: str, args: tuple, row: dict[str, Any] | No
     try:
         cat.execute(sql, args)
     except sqlite3.IntegrityError:
-        what = f"{row['type']} {row['name']!r}" if row else "that name"
-        raise _err(
-            ErrorCategory.CONFLICT,
-            "ARTIFACT_EXISTS",
-            f"an active {what} already exists",
-            "Pick another name, or archive the other one first: "
-            "debox artifacts set_status ID archived",
-        ) from None
+        raise _exists(cat, row) from None
+
+
+def _clash(cat: ArtifactCatalog, type_: str, name: str) -> dict[str, Any] | None:
+    return cat.one(
+        "SELECT * FROM artifacts WHERE type = ? AND name = ? AND status = 'active'",
+        (type_, name),
+    )
+
+
+def _exists(cat: ArtifactCatalog, row: dict[str, Any] | None) -> DeboxError:
+    other = _clash(cat, row["type"], row["name"]) if row else None
+    if other is None:
+        hint = "Pick another name, or archive the other one: debox artifacts set_status ID archived"
+    else:
+        hint = (
+            f"{other['id']} has that name. Pick another name, or archive it: "
+            f"debox artifacts set_status {other['id']} archived"
+        )
+        if other["module"] == "storage":
+            hint += "; if its scope is gone: debox artifacts doctor --repair"
+    what = f"{row['type']} {row['name']!r}" if row else "artifact with that name"
+    return _err(ErrorCategory.CONFLICT, "ARTIFACT_EXISTS", f"an active {what} already exists", hint)
 
 
 def _set(cat: ArtifactCatalog, aid: str, **changes: Any) -> None:
@@ -174,6 +196,18 @@ def _supersede(cat: ArtifactCatalog, old: str, new: str | None) -> None:
     cat.execute("DELETE FROM links WHERE type = 'supersedes' AND target = ?", (old,))
     if new is None:
         return
+    seen, at = {new}, new
+    while at := (cat.one("SELECT superseded_by FROM artifacts WHERE id = ?", (at,)) or {}).get(
+        "superseded_by"
+    ):
+        if at == old or at in seen:
+            raise _err(
+                ErrorCategory.CONFLICT,
+                "SUPERSEDES_CYCLE",
+                f"{new} is itself superseded by {old} (directly or through a chain)",
+                f"Reactivate one first: debox artifacts set_status {new} active",
+            )
+        seen.add(at)
     cat.execute(
         "INSERT INTO links (id, source_id, type, target, created_at) "
         "VALUES (?, ?, 'supersedes', ?, ?)",
@@ -210,7 +244,9 @@ class RenameParams(Params):
 @dataclass(frozen=True, kw_only=True)
 class ClassifyParams(Params):
     id: str = field(metadata=_ID)
-    level: Level = field(metadata={"help": "public|internal|confidential|restricted."})
+    level: Level | None = field(
+        metadata={"help": "public|internal|confidential|restricted (None clears it)."}
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -272,7 +308,11 @@ class DescribeParams(Params):
 class StatusParams(Params):
     id: str = field(metadata=_ID)
     status: ArtifactStatus = field(
-        metadata={"help": "active, archived or superseded.", "positional": True}
+        metadata={
+            "help": "active, archived or superseded. Anything but superseded drops the "
+            "supersedes link to it; storage trash archives and restore sets active again.",
+            "positional": True,
+        }
     )
     superseded_by: str | None = field(
         default=None,
@@ -296,7 +336,23 @@ class LinkParams(Params):
 @dataclass(frozen=True, kw_only=True)
 class UnlinkParams(Params):
     link_id: str = field(
-        metadata={"help": "Link id (debox artifacts related ID).", "positional": True}
+        metadata={
+            "help": "Link id or its first characters (debox artifacts related ID), or the "
+            "source artifact when TYPE and TARGET follow.",
+            "positional": True,
+            "complete": "artifact",
+        }
+    )
+    type: LinkType | None = field(
+        default=None, metadata={"help": "With TARGET: the link's type.", "positional": True}
+    )
+    target: str | None = field(
+        default=None,
+        metadata={
+            "help": "With TYPE: the link's target.",
+            "positional": True,
+            "complete": "artifact",
+        },
     )
 
 
@@ -355,6 +411,13 @@ class Register(_Artifacts):
                 + f"Its types: {', '.join(types) or '(none: set ModuleSpec.artifact_types)'}.",
             )
         name = _check_text(p.name, "name", 200)
+        if p.id and r.caller != STORAGE:
+            raise _err(
+                ErrorCategory.PERMISSION,
+                "NOT_OWNER",
+                f"only storage registers an artifact under a given id, not {r.caller}",
+                "Leave out `id`; register returns the new id.",
+            )
         if p.id and (row := cat.one("SELECT * FROM artifacts WHERE id = ?", (p.id,))):
             _owned(row, r.caller)  # registering again is a no-op for its owner
             return {"id": row["id"], "type": row["type"], "note": "already registered"}
@@ -712,14 +775,7 @@ class Unlink(_Artifacts):
     history_keys = ("link_id",)
 
     def run(self, cat, p, r):
-        link = cat.one("SELECT * FROM links WHERE id = ?", (p.link_id.strip().upper(),))
-        if link is None:
-            raise _err(
-                ErrorCategory.NOT_FOUND,
-                "LINK_NOT_FOUND",
-                f"no link {p.link_id!r}",
-                "See an artifact's link ids: debox artifacts related ID",
-            )
+        link = self.find(cat, p)
         with cat.transaction():
             cat.execute("DELETE FROM links WHERE id = ?", (link["id"],))
             if link["type"] == "supersedes":  # the target is no longer superseded
@@ -728,14 +784,53 @@ class Unlink(_Artifacts):
                     _set(cat, row["id"], status="active", superseded_by=None)
         return {"id": link["source_id"], "link_id": link["id"]}
 
+    def find(self, cat: ArtifactCatalog, p: UnlinkParams) -> dict[str, Any]:
+        if (p.type is None) != (p.target is None):
+            raise _invalid("pass both TYPE and TARGET, or neither", "e.g. unlink a supports b")
+        if p.type is not None:
+            source = resolve(cat, p.link_id)["id"]
+            if p.target.startswith(RUN):
+                target = RUN + p.target[len(RUN) :].strip().upper()
+            else:
+                try:
+                    target = resolve(cat, p.target)["id"]
+                except DeboxError:  # a removed target: its links stay until unlinked
+                    target = p.target.strip().upper()
+            rows = cat.rows(
+                "SELECT * FROM links WHERE source_id = ? AND type = ? AND target = ?",
+                (source, p.type, target),
+            )
+        else:
+            key = p.link_id.strip().upper()
+            rows = cat.rows(
+                "SELECT * FROM links WHERE substr(id, 1, ?) = ? ORDER BY id DESC LIMIT 6",
+                (len(key), key),
+            )
+        if len(rows) == 1:
+            return rows[0]
+        if rows:
+            raise _err(
+                ErrorCategory.INVALID_INPUT,
+                "LINK_ID_AMBIGUOUS",
+                f"several links start with {p.link_id!r}",
+                f"Type more of the id; it matches {', '.join(x['id'] for x in rows[:5])}.",
+            )
+        raise _err(
+            ErrorCategory.NOT_FOUND,
+            "LINK_NOT_FOUND",
+            "no such link",
+            "See an artifact's links and their ids: debox artifacts related ID",
+        )
+
 
 class Doctor(_Artifacts):
-    """Check the registry: broken links, and storage scopes without an artifact."""
+    """Check the registry: broken links, and storage scopes out of step with their
+    artifacts. The plain run lists what --repair would fix."""
 
     name = "artifacts.doctor"
     params_cls = DoctorParams
     safety_tier = "S0"
-    history_keys = ("broken_links", "missing", "stale_names", "orphaned")
+    history_keys = ("broken_links", "missing", "stale_names", "inactive", "orphaned")
     touches = False
 
     def run(self, cat, p, r):
@@ -748,72 +843,132 @@ class Doctor(_Artifacts):
                 f"debox tenant unarchive {t.name}",
             )
         broken = cat.rows(
-            "SELECT * FROM links l WHERE substr(l.target, 1, 4) != 'run:' "
-            "AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.id = l.target)"
+            "SELECT l.*, a.name AS source FROM links l JOIN artifacts a ON a.id = l.source_id "
+            "WHERE substr(l.target, 1, 4) != 'run:' "
+            "AND NOT EXISTS (SELECT 1 FROM artifacts b WHERE b.id = l.target) ORDER BY l.id"
         )
-        scopes = self.scopes()
-        mine = {x["id"]: x for x in cat.rows("SELECT * FROM artifacts WHERE module = 'storage'")}
-        missing = [s for s in scopes if s["id"] not in mine]
-        stale = [s for s in scopes if s["id"] in mine and mine[s["id"]]["name"] != s["name"]]
+        scopes = live_scopes(self.context)
+        mine = {
+            x["id"]: x for x in cat.rows("SELECT * FROM artifacts WHERE module = ?", (STORAGE,))
+        }
         live = {s["id"] for s in scopes}
-        orphans = [x for x in mine.values() if x["status"] == "active" and x["id"] not in live]
+        found = {
+            "missing": [s for s in scopes if s["id"] not in mine],
+            "stale": [
+                s
+                for s in scopes
+                if s["id"] in mine
+                and (mine[s["id"]]["name"], mine[s["id"]]["classification"])
+                != (s["name"], s["classification"])
+            ],
+            # a live scope is never in the trash, so its artifact should be active
+            "inactive": [s for s in scopes if mine.get(s["id"], {}).get("status") == "archived"],
+            "orphaned": [
+                x for x in mine.values() if x["status"] == "active" and x["id"] not in live
+            ],
+        }
         report: dict[str, Any] = {
             "artifacts": cat.one("SELECT count(*) AS n FROM artifacts")["n"],
             "broken_links": len(broken),
-            "missing": len(missing),
-            "stale_names": len(stale),
-            "orphaned": len(orphans),
+            "missing": len(found["missing"]),
+            "stale_names": len(found["stale"]),
+            "inactive": len(found["inactive"]),
+            "orphaned": len(found["orphaned"]),
+            "broken": [
+                {
+                    "link_id": x["id"],
+                    "source": x["source"],
+                    "type": x["type"],
+                    "target": x["target"],
+                }
+                for x in broken
+            ],
+            "scopes": [
+                {"problem": k, "name": x["name"], "id": x["id"]}
+                for k, xs in found.items()
+                for x in xs
+            ],
         }
         if p.repair:
-            return {**report, **self.repair(cat, broken, missing, stale, orphans)}
-        found = [
-            ("ARTIFACT_LINKS_BROKEN", broken, "link(s) point to removed artifacts"),
-            ("ARTIFACT_MISSING", missing, "scope(s) have no artifact"),
-            ("ARTIFACT_STALE", stale, "scope artifact(s) have an old name"),
-            ("ARTIFACT_ORPHANED", orphans, "active scope artifact(s) have no scope"),
+            return {**report, **self.repair(cat, broken, found)}
+        messages = {
+            "missing": ("ARTIFACT_MISSING", "scope(s) have no artifact"),
+            "stale": ("ARTIFACT_STALE", "scope artifact(s) have an old name or level"),
+            "inactive": ("ARTIFACT_INACTIVE", "live scope(s) have an archived artifact"),
+            "orphaned": ("ARTIFACT_ORPHANED", "active scope artifact(s) have no scope"),
+        }
+        warnings = [
+            Issue(code, f"{len(found[k])} {what}", _REPAIR + " (its `scopes` list shows each one)")
+            for k, (code, what) in messages.items()
+            if found[k]
         ]
-        report["_warnings"] = [
-            Issue(code, f"{len(items)} {what}", _REPAIR + " (drops broken links, syncs scopes)")
-            for code, items, what in found
-            if items
-        ]
+        if broken:
+            warnings.insert(
+                0,
+                Issue(
+                    "ARTIFACT_LINKS_BROKEN",
+                    f"{len(broken)} link(s) point to removed artifacts",
+                    _REPAIR + " (drops them)",
+                ),
+            )
+        report["_warnings"] = warnings
         return report
 
-    def scopes(self) -> list[dict[str, Any]]:
-        ops = {o.name for o in self.context.dispatcher.operations()}
-        if "storage.list" not in ops:
-            return []
-        return self.context.dispatch("storage.list").report["scopes"]
-
-    def repair(self, cat, broken, missing, stale, orphans) -> dict[str, Any]:
+    def repair(self, cat, broken, found) -> dict[str, Any]:
         now = _now()
-        done = {"renamed": 0, "registered": 0}
+        done = {"renamed": 0, "reactivated": 0, "registered": 0}
+        clashes = {"name_clashes": 0, "id_clashes": 0}
         with cat.transaction():
             for link in broken:
                 cat.execute("DELETE FROM links WHERE id = ?", (link["id"],))
-            for x in orphans:  # trashed or gone: archiving frees their names
+            for x in found["orphaned"]:  # trashed or gone: archiving frees their names
                 _set(cat, x["id"], status="archived")
-            steps = [("renamed", s, lambda s: _set(cat, s["id"], name=s["name"])) for s in stale]
-            steps += [("registered", s, lambda s: self.insert(cat, s, now)) for s in missing]
+            steps = [
+                (
+                    "renamed",
+                    s,
+                    lambda s: _set(
+                        cat, s["id"], name=s["name"], classification=s["classification"]
+                    ),
+                )
+                for s in found["stale"]
+            ]
+            steps += [
+                ("reactivated", s, lambda s: _set(cat, s["id"], status="active"))
+                for s in found["inactive"]
+            ]
+            steps += [
+                ("registered", s, lambda s: self.insert(cat, s, now)) for s in found["missing"]
+            ]
             for key, s, step in steps:
-                with suppress(DeboxError):  # a clash with another active name: counted below
+                if key == "registered" and cat.one(
+                    "SELECT 1 FROM artifacts WHERE id = ?", (s["id"],)
+                ):
+                    clashes["id_clashes"] += 1  # another module's artifact has the scope's id
+                    continue
+                try:
                     step(s)
                     done[key] += 1
-        out = {"removed_links": len(broken), "archived": len(orphans), **done}
-        skipped = len(steps) - sum(done.values())
-        if skipped:
-            out["skipped"] = skipped
-            out["note"] = f"{skipped} scope(s) clash with another active artifact's name"
+                except DeboxError:  # another active artifact has the name
+                    clashes["name_clashes"] += 1
+        out = {"removed_links": len(broken), "archived": len(found["orphaned"]), **done}
+        if any(clashes.values()):
+            out.update(clashes)
+            out["note"] = (
+                f"skipped {clashes['name_clashes']} name clash(es) and {clashes['id_clashes']} "
+                "id clash(es); see them with debox artifacts find --name NAME --status all"
+            )
         return out
 
     def insert(self, cat: ArtifactCatalog, s: dict[str, Any], now: str) -> None:
         _write(
             cat,
             "INSERT INTO artifacts (id, type, module, name, description, classification, "
-            "created_at, updated_at) VALUES (?, ?, 'storage', ?, ?, ?, ?, ?)",
+            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 s["id"],
                 SCOPE_TYPES[s["kind"]],
+                STORAGE,
                 s["name"],
                 s["purpose"],
                 s["classification"],

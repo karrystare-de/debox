@@ -219,3 +219,53 @@ def test_cli_table_output(s, capsys):
     assert main(["artifacts", "find"]) == 0
     out = capsys.readouterr().out
     assert "report" in out and "a" in out and "{" not in out
+
+
+def test_supersedes_cycles_refused(s):
+    a, b, c = reg(s, "a"), reg(s, "b"), reg(s, "c")
+    ok(s.dispatch("artifacts.link", source=b, type="supersedes", target=a))
+    ok(s.dispatch("artifacts.set_status", id=b, status="superseded", superseded_by=c))
+    err(s.dispatch("artifacts.link", source=a, type="supersedes", target=b), "SUPERSEDES_CYCLE")
+    e = s.dispatch("artifacts.set_status", id=c, status="superseded", superseded_by=a)
+    err(e, "SUPERSEDES_CYCLE")
+    assert ok(s.dispatch("artifacts.get", id=c))["status"] == "active"
+
+
+def test_only_storage_passes_an_id_and_clash_hints(s):
+    e = err(as_(s, "maker", "artifacts.register", type="report", name="x", id="01ABC"), "NOT_OWNER")
+    assert "storage" in e.message
+    a = reg(s, "taken")
+    e = err(as_(s, "maker", "artifacts.register", type="report", name="taken"), "ARTIFACT_EXISTS")
+    assert a in e.hint
+
+
+def test_unlink_by_prefix_or_triple_and_positional_tags(s, capsys):
+    a, b = reg(s, "a"), reg(s, "b")
+    link = ok(s.dispatch("artifacts.link", source=a, type="supports", target=b))["link_id"]
+    ok(s.dispatch("artifacts.unlink", link_id=link[:20].lower()))
+    ok(s.dispatch("artifacts.link", source=a, type="supports", target=b))
+    ok(s.dispatch("artifacts.unlink", link_id="a", type="supports", target="b"))
+    assert ok(s.dispatch("artifacts.related", id=a))["links"] == []
+    e = err(
+        s.dispatch("artifacts.unlink", link_id="a", type="supports", target="b"), "LINK_NOT_FOUND"
+    )
+    assert "debox artifacts related" in e.hint
+    assert main(["artifacts", "tag", "a", "x,y"]) == 0
+    assert ok(s.dispatch("artifacts.get", id=a))["tags"] == ["x", "y"]
+
+
+def test_doctor_lists_what_it_would_fix(s, capsys):
+    a, b = reg(s, "a"), reg(s, "b")
+    ok(s.dispatch("artifacts.link", source=a, type="depends_on", target=b))
+    ok(as_(s, "maker", "artifacts.remove", id=b))
+    (row,) = ok(s.dispatch("artifacts.doctor"))["broken"]
+    assert (row["source"], row["type"], row["target"]) == ("a", "depends_on", b)
+    assert main(["artifacts", "doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "depends_on" in out and "{" not in out
+
+
+def test_tab_offers_last_for_scope_arguments(s, capsys):
+    assert main(["_complete", "storage", "show", ""]) == 0
+    words = capsys.readouterr().out.split()
+    assert "@last" in words and "@last-run" not in words
