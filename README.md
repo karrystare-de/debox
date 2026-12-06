@@ -119,8 +119,9 @@ debox storage create jobs/fx --kind project \
               "secrets": {"API": "fx-api"}}'
 ```
 
-Creating one writes `pyproject.toml`, `.python-version`, `README.md`, `.gitignore`
-(`inputs/`, `outputs/`, `.venv/` are ignored) and `src/<package>/__init__.py`; files that
+Creating one writes `pyproject.toml`, `.python-version`, `README.md`, `.gitignore`,
+`src/<package>/__init__.py` and `inputs/`, `outputs/` and `notebooks/` (each with a
+`.gitkeep`; the contents of `inputs/` and `outputs/` and `.venv/` are git-ignored); files that
 already exist are kept (`kept` in the report). If debox made the repo, it runs `git init` and
 commits those files as `debox <debox@localhost>` (no git config needed), so a fresh project
 has nothing unsaved; in a folder that is already a repo it commits nothing. Without git the
@@ -128,16 +129,22 @@ project is made anyway, with a note. If anything fails, what the create made is 
 
 From then on `pyproject.toml` is the project's settings, yours to edit:
 `[tool.debox.tasks]`, `[tool.debox.env]` (plain variables) and `[tool.debox.secrets]` (a
-variable prefix -> a vault profile). Names debox owns (`DEBOX_*`, `UV_*`, `PATH`, `HOME`,
-`TEMP` and the other passed-through variables) can't be set, and no secret prefix may
-overwrite another variable.
+variable prefix -> a vault profile). Names debox owns or that change how Python starts
+(`DEBOX_*`, `UV_*`, `PYTHON*`, `LD_*`, `DYLD_*`, `PATH`, `HOME`, `TEMP` and the other
+passed-through variables) can't be set, and no secret prefix may overwrite another variable.
+`debox storage show SCOPE` adds the tasks, the secrets asked for and approved, the scaffold
+commit, the branch and HEAD, and how many unsaved items there are.
 
-`debox storage run SCOPE TASK [--args '["--day", "1"]']` runs a task with `uv run` in the
+`debox storage run SCOPE TASK [-- --day 1]` (or `--args '["--day", "1"]'`; without TASK it
+asks in a terminal and lists the tasks elsewhere; Tab completes task names) runs a task with `uv run` in the
 project's own environment (`uv` must be installed; `NOT_INSTALLED` says how). The process
 gets a **clean environment**: only `PATH` (without debox's own `bin`), `HOME` and the
 Windows and locale basics, `TEMP`/`TMP`/`TMPDIR` in the tenant's
-`temp/projects/<id>/`, the project's `env` and its approved secrets. No `DEBOX_*` variable
-reaches it, and debox is not on its path. Output goes to your terminal; a non-zero exit is
+`temp/projects/<id>/`, your proxy, certificate and uv index settings (`HTTP(S)_PROXY`,
+`NO_PROXY`, `SSL_CERT_FILE`, `UV_INDEX_URL`, `UV_CACHE_DIR` and the like), the project's
+`env` and its approved secrets. No `DEBOX_*` variable
+reaches it, and debox is not on its path (also no folder holding a `debox` command, such
+as one installed with `uv tool`). Secret values reach only the process, never run history. Output goes to your terminal; a non-zero exit is
 `TASK_FAILED`.
 
 Because `pyproject.toml` is project code, its secrets are used only once approved: `debox
@@ -152,8 +159,11 @@ secrets is refused with `NOT_AVAILABLE`; tasks without secrets run*).
 Trashing a project (or a scope holding one) with work that exists only there is refused with
 `PROJECT_HAS_WORK`, naming what was found: commits other than the scaffold commit, other
 branches, tags, stashes, a detached HEAD, linked worktrees, and changed, untracked or
-git-ignored files (`.venv` and caches don't count). `--dry-run` lists it; `--force` trashes
-anyway (`storage restore` brings it back). Without git, or in a repo debox did not make,
+git-ignored files, including commits only the reflog still reaches. `.venv` and caches
+don't count; an untracked `uv.lock` and files in `inputs/` are listed as `rebuildable` and
+don't block. `--dry-run` lists it all; `--force` trashes anyway (`storage restore` brings it
+back). A project whose notebook is running is refused (`PROJECT_NOTEBOOK_RUNNING`) unless
+`--force`, which stops the notebook first. Without git, or in a repo debox did not make,
 anything there counts, so trashing needs `--force`.
 
 A scope can also be a **lake** (`storage create lake SCOPE [--alias A] [--classification C]`):
@@ -234,12 +244,12 @@ work folder, for example `cd ~/work && ~/src/debox/run.sh acme`. TENANT may be l
 exactly one tenant exists or `DEBOX_TENANT` is set; a wrong name stops the script with the fix.
 It sets `DEBOX_HOME` to that folder and `DEBOX_TENANT`, points `TEMP`, `TMP` and `TMPDIR` at
 `tenants/<tenant>/temp/`, and runs `debox notebook start --wait`, which runs JupyterLab in the
-`notebook` module scope (`files/notebook/`) until you press Ctrl-C.
+`notebooks` scope (`files/notebooks/`, owned by the notebook module) until you press Ctrl-C.
 
 `debox notebook start [--port N]` starts it in the background instead (needs `uv sync
 --extra notebook`, else `NOT_INSTALLED`): it prints the login URL with its token to the
 terminal only, while the result shows the URL without it; a second `start` reuses the running
-server. `debox notebook list` shows the running servers (pid, port, URL) and `debox notebook
+server (and says so if you asked for another port). `debox notebook list` shows the running servers (pid, port, URL) and `debox notebook
 stop` stops them. The server runs in debox's own environment with `DEBOX_HOME`,
 `DEBOX_TENANT`, `DEBOX_ENVIRONMENT` (when the session has one; `debox.session()` reads it
 like `DEBOX_TENANT`) and the tenant's temp folder, so `debox.session()` in a notebook opens

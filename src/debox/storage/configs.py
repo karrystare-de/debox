@@ -22,8 +22,15 @@ ENV_ALLOW = frozenset(
     {
         "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
         "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "APPDATA", "LOCALAPPDATA",
+        # network settings uv needs behind a proxy or mirror (any case: http_proxy too)
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_DEFAULT_INDEX",
+        "UV_INDEX", "UV_NATIVE_TLS", "UV_CACHE_DIR",
     }
 )  # fmt: skip
+# Prefixes a project may not set: debox's own, uv's, and what changes how Python or the
+# dynamic loader starts (PYTHONPATH, LD_PRELOAD, DYLD_INSERT_LIBRARIES...).
+RESERVED_PREFIXES = ("DEBOX_", "UV_", "PYTHON", "LD_", "DYLD_")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,18 +85,15 @@ class ProjectConfig(Config):
 
 
 def check_env_names(env: Mapping[str, str], secrets: Mapping[str, str]) -> None:
-    """Names a project may set: not debox's own (`DEBOX_*`, `UV_*`) or the passed-through
+    """Names a project may set: not `RESERVED_PREFIXES` (`DEBOX_*`, `UV_*`...) or the passed-through
     system ones, and no secret prefix that could overwrite another name."""
     for name in [*env, *secrets]:
-        if name.upper().startswith(("DEBOX_", "UV_")) or name.upper() in ENV_ALLOW:
+        if name.upper().startswith(RESERVED_PREFIXES) or name.upper() in ENV_ALLOW:
             raise _invalid(f"{name} is reserved", "Choose another variable name.")
     for prefix in secrets:  # a prefix makes <PREFIX>_<KEY> names: check what they can become
         start = prefix.upper() + "_"
-        if (
-            "DEBOX_".startswith(start)
-            or "UV_".startswith(start)
-            or start.startswith(("DEBOX_", "UV_"))
-            or any(name.startswith(start) for name in ENV_ALLOW)
+        if any(r.startswith(start) or start.startswith(r) for r in RESERVED_PREFIXES) or any(
+            name.startswith(start) for name in ENV_ALLOW
         ):
             raise _invalid(f"secret prefix {prefix} could set reserved variables", "Rename it.")
         clash = [n for n in [*env, *secrets] if n != prefix and n.upper().startswith(start)]

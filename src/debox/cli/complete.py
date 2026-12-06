@@ -18,6 +18,7 @@ NOT_ARTIFACTS = {
     "scope",
     "scope_path",
     "trash",
+    "task",
 }  # `complete` types that @last does not apply to
 GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
 SHELLS = ("bash", "zsh", "powershell")

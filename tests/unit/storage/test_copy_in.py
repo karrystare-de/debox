@@ -34,7 +34,7 @@ def test_scope_folder_recursively_with_its_level(d):
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     args = {"scope": "proj", "source": "raw:2026", "path": "inputs/2026"}
     err(d.dispatch("storage.copy_in", **args), "CLASSIFICATION_BLOCKED")
-    assert not (files() / "proj/inputs").exists()
+    assert not (files() / "proj/inputs/2026").exists()
     rep = ok(d.dispatch("storage.copy_in", **args, allow_classification="confidential"))
     assert rep["files"] == 2 and rep["bytes"] == 3
     assert rep["classification_override"]["value"] == "confidential"

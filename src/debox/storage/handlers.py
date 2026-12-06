@@ -263,9 +263,11 @@ class _Storage(Handler):
     def run(self, cat: StorageCatalog, files: Path, p: Any, r: Request) -> dict[str, Any]:
         raise NotImplementedError
 
-    def reserved(self) -> frozenset[str]:
-        """Top-level names of scope-owning modules (from the runtime, not by import)."""
-        return frozenset(m.name for m in self.context.dispatcher.modules() if m.owns_scope)
+    def reserved(self) -> dict[str, str]:
+        """Top-level scope name -> module, for scope-owning modules (from the runtime)."""
+        return {
+            m.scope or m.name: m.name for m in self.context.dispatcher.modules() if m.owns_scope
+        }
 
 
 class Create(_Storage):
@@ -297,7 +299,10 @@ class Show(_Storage):
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
-        return scopes.show(cat, files, p.scope)
+        report = scopes.show(cat, files, p.scope)
+        if report["kind"] == "project":
+            report.update(projects.show(cat, scopes.folder(files, p.scope), p.scope))
+        return report
 
 
 class ListScopes(_Storage):
@@ -406,7 +411,8 @@ class EnsureModuleScope(_Storage):
                 "context.dispatch('storage.ensure_module_scope', module=<its name>); "
                 "for your own folders run: debox storage create NAME",
             )
-        return scopes.ensure_module_scope(cat, files, p.module)
+        name = {m: s for s, m in self.reserved().items()}.get(p.module)
+        return scopes.ensure_module_scope(cat, files, p.module, name)
 
 
 class ResolvePath(_Storage):
@@ -682,8 +688,13 @@ class ApproveParams(Params):
 @dataclass(frozen=True, kw_only=True)
 class RunParams(Params):
     scope: str = field(metadata=_SCOPE)
-    task: str = field(
-        metadata={"help": "A task from [tool.debox.tasks] in pyproject.toml.", "positional": True}
+    task: str | None = field(
+        default=None,
+        metadata={
+            "help": "A task from [tool.debox.tasks] in pyproject.toml (asked when left out).",
+            "positional": True,
+            "complete": "task",
+        },
     )
     args: list[str] = field(
         default_factory=list,
@@ -738,8 +749,10 @@ class _Project(_Storage):
                     "secrets need the vault module, which is not available yet",
                     "Remove [tool.debox.secrets] from pyproject.toml to run without them.",
                 )
-            got = self.context.dispatch("vault.secret_env", names=dict(secrets)).report
-            env.update(projects.check_secret_env(got.get("env", {}), secrets))
+            # Contract (vault, Task 14): report = names only; value = {VAR: secret}, which the
+            # dispatcher never records.
+            got = self.context.dispatch("vault.secret_env", names=dict(secrets)).value
+            env.update(projects.check_secret_env(got or {}, secrets))
         return env
 
     def uv(self) -> str:
@@ -807,28 +820,46 @@ class Run(_Project):
         row, root = self.project(cat, files, p.scope)
         settings = projects.settings(root)
         tasks = settings["tasks"]
-        if p.task not in tasks:
-            near = difflib.get_close_matches(p.task, list(tasks), n=1)
+        task = p.task or self.pick(p.scope, sorted(tasks))
+        if task not in tasks:
+            near = difflib.get_close_matches(task, list(tasks), n=1)
             raise DeboxError(
                 ErrorCategory.NOT_FOUND,
                 "TASK_NOT_FOUND",
-                f"{p.scope} has no task {p.task!r}",
+                f"{p.scope} has no task {task!r}",
                 (f"Did you mean `{near[0]}`? " if near else "")
                 + f"Tasks: {', '.join(sorted(tasks)) or '(none)'}; add them under "
                 "[tool.debox.tasks] in pyproject.toml.",
             )
         uv = self.uv()
         env = self.env(row, root, settings)
-        argv = [uv, "run", "--project", str(root), *projects.split(tasks[p.task]), *p.args]
+        argv = [uv, "run", "--project", str(root), *projects.split(tasks[task]), *p.args]
         code = projects.spawn(argv, cwd=root, env=env)
         if code != 0:
             raise DeboxError(
                 ErrorCategory.EXTERNAL,
                 "TASK_FAILED",
-                f"task {p.task} of {p.scope} exited with code {code}",
+                f"task {task} of {p.scope} exited with code {code}",
                 "Its output is above; fix the task and run it again.",
             )
-        return {"scope": p.scope, "task": p.task, "argv": argv[1:], "exit_code": code}
+        return {"scope": p.scope, "task": task, "argv": argv[1:], "exit_code": code}
+
+    def pick(self, scope: str, tasks: list[str]) -> str:
+        """Ask for the task in a terminal (numbered); elsewhere say which there are."""
+        listing = ", ".join(tasks) or "(none: add them under [tool.debox.tasks])"
+        if not tasks or not projects.interactive():
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "TASK_REQUIRED",
+                f"which task of {scope}?",
+                f"Pass one: debox storage run {scope} TASK. Tasks: {listing}.",
+            )
+        for i, t in enumerate(tasks, 1):
+            print(f"  {i}) {t}", file=sys.stderr)
+        answer = projects.ask("task: ")
+        if answer.isdigit() and 1 <= int(answer) <= len(tasks):
+            return tasks[int(answer) - 1]
+        return answer
 
 
 class ProjectNotebook(_Project):
@@ -839,7 +870,7 @@ class ProjectNotebook(_Project):
 
     def run(self, cat, files, p, r):
         row, root = self.project(cat, files, p.scope)
-        runtime = projects.temp_dir(self.context.tenant, row["id"]) / "jupyter"
+        runtime = projects.notebook_runtime(self.context.tenant, row["id"])
         running = jupyter.servers(runtime)
         if p.stop:
             for info in running:

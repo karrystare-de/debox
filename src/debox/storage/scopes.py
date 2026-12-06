@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
+from types import MappingProxyType
 from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
@@ -266,41 +267,47 @@ def check_not_owned(cat: Cat, name: str, caller: str | None, whole_lake_ok: bool
     raise owned_error(row, _owner_hint(row["owner"]) + ".")
 
 
-def check_reserved(cat: Cat, files: Path, name: str, caller: str | None, reserved) -> None:
-    """A top-level name a scope-owning module will use is not for anyone else."""
+def check_reserved(
+    cat: Cat, files: Path, name: str, caller: str | None, reserved: Mapping[str, str]
+) -> None:
+    """A top-level name a scope-owning module will use (`reserved`: scope -> module) is not
+    for anyone else."""
     top = name.split("/")[0]
-    if top in reserved and caller != top:
+    if top in reserved and caller != reserved[top]:
         free = _free(top, lambda n: n in reserved or _exists(cat, files, n))
         raise _err(
             ErrorCategory.CONFLICT,
             "SCOPE_RESERVED",
-            f"{top!r} is reserved for the {top} module's scope",
+            f"{top!r} is reserved for the {reserved[top]} module's scope",
             f"Pick another name, e.g. {', '.join(free)}.",
         )
 
 
-def ensure_module_scope(cat: Cat, files: Path, module: str) -> dict[str, Any]:
-    check_scope(module)
+def ensure_module_scope(
+    cat: Cat, files: Path, module: str, name: str | None = None
+) -> dict[str, Any]:
+    name = name or module
+    check_scope(name)
     with cat.transaction():
-        row = cat.one("SELECT * FROM scopes WHERE name = ?", (module,))
+        row = cat.one("SELECT * FROM scopes WHERE name = ?", (name,))
         if row and row["owner"] != module:
-            free = _free(module, lambda n: _exists(cat, files, n))
+            free = _free(name, lambda n: _exists(cat, files, n))
             raise _err(
                 ErrorCategory.CONFLICT,
                 "SCOPE_EXISTS",
-                f"a {row['kind']} scope already uses the name {module!r}, which the {module} "
+                f"a {row['kind']} scope already uses the name {name!r}, which the {module} "
                 "module needs for its own files",
-                f"Run: debox storage rename {module} {free[0]}",
+                f"Run: debox storage rename {name} {free[0]}",
             )
         if row is None:
             now = _now()
             cat.execute(
                 "INSERT INTO scopes (id, name, kind, owner, created_at, updated_at) "
                 "VALUES (?, ?, 'module', ?, ?, ?)",
-                (new_id(), module, module, now, now),
+                (new_id(), name, module, now, now),
             )
-            row = get(cat, module)
-        _mkdirs(files, folder(files, module))
+            row = get(cat, name)
+        _mkdirs(files, folder(files, name))
     return describe(files, row)
 
 
@@ -546,7 +553,7 @@ def create(
     alias: str | None = None,
     *,
     caller: str | None = None,
-    reserved: frozenset[str] = frozenset(),
+    reserved: Mapping[str, str] = MappingProxyType({}),
 ) -> dict[str, Any]:
     check_scope(name)
     wrong = [
@@ -724,7 +731,7 @@ def relocate(
     dry_run: bool = False,
     under: str | None = None,
     caller: str | None = None,
-    reserved: frozenset[str] = frozenset(),
+    reserved: Mapping[str, str] = MappingProxyType({}),
 ) -> dict[str, Any]:
     """Move a scope and its children to `new`: rows and folder together, or neither.
     `under` is set for `move` (hints and the did-you-mean note), None for `rename`."""

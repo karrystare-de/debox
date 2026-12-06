@@ -53,8 +53,13 @@ class Start(_Notebook):
     def run(self, p):
         running = jupyter.servers(self.runtime)
         if running and not p.wait:
-            return {**jupyter.public(running[0]), "note": "already running; stop it first "
-                    "to restart: debox notebook stop"}  # fmt: skip
+            note = "already running; stop it first to restart: debox notebook stop"
+            if p.port is not None and running[0].get("port") != p.port:
+                note = (
+                    f"already running on port {running[0].get('port')}, not {p.port}; to move "
+                    f"it: debox notebook stop, then debox notebook start --port {p.port}"
+                )
+            return {**jupyter.public(running[0]), "note": note}
         if not installed():
             raise DeboxError(
                 ErrorCategory.UNSUPPORTED,
@@ -90,7 +95,8 @@ class Stop(_Notebook):
         running = jupyter.servers(self.runtime)
         for info in running:
             jupyter.shutdown(info)
-        return {"stopped": [jupyter.public(i) for i in running]}
+        report = {"stopped": [jupyter.public(i) for i in running]}
+        return report if running else {**report, "note": "no notebook running"}
 
 
 class List(_Notebook):

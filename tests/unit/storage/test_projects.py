@@ -67,7 +67,8 @@ class SecretEnv(Handler):
     def on_handle(self, request: Request) -> Outcome:
         names = request.params.names
         SecretEnv.calls.append((request.caller, dict(names)))
-        return Outcome(report={"env": {f"{p}_TOKEN": f"s3cret-{v}" for p, v in names.items()}})
+        env = {f"{p}_TOKEN": f"s3cret-{v}" for p, v in names.items()}
+        return Outcome(report={"names": sorted(env)}, value=env)  # values never recorded
 
 
 VAULT = ModuleSpec("vault", ModuleConfig, (SecretEnv,))
@@ -99,8 +100,10 @@ def test_scaffold_layout_and_commit(d):
     rep = ok(d.dispatch("storage.create", scope="jobs/fx.rates", kind="project", project=CONFIG))
     root = files() / "jobs/fx.rates"
     assert sorted(rep["files"]) == [
-        ".gitignore", ".python-version", "README.md", "pyproject.toml", "src/fx_rates/__init__.py"
+        ".gitignore", ".python-version", "README.md", "inputs/.gitkeep", "notebooks/.gitkeep",
+        "outputs/.gitkeep", "pyproject.toml", "src/fx_rates/__init__.py",
     ]  # fmt: skip
+    assert "inputs/.gitkeep" in git(root, "ls-files")
     meta = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))
     assert meta["project"]["name"] == "fx-rates"
     assert meta["project"]["description"] == "Monthly FX load"
@@ -179,6 +182,14 @@ def test_scaffold_without_git_is_noted(d, monkeypatch):
         {"secrets": {"DB": "a", "db_x": "b"}},
         {"env": {"PATH": "/x"}},
         {"env": {"DEBOX_HOME": "/x"}},
+        {"env": {"PYTHONPATH": "/x"}},
+        {"env": {"LD_PRELOAD": "/x"}},
+        {"env": {"DYLD_INSERT_LIBRARIES": "/x"}},
+        {"env": {"HTTPS_PROXY": "/x"}},
+        {"env": {"ssl_cert_file": "/x"}},
+        {"secrets": {"PYTHON": "x"}},
+        {"secrets": {"LD": "x"}},
+        {"secrets": {"DYLD": "x"}},
     ],
 )
 def test_secret_names_and_prefixes_refused(d, bad):
@@ -205,6 +216,9 @@ def test_project_env_is_clean(make_d, spawned, monkeypatch):
     monkeypatch.setenv("SOME_RANDOM", "leak")
     monkeypatch.setenv("VIRTUAL_ENV", "/debox/.venv")
     monkeypatch.setenv("LANG", "C.UTF-8")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy:3128")
+    monkeypatch.setenv("UV_INDEX_URL", "https://mirror/simple")
+    monkeypatch.setenv("UV_PYTHON", "3.11")  # not a pass-through uv setting
     d = make_d()
     d.register(VAULT)
     ok(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG))
@@ -219,7 +233,9 @@ def test_project_env_is_clean(make_d, spawned, monkeypatch):
     assert call["cwd"] == root
     env = call["env"]
     assert not [k for k in env if k.upper().startswith("DEBOX_")]
-    assert set(env) <= ENV_ALLOW | {"FX_BASE", "API_TOKEN"}
+    assert {k.upper() for k in env} <= ENV_ALLOW | {"FX_BASE", "API_TOKEN"}
+    assert env["HTTPS_PROXY"] == "http://proxy:3128" and env["UV_INDEX_URL"].endswith("simple")
+    assert "UV_PYTHON" not in env
     assert env["FX_BASE"] == "EUR" and env["API_TOKEN"] == "s3cret-fx-api"
     assert env["LANG"] == "C.UTF-8" and "SOME_RANDOM" not in env and "VIRTUAL_ENV" not in env
     temp = Path(env["TMPDIR"])
@@ -309,7 +325,8 @@ def _commit(work: Path, name: str = "work.py") -> str:
 
 @GIT
 @pytest.mark.parametrize(
-    "how", ["detached", "tag", "worktree", "branch", "stash", "untracked", "amended", "ignored"]
+    "how",
+    ["detached", "tag", "worktree", "branch", "stash", "untracked", "amended", "ignored", "reflog"],
 )
 def test_delete_guard_detached_tag_worktree(d, tmp_path, how):
     ok(d.dispatch("storage.create", scope="p", kind="project"))
@@ -339,8 +356,11 @@ def test_delete_guard_detached_tag_worktree(d, tmp_path, how):
         git(root, "add", "work.py")
         git(root, "commit", "-q", "--amend", "--no-edit")
         sha = git(root, "rev-parse", "--short", "HEAD").strip()
+    elif how == "reflog":  # a commit only the reflog still reaches
+        sha = _commit(root)
+        git(root, "reset", "-q", "--hard", "HEAD~1")
     elif how == "ignored":
-        (root / "outputs").mkdir()
+        (root / "outputs").mkdir(exist_ok=True)
         (root / "outputs/result.csv").write_text("a\n", encoding="utf-8")
     e = err(d.dispatch("storage.trash", scope="p"), "PROJECT_HAS_WORK")
     assert "--force" in e.hint
@@ -409,3 +429,124 @@ def test_real_uv_run_has_a_clean_env(d, monkeypatch):
     ok(d.dispatch("storage.run", scope="p", task="env"))
     names = json.loads((files() / "p/env.json").read_text("utf-8"))
     assert not [n for n in names if n.startswith("DEBOX_")]
+
+
+# -- review fixes -------------------------------------------------------------------
+
+
+class RecordingStore:
+    def __init__(self):
+        self.seen = []
+
+    def started(self, **run):
+        self.seen.append(repr(run))
+
+    def finished(self, result):
+        self.seen.append(repr(result.to_dict()) + repr(result))
+
+    def cancelled(self, run_id, reason):
+        self.seen.append(reason)
+
+
+@GIT
+def test_secret_values_never_reach_the_run_store(spawned):
+    from debox.runtime import Dispatcher
+    from debox.storage import MODULE
+    from debox.tenants import service
+
+    service.create(debox_home(), "acme")
+    store = RecordingStore()
+    d = Dispatcher(resolve_tenant(debox_home(), "acme"), {}, store)
+    d.register(MODULE)
+    d.register(VAULT)
+    ok(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG))
+    ok(d.dispatch("storage.approve_secrets", scope="p", confirm=True))
+    ok(d.dispatch("storage.run", scope="p", task="show"))
+    d.close()
+    assert spawned[0]["env"]["API_TOKEN"] == "s3cret-fx-api"
+    assert store.seen and not [x for x in store.seen if "s3cret" in x]
+
+
+@GIT
+def test_debox_installed_elsewhere_is_off_the_path(d, spawned, monkeypatch, tmp_path):
+    tool_bin = tmp_path / "tools"
+    tool_bin.mkdir()
+    (tool_bin / ("debox.exe" if os.name == "nt" else "debox")).write_text("", encoding="utf-8")
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tool_bin), str(other), os.environ["PATH"]]))
+    ok(d.dispatch("storage.create", scope="p", kind="project", project={"tasks": {"t": "x"}}))
+    ok(d.dispatch("storage.run", scope="p", task="t"))
+    path = spawned[0]["env"]["PATH"].split(os.pathsep)
+    assert str(tool_bin) not in path and str(other) in path
+
+
+@GIT
+def test_trash_refuses_a_running_project_notebook(d, monkeypatch):
+    from debox.core import jupyter
+
+    ok(d.dispatch("storage.create", scope="p", kind="project"))
+    running = [{"pid": 9, "port": 1, "url": "http://localhost:1/", "token": "t"}]
+    stopped = []
+    monkeypatch.setattr(jupyter, "servers", lambda runtime: [] if stopped else running)
+    monkeypatch.setattr(jupyter, "shutdown", lambda info: stopped.append(info["pid"]))
+    e = err(d.dispatch("storage.trash", scope="p"), "PROJECT_NOTEBOOK_RUNNING")
+    assert "debox storage notebook p --stop" in e.hint
+    ok(d.dispatch("storage.trash", scope="p", force=True))
+    assert stopped == [9]
+
+
+@GIT
+def test_rebuildable_files_are_not_work(d):
+    ok(d.dispatch("storage.create", scope="p", kind="project"))
+    root = files() / "p"
+    (root / "uv.lock").write_text("lock\n", encoding="utf-8")
+    (root / "inputs/a.csv").write_text("a\n", encoding="utf-8")
+    rep = ok(d.dispatch("storage.trash", scope="p", dry_run=True))
+    assert "unsaved" not in rep
+    assert sorted(rep["rebuildable"]["p"]) == ["inputs/a.csv", "uv.lock"]
+    ok(d.dispatch("storage.trash", scope="p"))
+
+
+@GIT
+def test_show_project_details(d):
+    ok(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG))
+    rep = ok(d.dispatch("storage.show", scope="p"))
+    assert rep["tasks"] == ["fail", "show"]
+    assert rep["secrets_requested"] == {"API": "fx-api"} and rep["secrets_approved"] == {}
+    assert rep["scaffold_commit"] and rep["head"] == rep["scaffold_commit"]
+    assert rep["branch"] and rep["unsaved"] == 0
+    (files() / "p/x.py").write_text("1\n", encoding="utf-8")
+    assert ok(d.dispatch("storage.show", scope="p"))["unsaved"] == 1
+
+
+@GIT
+def test_missing_task_is_asked_or_listed(d, spawned, monkeypatch):
+    ok(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG))
+    ok(d.dispatch("storage.approve_secrets", scope="p", confirm=True))
+    monkeypatch.setattr(projects, "interactive", lambda: False)
+    e = err(d.dispatch("storage.run", scope="p"), "TASK_REQUIRED")
+    assert "fail, show" in e.hint
+    monkeypatch.setattr(projects, "interactive", lambda: True)
+    monkeypatch.setattr(projects, "ask", lambda q: "2")  # numbered: 1) fail 2) show
+    err(d.dispatch("storage.run", scope="p"), "NOT_AVAILABLE")  # it got past the task
+
+
+@GIT
+def test_task_completion(d):
+    from debox.session import NAMES
+
+    ok(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG))
+    assert NAMES["task"]({"scope": "p"}, "") == ["fail", "show"]
+    assert NAMES["task"]({}, "") == []
+
+
+@GIT
+def test_cli_passes_args_after_double_dash(d, spawned, capsys):
+    from debox.cli.main import main
+
+    ok(d.dispatch("storage.create", scope="p", kind="project", project={"tasks": {"t": "x"}}))
+    assert main(["storage", "run", "p", "t", "--", "--day", "1"]) == 0
+    assert spawned[-1]["argv"][-3:] == ["x", "--day", "1"]
+    assert main(["storage", "run", "p", "t", "--args", '["-v"]']) == 0
+    assert spawned[-1]["argv"][-1] == "-v"

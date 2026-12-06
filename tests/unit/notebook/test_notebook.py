@@ -67,7 +67,7 @@ def test_main_notebook_env_has_tenant(d, started, monkeypatch):
     d.register(MODULE)
     rep = ok(d.dispatch("notebook.start", port=8890))
     (call,) = started
-    scope = debox_home() / "tenants/acme/files/notebook"
+    scope = debox_home() / "tenants/acme/files/notebooks"
     env = call["env"]
     assert env["DEBOX_HOME"] == str(debox_home()) and env["DEBOX_TENANT"] == "acme"
     assert env["DEBOX_ENVIRONMENT"] == "dev" and env["SOME_USER_VAR"] == "kept"
@@ -76,7 +76,9 @@ def test_main_notebook_env_has_tenant(d, started, monkeypatch):
     assert call["cwd"] == scope and f"--ServerApp.root_dir={scope}" in call["argv"]
     assert "--port=8890" in call["argv"]
     assert rep["url"] == "http://localhost:8890/lab" and "tok" not in repr(rep)
-    assert ok(d.dispatch("storage.show", scope="notebook"))["owner"] == "notebook"
+    assert ok(d.dispatch("storage.show", scope="notebooks"))["owner"] == "notebook"
+    other = ok(d.dispatch("notebook.start", port=9999))
+    assert "8890" in other["note"] and "9999" in other["note"] and len(started) == 1
     again = ok(d.dispatch("notebook.start"))  # one server per tenant: reuse it
     assert again["pid"] == 77 and "already running" in again["note"] and len(started) == 1
     assert ok(d.dispatch("notebook.list"))["servers"][0]["port"] == 8890
@@ -101,7 +103,7 @@ def test_wait_runs_in_the_foreground(d, monkeypatch):
 
 def test_stop_with_nothing_running(d):
     rep = ok(d.dispatch("notebook.stop"))
-    assert rep["stopped"] == []
+    assert rep["stopped"] == [] and rep["note"] == "no notebook running"
 
 
 def test_cli_has_notebook_start_wait():
@@ -119,3 +121,34 @@ def test_session_reads_environment_from_env(monkeypatch):
     monkeypatch.setenv("DEBOX_ENVIRONMENT", "dev")
     with debox.session() as s:
         assert s.context.environment == "dev"
+
+
+def test_alive_counts_http_errors_as_alive(monkeypatch):
+    import urllib.error
+
+    info = {"url": "http://localhost:1/", "token": "t"}
+
+    def refuse(*a, **k):
+        raise urllib.error.HTTPError("u", 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(jupyter.urllib.request, "urlopen", refuse)
+    assert jupyter.alive(info)
+
+    def down(*a, **k):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(jupyter.urllib.request, "urlopen", down)
+    assert not jupyter.alive(info)
+
+
+def test_failed_start_shows_the_log_without_tokens(tmp_path, monkeypatch):
+    def fake_popen(argv, *, cwd, env, log):
+        log.write_text("starting\nhttp://localhost:8888/lab?token=abc123secret\nport in use\n")
+        return type("P", (), {"poll": lambda self: 1, "pid": 5})()
+
+    monkeypatch.setattr(jupyter, "popen", fake_popen)
+    with pytest.raises(Exception) as exc:
+        jupyter.start(["x"], cwd=tmp_path, env={}, runtime=tmp_path / "rt", wait=False)
+    text = exc.value.message + exc.value.hint
+    assert exc.value.code == "NOTEBOOK_FAILED" and "port in use" in text
+    assert "abc123secret" not in text and "token=" in text

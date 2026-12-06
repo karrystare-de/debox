@@ -262,6 +262,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if argv[:1] == ["_tenant"]:
         return _resolve_tenant(argv[1:])
 
+    tail: list[str] | None = None  # `-- ARGS...`: passed as the operation's `args`
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, tail = argv[:cut], argv[cut + 1 :]
     as_json = "--json" in argv
     ops = operations()
     active: Session | None = None
@@ -289,6 +293,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _usage(args.command, hint, args.json, args.group_parser)
         fields = describe(info.params_cls)
         raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+        if tail is not None:
+            if not any(f.name == "args" for f in fields):
+                err = DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_ARGS",
+                    f"{info.name} takes no arguments after --",
+                    f"Run: debox {args.command} {args.op} --help",
+                )
+                return render(_failed(info.name, err), as_json=args.json, fields=fields)
+            raw["args"] = json.dumps(tail)
         try:
             raw = _read_secrets(raw, fields)
             # tenant commands need no tenant

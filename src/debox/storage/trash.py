@@ -12,11 +12,14 @@ import json
 import os
 import posixpath
 import shutil
+from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
+from types import MappingProxyType
 from typing import Any
 
+from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext, case_insensitive
@@ -169,15 +172,23 @@ def _whole(cat: Cat, files: Path, scope: str) -> tuple[Path, dict[str, Any], dic
     if special:
         report["note"] = "this also trashes " + ", ".join(special)
     commits = {s["scope"]: s["scaffold_commit"] for s in states}
-    unsaved = {
-        r["name"]: work
+    for r in rows:
+        if r["kind"] == "project":
+            work, redo = projects.unsaved_work(folder(files, r["name"]), commits.get(r["name"]))
+            for key, found in (("unsaved", work), ("rebuildable", redo)):
+                if found:
+                    report.setdefault(key, {})[r["name"]] = found
+    return src, snapshot, report
+
+
+def _notebooks(tenant: TenantContext, rows: list[dict[str, Any]]) -> list[tuple[str, dict]]:
+    """Running notebook servers of the projects among `rows`."""
+    return [
+        (r["name"], info)
         for r in rows
         if r["kind"] == "project"
-        and (work := projects.unsaved_work(folder(files, r["name"]), commits.get(r["name"])))
-    }
-    if unsaved:
-        report["unsaved"] = unsaved
-    return src, snapshot, report
+        for info in jupyter.servers(projects.notebook_runtime(tenant, r["id"]))
+    ]
 
 
 def trash(
@@ -202,6 +213,19 @@ def trash(
         if report.get("unsaved") and not force and not dry_run:
             message, hint = projects.describe_work(report["unsaved"])
             raise _err(ErrorCategory.CONFLICT, "PROJECT_HAS_WORK", message, hint)
+        running = _notebooks(tenant, snapshot["scopes"])
+        if running and not dry_run:
+            if not force:
+                names = sorted({name for name, _ in running})
+                raise _err(
+                    ErrorCategory.CONFLICT,
+                    "PROJECT_NOTEBOOK_RUNNING",
+                    f"a notebook is running in {', '.join(names)}",
+                    f"Stop it: debox storage notebook {names[0]} --stop (or pass --force, "
+                    "which stops it first).",
+                )
+            for _, info in running:
+                jupyter.shutdown(info)
     else:
         src, name = _locate(tenant, files, scope, rel)
         if src == folder(files, scope):
@@ -383,7 +407,7 @@ def restore(
     allow: str | None = None,
     *,
     caller: str | None = None,
-    reserved: frozenset[str] = frozenset(),
+    reserved: Mapping[str, str] = MappingProxyType({}),
 ) -> dict[str, Any]:
     item = _item(cat, tenant, tid)
     _check_as(as_)

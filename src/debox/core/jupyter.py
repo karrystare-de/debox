@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
 
+TOKEN = re.compile(r"(token=)[^\s&]+")
 START_TIMEOUT = 120  # seconds: a first `uv run --with jupyterlab` downloads it
 
 
@@ -48,11 +51,24 @@ def _call(info: Mapping[str, Any], path: str, method: str = "GET") -> None:
 
 
 def alive(info: Mapping[str, Any]) -> bool:
+    """Whether the server answers at all: an HTTP error (403, 5xx) is still a live server;
+    only a failed connection means it is gone."""
     try:
         _call(info, "/api/status")
+    except urllib.error.HTTPError:
+        return True
     except OSError:
         return False
     return True
+
+
+def log_tail(log: Path, lines: int = 5) -> str:
+    """The log's last lines with tokens redacted (they can log their login URL)."""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+    except OSError:
+        return ""
+    return TOKEN.sub(r"\1***", " | ".join(t.strip() for t in text if t.strip()))
 
 
 def shutdown(info: Mapping[str, Any]) -> None:
@@ -114,7 +130,7 @@ def start(
                 ErrorCategory.EXTERNAL,
                 "NOTEBOOK_FAILED",
                 f"Jupyter stopped while starting (exit code {process.poll()})",
-                f"See its log: {log}",
+                f"Its log ends: {log_tail(log)} (all of it: {log})",
             )
         time.sleep(0.5)
     raise DeboxError(

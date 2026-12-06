@@ -23,7 +23,13 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import TenantContext
 from debox.storage.configs import ENV_ALLOW, ENV_NAME, ProjectConfig, check_env_names, toml_str
 
-GITIGNORE = "inputs/\noutputs/\n.venv/\n__pycache__/\n.ipynb_checkpoints/\n"
+# inputs/ and outputs/ hold data, not code; their .gitkeep keeps the folders in git.
+GITIGNORE = (
+    "inputs/*\n!inputs/.gitkeep\noutputs/*\n!outputs/.gitkeep\n"
+    ".venv/\n__pycache__/\n.ipynb_checkpoints/\n"
+)
+KEEP_DIRS = ("inputs", "outputs", "notebooks")
+DEBOX_EXES = ("debox", "debox.exe", "debox.cmd")
 INITIAL_COMMIT = "New project from debox"
 GIT_TIMEOUT = 30
 # The repo's own config could name commands (fsmonitor, hooks): never run them.
@@ -47,7 +53,13 @@ def base_env(temp: Path | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k.upper() in ENV_ALLOW}
     own_bin = os.path.normcase(str(Path(sys.prefix) / ("Scripts" if os.name == "nt" else "bin")))
     path = env.get("PATH", "").split(os.pathsep)
-    env["PATH"] = os.pathsep.join(p for p in path if p and os.path.normcase(p) != own_bin)
+    env["PATH"] = os.pathsep.join(
+        p
+        for p in path
+        if p
+        and os.path.normcase(p) != own_bin
+        and not any(Path(p, exe).is_file() for exe in DEBOX_EXES)  # uv tool, pipx installs
+    )
     for k in ("TEMP", "TMP", "TMPDIR"):
         env.pop(k, None)
         if temp is not None:
@@ -130,6 +142,7 @@ def project_files(name: str, config: ProjectConfig) -> dict[str, str]:
         ".gitignore": GITIGNORE,
         "README.md": f"# {name}\n\n{purpose or 'What this project is for.'}\n",
         f"src/{package}/__init__.py": f'"""{name}."""\n',
+        **{f"{d}/.gitkeep": "" for d in KEEP_DIRS},
     }
 
 
@@ -251,6 +264,32 @@ def temp_dir(tenant: TenantContext, scope_id: str) -> Path:
     return path
 
 
+def show(cat: Any, root: Path, scope: str) -> dict[str, Any]:
+    """What `storage show` adds for a project: tasks, secrets asked for and approved, the
+    scaffold commit, branch and HEAD, and how much unsaved work there is."""
+    state = cat.one("SELECT * FROM project_state WHERE scope = ?", (scope,)) or {}
+    out: dict[str, Any] = {}
+    try:
+        settings_ = settings(root)
+        out["tasks"] = sorted(settings_["tasks"])
+        out["secrets_requested"] = settings_["secrets"]
+    except DeboxError as exc:
+        out["settings_error"] = exc.message
+    out["secrets_approved"] = approvals(state.get("approved_secrets"))
+    out["scaffold_commit"] = state.get("scaffold_commit")
+    out.update(git_state(root))
+    work, redo = unsaved_work(root, state.get("scaffold_commit"))
+    out["unsaved"] = len(work)
+    if redo:
+        out["rebuildable"] = len(redo)
+    return out
+
+
+def notebook_runtime(tenant: TenantContext, scope_id: str) -> Path:
+    """Where a project's Jupyter servers write their runtime files (not created here)."""
+    return tenant.temp / "projects" / scope_id / "jupyter"
+
+
 def check_secret_env(env: Mapping[str, Any], prefixes: Mapping[str, str]) -> dict[str, str]:
     """Only <PREFIX>_* string values from the vault reach the project."""
     starts = tuple(p.upper() + "_" for p in prefixes)
@@ -272,22 +311,24 @@ def approvals(text: str | None) -> dict[str, str]:
 # -- the delete guard -----------------------------------------------------------------
 
 
-def unsaved_work(root: Path, scaffold_commit: str | None) -> list[str]:
-    """What trashing the project would lose that is not the scaffold debox can redo:
-    commits, refs, linked worktrees, changed, untracked and ignored files (not `.venv`
-    and caches). Empty when there is nothing; fails closed when git can't answer."""
+def unsaved_work(root: Path, scaffold_commit: str | None) -> tuple[list[str], list[str]]:
+    """(work, rebuildable). Work is what trashing the project would lose that is not the
+    scaffold debox can redo: commits (also reflog-only ones), refs, linked worktrees,
+    changed, untracked and ignored files. Rebuildable is an untracked `uv.lock` and files
+    under inputs/ (copied in); `.venv` and caches are skipped. Fails closed when git can't
+    answer."""
     if not root.is_dir():
-        return []
+        return [], []
     if not (root / ".git").exists() or shutil.which("git") is None:
-        return ["git can't check this project (no git or no repo)"]
+        return ["git can't check this project (no git or no repo)"], []
     refs = git(root, "for-each-ref", "--format=%(objectname) %(refname:short)")
     trees = git(root, "worktree", "list", "--porcelain")
-    status = git(root, "status", "--porcelain", "--untracked-files=all", "--ignored")
+    status = git(root, "status", "--porcelain", "--untracked-files=all", "--ignored=matching")
     head = git(root, "rev-parse", "-q", "--verify", "HEAD")
     if refs is None or trees is None or status is None:
-        return ["git could not read the repo"]
-    found = []
-    log_args = ["log", "--all", "--format=%h %s"]
+        return ["git could not read the repo"], []
+    found, rebuildable = [], []
+    log_args = ["log", "--all", "--reflog", "--format=%h %s"]
     if scaffold_commit:
         log_args += ["--not", scaffold_commit]
     found += [f"commit {c}" for c in (git(root, *log_args) or "").splitlines() if c]
@@ -300,10 +341,22 @@ def unsaved_work(root: Path, scaffold_commit: str | None) -> list[str]:
     linked = [ln[9:] for ln in trees.splitlines() if ln.startswith("worktree ")][1:]
     found += [f"worktree {p}" for p in linked]
     for line in status.splitlines():
-        path = line[3:].strip('"')
-        if ENV_DIRS.isdisjoint(Path(path.rstrip("/")).parts):
-            found.append(("ignored " if line.startswith("!!") else "changed ") + path)
-    return found
+        code, path = line[:2], line[3:].strip('"')
+        parts = Path(path.rstrip("/")).parts
+        if not ENV_DIRS.isdisjoint(parts):
+            continue
+        if parts[:1] == ("inputs",) or (code == "??" and path == "uv.lock"):
+            rebuildable.append(path)
+        else:
+            found.append(("ignored " if code == "!!" else "changed ") + path)
+    return found, rebuildable
+
+
+def git_state(root: Path) -> dict[str, str | None]:
+    """The current branch and HEAD commit (None without git or commits)."""
+    head = (git(root, "rev-parse", "-q", "--verify", "HEAD") or "").strip() or None
+    branch = (git(root, "symbolic-ref", "-q", "--short", "HEAD") or "").strip() or None
+    return {"branch": branch, "head": head}
 
 
 def describe_work(found: Mapping[str, list[str]]) -> tuple[str, str]:
