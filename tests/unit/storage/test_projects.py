@@ -155,6 +155,24 @@ def test_failed_create_leaves_nothing(d, monkeypatch):
     assert sorted(p.name for p in (files() / "q").iterdir()) == ["data.csv"]
 
 
+@GIT
+def test_failed_create_removes_a_read_only_git_tree(d, monkeypatch):
+    """Windows: git object files are read-only; the undo must still remove .git."""
+    real_unlink, real = os.unlink, projects.git
+
+    def guarded(path, *a, dir_fd=None, **k):
+        exists = os.access(path, os.F_OK, dir_fd=dir_fd)
+        if exists and not os.access(path, os.W_OK, dir_fd=dir_fd):
+            raise PermissionError(13, "read-only", path)
+        return real_unlink(path, *a, dir_fd=dir_fd, **k)
+
+    monkeypatch.setattr(os, "unlink", guarded)
+    monkeypatch.setattr(os, "remove", guarded)
+    monkeypatch.setattr(projects, "git", lambda root, *a: None if "commit" in a else real(root, *a))
+    err(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG), "GIT_FAILED")
+    assert not (files() / "p").exists()
+
+
 def test_scaffold_without_git_is_noted(d, monkeypatch):
     monkeypatch.setattr(projects.shutil, "which", lambda name: None)
     rep = ok(d.dispatch("storage.create", scope="p", kind="project"))

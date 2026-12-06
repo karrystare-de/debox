@@ -22,6 +22,7 @@ from typing import Any
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import TenantContext
 from debox.storage.configs import ENV_ALLOW, ENV_NAME, ProjectConfig, check_env_names, toml_str
+from debox.storage.fsutil import remove_tree
 
 # inputs/ and outputs/ hold data, not code; their .gitkeep keeps the folders in git.
 GITIGNORE = (
@@ -157,8 +158,15 @@ def scaffold(
     made_repo = False
 
     def undo() -> None:
-        if made_repo:
-            shutil.rmtree(root / ".git", ignore_errors=True)
+        cause = sys.exc_info()[1]
+        if made_repo and not remove_tree(root / ".git"):
+            why = cause.code if isinstance(cause, DeboxError) else type(cause).__name__
+            raise _err(
+                ErrorCategory.RESOURCE,
+                "PROJECT_UNDO_INCOMPLETE",
+                f"creating the project failed ({why}), and its new .git could not be removed",
+                f"Close programs using {root}, delete {root / '.git'} by hand, then retry.",
+            )
         for p in reversed(written):
             p.unlink(missing_ok=True)
         for p in reversed(dirs):

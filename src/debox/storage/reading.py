@@ -6,7 +6,6 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,6 +14,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.paths import locate
 from debox.core.tenant import TenantContext, case_insensitive
+from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
     LEVELS,
     Cat,
@@ -442,9 +442,9 @@ def copy_in(
         finally:
             if lock:
                 lock.close()
-            shutil.rmtree(staged, ignore_errors=True)
+            remove_tree(staged)  # gc clears what stays (copy_leftovers)
             if not keep:
-                shutil.rmtree(work, ignore_errors=True)
+                remove_tree(work)
             if not dest.exists():
                 _undo_dirs(made)
     report: dict[str, Any] = {

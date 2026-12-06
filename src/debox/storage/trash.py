@@ -11,7 +11,6 @@ import errno
 import json
 import os
 import posixpath
-import shutil
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -24,6 +23,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage import projects
+from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
     LAKE_OWNER,
     LEVELS,
@@ -702,7 +702,7 @@ def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[
             "dry_run": True,
         }
     for leftover in root.glob(f"*{DELETING}"):  # an earlier gc stopped halfway
-        shutil.rmtree(leftover, ignore_errors=True)
+        remove_tree(leftover)  # what stays is counted in leftover_deleting
     emptied, skipped = [], []
     for i in items:
         slot, doomed = root / i["trash_id"], root / f"{i['trash_id']}{DELETING}"
@@ -721,7 +721,7 @@ def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[
             if doomed.exists():
                 os.rename(doomed, slot)
             raise
-        shutil.rmtree(doomed, ignore_errors=True)  # what stays is removed by the next gc
+        remove_tree(doomed)  # what stays is removed by the next gc
         emptied.append(i)
     return {
         "older_than": older_than,
@@ -770,7 +770,7 @@ def _copy_work(tenant: TenantContext, now: datetime, remove: bool) -> dict[str, 
                         os.rename(w, home)
                     backups.append(str(home / "b"))
                 else:
-                    shutil.rmtree(doomed, ignore_errors=True)
+                    remove_tree(doomed)
                     stale += 1
     out: dict[str, Any] = {"copy_leftovers": stale}
     if running:
