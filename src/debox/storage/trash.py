@@ -1,23 +1,27 @@
 """Trash, restore and gc (ported from main's storage/scope.py). A trashed item is moved to
 the tenant's `temp/trash/<id>/data` and recorded in the `trash` table; a whole scope also
-takes its rows (and project state) with it, as a JSON snapshot restore puts back."""
+takes its rows (and project state) with it, as a JSON snapshot restore puts back.
+`origin.json` next to `data` says where it came from, so a stranded slot (no row) is
+still findable; gc renames a slot to `<id>.deleting` before removing anything."""
 
 from __future__ import annotations
 
 import difflib
+import errno
 import json
 import os
-import re
+import posixpath
 import shutil
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import UTC, datetime
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.tenant import TenantContext
+from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.scopes import (
+    LAKE_OWNER,
     Cat,
     _check_inside,
     _err,
@@ -33,6 +37,7 @@ from debox.storage.scopes import (
     _undo_dirs,
     _write_lake_toml,
     busy_error,
+    check_classification,
     check_not_owned,
     check_reserved,
     check_scope,
@@ -41,35 +46,61 @@ from debox.storage.scopes import (
     get,
     owned_by,
     owned_error,
+    parse_age,
     resolve,
+    scope_level,
 )
 
-DURATION = re.compile(r"^(\d+)([dhm])$")
-UNITS = {"d": "days", "h": "hours", "m": "minutes"}
 SCOPE_COLS = "id, name, kind, status, alias, classification, purpose, owner, created_at, updated_at"
+ORIGIN = "origin.json"
+DELETING = ".deleting"
 
 
 def trash_root(tenant: TenantContext) -> Path:
     return tenant.temp / "trash"
 
 
+def _there(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
 def _size(path: Path) -> int:
-    if not path.is_dir() or path.is_symlink():
-        return path.lstat().st_size if path.exists() or path.is_symlink() else 0
-    return sum(
-        (Path(d) / f).lstat().st_size for d, _, fs in os.walk(path) for f in fs
-    )  # links are counted, never followed
+    if not _there(path):
+        return 0
+    if path.is_symlink() or not path.is_dir():
+        return path.lstat().st_size
+    return sum((Path(d) / f).lstat().st_size for d, _, fs in os.walk(path) for f in fs)
 
 
 def _move(src: Path, dst: Path, label: str) -> None:
     try:
         os.rename(src, dst)
     except OSError as exc:
+        if exc.errno == errno.EXDEV:
+            raise _err(
+                ErrorCategory.RESOURCE,
+                "MOVE_ACROSS_DEVICES",
+                f"{label} is on another disk than the tenant's trash",
+                "The tenant's files/ and temp/ must be on one disk: move the folder (or "
+                "mount) back onto it, or copy the data out by hand.",
+            ) from exc
         raise busy_error(exc, label) or exc from exc
 
 
-def _under(cat: Cat, name: str) -> list[str]:
-    return [r["name"] for r in _subtree(cat, name)]
+def _locate(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:
+    """`rel` in the scope without following its last part: a link is the link itself.
+    The parent is resolved (and checked) as usual."""
+    if Path(rel).is_absolute() or PureWindowsPath(rel).anchor:
+        raise _outside(rel)
+    norm = posixpath.normpath(rel.replace("\\", "/"))
+    parent, _, last = norm.rpartition("/")
+    if last in ("", ".", ".."):
+        if norm == ".":
+            return folder(files, scope), scope
+        raise _outside(rel)
+    ppath, pname = resolve(tenant, files, scope, parent)
+    name = f"{pname}/{last}"
+    return ppath / last, name.lower() if case_insensitive(files) else name
 
 
 def _check_owner(cat: Cat, name: str, caller: str | None, action: str) -> None:
@@ -99,6 +130,39 @@ def _not_found(path: Path, rel: str) -> DeboxError:
     )
 
 
+def _invalid(message: str, hint: str) -> DeboxError:
+    return _err(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
+
+
+def _whole(cat: Cat, files: Path, scope: str) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+    rows = _subtree(cat, scope)
+    owned = [r for r in rows if r["owner"] and r["kind"] != "lake"]
+    if owned:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "SCOPE_OWNED",
+            f"{owned[0]['name']} belongs to the {owned[0]['owner']} module",
+            "Module scopes are managed by their module; trash files inside it with that "
+            f"module's operations (debox {owned[0]['owner']} --help).",
+        )
+    src = folder(files, scope)
+    _check_inside(files, src)
+    names = [r["name"] for r in rows]
+    states = cat.rows(
+        f"SELECT * FROM project_state WHERE scope IN ({','.join('?' * len(names))})", names
+    )
+    snapshot = {"scopes": rows, "project_state": states, "had_folder": src.is_dir()}
+    report: dict[str, Any] = {
+        "kind": "scope",
+        "path": None,
+        "scopes": [{"name": r["name"], "kind": r["kind"]} for r in rows],
+    }
+    special = [f"{r['kind']} {r['name']}" for r in rows if r["kind"] in ("lake", "project")]
+    if special:
+        report["note"] = "this also trashes " + ", ".join(special)
+    return src, snapshot, report
+
+
 def trash(
     cat: Cat,
     tenant: TenantContext,
@@ -112,37 +176,15 @@ def trash(
 ) -> dict[str, Any]:
     get(cat, scope)
     snapshot = None
-    if not rel:
+    if rel is None:
         if lake_table:
-            raise _err(
-                ErrorCategory.INVALID_INPUT,
-                "INVALID_PARAMS",
-                "lake_table needs the table's path",
-                "Pass path=TABLE.",
-            )
-        rows = _subtree(cat, scope)
-        owned = [r for r in rows if r["owner"] and r["kind"] != "lake"]
-        if owned:
-            raise _err(
-                ErrorCategory.PERMISSION,
-                "SCOPE_OWNED",
-                f"{owned[0]['name']} belongs to the {owned[0]['owner']} module",
-                "Module scopes are managed by their module; trash files inside it with that "
-                f"module's operations (debox {owned[0]['owner']} --help).",
-            )
-        src, kind, out_path = folder(files, scope), "scope", None
-        _check_inside(files, src)
-        names = [r["name"] for r in rows]
-        states = cat.rows(
-            f"SELECT * FROM project_state WHERE scope IN ({','.join('?' * len(names))})", names
-        )
-        snapshot = {"scopes": rows, "project_state": states}
+            raise _invalid("lake_table needs the table's path", "Pass path=TABLE.")
+        src, snapshot, report = _whole(cat, files, scope)
+        level = scope_level(cat, scope)
     else:
-        src, name = resolve(tenant, files, scope, rel)
+        src, name = _locate(tenant, files, scope, rel)
         if src == folder(files, scope):
-            raise _err(
-                ErrorCategory.INVALID_INPUT,
-                "INVALID_PARAMS",
+            raise _invalid(
                 f"{rel!r} is the scope folder itself",
                 f"Leave out the path to trash the whole scope: debox storage trash {scope}",
             )
@@ -163,9 +205,9 @@ def trash(
                 )
         else:
             _check_owner(cat, name, caller, "trash")
-        if not src.exists() and not src.is_symlink():
+        if not _there(src):
             raise _not_found(src, rel)
-        inner = _under(cat, name)
+        inner = [r["name"] for r in _subtree(cat, name)]
         if inner:
             raise _err(
                 ErrorCategory.CONFLICT,
@@ -173,30 +215,40 @@ def trash(
                 f"{rel!r} holds the scope {inner[0]}",
                 f"Trash the scope itself: debox storage trash {inner[0]}",
             )
-        kind = "table" if lake_table else "folder" if src.is_dir() else "file"
-        out_path = src.relative_to(folder(files, scope)).as_posix()
-    report: dict[str, Any] = {"scope": scope, "path": out_path, "kind": kind, "bytes": _size(src)}
-    if snapshot:
-        report["scopes"] = [r["name"] for r in snapshot["scopes"]]
+        kind = (
+            "table"
+            if lake_table
+            else "link"
+            if src.is_symlink()
+            else "folder"
+            if src.is_dir()
+            else "file"
+        )
+        report = {"kind": kind, "path": src.relative_to(folder(files, scope)).as_posix()}
+        level = scope_level(cat, deepest_scope(cat, name) or scope)
+    report = {"scope": scope, **report, "bytes": _size(src)}
     if dry_run:
         return {**report, "dry_run": True}
     tid = new_id()
     slot = trash_root(tenant) / tid
     slot.mkdir(mode=0o700, parents=True)
-    data, moved = slot / "data", False
+    data = slot / "data"
+    origin = {"scope": scope, "path": report["path"], "location": str(src)}
+    (slot / ORIGIN).write_text(json.dumps(origin), encoding="utf-8")
     try:
         with cat.transaction():
             cat.execute(
                 "INSERT INTO trash (id, scope, relative_path, kind, lake_table, deleted_at, "
-                "bytes, snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "bytes, level, snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tid,
                     scope,
-                    out_path,
-                    kind,
+                    report["path"],
+                    report["kind"],
                     int(lake_table),
                     _now(),
                     report["bytes"],
+                    level,
                     json.dumps(snapshot) if snapshot else None,
                 ),
             )
@@ -205,19 +257,28 @@ def trash(
                     "DELETE FROM scopes WHERE name = ? OR substr(name, 1, ?) = ?",
                     (scope, len(scope) + 1, scope + "/"),
                 )
-            if src.exists() or src.is_symlink():
+            if _there(src):
                 _move(src, data, src.name)
-                moved = True
-    except BaseException:
-        if moved:
-            os.rename(data, src)
+    except BaseException as exc:
+        if _there(data):  # moved, then the rows failed: put it back
+            try:
+                os.rename(data, src)
+            except OSError:
+                raise _err(
+                    ErrorCategory.RESOURCE,
+                    "TRASH_STRANDED",
+                    f"{src.name} was moved to {data}, and moving it back failed",
+                    f"Move {data} back to {src} by hand; debox storage trash_list shows it "
+                    "as stranded until then.",
+                ) from exc
+        (slot / ORIGIN).unlink(missing_ok=True)
         with suppress(OSError):
             slot.rmdir()
         raise
     return {"trash_id": tid, **report, "restore": f"debox storage restore {tid}"}
 
 
-def _item(cat: Cat, tid: str) -> dict[str, Any]:
+def _item(cat: Cat, tenant: TenantContext, tid: str) -> dict[str, Any]:
     row = cat.one("SELECT * FROM trash WHERE id = ?", (tid,))
     if row is None:
         ids = [r["id"] for r in cat.rows("SELECT id FROM trash")]
@@ -229,7 +290,23 @@ def _item(cat: Cat, tid: str) -> dict[str, Any]:
             (f"Did you mean `{near[0]}`? " if near else "")
             + "Run: debox storage trash_list (gc may have emptied it)",
         )
+    if (trash_root(tenant) / f"{tid}{DELETING}").exists():
+        raise _err(
+            ErrorCategory.NOT_FOUND,
+            "TRASH_NOT_FOUND",
+            f"trash item {tid} is being emptied by gc",
+            "It cannot be restored any more; see: debox storage trash_list",
+        )
     return row
+
+
+def _no_data(tid: str) -> DeboxError:
+    return _err(
+        ErrorCategory.NOT_FOUND,
+        "TRASH_NOT_FOUND",
+        f"trash item {tid} has no files left (its folder was removed by hand)",
+        "Nothing to restore; drop the entry with: debox storage gc --older-than 0m",
+    )
 
 
 def _check_as(as_: str | None) -> None:
@@ -252,32 +329,57 @@ def _conflict(tid: str, what: str, free: list[str]) -> DeboxError:
     )
 
 
+def _gone(cat: Cat, tid: str, scope: str, code: str, what: str, kind: str | None) -> DeboxError:
+    sql = "SELECT name FROM scopes" + (" WHERE kind = ?" if kind else "")
+    names = [r["name"] for r in cat.rows(sql, (kind,) if kind else ())]
+    near = difflib.get_close_matches(scope, names, n=1)
+    return _err(
+        ErrorCategory.NOT_FOUND,
+        code,
+        f"{what} {scope} is gone",
+        "Restore it first (find it with: debox storage trash_list), or restore into another "
+        + (f"scope: debox storage restore {tid} --to {near[0]}" if near else "scope: --to SCOPE"),
+    )
+
+
 def restore(
     cat: Cat,
     tenant: TenantContext,
     files: Path,
     tid: str,
     as_: str | None = None,
+    to: str | None = None,
+    allow: str | None = None,
     *,
     caller: str | None = None,
     reserved: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    item = _item(cat, tid)
+    item = _item(cat, tenant, tid)
     _check_as(as_)
     slot = trash_root(tenant) / tid
     data = slot / "data"
     if item["kind"] == "scope":
-        report = _restore_scope(cat, files, item, data, as_, caller, reserved)
+        report = _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved)
     else:
-        report = _restore_path(cat, tenant, files, item, data, as_, caller)
+        report = _restore_path(cat, tenant, files, item, data, as_, to, allow, caller)
+    (slot / ORIGIN).unlink(missing_ok=True)
     with suppress(OSError):
         slot.rmdir()
     return {"trash_id": tid, "kind": item["kind"], **report}
 
 
-def _restore_scope(cat, files, item, data, as_, caller, reserved) -> dict[str, Any]:
+def _moved_back(dst: Path, data: Path, made: list[Path]) -> None:
+    if not _there(data) and _there(dst):
+        os.rename(dst, data)
+    _undo_dirs(made)
+
+
+def _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved) -> dict[str, Any]:
     old = item["scope"]
-    new = f"{old.rpartition('/')[0]}/{as_}".lstrip("/") if as_ else old
+    if to is not None:
+        get(cat, to)
+    parent = old.rpartition("/")[0] if to is None else to
+    new = f"{parent}/{as_ or old.rpartition('/')[2]}".lstrip("/")
     check_scope(new)
     _sealed_ancestor(cat, new)
     check_not_owned(cat, new, caller)
@@ -286,6 +388,8 @@ def _restore_scope(cat, files, item, data, as_, caller, reserved) -> dict[str, A
         free = [f.rpartition("/")[2] for f in _free(new, lambda n: _exists(cat, files, n))]
         raise _conflict(item["id"], new, free)
     snap = json.loads(item["snapshot"])
+    if snap.get("had_folder", True) and not data.is_dir():
+        raise _no_data(item["id"])
     rows = [{**r, "name": new + r["name"][len(old) :]} for r in snap["scopes"]]
     notes = []
     for r in rows:
@@ -297,7 +401,6 @@ def _restore_scope(cat, files, item, data, as_, caller, reserved) -> dict[str, A
             notes.append(f"alias {alias!r} is taken; {r['name']} is now {r['alias']!r}")
     dst = folder(files, new)
     made: list[Path] = []
-    moved = False
     try:
         with cat.transaction():
             now = _now()
@@ -314,17 +417,15 @@ def _restore_scope(cat, files, item, data, as_, caller, reserved) -> dict[str, A
                     f"({', '.join('?' * len(s))})",
                     tuple(s.values()),
                 )
+            override = check_classification(cat, new, item["level"] or "internal", allow)
             cat.execute("DELETE FROM trash WHERE id = ?", (item["id"],))
             made = _mkdirs(files, dst.parent)
-            if data.exists():
+            if data.is_dir():
                 _move(data, dst, new)
-                moved = True
-            else:
+            else:  # the scope had no folder when it was trashed
                 made += _mkdirs(files, dst)
     except BaseException:
-        if moved:
-            os.rename(dst, data)
-        _undo_dirs(made)
+        _moved_back(dst, data, made)
         raise
     for r in rows:
         if r["kind"] == "lake":
@@ -332,53 +433,52 @@ def _restore_scope(cat, files, item, data, as_, caller, reserved) -> dict[str, A
     report: dict[str, Any] = {"scope": new, "path": None, "scopes": [r["name"] for r in rows]}
     if notes:
         report["note"] = "; ".join(notes)
+    if override:
+        report["classification_override"] = override
     return report
 
 
-def _restore_path(cat, tenant, files, item, data, as_, caller) -> dict[str, Any]:
-    scope, rel = item["scope"], item["relative_path"]
+def _restore_path(cat, tenant, files, item, data, as_, to, allow, caller) -> dict[str, Any]:
+    tid, rel = item["id"], item["relative_path"]
+    scope = to or item["scope"]
     row = cat.one("SELECT kind FROM scopes WHERE name = ?", (scope,))
-    if item["lake_table"] and (row is None or row["kind"] != "lake"):
-        raise _err(
-            ErrorCategory.NOT_FOUND,
-            "LAKE_NOT_FOUND",
-            f"the table belonged to lake {scope}, which is gone or no longer a lake",
-            "Restore the lake first (find it with: debox storage trash_list), then this table.",
-        )
-    get(cat, scope)
-    if not data.exists() and not data.is_symlink():
-        raise _err(
-            ErrorCategory.NOT_FOUND,
-            "TRASH_NOT_FOUND",
-            f"trash item {item['id']} has no files left (its folder was removed by hand)",
-            "Nothing to restore; drop the entry with: debox storage gc --older-than 0m",
-        )
+    if item["lake_table"]:
+        if caller != LAKE_OWNER:
+            raise _err(
+                ErrorCategory.PERMISSION,
+                "LAKE_READ_ONLY",
+                f"{tid} is a table of lake {item['scope']}; only the dataset module restores "
+                "tables",
+                "Run: debox dataset restore (it puts the table back and registers it).",
+            )
+        if row is None or row["kind"] != "lake":
+            raise _gone(cat, tid, scope, "LAKE_NOT_FOUND", "lake", "lake")
+    if row is None:
+        raise _gone(cat, tid, scope, "SCOPE_NOT_FOUND", "scope", None)
+    if not _there(data):
+        raise _no_data(tid)
     if as_:
         rel = f"{rel.rpartition('/')[0]}/{as_}".lstrip("/")
-    target, name = resolve(tenant, files, scope, rel)
-    if not item["lake_table"]:  # a dropped table may come back; nothing else into a lake
+    target, name = _locate(tenant, files, scope, rel)
+    if not item["lake_table"]:
         _check_owner(cat, name, caller, "restore")
-    if target.exists() or target.is_symlink():
+    if _there(target):
         stem, suffix = target.stem, target.suffix
-        free = [n + suffix for n in _free(stem, lambda n: target.with_name(n + suffix).exists())]
-        raise _conflict(item["id"], f"{scope}/{rel}", free)
+        free = [n + suffix for n in _free(stem, lambda n: _there(target.with_name(n + suffix)))]
+        raise _conflict(tid, f"{scope}/{rel}", free)
+    override = check_classification(cat, name, item["level"] or "internal", allow)
     made = _mkdirs(files, target.parent)
     try:
         with cat.transaction():
-            cat.execute("DELETE FROM trash WHERE id = ?", (item["id"],))
-            if data.exists() or data.is_symlink():
-                _move(data, target, target.name)
+            cat.execute("DELETE FROM trash WHERE id = ?", (tid,))
+            _move(data, target, target.name)
     except BaseException:
-        _undo_dirs(made)
+        _moved_back(target, data, made)
         raise
-    return {"scope": scope, "path": rel, "location": str(target)}
-
-
-def trash_list(cat: Cat) -> list[dict[str, Any]]:
-    return cat.rows(
-        "SELECT id AS trash_id, scope, relative_path AS path, kind, bytes, deleted_at "
-        "FROM trash ORDER BY deleted_at, id"
-    )
+    report = {"scope": scope, "path": rel, "location": str(target)}
+    if override:
+        report["classification_override"] = override
+    return report
 
 
 def _age(seconds: float) -> str:
@@ -388,48 +488,101 @@ def _age(seconds: float) -> str:
     return "0m"
 
 
-def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[str, Any]:
-    m = DURATION.fullmatch(older_than)
-    if not m:
-        raise _err(
-            ErrorCategory.INVALID_INPUT,
-            "INVALID_PARAMS",
-            f"older_than {older_than!r} is not a duration",
-            "Durations look like 7d, 12h or 30m.",
-        )
+def _in(scope: str | None, name: str | None) -> bool:
+    return scope is None or name == scope or (name or "").startswith(scope + "/")
+
+
+def trash_list(cat: Cat, tenant: TenantContext, scope: str | None = None) -> dict[str, Any]:
     now = datetime.now(UTC)
-    cutoff = (now - timedelta(**{UNITS[m[2]]: int(m[1])})).isoformat(timespec="seconds")
-    items = []
-    for r in cat.rows(
-        "SELECT id, scope, relative_path, kind, bytes, deleted_at FROM trash "
-        "WHERE deleted_at <= ? ORDER BY deleted_at, id",
-        (cutoff,),
-    ):
-        age = (now - datetime.fromisoformat(r["deleted_at"])).total_seconds()
-        items.append(
-            {
-                "trash_id": r["id"],
-                "scope": r["scope"],
-                "path": r["relative_path"],
-                "kind": r["kind"],
-                "bytes": r["bytes"],
-                "age": _age(age),
-            }
+    rows = cat.rows(
+        "SELECT id AS trash_id, scope, relative_path AS path, kind, bytes, deleted_at "
+        "FROM trash ORDER BY deleted_at, id"
+    )
+    known = {r["trash_id"] for r in rows}
+    items = [
+        {**r, "age": _age((now - datetime.fromisoformat(r["deleted_at"])).total_seconds())}
+        for r in rows
+        if _in(scope, r["scope"])
+    ]
+    root = trash_root(tenant)
+    stranded = [
+        s
+        for s in (sorted(root.iterdir()) if root.is_dir() else [])
+        if s.name not in known and not s.name.endswith(DELETING) and _there(s / "data")
+    ]
+    for s in stranded:  # moved to the trash but never recorded (see TRASH_STRANDED)
+        origin: dict[str, Any] = {}
+        with suppress(OSError, ValueError):
+            origin = json.loads((s / ORIGIN).read_text(encoding="utf-8"))
+        if _in(scope, origin.get("scope")):
+            mtime = datetime.fromtimestamp(s.stat().st_mtime, UTC)
+            items.append(
+                {
+                    "trash_id": s.name,
+                    "scope": origin.get("scope"),
+                    "path": origin.get("path"),
+                    "kind": "stranded",
+                    "bytes": _size(s / "data"),
+                    "deleted_at": mtime.isoformat(timespec="seconds"),
+                    "age": _age((now - mtime).total_seconds()),
+                }
+            )
+    report: dict[str, Any] = {"trash": items, "total_bytes": sum(i["bytes"] for i in items)}
+    if any(i["kind"] == "stranded" for i in items):
+        report["note"] = (
+            f"stranded items are not restorable by debox: move {root}/<id>/data back by hand "
+            f"(its {ORIGIN} says where it came from)"
         )
-    report = {
-        "older_than": older_than,
-        "items": items,
-        "total_bytes": sum(i["bytes"] for i in items),
-    }
-    if dry_run:
-        return {**report, "dry_run": True}
-    for i in items:
-        slot = trash_root(tenant) / i["trash_id"]
-        try:
-            shutil.rmtree(slot)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise busy_error(exc, i["trash_id"]) or exc from exc
-        cat.execute("DELETE FROM trash WHERE id = ?", (i["trash_id"],))
     return report
+
+
+def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    cutoff = (now - parse_age(older_than, "older_than")).isoformat(timespec="seconds")
+    items = [
+        {
+            "trash_id": r["id"],
+            "scope": r["scope"],
+            "path": r["relative_path"],
+            "kind": r["kind"],
+            "bytes": r["bytes"],
+            "age": _age((now - datetime.fromisoformat(r["deleted_at"])).total_seconds()),
+        }
+        for r in cat.rows(
+            "SELECT id, scope, relative_path, kind, bytes, deleted_at FROM trash "
+            "WHERE deleted_at <= ? ORDER BY deleted_at, id",
+            (cutoff,),
+        )
+    ]
+    if dry_run:
+        total = sum(i["bytes"] for i in items)
+        return {"older_than": older_than, "items": items, "total_bytes": total, "dry_run": True}
+    root = trash_root(tenant)
+    for leftover in root.glob(f"*{DELETING}"):  # an earlier gc stopped halfway
+        shutil.rmtree(leftover, ignore_errors=True)
+    emptied, skipped = [], []
+    for i in items:
+        slot, doomed = root / i["trash_id"], root / f"{i['trash_id']}{DELETING}"
+        if slot.exists():
+            try:  # a busy file makes this fail on Windows before anything is deleted
+                os.rename(slot, doomed)
+            except OSError as exc:
+                busy = busy_error(exc, i["trash_id"])
+                if busy is None:
+                    raise
+                skipped.append({**i, "hint": busy.hint})
+                continue
+        try:
+            cat.execute("DELETE FROM trash WHERE id = ?", (i["trash_id"],))
+        except BaseException:
+            if doomed.exists():
+                os.rename(doomed, slot)
+            raise
+        shutil.rmtree(doomed, ignore_errors=True)  # what stays is removed by the next gc
+        emptied.append(i)
+    return {
+        "older_than": older_than,
+        "emptied": emptied,
+        "skipped": skipped,
+        "total_bytes": sum(i["bytes"] for i in emptied),
+    }

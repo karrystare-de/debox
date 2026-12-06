@@ -58,7 +58,9 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         _scope_paths(values, prefix) if values.get("scope") else []
     ),
     "trash": lambda values, prefix: [
-        r["trash_id"] for r in _report("storage.trash_list", values).get("trash", [])
+        r["trash_id"]
+        for r in _report("storage.trash_list", values).get("trash", [])
+        if r["kind"] != "stranded"
     ],
 }
 

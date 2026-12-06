@@ -88,3 +88,44 @@ def test_links_out_of_the_scope_not_followed(d, tmp_path):
     (files() / "work" / "f.txt").symlink_to(outside / "secret.txt")
     assert ok(d.dispatch("storage.search", text="orders"))["matches"] == []
     assert ok(d.dispatch("storage.search", name="secret"))["matches"] == []
+
+
+# -- review fixes ---------------------------------------------------------------------
+
+
+@POSIX
+def test_dangling_links_and_fifos_skipped(d):
+    import os
+
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"orders\n", scope="work", path="a.txt"))
+    (files() / "work/dangling.txt").symlink_to(files() / "work/gone.txt")
+    os.mkfifo(files() / "work/pipe.txt")  # reading it would block forever
+    rep = ok(d.dispatch("storage.search", text="orders"))
+    assert [h["path"] for h in rep["matches"]] == ["a.txt"]
+    assert [h["path"] for h in ok(d.dispatch("storage.search", name=".txt"))["matches"]] == [
+        "a.txt"
+    ]
+
+
+def test_size_and_age_filters_and_skip_counts(d):
+    import os
+    import time
+
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x" * 10, scope="work", path="small.txt"))
+    ok(d.dispatch("storage.write_file", b"x" * 1000, scope="work", path="big.txt"))
+    ok(d.dispatch("storage.write_file", b"x\x00", scope="work", path="bin.dat"))
+    old = time.time() - 10 * 86400
+    os.utime(files() / "work/big.txt", (old, old))
+
+    def names(**kw):
+        return sorted(h["path"] for h in ok(d.dispatch("storage.search", **kw))["matches"])
+
+    assert names(min_bytes=100) == ["big.txt"]
+    assert names(max_bytes=10) == ["bin.dat", "small.txt"]
+    assert names(older_than="7d") == ["big.txt"]
+    assert names(newer_than="1d") == ["bin.dat", "small.txt"]
+    err(d.dispatch("storage.search", newer_than="soon"), "INVALID_PARAMS")
+    rep = ok(d.dispatch("storage.search", text="x"))
+    assert rep["skipped_binary"] == 1 and rep["skipped_large"] == 0

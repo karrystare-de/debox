@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import sys
 
 import pytest
 from storage_helpers import as_, d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
 
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.storage import trash as trash_mod
 from debox.storage.catalog import StorageCatalog
+
+POSIX = pytest.mark.skipif(sys.platform == "win32", reason="symlinks")
 
 
 def trash_dir():
@@ -38,7 +43,11 @@ def test_whole_scope_round_trip_keeps_rows(d):
     ok(d.dispatch("storage.create", scope="work/q3", purpose="numbers"))
     ok(d.dispatch("storage.write_file", b"x", scope="work/q3", path="a.txt"))
     rep = ok(d.dispatch("storage.trash", scope="work"))
-    assert rep["kind"] == "scope" and rep["scopes"] == ["work", "work/q3"]
+    assert rep["kind"] == "scope"
+    assert rep["scopes"] == [
+        {"name": "work", "kind": "folder"},
+        {"name": "work/q3", "kind": "folder"},
+    ]
     err(d.dispatch("storage.show", scope="work"), "SCOPE_NOT_FOUND")
     err(d.dispatch("storage.show", scope="work/q3"), "SCOPE_NOT_FOUND")
     assert not (files() / "work").exists()
@@ -64,7 +73,8 @@ def test_dry_run_changes_nothing(d):
     ok(d.dispatch("storage.create", scope="work"))
     ok(d.dispatch("storage.write_file", b"abc", scope="work", path="a.txt"))
     rep = ok(d.dispatch("storage.trash", scope="work", dry_run=True))
-    assert rep["dry_run"] is True and rep["bytes"] == 3 and rep["scopes"] == ["work"]
+    assert rep["dry_run"] is True and rep["bytes"] == 3
+    assert rep["scopes"] == [{"name": "work", "kind": "folder"}]
     assert (files() / "work/a.txt").exists()
     assert ok(d.dispatch("storage.trash_list"))["trash"] == []
 
@@ -109,7 +119,9 @@ def test_lake_tables_only_by_owner(d):
     err(as_(d, "dataset", "storage.trash", scope="work", path="x", lake_table=True), "NOT_A_LAKE")
     rep = ok(as_(d, "dataset", "storage.trash", scope="sales", path="orders", lake_table=True))
     assert rep["kind"] == "table" and not (files() / "sales/orders").exists()
-    ok(d.dispatch("storage.restore", trash_id=rep["trash_id"]))
+    e = err(d.dispatch("storage.restore", trash_id=rep["trash_id"]), "LAKE_READ_ONLY")
+    assert "debox dataset restore" in e.hint
+    ok(as_(d, "dataset", "storage.restore", trash_id=rep["trash_id"]))
     assert (files() / "sales/orders/part-0.parquet").exists()
 
 
@@ -128,7 +140,7 @@ def test_restore_table_into_missing_lake_refused(d):
         "trash_id"
     ]
     ok(d.dispatch("storage.trash", scope="sales"))
-    e = err(d.dispatch("storage.restore", trash_id=tid), "LAKE_NOT_FOUND")
+    e = err(as_(d, "dataset", "storage.restore", trash_id=tid), "LAKE_NOT_FOUND")
     assert "restore" in e.hint.lower()
 
 
@@ -186,13 +198,13 @@ def test_gc_age_filter_and_dry_run(d):
     assert rep["total_bytes"] == 5 and rep["dry_run"] is True
     assert (trash_dir() / old).exists()
     rep = ok(d.dispatch("storage.gc", older_than="7d"))
-    assert [i["trash_id"] for i in rep["items"]] == [old]
+    assert [i["trash_id"] for i in rep["emptied"]] == [old] and rep["skipped"] == []
     assert not (trash_dir() / old).exists() and (trash_dir() / new).exists()
     assert [i["trash_id"] for i in ok(d.dispatch("storage.trash_list"))["trash"]] == [new]
-    assert ok(d.dispatch("storage.gc", older_than="0m"))["items"][0]["trash_id"] == new
+    assert ok(d.dispatch("storage.gc", older_than="0m"))["emptied"][0]["trash_id"] == new
 
 
-@pytest.mark.parametrize("bad", ["7", "d7", "7w", "-1d", ""])
+@pytest.mark.parametrize("bad", ["7", "d7", "7w", "-1d", "", "99999999999d", "999999999999999m"])
 def test_gc_bad_duration(d, bad):
     e = err(d.dispatch("storage.gc", older_than=bad), "INVALID_PARAMS")
     assert "7d" in e.hint
@@ -251,3 +263,164 @@ def test_operations_tiers_and_as_flag():
     fields = {f.name: f for f in describe(ops["storage.restore"].params_cls)}
     assert flag(fields["as_"]) == "--as"
     assert fields["trash_id"].complete == "trash"
+
+
+# -- review fixes ---------------------------------------------------------------------
+
+
+@POSIX
+@pytest.mark.parametrize("where", ["sibling", "lake", "outside"])
+def test_trashing_a_link_moves_the_link_only(d, tmp_path, where):
+    lake_table(d)
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"s", scope="work", path="sib.txt"))
+    (tmp_path / "out.txt").write_bytes(b"o")
+    target = {
+        "sibling": files() / "work/sib.txt",
+        "lake": files() / "sales/orders/part-0.parquet",
+        "outside": tmp_path / "out.txt",
+    }[where]
+    (files() / "work/ln").symlink_to(target)
+    rep = ok(d.dispatch("storage.trash", scope="work", path="ln"))
+    assert rep["kind"] == "link" and rep["path"] == "ln"
+    assert target.exists() and not (files() / "work/ln").is_symlink()
+    ok(d.dispatch("storage.restore", trash_id=rep["trash_id"]))
+    assert (files() / "work/ln").is_symlink() and target.exists()
+
+
+def test_empty_path_is_not_the_whole_scope(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    e = err(d.dispatch("storage.trash", scope="work", path=""), "INVALID_PARAMS")
+    assert "Leave out" in e.hint
+    ok(d.dispatch("storage.show", scope="work"))
+
+
+def test_whole_scope_lists_kinds(d):
+    ok(d.dispatch("storage.create", scope="data"))
+    ok(d.dispatch("storage.create", scope="data/sales", kind="lake"))
+    ok(d.dispatch("storage.create", scope="data/p", kind="project"))
+    rep = ok(d.dispatch("storage.trash", scope="data", dry_run=True))
+    assert rep["scopes"] == [
+        {"name": "data", "kind": "folder"},
+        {"name": "data/p", "kind": "project"},
+        {"name": "data/sales", "kind": "lake"},
+    ]
+    assert "lake data/sales" in rep["note"] and "project data/p" in rep["note"]
+
+
+def test_restore_whole_scope_with_missing_data_refused(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work"))["trash_id"]
+    import shutil
+
+    shutil.rmtree(trash_dir() / tid / "data")
+    err(d.dispatch("storage.restore", trash_id=tid), "TRASH_NOT_FOUND")
+    err(d.dispatch("storage.show", scope="work"), "SCOPE_NOT_FOUND")
+
+
+def test_scope_without_folder_restores_empty(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    (files() / "work").rmdir()
+    tid = ok(d.dispatch("storage.trash", scope="work"))["trash_id"]
+    ok(d.dispatch("storage.restore", trash_id=tid))
+    assert (files() / "work").is_dir()
+
+
+def test_restore_refuses_a_slot_being_emptied(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="a.txt"))["trash_id"]
+    (trash_dir() / tid).rename(trash_dir() / f"{tid}.deleting")
+    e = err(d.dispatch("storage.restore", trash_id=tid), "TRASH_NOT_FOUND")
+    assert "being emptied" in e.message
+
+
+def test_restore_checks_classification(d):
+    ok(d.dispatch("storage.create", scope="work", classification="confidential"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="a.txt"))["trash_id"]
+    ok(d.dispatch("storage.mark", scope="work", classification="public"))
+    err(d.dispatch("storage.restore", trash_id=tid), "CLASSIFICATION_BLOCKED")
+    assert not (files() / "work/a.txt").exists()
+    rep = ok(d.dispatch("storage.restore", trash_id=tid, allow_classification="confidential"))
+    assert rep["classification_override"]["value"] == "confidential"
+
+
+def test_restore_to_another_scope_and_hint_when_gone(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.create", scope="works"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="raw/a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="raw/a.txt"))["trash_id"]
+    ok(d.dispatch("storage.trash", scope="work"))
+    e = err(d.dispatch("storage.restore", trash_id=tid), "SCOPE_NOT_FOUND")
+    assert f"debox storage restore {tid} --to works" in e.hint
+    rep = ok(d.dispatch("storage.restore", trash_id=tid, to="works"))
+    assert rep["scope"] == "works" and (files() / "works/raw/a.txt").read_bytes() == b"x"
+    ok(d.dispatch("storage.create", scope="a/b"))
+    tid = ok(d.dispatch("storage.trash", scope="a/b"))["trash_id"]
+    ok(d.dispatch("storage.create", scope="c"))
+    assert ok(d.dispatch("storage.restore", trash_id=tid, to="c"))["scope"] == "c/b"
+    ok(d.dispatch("storage.show", scope="c/b"))
+
+
+def test_trash_list_age_total_and_scope_filter(d):
+    for s in ("work", "notes"):
+        ok(d.dispatch("storage.create", scope=s))
+        ok(d.dispatch("storage.write_file", b"123", scope=s, path="a.txt"))
+        ok(d.dispatch("storage.trash", scope=s, path="a.txt"))
+    rep = ok(d.dispatch("storage.trash_list"))
+    assert rep["total_bytes"] == 6 and all(i["age"] == "0m" for i in rep["trash"])
+    rep = ok(d.dispatch("storage.trash_list", scope="work"))
+    assert [i["scope"] for i in rep["trash"]] == ["work"] and rep["total_bytes"] == 3
+
+
+def test_gc_skips_busy_items_and_cleans_leftovers(d, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+    ids = []
+    for n in ("a", "b"):
+        ok(d.dispatch("storage.write_file", b"x", scope="work", path=f"{n}.txt"))
+        ids.append(ok(d.dispatch("storage.trash", scope="work", path=f"{n}.txt"))["trash_id"])
+    leftover = trash_dir() / "OLD.deleting"
+    (leftover / "data").mkdir(parents=True)
+    _busy_rename(monkeypatch, ids[0])
+    rep = ok(d.dispatch("storage.gc", older_than="0m"))
+    assert [i["trash_id"] for i in rep["emptied"]] == [ids[1]]
+    assert [i["trash_id"] for i in rep["skipped"]] == [ids[0]]
+    assert "close the program" in rep["skipped"][0]["hint"].lower()
+    assert not leftover.exists() and (trash_dir() / ids[0] / "data").exists()
+    assert [i["trash_id"] for i in ok(d.dispatch("storage.trash_list"))["trash"]] == [ids[0]]
+
+
+def test_move_across_devices_mapped(d, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    real = os.rename
+
+    def rename(src, dst, *a, **k):
+        if str(src).endswith("a.txt"):
+            raise OSError(errno.EXDEV, "cross-device link")
+        return real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "rename", rename)
+    e = err(d.dispatch("storage.trash", scope="work", path="a.txt"), "MOVE_ACROSS_DEVICES")
+    assert "disk" in e.hint
+    assert (files() / "work/a.txt").exists()
+
+
+def test_failed_move_back_is_not_buried(d, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    real_move = trash_mod._move
+
+    def move_then_fail(src, dst, label):
+        real_move(src, dst, label)
+        _busy_rename(monkeypatch, "data")  # the move back fails too
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(trash_mod, "_move", move_then_fail)
+    e = err(d.dispatch("storage.trash", scope="work", path="a.txt"), "TRASH_STRANDED")
+    assert "data" in e.message and "a.txt" in e.hint
+    monkeypatch.undo()
+    stranded = ok(d.dispatch("storage.trash_list"))["trash"]
+    assert [i["kind"] for i in stranded] == ["stranded"]

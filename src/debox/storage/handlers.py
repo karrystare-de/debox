@@ -171,6 +171,21 @@ class RestoreParams(Params):
     as_: str | None = field(
         default=None, metadata={"help": "Restore under this last segment instead (a free name)."}
     )
+    to: str | None = field(
+        default=None,
+        metadata={"help": "Restore into this existing scope instead.", "complete": "scope"},
+    )
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Restore data up to this level into a laxer scope, once."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrashListParams(Params):
+    scope: str | None = field(
+        default=None,
+        metadata={"help": "Only items from this scope and its children.", "complete": "scope"},
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -194,6 +209,14 @@ class SearchParams(Params):
         default=None, metadata={"help": "Text inside files, any case; shows the lines."}
     )
     limit: int = field(default=200, metadata={"help": "At most this many matches."})
+    newer_than: str | None = field(
+        default=None, metadata={"help": "Only files changed within this age, e.g. 2d."}
+    )
+    older_than: str | None = field(
+        default=None, metadata={"help": "Only files not changed for this age, e.g. 30d."}
+    )
+    min_bytes: int | None = field(default=None, metadata={"help": "Only files at least this big."})
+    max_bytes: int | None = field(default=None, metadata={"help": "Only files at most this big."})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -214,6 +237,9 @@ class CopyInParams(Params):
     )
     allow_classification: Classification | None = field(
         default=None, metadata={"help": "Copy data up to this level into a laxer scope, once."}
+    )
+    overwrite: bool = field(
+        default=False, metadata={"help": "Replace existing files (a folder is merged)."}
     )
 
 
@@ -563,20 +589,22 @@ class Restore(_Storage):
             files,
             p.trash_id,
             p.as_,
+            p.to,
+            p.allow_classification,
             caller=r.caller,
             reserved=self.reserved(),
         )
 
 
 class TrashList(_Storage):
-    """List the trash: ids, where things came from, sizes and when."""
+    """List the trash: ids, where things came from, sizes, ages and the total."""
 
     name = "storage.trash_list"
-    params_cls = Params
+    params_cls = TrashListParams
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
-        return {"trash": trash.trash_list(cat)}
+        return trash.trash_list(cat, self.context.tenant, p.scope)
 
 
 class Gc(_Storage):
@@ -599,7 +627,19 @@ class Search(_Storage):
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
-        return reading.search(cat, self.context.tenant, files, p.scope, p.name, p.text, p.limit)
+        return reading.search(
+            cat,
+            self.context.tenant,
+            files,
+            p.scope,
+            p.name,
+            p.text,
+            p.limit,
+            newer_than=p.newer_than,
+            older_than=p.older_than,
+            min_bytes=p.min_bytes,
+            max_bytes=p.max_bytes,
+        )
 
 
 class CopyIn(_Storage):
@@ -619,6 +659,7 @@ class CopyIn(_Storage):
             p.allow_classification,
             caller=r.caller,
             max_bytes=self.context.config.max_unpack_bytes,
+            overwrite=p.overwrite,
         )
 
 

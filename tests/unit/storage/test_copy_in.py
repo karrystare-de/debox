@@ -115,3 +115,86 @@ def test_tier_and_completion():
     assert ops["storage.search"].safety_tier == "S0"
     fields = {f.name: f for f in describe(ops["storage.copy_in"].params_cls)}
     assert fields["scope"].complete == "scope"
+
+
+# -- review fixes ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["home", "tenants", "other_files", "own_catalogs", "own_trash", "own_tenant"],
+)
+def test_debox_state_is_not_a_source(d, where):
+    service.create(debox_home(), "other")
+    (debox_home() / "tenants/other/files/secret.txt").write_bytes(b"theirs")
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="a.txt"))["trash_id"]
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    acme = debox_home() / "tenants/acme"
+    source = {
+        "home": debox_home(),
+        "tenants": debox_home() / "tenants",
+        "other_files": debox_home() / "tenants/other/files",
+        "own_catalogs": acme / "catalogs",
+        "own_trash": acme / "temp/trash" / tid,
+        "own_tenant": acme,
+    }[where]
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(source), path="x")
+    code = "OTHER_TENANT_PATH" if where == "other_files" else "DEBOX_STATE_PATH"
+    e = err(res, code)
+    assert not (files() / "proj/x").exists()
+    if code == "DEBOX_STATE_PATH":
+        assert "SCOPE:PATH" in e.hint
+
+
+def test_absolute_path_into_own_files_keeps_scope_level(d):
+    ok(d.dispatch("storage.create", scope="raw", classification="restricted"))
+    ok(d.dispatch("storage.write_file", b"1", scope="raw", path="a.csv"))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    src = str(files() / "raw/a.csv")
+    err(d.dispatch("storage.copy_in", scope="proj", source=src), "CLASSIFICATION_BLOCKED")
+
+
+@POSIX
+def test_single_source_must_be_a_regular_file(d, tmp_path):
+    import os
+
+    os.mkfifo(tmp_path / "pipe")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    err(d.dispatch("storage.copy_in", scope="proj", source=str(tmp_path / "pipe")), "NOT_A_FILE")
+
+
+def test_size_cap_while_copying(make_d, tmp_path, monkeypatch):
+    from debox.storage import reading
+
+    d = make_d(storage=StorageConfig(max_unpack_bytes=10))
+    src = tmp_path / "grow"
+    src.mkdir()
+    (src / "a").write_bytes(b"x" * 6)
+    (src / "b").write_bytes(b"x" * 6)
+    monkeypatch.setattr(reading, "_total", lambda pairs: 0)  # files grew after the check
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_TOO_LARGE")
+    assert not (files() / "proj/grow").exists()
+    assert not [p for p in (files() / "proj").rglob("*") if p.name.endswith(".tmp")]
+
+
+def test_overwrite(d, tmp_path):
+    src = tmp_path / "data.csv"
+    src.write_bytes(b"v1")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    src.write_bytes(b"v2")
+    e = err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "FILE_EXISTS")
+    assert "--overwrite" in e.hint
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True))
+    assert (files() / "proj/data.csv").read_bytes() == b"v2"
+    folder = tmp_path / "f"
+    folder.mkdir()
+    (folder / "a").write_bytes(b"1")
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder)))
+    (folder / "a").write_bytes(b"2")
+    (folder / "b").write_bytes(b"3")
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), overwrite=True))
+    assert (files() / "proj/f/a").read_bytes() == b"2" and (files() / "proj/f/b").exists()

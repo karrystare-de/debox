@@ -7,7 +7,7 @@ import difflib
 import os
 import re
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -29,6 +29,8 @@ RESERVED_ALIASES = frozenset(
 LAKE_OWNER = "dataset"
 OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # written by file browsers
 LEVELS = ("public", "internal", "confidential", "restricted")
+AGE = re.compile(r"^(\d{1,5})([dhm])$")  # 5 digits: no date arithmetic overflows
+AGE_UNITS = {"d": "days", "h": "hours", "m": "minutes"}
 LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at"
 Cat = StorageCatalog
 
@@ -92,6 +94,19 @@ def _free(base: str, taken: Callable[[str], bool], n: int = 3) -> list[str]:
             out.append(cand)
         i += 1
     return out
+
+
+def parse_age(text: str, field: str) -> timedelta:
+    """`7d`, `12h`, `30m` as a timedelta."""
+    m = AGE.fullmatch(text or "")
+    if not m:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"{field} {text!r} is not an age",
+            "Ages look like 7d, 12h or 30m (at most 5 digits).",
+        )
+    return timedelta(**{AGE_UNITS[m[2]]: int(m[1])})
 
 
 # -- rows and folders -----------------------------------------------------------------
