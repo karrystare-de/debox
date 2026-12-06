@@ -101,3 +101,27 @@ def test_internal_field_refused_at_top_level_allowed_for_child():
     assert parse(P, {"table": "t", "classification": "public"}, caller="x").classification == (
         "public"
     )
+
+
+def test_literal_named_in_error():
+    e = err({"table": "t", "mode": "c"})
+    assert "expected one of a|b" in e.message
+
+
+def test_cli_hints():
+    e = err({"table": "t", "tags": "x"}, from_cli=True)
+    assert "--tags '[" in e.hint
+    e = err({"table": "t", "dry": "maybe"}, from_cli=True)
+    assert "true/false/yes/no/1/0" in e.hint
+    e = err({"table": "t", "ratio": "nan"}, from_cli=True)
+    assert "finite" in e.hint
+    err({"table": "t", "ratio": "inf"}, from_cli=True)
+
+
+def test_optional_str_keeps_none_word():
+    @dataclass(frozen=True, kw_only=True)
+    class Q(Params):
+        s: str | None = None
+        n: int | None = 1
+
+    assert parse(Q, {"s": "none", "n": "null"}, from_cli=True) == Q(s="none", n=None)

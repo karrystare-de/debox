@@ -13,6 +13,8 @@ from debox.core.errors import DeboxError, ErrorCategory
 
 
 def _name(annotation: Any) -> str:
+    if typing.get_origin(annotation) is Literal:
+        return "one of " + "|".join(str(a) for a in typing.get_args(annotation))
     return getattr(annotation, "__name__", None) or str(annotation).replace("typing.", "")
 
 

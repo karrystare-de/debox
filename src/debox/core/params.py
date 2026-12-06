@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import difflib
 import json
+import math
 import types
 import typing
 from collections.abc import Mapping, Sequence
@@ -75,7 +76,7 @@ def _candidates(annotation: Any) -> list[Any]:
 
 def _coerce(value: str, annotation: Any) -> Any:
     """Best-effort CLI string -> annotated type; returns value unchanged if nothing fits."""
-    if check_type(value, annotation):
+    if check_type(value, annotation):  # so `str | None` keeps the word "none" as a string
         return value
     for a in _candidates(annotation):
         if a is type(None) and value.lower() in ("none", "null"):
@@ -91,7 +92,10 @@ def _coerce(value: str, annotation: Any) -> Any:
             if a is int:
                 return int(value)
             if a is float:
-                return float(value)
+                f = float(value)
+                if math.isfinite(f):  # nan/inf stay a str and fail the type check
+                    return f
+                continue
             if isinstance(origin, type) and issubclass(
                 origin, Mapping | Sequence | set | frozenset
             ):
@@ -102,6 +106,22 @@ def _coerce(value: str, annotation: Any) -> Any:
         except ValueError:
             continue
     return value
+
+
+def _cli_hint(key: str, annotation: Any) -> str:
+    cands = _candidates(annotation)
+    if any(
+        isinstance(typing.get_origin(a) or a, type)
+        and issubclass(typing.get_origin(a) or a, Mapping | Sequence | set | frozenset)
+        and a not in (str, bytes)
+        for a in cands
+    ):
+        return f'Pass `{key}` as JSON, e.g. --{key} \'["a", "b"]\' or --{key} \'{{"k": 1}}\'.'
+    if bool in cands:
+        return f"Set `{key}` to one of: true/false/yes/no/1/0."
+    if float in cands:
+        return f"Set `{key}` to a finite number (not nan or inf)."
+    return ""
 
 
 def parse[P: Params](
@@ -136,7 +156,8 @@ def parse[P: Params](
                 problems.append(
                     f"`{key}`: expected {_name(hints[key])}, got {type(value).__name__}"
                 )
-                fixes.append(_hint(value, hints[key], key))
+                fixes.append(_cli_hint(key, hints[key]) if from_cli else "")
+                fixes[-1] = fixes[-1] or _hint(value, hints[key], key)
     for name in allowed:
         if name not in raw and _required(fields[name]):
             problems.append(f"missing required parameter `{name}`")
