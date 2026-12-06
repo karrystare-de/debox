@@ -60,3 +60,55 @@ def test_list_show_archive():
     with pytest.raises(DeboxError) as e:
         service.show(home, "zz")
     assert e.value.code == "TENANT_NOT_FOUND"
+
+
+def test_create_race_loser_gets_tenant_exists(monkeypatch):
+    from debox.tenants.catalog import TenantCatalog
+
+    home = debox_home()
+    service.create(home, "other")
+    real = TenantCatalog.one
+
+    def racy(self, sql, args=()):
+        out = real(self, sql, args)
+        if sql.startswith("SELECT 1 FROM tenants"):  # the winner lands after our check
+            self.open().execute(
+                "INSERT INTO tenants (name, status, created_at) VALUES ('acme','active','x')"
+            )
+        return out
+
+    monkeypatch.setattr(TenantCatalog, "one", racy)
+    with pytest.raises(DeboxError) as e:
+        service.create(home, "acme")
+    assert e.value.code == "TENANT_EXISTS"
+
+
+def test_reads_have_no_side_effects():
+    home = debox_home()
+    for fn in (service.show, service.archive, service.unarchive):
+        with pytest.raises(DeboxError) as e:
+            fn(home, "nope")
+        assert e.value.code == "TENANT_NOT_FOUND"
+    assert not home.exists()
+
+
+def test_archive_idempotent_keeps_first_timestamp():
+    home = debox_home()
+    service.create(home, "a")
+    first = service.archive(home, "a")
+    assert not first["already"]
+    again = service.archive(home, "a")
+    assert again["already"] and again["archived_at"] == first["archived_at"]
+    assert service.unarchive(home, "a")["already"] is False
+    assert service.unarchive(home, "a")["already"] is True
+
+
+def test_list_marks_current_and_create_returns_root(monkeypatch):
+    home = debox_home()
+    row = service.create(home, "a")
+    assert row["root"] == str(home / "tenants/a")
+    assert [t["current"] for t in service.list_tenants(home)] == [True]
+    service.create(home, "b")
+    assert [t["current"] for t in service.list_tenants(home)] == [False, False]
+    monkeypatch.setenv("DEBOX_TENANT", "b")
+    assert [t["current"] for t in service.list_tenants(home)] == [False, True]

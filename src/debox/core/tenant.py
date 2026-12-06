@@ -10,6 +10,7 @@ from pathlib import Path
 
 from debox.core.catalog import Catalog
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.names import is_reserved
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 NAME_RULE = "^[a-z0-9][a-z0-9_-]{0,99}$"
@@ -25,14 +26,20 @@ TENANT_MIGRATIONS: tuple[str, ...] = (
 )
 
 
+HINT_ENV = " (or set DEBOX_TENANT=NAME)"
+
+
 def debox_home() -> Path:
     return Path(os.environ.get("DEBOX_HOME") or Path.home() / ".debox")
 
 
 def check_name(name: str, what: str = "tenant") -> str:
-    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+    reserved = isinstance(name, str) and is_reserved(name)
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or reserved:
         slug = re.sub(r"[^a-z0-9_-]", "", re.sub(r"\s+", "-", str(name).strip().lower()))
         slug = slug.lstrip("_-")[:100]
+        if is_reserved(slug):
+            slug += "-1"
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "INVALID_NAME",
@@ -85,26 +92,61 @@ def resolve_tenant(home: Path, requested: str | None) -> TenantContext:
                 ErrorCategory.INVALID_INPUT,
                 "TENANT_REQUIRED",
                 "no tenant chosen",
-                f"pass a tenant; existing: {', '.join(names)}"
-                if names
-                else "debox tenant create NAME",
+                (
+                    f"pass a tenant; existing: {', '.join(names)}"
+                    if names
+                    else "debox tenant create NAME"
+                )
+                + HINT_ENV,
             )
     if name not in rows:
-        close = difflib.get_close_matches(name, names, n=1)
+        close = difflib.get_close_matches(name.lower(), names, n=1)
         raise DeboxError(
             ErrorCategory.NOT_FOUND,
             "TENANT_NOT_FOUND",
             f"tenant {name!r} does not exist",
-            f"Did you mean {close[0]!r}?"
-            if close
-            else (f"existing: {', '.join(names)}" if names else "debox tenant create NAME"),
+            (
+                f"Did you mean {close[0]!r}?"
+                if close
+                else (f"existing: {', '.join(names)}" if names else "debox tenant create NAME")
+            )
+            + HINT_ENV,
         )
     return TenantContext(name, home / "tenants" / name, None, rows[name] == "archived")
 
 
-def path_in_other_tenant(home: Path, ctx: TenantContext, path: Path) -> bool:
-    tenants = (home / "tenants").resolve()
-    resolved = Path(path).resolve()
-    if not resolved.is_relative_to(tenants) or resolved == tenants:
+def _names_equal(a: str, b: str, insensitive: bool) -> bool:
+    return a.casefold() == b.casefold() if insensitive else a == b
+
+
+def _same(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
         return False
-    return resolved.relative_to(tenants).parts[0] != ctx.name
+
+
+def path_in_other_tenant(home: Path, ctx: TenantContext, path: Path) -> bool:
+    tenants = home / "tenants"
+    swapped = tenants.parent / "tenants".swapcase()
+    insensitive = swapped.exists() and _same(swapped, tenants)
+    resolved = Path(path).resolve()
+    # Walk up to the existing ancestor, remembering the missing tail (outermost first).
+    tail: list[str] = []
+    cur = resolved
+    while not cur.exists() and cur != cur.parent:
+        tail.insert(0, cur.name)
+        cur = cur.parent
+    # Compare by file identity, never by spelling, so Tenants/ or TENANTS/ cannot slip by.
+    for anc in (cur, *cur.parents):
+        if _same(anc, tenants):
+            child = tail[0] if tail else None
+            if child is None:
+                return False
+            return not _names_equal(child, ctx.name, insensitive)
+        if anc.parent.exists() and _same(anc.parent, tenants):
+            own = tenants / ctx.name
+            return not (
+                _same(anc, own) if own.exists() else _names_equal(anc.name, ctx.name, insensitive)
+            )
+    return False

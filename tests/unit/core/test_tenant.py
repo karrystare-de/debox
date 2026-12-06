@@ -85,3 +85,44 @@ def test_path_in_other_tenant(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(home / "tenants/home/files")
     assert path_in_other_tenant(home, ctx, link / "x.csv")
+
+
+def test_names_equal_helper():
+    from debox.core.tenant import _names_equal
+
+    assert _names_equal("B", "b", True) and not _names_equal("B", "b", False)
+    assert not _names_equal("a", "b", True)
+
+
+def test_path_in_other_tenant_case_insensitive_volume(tmp_path):
+    home = debox_home()
+    service.create(home, "acme")
+    service.create(home, "bee")
+    swapped = home / "TENANTS"
+    if not swapped.exists():
+        pytest.skip("case-sensitive filesystem")
+    ctx = resolve_tenant(home, "acme")
+    assert path_in_other_tenant(home, ctx, home / "Tenants" / "BEE" / "files" / "new.csv")
+    assert path_in_other_tenant(home, ctx, home / "TENANTS" / "bee")
+    assert not path_in_other_tenant(home, ctx, home / "TENANTS" / "ACME" / "files")
+
+
+def test_tenant_hints_mention_env_and_lowercase_match():
+    home = debox_home()
+    service.create(home, "acme")
+    service.create(home, "home")
+    with pytest.raises(DeboxError) as e:
+        resolve_tenant(home, None)
+    assert "DEBOX_TENANT=NAME" in e.value.hint
+    with pytest.raises(DeboxError) as e:
+        resolve_tenant(home, "ACMEE")
+    assert "acme" in e.value.hint and "DEBOX_TENANT=NAME" in e.value.hint
+
+
+@pytest.mark.parametrize("bad", ["con", "nul", "com1", "lpt9", "aux"])
+def test_windows_reserved_names_refused(bad):
+    from debox.core.tenant import check_name
+
+    with pytest.raises(DeboxError) as e:
+        check_name(bad)
+    assert e.value.code == "INVALID_NAME" and f"{bad}-1" in e.value.hint
