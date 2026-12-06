@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from types import MappingProxyType
 
 from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.runtime.handler import Handler
@@ -16,4 +17,9 @@ class ModuleSpec:
     handlers: tuple[type[Handler], ...]
     owns_scope: bool = False
     artifact_types: tuple[str, ...] = ()
-    connector_configs: Mapping[str, type[ConnectorConfig]] = field(default_factory=dict)
+    connector_configs: Mapping[str, type[ConnectorConfig]] = MappingProxyType({})
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "connector_configs", MappingProxyType(dict(self.connector_configs))
+        )

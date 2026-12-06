@@ -40,7 +40,7 @@ with `git show main:<path>`.
 - Core packages: `debox.core` (catalog, config, params, tenant, ids), `debox.runtime`
   (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a module may import.
 - A module lives in `src/debox/<module>/` and exports `MODULE` (a `ModuleSpec`: name,
-  `config_cls`, `owns_scope`, `artifact_types`, `register`). Engines live in
+  `config_cls`, `handlers`, `owns_scope`, `artifact_types`, `connector_configs`). Engines live in
   `<module>/types/<engine>/`.
 - Create tenants with `debox tenant create NAME`; every other operation runs in a tenant.
 

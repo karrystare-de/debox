@@ -12,9 +12,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import logging
+import os
+import sys
 import threading
+import traceback
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -24,8 +28,8 @@ from debox.contracts import DispatchResult, Issue, Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.params import Params, parse
-from debox.core.tenant import HINT_ENV, TenantContext
+from debox.core.params import Params, parse, sanitize
+from debox.core.tenant import TenantContext, debox_home, tenant_required, tenant_statuses
 from debox.runtime.handler import Handler, HandlerContext, Outcome, Request, SafetyTier
 from debox.runtime.module import ModuleSpec
 
@@ -36,10 +40,21 @@ SAFETY_TIERS = ("S0", "S1", "S2")
 
 
 class RunStore(Protocol):
-    """Run history (implemented by the `runs` module). `request.value` is never persisted;
-    sanitize params with `debox.core.params.sanitize` before storing."""
+    """Run history (implemented by the `runs` module). `params` arrive already sanitized
+    (secret fields and binds redacted); in-process values never reach the store."""
 
-    def started(self, request: Request, *, module: str, safety_tier: str) -> None: ...
+    def started(
+        self,
+        *,
+        run_id: str,
+        operation: str,
+        module: str,
+        safety_tier: str,
+        caller: str | None,
+        parent_run_id: str | None,
+        environment: str | None,
+        params: dict[str, Any],
+    ) -> None: ...
 
     def finished(self, result: DispatchResult) -> None: ...
 
@@ -49,7 +64,7 @@ class RunStore(Protocol):
 class NullRunStore:
     """Records nothing (tests, tenant commands)."""
 
-    def started(self, request: Request, *, module: str, safety_tier: str) -> None:
+    def started(self, **run: Any) -> None:
         pass
 
     def finished(self, result: DispatchResult) -> None:
@@ -67,6 +82,7 @@ class OperationInfo:
     help: str
     params_cls: type[Params]
     needs_tenant: bool
+    dry_run: bool  # params_cls takes `dry_run`
 
 
 def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
@@ -88,6 +104,7 @@ class Dispatcher:
         self._ops: dict[str, type[Handler]] = {}
         self._ready: dict[str, Handler] = {}
         self._started: list[Handler] = []  # every handler whose init ran, in start order
+        self._failed: dict[str, Handler] = {}  # last failed init per operation
         self._runs: ContextVar[tuple[str, ...]] = ContextVar(f"debox-runs-{id(self)}", default=())
         self._closed = False
 
@@ -148,6 +165,7 @@ class Dispatcher:
                     next(iter((h.__doc__ or "").strip().splitlines()), ""),
                     h.params_cls,
                     h.needs_tenant,
+                    any(f.name == "dry_run" for f in dataclasses.fields(h.params_cls)),
                 )
                 for _, h in sorted(self._ops.items())
             ]
@@ -155,18 +173,24 @@ class Dispatcher:
     # -- dispatch ---------------------------------------------------------------------
 
     def dispatch(
-        self,
-        operation: str,
-        /,
-        value: Any = None,
-        *,
-        caller: str | None = None,
-        parent_run_id: str | None = None,
-        from_cli: bool = False,
-        **raw: Any,
+        self, operation: str, /, value: Any = None, *, from_cli: bool = False, **raw: Any
     ) -> DispatchResult:
         """Run `operation` with keyword params. `value` is in-process input (e.g. an Arrow
-        table) that is never recorded. Never raises DeboxError: failures are in the result."""
+        table) that is never recorded. Never raises DeboxError: failures are in the result.
+
+        Top-level calls have no caller; only child dispatch (`HandlerContext.dispatch`) sets
+        one, so a caller cannot be forged from outside a handler."""
+        return self._dispatch(operation, value, None, None, from_cli, raw)
+
+    def _dispatch(
+        self,
+        operation: str,
+        value: Any,
+        caller: str | None,
+        parent_run_id: str | None,
+        from_cli: bool,
+        raw: dict[str, Any],
+    ) -> DispatchResult:
         run_id = new_id()
         runs = self._runs.get()
         try:
@@ -175,7 +199,17 @@ class Dispatcher:
         except DeboxError as exc:
             return DispatchResult(run_id, operation, Status.FAILED, errors=(Issue.from_error(exc),))
         request = Request(run_id, operation, params, value, caller, parent_run_id)
-        self._record("started", request, module=cls.module, safety_tier=cls.safety_tier)
+        self._record(
+            "started",
+            run_id=run_id,
+            operation=operation,
+            module=cls.module,
+            safety_tier=cls.safety_tier,
+            caller=caller,
+            parent_run_id=parent_run_id,
+            environment=self.tenant.environment if self.tenant else None,
+            params=sanitize(params),
+        )
         token = self._runs.set((*runs, run_id))
         try:
             try:
@@ -185,6 +219,7 @@ class Dispatcher:
             except DeboxError as exc:
                 outcome = Outcome(Status.FAILED, errors=(Issue.from_error(exc),))
             except Exception as exc:  # a bug in a handler: report the type only
+                _debug_trace(exc, operation, run_id)
                 outcome = Outcome(
                     Status.FAILED,
                     errors=(
@@ -210,9 +245,9 @@ class Dispatcher:
     ) -> DispatchResult:
         runs = self._runs.get()
         parent = runs[-1] if runs else None
-        return self.dispatch(operation, value, caller=module, parent_run_id=parent, **params)
+        return self._dispatch(operation, value, module, parent, False, params)
 
-    def _preflight(self, operation: str, depth: int) -> type[Handler]:
+    def _check_open(self) -> None:
         if self._closed:
             raise _err(
                 ErrorCategory.INTERNAL,
@@ -220,16 +255,14 @@ class Dispatcher:
                 "this dispatcher has been closed",
                 "Open a new session.",
             )
+
+    def _preflight(self, operation: str, depth: int) -> type[Handler]:
+        self._check_open()
         cls = self._ops.get(operation)
         if cls is None:
             raise self._unknown(operation)
         if cls.needs_tenant and self.tenant is None:
-            raise _err(
-                ErrorCategory.INVALID_INPUT,
-                "TENANT_REQUIRED",
-                f"{operation} runs inside a tenant and none is open",
-                "Pass --tenant NAME, or create one: debox tenant create NAME" + HINT_ENV,
-            )
+            raise tenant_required(sorted(tenant_statuses(debox_home())))
         if cls.needs_tenant and self.tenant.archived and cls.safety_tier != "S0":
             raise _err(
                 ErrorCategory.PERMISSION,
@@ -248,33 +281,43 @@ class Dispatcher:
 
     def _unknown(self, operation: str) -> DeboxError:
         mod = operation.split(".")[0]
-        mods = sorted({n.split(".")[0] for n in self._ops})
-        if mod not in mods:
-            near = difflib.get_close_matches(mod, mods, n=1)
-            return _err(
-                ErrorCategory.NOT_FOUND,
-                "UNKNOWN_MODULE",
-                f"unknown module {mod!r}",
-                (f"Did you mean `{near[0]}`? " if near else "")
-                + f"Modules: {', '.join(mods) or '(none registered)'}.",
-            )
-        ops = sorted(n for n in self._ops if n.split(".")[0] == mod)
-        near = difflib.get_close_matches(operation, ops, n=1)
+        names = sorted(self._ops)
+        mods = sorted({n.split(".")[0] for n in names})
+        ops = [n for n in names if n.split(".")[0] == mod]
+        # within the module first, then over every full name ("bb.child", "echo")
+        near = difflib.get_close_matches(operation, ops, n=1) or difflib.get_close_matches(
+            operation, names, n=1
+        )
+        listing = (
+            f"Operations in `{mod}`: {', '.join(ops)}."
+            if ops
+            else f"Modules: {', '.join(mods) or '(none registered)'}."
+        )
         return _err(
             ErrorCategory.NOT_FOUND,
             "UNKNOWN_OPERATION",
             f"unknown operation {operation!r}",
-            (f"Did you mean `{near[0]}`? " if near else "")
-            + f"Operations in `{mod}`: {', '.join(ops)}.",
+            (f"Did you mean `{near[0]}`? " if near else "") + listing,
         )
 
     def _acquire(self, cls: type[Handler]) -> Handler:
         """The handler for `cls`, initialized on first use. A failed init is retried on the
         next dispatch with a fresh instance; the failed one is still shut down at close()."""
+        # shortcut: one dispatcher lock is held during on_init, so a slow init blocks other
+        # threads, and an init that waits on a thread which dispatches deadlocks; upgrade to
+        # per-operation init locks when sessions are used from several threads.
         with self._lock:
+            self._check_open()  # close() may have run since preflight
             handler = self._ready.get(cls.name)
             if handler is not None:
                 return handler
+            failed = self._failed.pop(cls.name, None)
+            if failed is not None:  # retry: release the previous failed attempt first
+                self._started.remove(failed)
+                try:
+                    failed.shutdown()
+                except Exception as exc:
+                    log.warning("shutdown of failed %s: %s", cls.name, type(exc).__name__)
             config = self._configs.get(cls.module)
             if config is None:
                 config = self._specs[cls.module].config_cls()
@@ -283,8 +326,11 @@ class Dispatcher:
             try:
                 handler.init(HandlerContext(self.tenant, config, cls.module, self))
             except DeboxError:
+                self._failed[cls.name] = handler
                 raise
             except Exception as exc:
+                self._failed[cls.name] = handler
+                _debug_trace(exc, cls.name, "init")
                 raise _err(
                     ErrorCategory.INTERNAL,
                     "HANDLER_INIT_FAILED",
@@ -308,7 +354,9 @@ class Dispatcher:
             self._closed = True
             handlers, self._started = self._started[::-1], []
             self._ready.clear()
+            self._failed.clear()
         problems = []
+        interrupted: BaseException | None = None
         for h in handlers:
             try:
                 h.shutdown()
@@ -321,6 +369,10 @@ class Dispatcher:
                         ErrorCategory.INTERNAL,
                     )
                 )
+            except BaseException as exc:  # Ctrl-C: still shut down the rest, then re-raise
+                interrupted = interrupted or exc
+        if interrupted is not None:
+            raise interrupted
         return problems
 
     def __enter__(self) -> Dispatcher:
@@ -329,6 +381,18 @@ class Dispatcher:
     def __exit__(self, *exc_info: object) -> None:
         for issue in self.close():
             log.warning("%s", issue.message)
+
+
+def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
+    """With DEBOX_DEBUG=1, print where an unexpected error happened: file:line and function
+    names only, never the exception message or locals (they can carry secrets)."""
+    if os.environ.get("DEBOX_DEBUG") != "1":
+        return
+    lines = [f"debox: {type(exc).__name__} in {operation} (run {run_id})"]
+    lines += [
+        f"  {f.filename}:{f.lineno} in {f.name}" for f in traceback.extract_tb(exc.__traceback__)
+    ]
+    print("\n".join(lines), file=sys.stderr)
 
 
 def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:

@@ -21,6 +21,7 @@ from debox.runtime import (
 )
 
 SEEN: list[Request] = []
+CAUGHT: list[DeboxError] = []
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -89,9 +90,13 @@ class Parent(Handler):
     def on_handle(self, request):
         SEEN.append(request)
         p = request.params
-        res = self.context.dispatch(
-            "b.child", value="v", check=p.check, name=p.child_name, token="secret-ok"
-        )
+        try:
+            res = self.context.dispatch(
+                "b.child", value="v", check=p.check, name=p.child_name, token="secret-ok"
+            )
+        except DeboxError as exc:
+            CAUGHT.append(exc)
+            raise
         return Outcome(report={"child_status": res.status.value}, value=res.value)
 
 
@@ -170,20 +175,22 @@ class Global(Handler):
 class Store:
     def __init__(self, fail: bool = False) -> None:
         self.events: list[tuple] = []
+        self.started_runs: list[dict] = []
         self.fail = fail
 
-    def started(self, request, *, module, safety_tier):
+    def started(self, **run):
         if self.fail:
             raise OSError("disk full")
+        self.started_runs.append(run)
         self.events.append(
             (
                 "started",
-                request.run_id,
-                request.operation,
-                request.caller,
-                request.parent_run_id,
-                module,
-                safety_tier,
+                run["run_id"],
+                run["operation"],
+                run["caller"],
+                run["parent_run_id"],
+                run["module"],
+                run["safety_tier"],
             )
         )
 
@@ -194,7 +201,26 @@ class Store:
         self.events.append(("cancelled", run_id, reason))
 
 
-A = ModuleSpec("a", ModuleConfig, (Echo, Write, Parent, Loop, Boom, BadInit, Counted))
+@dataclass(frozen=True, kw_only=True)
+class DryParams(Params):
+    password: str = field(default="", metadata={"secret": True})
+    binds: dict = field(default_factory=dict)
+    dry_run: bool = False
+
+
+class Dry(Handler):
+    """Supports dry runs."""
+
+    name = "a.dry"
+    module = "a"
+    params_cls = DryParams
+    safety_tier = "S1"
+
+    def on_handle(self, request):
+        return Outcome()
+
+
+A = ModuleSpec("a", ModuleConfig, (Echo, Write, Parent, Loop, Boom, BadInit, Counted, Dry))
 B = ModuleSpec("b", ModuleConfig, (Child,))
 G = ModuleSpec("g", ModuleConfig, (Global,))
 
@@ -202,6 +228,7 @@ G = ModuleSpec("g", ModuleConfig, (Global,))
 @pytest.fixture(autouse=True)
 def _reset():
     SEEN.clear()
+    CAUGHT.clear()
     EVENTS.clear()
 
 
@@ -265,12 +292,14 @@ def test_child_dispatch_sets_caller_and_parent():
 def test_child_failure_raises_in_parent():
     res = make().dispatch("a.parent", child_name="fail")
     e = err(res)
+    child_run = SEEN[1].run_id
     assert (e.code, e.message, e.hint, e.category) == (
         "CHILD_BROKE",
         "child broke",
-        "fix the child",
+        f"fix the child (child run {child_run})",
         ErrorCategory.CONFLICT,
     )
+    assert CAUGHT[-1].child_run_id == child_run
     res = make().dispatch("a.parent", child_name="fail", check=False)
     assert res.status is Status.SUCCESS and res.report == {"child_status": "failed"}
 
@@ -331,7 +360,9 @@ def test_unknown_operation_and_module_suggest():
     assert e.code == "UNKNOWN_OPERATION" and e.category is ErrorCategory.NOT_FOUND
     assert "a.echo" in e.hint
     e = err(d.dispatch("bb.child"))
-    assert e.code == "UNKNOWN_MODULE" and "`b`" in e.hint
+    assert e.code == "UNKNOWN_OPERATION" and "`b.child`" in e.hint and "Modules: a, b, g" in e.hint
+    e = err(d.dispatch("echo"))  # did-you-mean over full operation names too
+    assert "`a.echo`" in e.hint
 
 
 def test_dispatch_depth_guard():
@@ -344,6 +375,14 @@ def test_no_tenant_only_global_operations():
     assert d.dispatch("g.list").report == {"tenant": None}
     e = err(d.dispatch("a.echo", name="x"))
     assert e.code == "TENANT_REQUIRED" and "debox tenant create" in e.hint
+    # the same hint as tenant resolution: it lists existing tenants
+    from debox.core.tenant import debox_home
+    from debox.tenants import service
+
+    service.create(debox_home(), "acme")
+    service.create(debox_home(), "beta")
+    e = err(d.dispatch("a.echo", name="x"))
+    assert "existing: acme, beta" in e.hint
 
 
 def test_run_store_failure_does_not_break_run():
@@ -375,6 +414,7 @@ def test_operations_listing():
     assert (echo.module, echo.safety_tier, echo.help) == ("a", "S0", "Echo the params back.")
     assert echo.params_cls is EchoParams
     assert ops["g.list"].needs_tenant is False
+    assert ops["a.dry"].dry_run is True and echo.dry_run is False
 
 
 def test_register_refuses_bad_specs():
@@ -426,3 +466,109 @@ def test_raise_for_error():
     assert e.value.code == "UNKNOWN_OPERATION" and e.value.hint
     ok = make().dispatch("a.echo", name="x")
     assert ok.raise_for_error() is ok
+
+
+# -- review fixes ---------------------------------------------------------------------
+
+
+def test_top_level_cannot_forge_caller():
+    d = make()
+    for forged in ({"caller": "a"}, {"parent_run_id": "X"}):
+        e = err(d.dispatch("a.echo", name="x", **forged))
+        assert (
+            e.code == "INVALID_PARAMS" and f"unknown parameter `{next(iter(forged))}`" in e.message
+        )
+    assert "internal" in err(d.dispatch("a.echo", name="x", token="t")).message
+    assert SEEN == []
+
+
+def test_run_store_gets_sanitized_params():
+    store = Store()
+    d = Dispatcher(TenantContext("acme", Path("/n"), "dev", False), {}, store)
+    d.register(A)
+    d.dispatch("a.dry", password="hunter2", binds={"id": 42})
+    (run,) = store.started_runs
+    assert run["params"] == {"password": "<redacted>", "binds": "<redacted>", "dry_run": False}
+    assert run["environment"] == "dev" and run["module"] == "a" and run["caller"] is None
+    assert "hunter2" not in repr(run)
+
+
+def test_failed_init_retry_replaces_previous_instance():
+    d = make()
+    d.dispatch("a.badinit")
+    d.dispatch("a.badinit")
+    assert EVENTS == ["init", "shutdown", "init"]
+    d.close()
+    assert EVENTS == ["init", "shutdown", "init", "shutdown"]
+
+
+def test_close_finishes_all_handlers_on_base_exception():
+    class Interrupting(Handler):
+        """Ctrl-C during shutdown."""
+
+        name = "c.int"
+        module = "c"
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            return Outcome()
+
+        def on_shutdown(self):
+            raise KeyboardInterrupt
+
+    d = make()
+    d.register(ModuleSpec("c", ModuleConfig, (Interrupting,)))
+    d.dispatch("a.counted")
+    d.dispatch("c.int")  # started last, shut down first
+    with pytest.raises(KeyboardInterrupt):
+        d.close()
+    assert EVENTS[-1] == "shutdown"
+
+
+def test_read_only_mappings():
+    from types import MappingProxyType
+
+    spec = ModuleSpec("x", ModuleConfig, (), connector_configs={"pg": ModuleConfig})
+    assert isinstance(spec.connector_configs, MappingProxyType)
+    assert isinstance(ModuleSpec("y", ModuleConfig, ()).connector_configs, MappingProxyType)
+    report = {"a": 1}
+    res = DispatchResult("r", "op", Status.SUCCESS, report=report, metrics={"rows": 1})
+    report["a"] = 2
+    assert res.report == {"a": 1}
+    with pytest.raises(TypeError):
+        res.metrics["rows"] = 2
+
+
+def test_refusal_hints_do_not_point_at_unrecorded_runs():
+    d = make()
+    for res in (
+        d.dispatch("a.ecoh"),
+        d.dispatch("a.echo", bad=1),
+        make(archived=True).dispatch("a.write"),
+    ):
+        assert "runs show" not in err(res).hint and res.run_id
+    failed = DispatchResult("r", "op", Status.FAILED)
+    with pytest.raises(DeboxError) as e:
+        failed.raise_for_error()
+    assert "runs show" not in e.value.hint
+
+
+def test_debug_traceback_to_stderr(monkeypatch, capsys):
+    make().dispatch("a.boom")
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv("DEBOX_DEBUG", "1")
+    make().dispatch("a.boom")
+    make().dispatch("a.badinit")
+    out = capsys.readouterr().err
+    assert "test_dispatcher.py" in out and "on_handle" in out and "on_init" in out
+    assert "ValueError" in out and "hunter2" not in out and "oracle://" not in out
+
+
+def test_dispatch_after_close_race():
+    d = make()
+    d._preflight("a.counted", 0)  # passed preflight, then the dispatcher closes
+    d.close()
+    with pytest.raises(DeboxError) as e:
+        d._acquire(Counted)
+    assert e.value.code == "DISPATCHER_CLOSED"
+    assert EVENTS == []

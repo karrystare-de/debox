@@ -68,6 +68,25 @@ class TenantContext:
         return self.root / "temp"
 
 
+def tenant_statuses(home: Path) -> dict[str, str]:
+    """name -> status from the global list; never creates the catalog."""
+    db = home / "tenants.sqlite"
+    if not db.exists():
+        return {}
+    with Catalog(db, TENANT_MIGRATIONS) as cat:
+        return {r["name"]: r["status"] for r in cat.rows("SELECT name, status FROM tenants")}
+
+
+def tenant_required(names: list[str]) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "TENANT_REQUIRED",
+        "no tenant chosen",
+        (f"pass a tenant; existing: {', '.join(names)}" if names else "debox tenant create NAME")
+        + HINT_ENV,
+    )
+
+
 def resolve_tenant(home: Path, requested: str | None) -> TenantContext:
     env = os.environ.get("DEBOX_TENANT") or None
     if requested and env and requested != env:
@@ -77,28 +96,14 @@ def resolve_tenant(home: Path, requested: str | None) -> TenantContext:
             f"this process is locked to tenant {env!r}, not {requested!r}",
             "unset DEBOX_TENANT or start a new process",
         )
-    db = home / "tenants.sqlite"
-    rows: dict[str, str] = {}
-    if db.exists():  # resolving never creates the global catalog
-        with Catalog(db, TENANT_MIGRATIONS) as cat:
-            rows = {r["name"]: r["status"] for r in cat.rows("SELECT name, status FROM tenants")}
+    rows = tenant_statuses(home)
     names = sorted(rows)
     name = requested or env
     if name is None:
         if len(names) == 1:
             name = names[0]
         else:
-            raise DeboxError(
-                ErrorCategory.INVALID_INPUT,
-                "TENANT_REQUIRED",
-                "no tenant chosen",
-                (
-                    f"pass a tenant; existing: {', '.join(names)}"
-                    if names
-                    else "debox tenant create NAME"
-                )
-                + HINT_ENV,
-            )
+            raise tenant_required(names)
     if name not in rows:
         close = difflib.get_close_matches(name.lower(), names, n=1)
         raise DeboxError(

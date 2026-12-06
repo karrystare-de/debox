@@ -37,6 +37,10 @@ class DispatchResult:
     artifacts: tuple[str, ...] = ()  # ids of the artifacts the run touched
     schema_version: int = RESULT_SCHEMA_VERSION
 
+    def __post_init__(self) -> None:  # read-only copies: a result never changes after the fact
+        object.__setattr__(self, "report", MappingProxyType(dict(self.report)))
+        object.__setattr__(self, "metrics", MappingProxyType(dict(self.metrics)))
+
     @property
     def ok(self) -> bool:
         return self.status is not Status.FAILED
@@ -49,8 +53,8 @@ class DispatchResult:
                 raise DeboxError(
                     ErrorCategory.INTERNAL,
                     "FAILED",
-                    f"{self.operation} failed",
-                    f"debox runs show {self.run_id}",
+                    f"{self.operation} failed without saying why",
+                    "This is a bug in debox; please report it.",
                 )
             raise DeboxError(e.category or ErrorCategory.INTERNAL, e.code, e.message, e.hint)
         return self

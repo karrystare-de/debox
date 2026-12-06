@@ -63,7 +63,7 @@ class Show(_TenantHandler):
 
 
 class Archive(_TenantHandler):
-    """Archive a tenant: it becomes read-only."""
+    """Archive a tenant: read-only for new sessions (open ones keep their state)."""
 
     name = "tenant.archive"
     safety_tier = "S1"

@@ -40,3 +40,8 @@ def test_tenant_ops_exempt_from_archived_and_listed():
     assert set(ops) == {f"tenant.{x}" for x in ("create", "list", "show", "archive", "unarchive")}
     assert all(o.help and not o.needs_tenant and o.module == "tenants" for o in ops.values())
     assert ops["tenant.list"].safety_tier == "S0" and ops["tenant.create"].safety_tier == "S1"
+
+
+def test_archive_help_says_new_sessions():
+    ops = {o.name: o for o in make().operations()}
+    assert "new sessions" in ops["tenant.archive"].help

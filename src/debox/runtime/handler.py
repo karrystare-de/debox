@@ -87,7 +87,14 @@ class HandlerContext:
         A failed child raises its error as a DeboxError unless `check=False`.
         """
         res = self.dispatcher._child(self.module, operation, value, params)
-        return res.raise_for_error() if check else res
+        if not check:
+            return res
+        try:
+            return res.raise_for_error()
+        except DeboxError as exc:
+            exc.child_run_id = res.run_id
+            exc.hint = f"{exc.hint or ''} (child run {res.run_id})".lstrip()
+            raise
 
 
 class Handler(ABC):
