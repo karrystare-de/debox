@@ -107,3 +107,58 @@ def test_batch_request_has_only_size_and_close() -> None:
     assert BatchRequest.from_bytes(BatchRequest(size=5).to_bytes()) == BatchRequest(size=5)
     msg = BatchMessage(3, "f", True)
     assert BatchMessage.from_bytes(msg.to_bytes()) == msg
+
+
+def _ticket_data() -> dict:
+    return json.loads(make_ticket().to_bytes())
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("configs", {"a": 1}),
+        ("features", [1]),
+        ("plugin_versions", {"echo": 1}),
+    ],
+)
+def test_ticket_rejects_malformed_nested_data(key: str, bad: object) -> None:
+    data = _ticket_data()
+    data[key] = bad
+    with pytest.raises(DeboxError) as err:
+        Ticket.from_bytes(json.dumps(data).encode())
+    assert err.value.code == "INVALID_CONTRACT"
+
+
+def test_result_rejects_malformed_child_runs() -> None:
+    data = json.loads(RuntimeResult("t1", {}, None, (), ()).to_bytes())
+    data["child_runs"] = [1]
+    with pytest.raises(DeboxError) as err:
+        RuntimeResult.from_bytes(json.dumps(data).encode())
+    assert err.value.code == "INVALID_CONTRACT"
+
+
+def test_version_hints_name_a_real_command() -> None:
+    data = _ticket_data()
+    data["schema_version"] = 2
+    with pytest.raises(DeboxError) as err:
+        Ticket.from_bytes(json.dumps(data).encode())
+    assert "debox runtimes reset" in err.value.hint
+    assert "runtime update" not in err.value.hint
+
+
+def test_deferred_grant_round_trip() -> None:
+    grant = DeferredGrant(Call("m", "m.op", {"a": 1}), path_under="files/x", ids={"k": "v"})
+    assert DeferredGrant.from_bytes(grant.to_bytes()) == grant
+
+
+@pytest.mark.parametrize("cls", [Call, Ticket, RuntimeResult, Effect, DeferredGrant, Answer])
+def test_from_bytes_rejects_non_object(cls: type) -> None:
+    with pytest.raises(DeboxError) as err:
+        cls.from_bytes(b"[1]")
+    assert err.value.code == "INVALID_CONTRACT"
+
+
+def test_schema_versions_are_exported() -> None:
+    import debox.contracts as c
+
+    assert c.TICKET_SCHEMA_VERSION == 1 and c.RUNTIME_RESULT_SCHEMA_VERSION == 1

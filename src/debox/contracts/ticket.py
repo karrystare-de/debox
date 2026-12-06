@@ -3,7 +3,9 @@ RuntimeResult it gets back. Versioned like the dispatch result: readers ignore u
 fields and refuse other schema versions (`TICKET_VERSION`, `RESULT_VERSION`).
 
 Mappings are held as read-only copies (top level only; `Ticket.configs` two levels).
-Params and answers can hold sensitive values, so no `repr` here prints them.
+Params and answers can hold sensitive values, so no `repr` here prints params or answers.
+`RuntimeResult.outcome` and `child_runs` do appear in its repr: outcomes are already safe to
+persist. Instances are not hashable (mapping fields), like `DispatchResult`.
 """
 
 from __future__ import annotations
@@ -56,8 +58,22 @@ def _check_version(data: Any, expected: int, code: str, where: str) -> None:
             ErrorCategory.UNSUPPORTED,
             code,
             f"{where} schema version {version} is not supported (this debox reads {expected})",
-            "Update the runtime (`debox runtime update`) so it matches main, then retry.",
+            "The runtime runs a different debox version than main. "
+            "Rebuild it with `debox runtimes reset NAME`, then retry.",
         )
+
+
+def _all_of(values: Any, kind: type, where: str) -> Any:
+    """Return `values` after checking every element is a `kind` (no values in the message)."""
+    items = values.values() if isinstance(values, dict) else values
+    if not all(isinstance(v, kind) for v in items):
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_CONTRACT",
+            f"{where}: an item has the wrong type",
+            "The document is damaged or was not written by debox; regenerate it.",
+        )
+    return values
 
 
 def _items(data: Any, key: str, where: str) -> list[Any]:
@@ -217,14 +233,16 @@ class Ticket:
         return cls(
             ticket_id=field_of(data, "ticket_id", str, w),
             debox_version=field_of(data, "debox_version", str, w),
-            plugin_versions=field_of(data, "plugin_versions", dict, w, {}),
+            plugin_versions=_all_of(
+                field_of(data, "plugin_versions", dict, w, {}), str, f"{w}.plugin_versions"
+            ),
             tenant=field_of(data, "tenant", str, w),
             environment=field_of(data, "environment", str, w),
             run_id=field_of(data, "run_id", str, w),
             operation=field_of(data, "operation", str, w),
             params=field_of(data, "params", dict, w),
-            configs=field_of(data, "configs", dict, w, {}),
-            features=tuple(field_of(data, "features", list, w, [])),
+            configs=_all_of(field_of(data, "configs", dict, w, {}), dict, f"{w}.configs"),
+            features=tuple(_all_of(field_of(data, "features", list, w, []), str, f"{w}.features")),
             answers=tuple(
                 Answer.from_dict(x, f"{w}.answers[{i}]")
                 for i, x in enumerate(_items(data, "answers", w))
@@ -318,7 +336,9 @@ class RuntimeResult:
             ticket_id=field_of(data, "ticket_id", str, w),
             outcome=field_of(data, "outcome", dict, w),
             value_file=field_of(data, "value_file", (str, type(None)), w, None),
-            child_runs=tuple(field_of(data, "child_runs", list, w, [])),
+            child_runs=tuple(
+                _all_of(field_of(data, "child_runs", list, w, []), dict, f"{w}.child_runs")
+            ),
             effects=tuple(
                 Effect.from_dict(x, f"{w}.effects[{i}]")
                 for i, x in enumerate(_items(data, "effects", w))
