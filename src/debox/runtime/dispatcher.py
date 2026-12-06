@@ -166,6 +166,11 @@ class Dispatcher:
             self._specs[spec.name] = spec
             self._ops.update({h.name: h for h in spec.handlers})
 
+    def modules(self) -> list[ModuleSpec]:
+        """Every registered module's spec (storage reads `owns_scope` from it)."""
+        with self._lock:
+            return list(self._specs.values())
+
     def operations(self) -> list[OperationInfo]:
         """Every registered operation with its one-line help (for the CLI and completion)."""
         with self._lock:

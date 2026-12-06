@@ -1,0 +1,351 @@
+"""Module scopes, owner-only write paths, file and Parquet writes, classification (Task 9)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from debox.contracts import Status
+from debox.core.config import ModuleConfig
+from debox.core.params import Params
+from debox.core.tenant import debox_home, resolve_tenant
+from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
+from debox.storage import MODULE
+from debox.tenants import service
+
+POSIX = pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes and symlinks")
+
+
+@dataclass(frozen=True, kw_only=True)
+class CallParams(Params):
+    op: str = field(metadata={"help": "Operation."})
+    args: dict[str, Any] = field(default_factory=dict, metadata={"help": "Its params."})
+
+
+def fake_module(name: str, owns_scope: bool = True) -> ModuleSpec:
+    """A module whose `<name>.call` child-dispatches a storage op, so `caller` is real."""
+
+    class Call(Handler):
+        module = name
+        params_cls = CallParams
+        safety_tier = "S1"
+
+        def on_handle(self, request: Request) -> Outcome:
+            p = request.params
+            res = self.context.dispatch(p.op, value=request.value, **p.args)
+            return Outcome(report=res.report)
+
+    Call.name = f"{name}.call"
+    return ModuleSpec(name, ModuleConfig, (Call,), owns_scope=owns_scope)
+
+
+@pytest.fixture
+def d():
+    service.create(debox_home(), "acme")
+    disp = Dispatcher(resolve_tenant(debox_home(), "acme"), {}, NullRunStore())
+    disp.register(MODULE)
+    disp.register(fake_module("pipeline"))
+    disp.register(fake_module("dataset"))
+    yield disp
+    disp.close()
+
+
+def files() -> Path:
+    return debox_home() / "tenants/acme/files"
+
+
+def ok(res):
+    assert res.status is Status.SUCCESS, res.errors
+    return res.report
+
+
+def err(res, code):
+    assert res.status is Status.FAILED and res.errors[0].code == code, res.errors
+    assert res.errors[0].hint
+    return res.errors[0]
+
+
+def as_(d, who, op, value=None, **args):
+    return d.dispatch(f"{who}.call", value=value, op=op, args=args)
+
+
+def ensure(d, module="pipeline"):
+    return ok(as_(d, module, "storage.ensure_module_scope", module=module))
+
+
+# -- module scopes and write paths -----------------------------------------------------
+
+
+def test_owner_gets_write_path(d):
+    made = ensure(d)
+    assert made["path"] == str(files() / "pipeline") and Path(made["path"]).is_dir()
+    assert made["kind"] == "module" and made["owner"] == "pipeline"
+    if sys.platform != "win32":
+        assert (Path(made["path"]).stat().st_mode & 0o777) == 0o700
+    assert ensure(d)["path"] == made["path"]  # idempotent
+
+    got = ok(as_(d, "pipeline", "storage.path", scope="pipeline", relative="runs/1", write=True))
+    assert got["path"] == str(files() / "pipeline" / "runs" / "1")
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    got = ok(as_(d, "dataset", "storage.path", scope="lakes/sales", relative="t", write=True))
+    assert got["path"] == str(files() / "lakes" / "sales" / "t")
+    # reads are open to everyone
+    got = ok(d.dispatch("storage.path", scope="pipeline", relative="runs"))
+    assert got["path"] == str(files() / "pipeline" / "runs")
+
+    e = err(d.dispatch("storage.ensure_module_scope", module="pipeline"), "SCOPE_OWNED")
+    assert "only pipeline" in e.message
+    e = err(as_(d, "dataset", "storage.ensure_module_scope", module="pipeline"), "SCOPE_OWNED")
+
+
+def test_non_owner_write_refused_with_hint(d):
+    ensure(d)
+    e = err(d.dispatch("storage.path", scope="pipeline", write=True), "SCOPE_OWNED")
+    assert "pipeline" in e.hint
+    err(as_(d, "dataset", "storage.path", scope="pipeline", write=True), "SCOPE_OWNED")
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    e = err(d.dispatch("storage.path", scope="lakes/sales", write=True), "LAKE_READ_ONLY")
+    assert "debox dataset write" in e.hint
+    # write_file / write_parquet refuse owned scopes and lakes for every caller
+    e = err(
+        as_(d, "pipeline", "storage.write_file", b"x", scope="pipeline", path="a.txt"),
+        "SCOPE_OWNED",
+    )
+    assert "storage.path" in e.hint
+    err(d.dispatch("storage.write_file", b"x", scope="lakes/sales", path="a"), "LAKE_READ_ONLY")
+    # a lake reached through its parent folder is still the lake
+    err(d.dispatch("storage.write_file", b"x", scope="lakes", path="sales/a"), "LAKE_READ_ONLY")
+    err(d.dispatch("storage.mkdir", scope="lakes", path="sales/t"), "LAKE_READ_ONLY")
+    assert not (files() / "lakes" / "sales" / "a").exists()
+
+    ok(d.dispatch("storage.create", scope="work"))
+    for bad in ("../x", "a/../../x", str(files() / "elsewhere")):
+        err(d.dispatch("storage.path", scope="work", relative=bad), "PATH_OUTSIDE_SCOPE")
+        err(d.dispatch("storage.write_file", b"x", scope="work", path=bad), "PATH_OUTSIDE_SCOPE")
+    # a user scope gives anyone a write path
+    assert ok(d.dispatch("storage.path", scope="work", relative="a", write=True))["path"]
+
+
+@POSIX
+def test_symlink_escape_refused(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="work"))
+    (files() / "work" / "out").symlink_to(tmp_path)
+    err(d.dispatch("storage.path", scope="work", relative="out/x"), "PATH_OUTSIDE_SCOPE")
+    err(d.dispatch("storage.write_file", b"x", scope="work", path="out/x"), "PATH_OUTSIDE_SCOPE")
+    assert not (tmp_path / "x").exists()
+
+
+def test_user_cannot_rename_or_trash_module_scope(d):
+    # the name is reserved before the module made its scope
+    e = err(d.dispatch("storage.create", scope="pipeline"), "SCOPE_RESERVED")
+    assert "pipeline-2" in e.hint
+    ok(d.dispatch("storage.create", scope="work"))
+    err(d.dispatch("storage.rename", scope="work", new="pipeline"), "SCOPE_RESERVED")
+    ensure(d)
+    err(d.dispatch("storage.rename", scope="pipeline", new="x"), "SCOPE_OWNED")
+    err(d.dispatch("storage.move", scope="pipeline", under="work"), "SCOPE_OWNED")
+    err(d.dispatch("storage.mark", scope="pipeline", purpose="mine"), "SCOPE_OWNED")
+    e = err(d.dispatch("storage.create", scope="pipeline/sub"), "SCOPE_OWNED")
+    assert "pipeline" in e.hint
+    err(d.dispatch("storage.mkdir", scope="pipeline", path="x"), "SCOPE_OWNED")
+    err(d.dispatch("storage.move", scope="work", under="pipeline"), "SCOPE_OWNED")
+    # another module is refused too
+    err(as_(d, "dataset", "storage.rename", scope="pipeline", new="x"), "SCOPE_OWNED")
+    # the user still renames and marks a whole lake
+    ok(d.dispatch("storage.create", scope="sales", kind="lake"))
+    ok(d.dispatch("storage.mark", scope="sales", purpose="q3"))
+    ok(d.dispatch("storage.rename", scope="sales", new="sales-old"))
+    # storage.trash (Task 10) uses the same guard
+    assert ok(d.dispatch("storage.show", scope="pipeline"))["owner"] == "pipeline"
+
+
+def test_user_folder_with_reserved_name_blocks_module_scope(d):
+    with d._lock:  # a folder made before the module was installed
+        from debox.storage.catalog import StorageCatalog
+
+        with StorageCatalog.for_tenant(d.tenant) as cat:
+            cat.execute(
+                "INSERT INTO scopes (id, name, kind, created_at, updated_at) "
+                "VALUES ('x', 'pipeline', 'folder', 'now', 'now')"
+            )
+    e = err(as_(d, "pipeline", "storage.ensure_module_scope", module="pipeline"), "SCOPE_EXISTS")
+    assert "debox storage rename pipeline" in e.hint
+
+
+# -- writes ---------------------------------------------------------------------------
+
+
+def test_write_file_and_mkdir(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="work"))
+    got = ok(d.dispatch("storage.write_file", b"hello", scope="work", path="a/b/c.txt"))
+    target = files() / "work" / "a" / "b" / "c.txt"
+    assert got["path"] == str(target) and got["bytes"] == 5
+    assert target.read_bytes() == b"hello"
+    if sys.platform != "win32":
+        assert (target.parent.stat().st_mode & 0o777) == 0o700
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"\x00\x01")
+    ok(d.dispatch("storage.write_file", scope="work", path="in.bin", from_file=str(src)))
+    assert (files() / "work" / "in.bin").read_bytes() == b"\x00\x01"
+    e = err(d.dispatch("storage.write_file", scope="work", path="x"), "INVALID_PARAMS")
+    assert "--from-file" in e.hint
+    e = err(d.dispatch("storage.write_file", "text", scope="work", path="x"), "INVALID_PARAMS")
+    assert "encode" in e.hint
+    err(
+        d.dispatch("storage.write_file", scope="work", path="x", from_file=str(tmp_path / "no")),
+        "FILE_NOT_FOUND",
+    )
+
+    made = ok(d.dispatch("storage.mkdir", scope="work", path="raw/2026"))
+    assert made["path"] == str(files() / "work" / "raw" / "2026") and made["created"] is True
+    assert ok(d.dispatch("storage.mkdir", scope="work", path="raw/2026"))["created"] is False
+
+
+def test_overwrite_needs_flag(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
+    e = err(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt"), "FILE_EXISTS")
+    assert "--overwrite" in e.hint and "a-2.txt" in e.hint
+    table = pa.table({"x": [1]})
+    err(d.dispatch("storage.write_parquet", table, scope="work", path="a.txt"), "FILE_EXISTS")
+    assert (files() / "work" / "a.txt").read_bytes() == b"one"
+    ok(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", overwrite=True))
+    assert (files() / "work" / "a.txt").read_bytes() == b"two"
+    assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt"]  # no temp left
+
+
+def test_busy_target_is_resource_busy(d, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
+
+    def busy(src, dst):
+        exc = PermissionError(13, "in use")
+        exc.winerror = 32
+        raise exc
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", busy)
+        e = err(
+            d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", overwrite=True),
+            "RESOURCE_BUSY",
+        )
+        assert "Close" in e.hint
+    assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt"]
+
+
+def test_write_parquet_table_and_batches(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    table = pa.table({"id": [1, 2, 3], "name": ["a", "b", "c"]})
+    got = ok(d.dispatch("storage.write_parquet", table, scope="work", path="t/one.parquet"))
+    target = files() / "work" / "t" / "one.parquet"
+    assert got["path"] == str(target) and got["rows"] == 3
+    assert got["bytes"] == target.stat().st_size > 0
+    assert pq.read_table(target).equals(table)
+
+    pulled = []
+
+    def batches():
+        for i in range(3):
+            pulled.append(i)
+            yield pa.record_batch({"id": [i, i + 10]})
+
+    reader = pa.RecordBatchReader.from_batches(pa.schema({"id": pa.int64()}), batches())
+    got = ok(d.dispatch("storage.write_parquet", reader, scope="work", path="two.parquet"))
+    assert got["rows"] == 6 and pulled == [0, 1, 2]
+    assert pq.read_table(files() / "work" / "two.parquet").num_rows == 6
+
+    e = err(d.dispatch("storage.write_parquet", scope="work", path="x.parquet"), "INVALID_PARAMS")
+    assert "Python" in e.hint
+    err(d.dispatch("storage.write_parquet", b"x", scope="work", path="x"), "INVALID_PARAMS")
+
+
+def test_write_parquet_not_installed(d, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)
+    e = err(d.dispatch("storage.write_parquet", object(), scope="work", path="x"), "NOT_INSTALLED")
+    assert "--extra data" in e.hint
+
+
+# -- classification -------------------------------------------------------------------
+
+
+def test_write_parquet_classification_blocked_and_override_recorded(d):
+    ok(d.dispatch("storage.create", scope="open", classification="public"))
+    table = pa.table({"x": [1]})
+
+    def write(**kw):
+        return as_(d, "dataset", "storage.write_parquet", table, scope="open", **kw)
+
+    e = err(write(path="a.parquet", classification="confidential"), "CLASSIFICATION_BLOCKED")
+    assert "allow_classification=confidential" in e.hint
+    assert "debox storage mark open --classification confidential" in e.hint
+    err(
+        write(path="a.parquet", classification="confidential", allow_classification="internal"),
+        "CLASSIFICATION_BLOCKED",
+    )
+    assert not (files() / "open" / "a.parquet").exists()
+    got = ok(
+        write(path="a.parquet", classification="confidential", allow_classification="restricted")
+    )
+    assert got["classification_override"] == {
+        "value": "confidential",
+        "scope": "public",
+        "allowed": "restricted",
+    }
+    assert "classification_override" not in ok(write(path="b.parquet", classification="public"))
+
+    # a user's own value counts as internal: stricter than public
+    err(
+        d.dispatch("storage.write_parquet", table, scope="open", path="c"), "CLASSIFICATION_BLOCKED"
+    )
+    ok(
+        d.dispatch(
+            "storage.write_file", b"x", scope="open", path="c", allow_classification="internal"
+        )
+    )
+    err(
+        d.dispatch("storage.write_file", b"x", scope="open", path="d", classification="public"),
+        "INVALID_PARAMS",
+    )  # internal param: child dispatch only
+
+    # the strictest level up the chain counts; none set anywhere means internal
+    ok(d.dispatch("storage.create", scope="vault", classification="restricted"))
+    ok(d.dispatch("storage.create", scope="vault/pub", classification="public"))
+    ok(d.dispatch("storage.create", scope="plain"))
+    restricted = {"classification": "restricted"}
+    ok(as_(d, "dataset", "storage.write_parquet", table, scope="vault/pub", path="x", **restricted))
+    ok(d.dispatch("storage.write_parquet", table, scope="plain", path="x"))
+    confidential = {"classification": "confidential"}
+    res = as_(d, "dataset", "storage.write_file", b"x", scope="plain", path="y", **confidential)
+    err(res, "CLASSIFICATION_BLOCKED")
+
+
+# -- other tenants --------------------------------------------------------------------
+
+
+def test_other_tenant_path_refused(d):
+    service.create(debox_home(), "other")
+    theirs = debox_home() / "tenants" / "other" / "files" / "secret.txt"
+    theirs.write_bytes(b"theirs")
+    ok(d.dispatch("storage.create", scope="work"))
+    sneaky = "../../../other/files/x.txt"
+    err(d.dispatch("storage.write_file", b"x", scope="work", path=sneaky), "OTHER_TENANT_PATH")
+    err(d.dispatch("storage.path", scope="work", relative=sneaky), "OTHER_TENANT_PATH")
+    err(
+        d.dispatch("storage.mkdir", scope="work", path="../../../other/files/d"),
+        "OTHER_TENANT_PATH",
+    )
+    err(
+        d.dispatch("storage.write_file", scope="work", path="a", from_file=str(theirs)),
+        "OTHER_TENANT_PATH",
+    )
+    assert not (files() / "work" / "a").exists()
+    assert not (theirs.parent / "x.txt").exists()

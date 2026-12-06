@@ -8,12 +8,13 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import is_reserved
+from debox.core.tenant import TenantContext, path_in_other_tenant
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfig, lake_toml
 
@@ -27,6 +28,7 @@ RESERVED_ALIASES = frozenset(
 )  # DuckDB schema names a lake alias would shadow
 LAKE_OWNER = "dataset"
 OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # written by file browsers
+LEVELS = ("public", "internal", "confidential", "restricted")
 LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at"
 Cat = StorageCatalog
 
@@ -201,6 +203,217 @@ def describe(files: Path, row: Mapping[str, Any]) -> dict[str, Any]:
     return {**row, "path": str(folder(files, row["name"]))}
 
 
+# -- owners and reserved names --------------------------------------------------------
+
+
+def _prefixes(name: str) -> list[str]:
+    parts = name.split("/")
+    return ["/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
+
+
+def owned_by(cat: Cat, name: str) -> dict[str, Any] | None:
+    """The owned scope `name` lies in (itself or an ancestor), or None. Scope names are
+    lower case, so a path spelled in upper case still finds its lake on macOS and Windows."""
+    for prefix in _prefixes(name.lower()):
+        row = cat.one(
+            "SELECT name, kind, owner FROM scopes WHERE name = ? AND owner IS NOT NULL", (prefix,)
+        )
+        if row:
+            return row
+    return None
+
+
+def _owner_hint(owner: str) -> str:
+    if owner == LAKE_OWNER:
+        return "Lakes are written with debox dataset write"
+    return f"The {owner} scope is written by the {owner} module's operations (debox {owner} --help)"
+
+
+def owned_error(row: Mapping[str, Any], hint: str) -> DeboxError:
+    lake = row["kind"] == "lake"
+    return _err(
+        ErrorCategory.PERMISSION,
+        "LAKE_READ_ONLY" if lake else "SCOPE_OWNED",
+        f"{row['name']} is {'a lake' if lake else 'a module scope'} owned by the "
+        f"{row['owner']} module",
+        hint,
+    )
+
+
+def check_not_owned(cat: Cat, name: str, caller: str | None, whole_lake_ok: bool = False) -> None:
+    """Refuse touching `name` inside a scope another module owns. Users may still rename,
+    move, mark and trash a whole lake."""
+    row = owned_by(cat, name)
+    if row is None or row["owner"] == caller:
+        return
+    if whole_lake_ok and row["kind"] == "lake" and row["name"] == name:
+        return
+    raise owned_error(row, _owner_hint(row["owner"]) + ".")
+
+
+def check_reserved(cat: Cat, files: Path, name: str, caller: str | None, reserved) -> None:
+    """A top-level name a scope-owning module will use is not for anyone else."""
+    top = name.split("/")[0]
+    if top in reserved and caller != top:
+        free = _free(top, lambda n: n in reserved or _exists(cat, files, n))
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "SCOPE_RESERVED",
+            f"{top!r} is reserved for the {top} module's scope",
+            f"Pick another name, e.g. {', '.join(free)}.",
+        )
+
+
+def ensure_module_scope(cat: Cat, files: Path, module: str) -> dict[str, Any]:
+    check_scope(module)
+    with cat.transaction():
+        row = cat.one("SELECT * FROM scopes WHERE name = ?", (module,))
+        if row and row["owner"] != module:
+            free = _free(module, lambda n: _exists(cat, files, n))
+            raise _err(
+                ErrorCategory.CONFLICT,
+                "SCOPE_EXISTS",
+                f"a {row['kind']} scope already uses the name {module!r}, which the {module} "
+                "module needs for its own files",
+                f"Run: debox storage rename {module} {free[0]}",
+            )
+        if row is None:
+            now = _now()
+            cat.execute(
+                "INSERT INTO scopes (id, name, kind, owner, created_at, updated_at) "
+                "VALUES (?, ?, 'module', ?, ?, ?)",
+                (new_id(), module, module, now, now),
+            )
+            row = get(cat, module)
+        _mkdirs(files, folder(files, module))
+    return describe(files, row)
+
+
+# -- paths and writes -----------------------------------------------------------------
+
+
+def _outside(rel: str) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "PATH_OUTSIDE_SCOPE",
+        f"{rel!r} resolves outside the scope",
+        "Use a path relative to the scope, without '..', a drive or a link out of it.",
+    )
+
+
+def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:
+    """`rel` inside the scope's folder: its path, and its name under files/ (`scope/a/b`)
+    for owner lookups. Links are followed, so a link out of the scope is refused."""
+    if Path(rel).is_absolute() or PureWindowsPath(rel).anchor:
+        raise _outside(rel)
+    base = folder(files, scope)
+    target = base / rel if rel else base
+    if path_in_other_tenant(tenant.root.parent.parent, tenant, target):
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "OTHER_TENANT_PATH",
+            f"{rel!r} is in another tenant's folder",
+            f"Open a session for that tenant; this one is {tenant.name!r}.",
+        )
+    real_base = os.path.realpath(base)
+    real = os.path.realpath(target)
+    root, got = os.path.normcase(real_base), os.path.normcase(real)
+    if got != root and not got.startswith(root + os.sep):
+        raise _outside(rel)
+    inner = os.path.relpath(real, real_base)
+    if inner == ".":
+        return base, scope
+    return base / inner, f"{scope}/{Path(inner).as_posix()}"
+
+
+def gate(
+    cat: Cat, tenant: TenantContext, files: Path, scope: str, rel: str, caller: str | None,
+    *, owner_may: bool,
+) -> Path:  # fmt: skip
+    """The path for `rel` in `scope`, refused inside an owned scope or lake unless
+    `owner_may` and the caller is its owner."""
+    get(cat, scope)
+    path, name = resolve(tenant, files, scope, rel)
+    row = owned_by(cat, name)
+    if row and not (owner_may and row["owner"] == caller):
+        hint = _owner_hint(row["owner"])
+        if not owner_may:
+            hint += "; the owning module writes there itself after storage.path(write=True)"
+        raise owned_error(row, hint + ".")
+    return path
+
+
+def scope_level(cat: Cat, scope: str) -> str:
+    """The strictest level of the scope and its ancestors; `internal` when none is set."""
+    rows = [
+        cat.one("SELECT classification FROM scopes WHERE name = ?", (p,)) for p in _prefixes(scope)
+    ]
+    levels = [r["classification"] for r in rows if r and r["classification"]]
+    return max(levels, key=LEVELS.index) if levels else "internal"
+
+
+def check_classification(
+    cat: Cat, scope: str, value: str, allow: str | None
+) -> dict[str, str] | None:
+    """None when the value fits the scope, the recorded override when `allow` covers it."""
+    level = scope_level(cat, scope)
+    if LEVELS.index(value) <= LEVELS.index(level):
+        return None
+    if allow and LEVELS.index(allow) >= LEVELS.index(value):
+        return {"value": value, "scope": level, "allowed": allow}
+    raise _err(
+        ErrorCategory.PERMISSION,
+        "CLASSIFICATION_BLOCKED",
+        f"the data is {value}; {scope} holds data up to {level}",
+        f"Pass allow_classification={value} (--allow-classification {value}) for this write, "
+        f"or raise the scope: debox storage mark {scope} --classification {value}",
+    )
+
+
+def mkdir(files: Path, path: Path) -> dict[str, Any]:
+    if path.exists() and not path.is_dir():
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "FILE_EXISTS",
+            f"{path.name} is a file",
+            "Pick another folder name.",
+        )
+    return {"path": str(path), "created": bool(_mkdirs(files, path))}
+
+
+def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path], None]) -> None:
+    """Stage `write` in a temp file next to `path`, then os.replace it into place."""
+    if path.is_dir() or (path.exists() and not overwrite):
+        stem, suffix = path.stem, path.suffix
+        free = _free(stem, lambda n: path.with_name(n + suffix).exists())
+        names = ", ".join(n + suffix for n in free)
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "FILE_EXISTS",
+            f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
+            ("" if path.is_dir() else "Pass --overwrite (overwrite=True) to replace it, or ")
+            + f"use a free name: {names}.",
+        )
+    # shortcut: exists-then-replace can overwrite a file created in between; use os.link
+    # for no-overwrite writes if two writers ever share a scope.
+    made = _mkdirs(files, path.parent)
+    tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    except BaseException as exc:
+        tmp.unlink(missing_ok=True)
+        _undo_dirs(made)
+        if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in (5, 32):
+            raise _err(
+                ErrorCategory.RESOURCE,
+                "RESOURCE_BUSY",
+                f"{path.name} is open in another program",
+                "Close it (Excel, an editor, a notebook), then retry.",
+            ) from exc
+        raise
+
+
 # -- lakes ----------------------------------------------------------------------------
 
 
@@ -250,6 +463,9 @@ def create(
     purpose: str | None = None,
     classification: str | None = None,
     alias: str | None = None,
+    *,
+    caller: str | None = None,
+    reserved: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     check_scope(name)
     wrong = [
@@ -293,6 +509,8 @@ def create(
                 + ", ".join(_free(name, lambda n: _exists(cat, files, n))),
             )
         _sealed_ancestor(cat, name)
+        check_not_owned(cat, name, caller)
+        check_reserved(cat, files, name, caller, reserved)
         if kind == "lake":
             _check_alias(cat, alias, name)
             if root.is_dir() and any(p.name not in OS_LITTER for p in root.iterdir()):
@@ -369,10 +587,13 @@ def mark(
     files: Path,
     name: str,
     changes: Mapping[str, Any],
+    *,
+    caller: str | None = None,
 ) -> dict[str, Any]:
     _check_text(changes.get("purpose"), "purpose")
     with cat.transaction():
         row = get(cat, name)
+        check_not_owned(cat, name, caller, whole_lake_ok=True)
         if "alias" in changes:
             if row["kind"] != "lake":
                 raise _err(
@@ -401,6 +622,8 @@ def relocate(
     *,
     dry_run: bool = False,
     under: str | None = None,
+    caller: str | None = None,
+    reserved: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Move a scope and its children to `new`: rows and folder together, or neither.
     `under` is set for `move` (hints and the did-you-mean note), None for `rename`."""
@@ -432,6 +655,9 @@ def relocate(
             "Module scopes are managed by their module; leave them where they are.",
         )
     _sealed_ancestor(cat, new)
+    check_not_owned(cat, name, caller, whole_lake_ok=True)
+    check_not_owned(cat, new, caller)
+    check_reserved(cat, files, new, caller, reserved)
     if _exists(cat, files, new):
         free = [f.rpartition("/")[2] for f in _free(new, lambda n: _exists(cat, files, n))]
         hint = f"Free names: {', '.join(free)}. Run: debox storage rename {name} {free[0]}"
