@@ -572,3 +572,29 @@ def test_dispatch_after_close_race():
         d._acquire(Counted)
     assert e.value.code == "DISPATCHER_CLOSED"
     assert EVENTS == []
+
+
+def test_run_store_failure_is_noted_on_the_result():
+    res = make(Store(fail=True)).dispatch("a.echo", name="x")
+    assert res.status is Status.SUCCESS
+    (note,) = res.warnings
+    assert note.code == "RUN_NOT_RECORDED" and "OSError" in note.message and note.hint
+
+
+def test_unrecorded_operations_skip_the_store():
+    class Peek(Handler):
+        """Reads history."""
+
+        name = "c.peek"
+        module = "c"
+        safety_tier = "S0"
+        recorded = False
+
+        def on_handle(self, request):
+            return Outcome()
+
+    store = Store(fail=True)
+    d = make(store)
+    d.register(ModuleSpec("c", ModuleConfig, (Peek,)))
+    res = d.dispatch("c.peek")
+    assert res.ok and not res.warnings and store.events == []

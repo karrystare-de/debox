@@ -107,6 +107,7 @@ class Handler(ABC):
     needs_tenant: ClassVar[bool] = True  # False only for tenant commands
     hidden: ClassVar[bool] = False  # module-only: left out of the CLI, completion and facades
     takes_value: ClassVar[bool] = False  # facades add `value=None` (in-process data)
+    recorded: ClassVar[bool] = True  # False: kept out of run history (reads of the history)
 
     def __init__(self) -> None:
         self.state = HandlerState.CREATED

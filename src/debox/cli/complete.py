@@ -19,6 +19,7 @@ NOT_ARTIFACTS = {
     "scope_path",
     "trash",
     "task",
+    "run",
 }  # `complete` types that @last does not apply to
 GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
 SHELLS = ("bash", "zsh", "powershell")
@@ -86,6 +87,8 @@ def _completions(f: FieldInfo, typed: dict[str, str] | None = None, prefix: str 
     words = values(f, typed, prefix)
     if f.complete and f.complete not in NOT_ARTIFACTS:
         words += ["@last", "@last-run"]
+    elif f.complete == "run":
+        words.append("@last-run")
     return words
 
 

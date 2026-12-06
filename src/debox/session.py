@@ -32,9 +32,9 @@ SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
 
 def _report(operation: str, values: Mapping[str, str], **params: Any) -> Mapping[str, Any]:
     """Run an operation quietly for completion, in the `--tenant` typed or the default
-    tenant: {} if it fails."""
+    tenant, without recording it: {} if it fails."""
     try:
-        with session(values.get("--tenant")) as s:
+        with Session(resolve_tenant(debox_home(), values.get("--tenant")), record=False) as s:
             res = s.dispatch(operation, **params)
     except DeboxError:
         return {}
@@ -63,12 +63,38 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         if values.get("scope")
         else []
     ),
+    "run": lambda values, prefix: [
+        r["run_id"] for r in _report("runs.recent", values, limit=20).get("runs", [])
+    ],
     "trash": lambda values, prefix: [
         r["trash_id"]
         for r in _report("storage.trash_list", values).get("trash", [])
         if r["kind"] != "stranded"
     ],
 }
+
+
+def _last_run(s: Session, complete: str | None) -> str:
+    """`@last-run`: the newest top-level run of this tenant, for run-id arguments."""
+    if complete != "run":
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NOT_AVAILABLE",
+            "@last-run is not available for this argument",
+            "@last-run names a run, e.g. debox runs show @last-run; pass the name here.",
+        )
+    found = s.dispatch("runs.recent", limit=1, top_level=True).raise_for_error()
+    if not found.report["runs"]:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NO_RUNS",
+            "no runs are recorded for this tenant yet",
+            "Run an operation first; @last-run then names it.",
+        )
+    return found.report["runs"][0]["run_id"]
+
+
+SHORTCUTS["@last-run"] = _last_run
 
 
 def operations() -> list[OperationInfo]:
@@ -90,7 +116,11 @@ class Session:
     Module facades are attributes: `session.tenant.create(name="acme")`."""
 
     def __init__(
-        self, context: TenantContext | None, configs: Mapping[str, ModuleConfig] | None = None
+        self,
+        context: TenantContext | None,
+        configs: Mapping[str, ModuleConfig] | None = None,
+        *,
+        record: bool = True,
     ) -> None:
         specs = modules.MODULES
         configs = dict(configs or {})
@@ -106,7 +136,10 @@ class Session:
                     + f"Modules: {', '.join(names)}.",
                 )
         self.context = context
-        self.dispatcher = Dispatcher(context, configs, NullRunStore())
+        # runs are recorded in the tenant's history; a session without a tenant has none
+        history = next((s.run_store for s in specs if s.run_store), None)
+        store = history(context) if history and context and record else NullRunStore()
+        self.dispatcher = Dispatcher(context, configs, store)
         # closes the dispatcher when a session not used with `with` is dropped
         self._finalizer = weakref.finalize(self, _close, self.dispatcher)
         self._facades: dict[str, Facade] = {}

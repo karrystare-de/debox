@@ -23,8 +23,19 @@ uv run debox doctor                  # every module's checks with fixes ("no che
 
 Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
 required values are asked for (choices numbered, secrets hidden); a secret flag also takes
-`-` to type it hidden or read one line from stdin. Name arguments will accept `@last` and
-`@last-run` once runs and artifacts exist.
+`-` to type it hidden or read one line from stdin. Run-id arguments accept `@last-run`;
+name arguments will accept `@last` once artifacts exist.
+
+**Run history:** every operation run in a tenant is recorded in its `catalogs/runs.sqlite`
+(params with secrets and bind values redacted; failures keep error codes only, never
+messages). A run whose process died shows as `interrupted`.
+
+```sh
+uv run debox runs list                       # newest first: status, start, duration
+uv run debox runs list storage --status failed --since 2d   # operation prefix, filters
+uv run debox runs show @last-run             # params, result codes and child runs as a tree
+uv run debox runs gc --older-than 90d --dry-run
+```
 
 **Exit codes:** 0 ok, 2 invalid input, 3 not found, 4 permission, 5 partial (or quality),
 1 anything else, 130 interrupted.
