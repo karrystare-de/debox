@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Rebuild debox greenfield on branch `rewrite/foundation`. Every module sits on two foundations (storage scopes and per-module SQLite catalogs) and is reached through one gate (its operations via the Dispatcher). Tenants are physically separate, and configs and params are typed.
+**Goal:** Rebuild debox greenfield. Every module sits on two foundations (storage scopes and per-module SQLite catalogs) and is reached through one gate (its operations via the Dispatcher). Tenants are physically separate, and configs and params are typed.
 
 **Architecture:**
 - Three core packages (`debox.core`, `debox.runtime`, `debox.contracts`) are the only debox code a module may import, and a CI test enforces it.
@@ -14,8 +14,8 @@
 **Spec:** `docs/superpowers/specs/2026-12-06-foundation-design.md`. Phase 8 also uses `docs/superpowers/specs/2026-12-06-pipeline-design.md` and `docs/superpowers/plans/2026-12-06-pipeline.md`.
 
 ## Global Constraints
-- **Branch and merging:** branch `rewrite/foundation`, cut from `main`. Each phase is a PR into it, and each merge needs the owner's OK. The final PR goes to `main`.
-- **Reference behaviour:** the old `main` code is the reference for behaviour the spec names but doesn't restate (`git show main:src/debox/...`). Port it to the new shape; don't reinvent it.
+- **Branch and merging:** phases 1–3 were built on branch `rewrite/foundation`, which merged into `main` after phase 3 (#116, the owner's call). From phase 4 on, each phase gets its own branch cut from `main` and merges back into `main` through a PR, and each merge needs the owner's OK.
+- **Reference behaviour:** the old code is the reference for behaviour the spec names but doesn't restate (`git show dc3289409f21:src/debox/...`, the last commit before the rewrite merged). Port it to the new shape; don't reinvent it.
 - **Import boundary:** a module imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`. Drivers live only in `<module>/types/<engine>/`. `keyring` is used only in `vault`, and `deltalake`/`duckdb` only in `dataset` and `pipeline`.
 - **Layout:** `DEBOX_HOME/tenants.sqlite`, plus `DEBOX_HOME/tenants/<t>/{catalogs/<module>.sqlite, files/, temp/}`. Folders are created at mode 0700 and catalog files at 0600.
 - **Name rule:** tenant, lake, table and environment names match `^[a-z0-9][a-z0-9_-]{0,99}$`. Scope segments match `^[a-z0-9][a-z0-9_.-]{0,99}$`, at most 8 deep, with Windows reserved names refused.
@@ -74,7 +74,7 @@
 **Interfaces:**
 - **Produces `scripts/affected_tests.py`:**
   - `affected(changed: list[str]) -> list[str]` returns test paths;
-  - its CLI prints a space-separated list, using `git diff --name-only $(git merge-base HEAD origin/rewrite/foundation)` plus untracked files.
+  - its CLI prints a space-separated list, using `git diff --name-only $(git merge-base HEAD origin/main)` plus untracked files.
   - **Selection rules:**
     - `src/debox/<m>/...` or `tests/unit/<m>/...` → `tests/unit/<m>`;
     - `src/debox/{core,runtime,contracts}/...`, `tests/conftest.py` or `pyproject.toml` → `tests/unit`;
@@ -641,4 +641,4 @@
 - [ ] Run a QoL sweep. For every operation, check the QoL baseline items 1–9, and list and fix the gaps.
 - [ ] Run the full suite on all three OSes (CI), plus ruff.
 - [ ] Whole-branch review on the most capable model: correctness, the single-gate rule, tenant isolation, secrets, Windows, and missing QoL.
-- [ ] Open the final PR `rewrite/foundation` → `main`. It needs the owner's OK to merge.
+- [ ] Open PR 9 into `main`. It needs the owner's OK to merge.

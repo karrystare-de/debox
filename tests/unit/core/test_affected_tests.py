@@ -52,3 +52,9 @@ def test_affected_skips_missing_paths_and_falls_back():
 
 def test_affected_tests_unit_root_file_runs_all():
     assert mod.affected(["tests/unit/conftest.py"], exists=ANY) == ["tests/unit"]
+
+
+def test_base_is_main():
+    # Work branches are cut from main and merge back into it (the rewrite branch merged, #116),
+    # so a change is measured from where it left main.
+    assert mod.BASE == "main"

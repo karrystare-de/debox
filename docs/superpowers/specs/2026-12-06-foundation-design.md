@@ -51,7 +51,7 @@ debox is a personal, local-first engineering workbench. Each employer, and perso
 ## Approaches (how to build it)
 1. **Grow it one merged piece at a time on `main`.** This is slow, and each step must keep the whole tool working.
 2. **A new core beside an old one.** Not applicable to a greenfield build.
-3. **Build it on its own branch, `rewrite/foundation`** *(owner's choice)*. Phases land as PRs into that branch, where CI runs, and one final PR merges it into `main`. Code and tests are written to this design from the start.
+3. **Build it on its own branch, `rewrite/foundation`** *(owner's choice)*. Phases land as PRs into that branch, where CI runs, and one final PR merges it into `main`. Code and tests are written to this design from the start. *(Update: the branch merged into `main` after phase 3, #116, because nothing depended on the old code. From phase 4 on, each phase branches from `main` and merges back into it through a PR.)*
 
 ## Design
 
@@ -238,7 +238,7 @@ Built as `docs/superpowers/specs/2026-12-06-pipeline-design.md` describes, with 
   - docs only selects none.
 - CI runs the full suite on every PR.
 
-## Phases (PRs into `rewrite/foundation`)
+## Phases (1–3 through `rewrite/foundation`; from 4 on, PRs into `main`)
 1. **Core:** catalog, config, params, tenant, ids, runtime (typed params, child dispatch, archived refusal), contracts, tenant catalog and commands, sessions, CLI and facade generation, `affected_tests.py`, and the import-boundary test.
 2. **Storage and workspaces:** scopes, module scopes, owner checks, lakes, projects with secret approval, file and Parquet writes, trash, and both Jupyter launchers.
 3. **Runs and artifacts.**
