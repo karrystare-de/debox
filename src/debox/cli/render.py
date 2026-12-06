@@ -30,9 +30,15 @@ def exit_code(result: DispatchResult) -> int:
     return EXIT.get(category, 1)
 
 
+GLOBAL_NAMES = ("json", "tenant", "environment", "help", "version")
+
+
 def flag(f: FieldInfo) -> str:
     name = f.name.rstrip("_")  # `as_` (a Python keyword) is --as
-    return name.upper() if f.positional else "--" + name.replace("_", "-")
+    if f.positional:
+        return name.upper()
+    # a field named like a global flag (FileSource.json) must not take its place: --json-opts
+    return "--" + name.replace("_", "-") + ("-opts" if name in GLOBAL_NAMES else "")
 
 
 def flagify(text: str, fields: list[FieldInfo]) -> str:

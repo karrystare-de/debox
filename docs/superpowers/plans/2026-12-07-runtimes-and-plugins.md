@@ -517,7 +517,7 @@ fake `vault` and a fake `storage` module).
     puts it in its report as `files`.
   - **CLI:** a single `DIR/NAME` positional for a `FileSource` is split at the last `/`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_file_source_needs_scope_name_or_outside`.
   - `test_options_block_for_other_format_refused`.
   - `test_format_from_extension`.
@@ -531,7 +531,7 @@ fake `vault` and a fake `storage` module).
   - `test_download_targets_dry_run_defers_nothing`.
   - `test_stage_skipped_on_explain_and_dry_run`.
   - `test_cli_splits_dir_name`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
   `Add FileSource, FileTarget, format options and planner file helpers`.
 - [ ] Step 6: Open **PR 4.2**.
 

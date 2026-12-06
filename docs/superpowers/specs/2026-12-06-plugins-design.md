@@ -117,7 +117,8 @@ in `debox.runtime` hold them *(call on the names)*.
   temp scope (`storage.copy_in`, with its outside-path checks) before the worker starts. It
   never copies during `runtimes.explain` or a dry run.
 - **In the CLI,** a file can be given as one `dir/name` argument, split at the last `/`
-  *(call)*: `debox files fetch-all landing 2026/12/orders.csv`.
+  *(call)*: `debox files fetch-all landing 2026/12/orders.csv`. The `json` options block is
+  `--json-opts` there, because `--json` is the global flag.
 
 **Writing files (`FileTarget`):**
 
@@ -148,6 +149,9 @@ in `debox.runtime` hold them *(call on the names)*.
   `if_exists`, and `dry_run`.
 - **The report lists each file:** where it came from; where it went (`to_scope`, `to_dir`,
   `to_name`); its size and SHA-256; and what happened (`written`, `overwritten` or `skipped`).
+  Each `download` reports them as `files`: rows of `source`, `to_scope`, `to_dir`, `to_name`,
+  `size`, `sha256` and `action`, built by `download_report` from the `storage.write_file`
+  effect reports.
 
 **Format options *(call)*.** Each format has a frozen options class in `debox.runtime`, passed
 per call the way db takes `oracle={...}`. At least:

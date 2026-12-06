@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import shutil
 import sys
@@ -598,7 +599,16 @@ class _Write(_Storage):
         level = p.classification or "internal"  # a user's own value counts as internal
         override = scopes.check_classification(cat, name, level, p.allow_classification)
         overwrote = scopes.write_atomic(files, path, p.overwrite, writer)
-        report.update(path=str(path), bytes=path.stat().st_size, overwrote=overwrote)
+        with path.open("rb") as written:  # one pass: a download reports size and hash
+            digest = hashlib.file_digest(written, "sha256").hexdigest()
+        report.update(
+            path=str(path),
+            scope=p.scope,
+            rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
+            bytes=path.stat().st_size,
+            sha256=digest,
+            overwrote=overwrote,
+        )
         if override:
             report["classification_override"] = override
         return report
@@ -632,7 +642,7 @@ class WriteFile(_Write):
                     f"no file {p.from_file}",
                     "Check the --from-file path.",
                 )
-            return (lambda tmp: shutil.copyfile(src, tmp)), {}
+            return (lambda tmp: shutil.copyfile(src, tmp)), {"source": src.name}
         if isinstance(data, str):
             raise _invalid("the value is text, not bytes", "Pass value=text.encode('utf-8').")
         if not isinstance(data, bytes | bytearray | memoryview):

@@ -416,3 +416,62 @@ def test_cli_fetch_all_prints_the_table(echo_plugin, capsys):
     assert code == 5  # partial: truncated
     assert [line.split()[0] for line in out.splitlines()[1:]] == ["0", "1"]
     assert "TRUNCATED" in err and "fetch_many" in err
+
+
+@pytest.fixture
+def file_plugin(acme, monkeypatch):
+    """A module whose operation takes a FileSource, to see how the CLI reads its positionals."""
+    import importlib
+    from dataclasses import dataclass
+
+    from debox import modules
+    from debox.core.config import ModuleConfig
+    from debox.runtime import Handler, ModuleSpec, Outcome
+    from debox.runtime.files import FileSource
+    from debox.testing import inline_session
+
+    @dataclass(frozen=True, kw_only=True)
+    class ReadP(FileSource):
+        pass
+
+    class Read(Handler):
+        """Report the file named."""
+
+        name = "filesrc.read"
+        module = "filesrc"
+        params_cls = ReadP
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            p = request.params
+            return Outcome(report={"scope": p.scope, "dir": p.dir, "name": p.name})
+
+    spec = ModuleSpec("filesrc", ModuleConfig, (Read,))
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, spec))
+    monkeypatch.setattr(
+        importlib.import_module("debox.cli.main"),
+        "session",
+        lambda tenant=None, environment=None: inline_session(tenant or "acme"),
+    )
+
+
+def test_cli_splits_dir_name(file_plugin, capsys):
+    code, out, err = run(capsys, "filesrc", "read", "landing", "2026/12/orders.csv", "--json")
+    assert code == 0, out + err
+    got = json.loads(out)["report"]
+    assert got == {"scope": "landing", "dir": "2026/12", "name": "orders.csv"}
+    code, out, err = run(capsys, "filesrc", "read", "landing", "orders.csv", "--json")
+    assert json.loads(out)["report"] == {"scope": "landing", "dir": "", "name": "orders.csv"}
+    code, out, err = run(  # an explicit --dir is never overridden
+        capsys, "filesrc", "read", "landing", "a/b.csv", "--dir", "x", "--json"
+    )
+    assert (
+        json.loads(out)["report"]["dir"] == "x" and json.loads(out)["report"]["name"] == "a/b.csv"
+    )
+
+
+def test_field_named_like_a_global_flag_gets_its_own_flag(file_plugin, capsys):
+    with pytest.raises(SystemExit):
+        main(["filesrc", "read", "--help"])
+    out = capsys.readouterr().out
+    assert "--json-opts" in out and "--csv" in out

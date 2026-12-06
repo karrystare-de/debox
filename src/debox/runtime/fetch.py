@@ -350,14 +350,7 @@ class FetchAll(_Verb):
                 "`mode` and `keys` say how `to` is written, and no `to` is given",
                 "Leave out mode and keys to get the table, or pass to=<lake table>.",
             )
-        if params.to is not None:
-            raise DeboxError(
-                ErrorCategory.UNSUPPORTED,
-                "NEEDS_DATASET",
-                "`to` writes the rows to a lake table, which needs the dataset plugin",
-                "The dataset plugin is not in this debox yet: call fetch_all without `to` "
-                "(and `mode`, `keys`) to get the table, or read it in batches with fetch_many.",
-            )
+        planner.fetch_targets(params)
         super().plan(params, planner)
 
     def on_handle(self, request: Request) -> Outcome:

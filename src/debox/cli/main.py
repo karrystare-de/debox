@@ -33,6 +33,7 @@ from debox.core.ids import new_id
 from debox.core.params import FieldInfo, check_cli, describe
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import OperationInfo
+from debox.runtime.files import split_dir_name
 from debox.session import Session, operations, session
 
 PREFIX = "p_"  # argparse dest of a field, so fields never clash with global options
@@ -195,6 +196,16 @@ def _read_secrets(raw: dict, fields: list[FieldInfo]) -> dict:
     return raw
 
 
+def _split_file_name(raw: dict, fields: list[FieldInfo]) -> dict:
+    """A `FileSource` takes its file as one `DIR/NAME` argument: split at the last `/` into
+    `dir` and `name`, unless `--dir` was given too."""
+    names = {f.name for f in fields}
+    name = raw.get("name")
+    if {"scope", "dir", "name", "outside"} <= names and "dir" not in raw and "/" in (name or ""):
+        raw["dir"], raw["name"] = split_dir_name(name)
+    return raw
+
+
 def _more() -> bool:
     try:
         return input("more? [y/N] ").strip().lower() in ("y", "yes")
@@ -351,6 +362,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return render(_failed(info.name, err), as_json=args.json, fields=fields)
             raw["args"] = json.dumps(tail)
+        raw = _split_file_name(raw, fields)
         try:
             raw = _read_secrets(raw, fields)
             # tenant commands need no tenant

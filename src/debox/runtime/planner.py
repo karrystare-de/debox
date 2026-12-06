@@ -17,6 +17,7 @@ import types
 import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import PurePath
 from typing import Any
@@ -116,7 +117,7 @@ class Plan:
     answers: tuple[Answer, ...] = field(repr=False)
     children: tuple[Call, ...]
     deferred: tuple[DeferredGrant, ...] = field(repr=False)
-    staged: tuple[Any, ...] = ()  # Task 7
+    staged: tuple[str, ...] = ()  # files copied into the temp scope, by their path there
     runtime: str | None = None
     made_for: str | None = None
     tenant: str = ""
@@ -166,6 +167,7 @@ class _State:
     answers: dict[str, Answer] = field(default_factory=dict)  # by Call.key()
     children: dict[str, Call] = field(default_factory=dict)
     deferred: list[DeferredGrant] = field(default_factory=list)
+    staged: list[str] = field(default_factory=list)
     runtime: str | None = None
     made_for: str | None = None
     profiles: set[str] = field(default_factory=set)
@@ -214,6 +216,7 @@ class Planner:
             answers=tuple(s.answers.values()),
             children=tuple(s.children.values()),
             deferred=tuple(s.deferred),
+            staged=tuple(s.staged),
             runtime=s.runtime,
             made_for=s.made_for,
             tenant=tenant.name if tenant else "",
@@ -297,7 +300,8 @@ class Planner:
                 f"{operation} would write, which a dry run or explain must not do",
                 "Plan the write with `defer` instead, or leave `write=True` out of the ask.",
             )
-        report = self.context.dispatch(operation, **params).report
+        # stored as JSON values (a Path becomes text), as the ticket and the runtime see it
+        report = to_json(self.context.dispatch(operation, **params).report)
         call = call_of(self.context.module, operation, parsed)
         self._state.answers[call.key()] = Answer(call, report)
         return report
@@ -342,6 +346,28 @@ class Planner:
             call = call_of(self.context.module, operation, parsed)
             self._state.deferred.append(DeferredGrant(call, path_under, ids))
         return ids
+
+    def fetch_targets(self, params: Any) -> None:
+        """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child."""
+        from debox.runtime.files import plan_fetch_targets
+
+        plan_fetch_targets(self, params)
+
+    def download_targets(self, params: Any) -> str:
+        """Plan where a download writes (`FileTarget`): the scope's classification and a
+        folder grant for the filled `to_dir`, which is returned."""
+        from debox.runtime.files import plan_download_targets
+
+        return plan_download_targets(self, params, now=datetime.now().astimezone())
+
+    def stage(self, path: str) -> str:
+        """Copy an outside file into the call's temp scope; returns its path there."""
+        from debox.runtime.files import plan_stage
+
+        inside = plan_stage(self, path)
+        if not self.dry_run:
+            self._state.staged.append(inside)
+        return inside
 
     def use_runtime(self, name: str, *, made_for: str | None = None) -> None:
         """Name a runtime of its own for this call (pipelines)."""

@@ -1,0 +1,501 @@
+"""How every processor names the files it reads and writes.
+
+`FileSource` says where to read from (a storage scope, or a path outside debox) and how to
+parse it; `FileTarget` says where `download` writes in a storage scope. Both are mixed into a
+plugin's own params. The format option classes are frozen configs passed per call. Names from
+outside are made safe with `safe_name`, and `to_dir` / `to_name` may use `{date}`-style
+placeholders (`fill_dir_template`, `fill_name_template`).
+
+The planner helpers (`Planner.fetch_targets`, `download_targets`, `stage`) are written here
+and reached through the Planner; `download_report` builds the `files` list every `download`
+reports. Storage-relative paths are `PurePosixPath`s: storage uses `/` on every system.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal
+
+from debox.core.config import Config
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import Params
+from debox.runtime.grants import folder_grantable
+
+if TYPE_CHECKING:
+    from debox.runtime.handler import Outcome
+    from debox.runtime.planner import Planner
+
+FileFormat = Literal["csv", "json", "jsonl", "parquet", "xlsx", "xml"]
+IfExists = Literal["fail", "overwrite", "skip"]
+
+_EXTENSIONS: dict[str, FileFormat] = {
+    ".csv": "csv",
+    ".json": "json",
+    ".jsonl": "jsonl",
+    ".ndjson": "jsonl",
+    ".parquet": "parquet",
+    ".xlsx": "xlsx",
+    ".xml": "xml",
+}
+_BLOCK_FORMATS: dict[str, tuple[str, ...]] = {  # option block -> formats it applies to
+    "csv": ("csv",),
+    "excel": ("xlsx",),
+    "json": ("json",),
+    "xml": ("xml",),
+}
+_DIR_PLACEHOLDERS = ("date", "time", "run_id")
+_NAME_PLACEHOLDERS = (*_DIR_PLACEHOLDERS, "name", "stem", "ext")
+_RESERVED = {
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+}
+_BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
+_PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
+MAX_NAME = 255
+
+
+def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxError:
+    return DeboxError(ErrorCategory.INVALID_INPUT, code, message, hint)
+
+
+# -- format options ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class CsvOptions(Config):
+    delimiter: str = ","
+    quote: str = '"'
+    header: bool = True
+    encoding: str = "utf-8"
+    skip_rows: int = 0
+    null_values: tuple[str, ...] = ("",)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        for name in ("delimiter", "quote"):
+            if len(getattr(self, name)) != 1:
+                raise _invalid(
+                    f"CsvOptions.{name} must be one character",
+                    f"Set `{name}` to a single character (defaults: delimiter ',' and quote '\"').",
+                    "INVALID_CONFIG",
+                )
+        if self.skip_rows < 0:
+            raise _invalid(
+                "CsvOptions.skip_rows must be 0 or more",
+                "Set `skip_rows` to the number of lines to skip before the header (0 for none).",
+                "INVALID_CONFIG",
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ExcelOptions(Config):
+    sheet: str | None = None  # None: the first sheet
+    header_row: int = 1
+    range: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.header_row < 1:
+            raise _invalid(
+                "ExcelOptions.header_row must be 1 or more",
+                "Rows count from 1: set `header_row` to the row that holds the column names.",
+                "INVALID_CONFIG",
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
+class JsonOptions(Config):
+    records: str | None = None  # the path to the list of records inside the document
+
+
+@dataclass(frozen=True, kw_only=True)
+class XmlOptions(Config):
+    records: str  # the XPath of the repeating element
+
+
+@dataclass(frozen=True, kw_only=True)
+class ParquetOptions(Config):
+    compression: str = "zstd"
+
+
+_BLOCK_CLASSES: dict[str, type[Config]] = {
+    "csv": CsvOptions,
+    "excel": ExcelOptions,
+    "json": JsonOptions,
+    "xml": XmlOptions,
+}
+
+
+# -- FileSource and FileTarget -----------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class FileSource(Params):
+    """Where a file is read from and how it is parsed. `check()` validates the combination."""
+
+    scope: str | None = field(
+        default=None,
+        metadata={
+            "help": "The storage scope (or give outside=).",
+            "positional": True,
+            "complete": "scope",
+        },
+    )
+    dir: str = field(default="", metadata={"help": "The folder inside the scope."})
+    name: str | None = field(
+        default=None,
+        metadata={
+            "help": "The file name, a pattern (orders_*.csv), or DIR/NAME.",
+            "positional": True,
+        },
+    )
+    outside: str | None = field(
+        default=None, metadata={"help": "A path outside debox, instead of scope and name."}
+    )
+    format: FileFormat | None = field(
+        default=None, metadata={"help": "The format (default: from the extension)."}
+    )
+    columns: tuple[str, ...] | None = field(
+        default=None, metadata={"help": "The columns to read (default: all)."}
+    )
+    csv: CsvOptions | dict[str, Any] = field(
+        default_factory=dict, metadata={"help": "CSV options (JSON on the CLI)."}
+    )
+    excel: ExcelOptions | dict[str, Any] = field(
+        default_factory=dict, metadata={"help": "Excel options (JSON on the CLI)."}
+    )
+    json: JsonOptions | dict[str, Any] = field(
+        default_factory=dict, metadata={"help": "JSON options (JSON on the CLI)."}
+    )
+    xml: XmlOptions | dict[str, Any] = field(
+        default_factory=dict, metadata={"help": "XML options (JSON on the CLI)."}
+    )
+    add_file_column: str | None = field(
+        default=None, metadata={"help": "A column that records the file each row came from."}
+    )
+
+    def source_format(self) -> str:
+        """The format: `format`, or else the file name's extension."""
+        found = self._format()
+        if found is None:
+            raise _invalid(
+                "cannot tell the file's format",
+                "Pass format= (csv, json, jsonl, parquet, xlsx or xml), or name a file with "
+                "one of those extensions.",
+            )
+        return found
+
+    def options(self) -> Config | None:
+        """The option block for this file's format (defaults if none was given), or None for
+        a format without options."""
+        block = {"csv": "csv", "xlsx": "excel", "json": "json", "xml": "xml"}.get(
+            self.source_format()
+        )
+        return None if block is None else self._block(block)
+
+    def check(self) -> None:
+        """Refuse a source that names no file, names two, or carries options for another
+        format."""
+        outside = self.outside is not None
+        if outside and (self.scope is not None or self.name is not None):
+            raise _invalid(
+                "`outside` and `scope`/`name` both name the file",
+                "Give either scope and name (a file in storage) or outside (a path outside "
+                "debox), not both.",
+            )
+        if not outside and (self.scope is None or self.name is None):
+            raise _invalid(
+                "no file is named",
+                "Give scope and name (a file in storage), or outside (a path outside debox).",
+            )
+        if self.name is not None and ("/" in self.name or "\\" in self.name):
+            raise _invalid(
+                f"`name` {self.name!r} holds a folder",
+                "Put the folder in dir= and keep name= a file name or pattern "
+                "(on the CLI, DIR/NAME is split for you).",
+            )
+        given = [b for b in _BLOCK_CLASSES if self._block_given(b)]
+        for block in given:
+            self._block(block)  # reports unknown keys and bad values
+        if not given:
+            return
+        found = self._format()
+        if found is None:
+            raise _invalid(
+                f"`{given[0]}` options are given but the file's format is unknown",
+                "Pass format= so the options can be matched to it.",
+            )
+        for block in given:
+            if found not in _BLOCK_FORMATS[block]:
+                raise _invalid(
+                    f"`{block}` options do not apply to a {found} file",
+                    f"Remove `{block}`"
+                    + (
+                        f", or pass {_options_of(found)}."
+                        if _options_of(found)
+                        else f": {found} has no options."
+                    ),
+                )
+
+    def _format(self) -> str | None:
+        if self.format is not None:
+            return self.format
+        named = self.name if self.name is not None else self.outside
+        if not named:
+            return None
+        return _EXTENSIONS.get(PurePosixPath(named.replace("\\", "/")).suffix.lower())
+
+    def _block_given(self, block: str) -> bool:
+        value = getattr(self, block)
+        return bool(value) if isinstance(value, Mapping) else not _is_default(value)
+
+    def _block(self, block: str) -> Config:
+        value = getattr(self, block)
+        cls = _BLOCK_CLASSES[block]
+        return value if isinstance(value, cls) else cls.from_dict(value)
+
+
+def _is_default(value: Config) -> bool:
+    try:
+        return value == type(value)()
+    except TypeError:  # a required field (XmlOptions.records): never the default
+        return False
+
+
+def _options_of(found: str) -> str:
+    return next((f"{b}={{...}}" for b, formats in _BLOCK_FORMATS.items() if found in formats), "")
+
+
+@dataclass(frozen=True, kw_only=True)
+class FileTarget(Params):
+    """Where `download` writes, in a storage scope."""
+
+    to_scope: str = field(
+        metadata={"help": "The storage scope to write into.", "complete": "scope"}
+    )
+    to_dir: str = field(
+        default="",
+        metadata={"help": "The folder inside the scope; may use {date}, {time}, {run_id}."},
+    )
+    to_name: str | None = field(
+        default=None, metadata={"help": "The file name (default: the source's own name)."}
+    )
+    if_exists: IfExists = field(
+        default="fail", metadata={"help": "fail, overwrite or skip a file that already exists."}
+    )
+    dry_run: bool = field(
+        default=False, metadata={"help": "List what would be written; write nothing."}
+    )  # noqa: E501
+
+
+# -- names and templates -----------------------------------------------------------------
+
+
+def safe_name(raw: str) -> str:
+    """A file name that is safe to create anywhere: the last path segment, with characters
+    Windows forbids replaced by `_` and trailing dots and spaces dropped (Windows ignores
+    them). Raises INVALID_NAME for a name that is empty, reserved or too long."""
+    name = re.split(r"[\\/]", raw)[-1]
+    name = _BAD_CHARS.sub("_", name).rstrip(" .")
+    if not name:
+        raise _invalid(
+            f"{raw[:40]!r} has no usable file name",
+            "Give a plain file name, e.g. to_name='orders.csv'.",
+            "INVALID_NAME",
+        )
+    if name.split(".")[0].rstrip().lower() in _RESERVED:
+        raise _invalid(
+            f"{name!r} is a reserved name on Windows",
+            "Pick another name: con, prn, aux, nul, com1-9 and lpt1-9 are refused in any case "
+            "and with any extension.",
+            "INVALID_NAME",
+        )
+    if len(name) > MAX_NAME:
+        raise _invalid(
+            f"the file name is {len(name)} characters long; the limit is {MAX_NAME}",
+            "Pass a shorter to_name.",
+            "INVALID_NAME",
+        )
+    return name
+
+
+def _fill(template: str, values: Mapping[str, str], what: str) -> str:
+    def one(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key not in values:
+            valid = ", ".join("{" + k + "}" for k in values)
+            raise _invalid(
+                f"{what} uses {{{key}}}, which is not a known placeholder",
+                f"Valid placeholders here: {valid}.",
+            )
+        return values[key]
+
+    return _PLACEHOLDER.sub(one, template)
+
+
+def _when(now: datetime, run_id: str) -> dict[str, str]:
+    return {"date": now.strftime("%Y-%m-%d"), "time": now.strftime("%H%M%S"), "run_id": run_id}
+
+
+def fill_dir_template(to_dir: str, *, run_id: str, now: datetime) -> str:
+    """`to_dir` with `{date}` (YYYY-MM-DD), `{time}` (HHMMSS) and `{run_id}` filled in."""
+    return _fill(to_dir, _when(now, run_id), "to_dir")
+
+
+def fill_name_template(to_name: str, *, source_name: str, run_id: str, now: datetime) -> str:
+    """`to_name` with the folder placeholders and the source's `{name}`, `{stem}` and `{ext}`
+    (with its dot) filled in. The result still goes through `safe_name`."""
+    source = PurePosixPath(source_name)
+    values = {**_when(now, run_id), "name": source.name, "stem": source.stem, "ext": source.suffix}
+    return _fill(to_name, values, "to_name")
+
+
+# -- planner helpers ---------------------------------------------------------------------
+
+NEEDS_DATASET_HINT = (
+    "The dataset plugin is not in this debox yet: call fetch_all without `to` "
+    "(and `mode`, `keys`) to get the table, or read it in batches with fetch_many."
+)
+
+
+def plan_fetch_targets(planner: Planner, params: Any) -> None:
+    """A fetch with `to=` lets the runtime run `dataset.write`; refused without the plugin."""
+    if params.to is None:
+        return
+    if not any(o.name == "dataset.write" for o in planner.context.dispatcher.operations()):
+        raise DeboxError(
+            ErrorCategory.UNSUPPORTED,
+            "NEEDS_DATASET",
+            "`to` writes the rows to a lake table, which needs the dataset plugin",
+            NEEDS_DATASET_HINT,
+        )
+    planner.child("dataset.write", table=params.to, mode=params.mode, keys=params.keys)
+
+
+def plan_download_targets(planner: Planner, params: Any, *, now: datetime) -> str:
+    """Ask for the target scope (its classification), then allow the runtime to write files
+    anywhere under the filled `to_dir`. Returns that folder."""
+    to_dir = fill_dir_template(params.to_dir, run_id=planner.run_id, now=now)
+    if not folder_grantable(to_dir):
+        raise _invalid(
+            f"to_dir {params.to_dir!r} is not a folder inside a scope",
+            "Use a relative folder with `/` between names: no `..`, no backslash, no "
+            "drive or leading `/`, e.g. to_dir='orders/{date}'.",
+        )
+    try:
+        planner.ask("storage.show", scope=params.to_scope)
+    except DeboxError as exc:
+        if exc.code != "SCOPE_NOT_FOUND":
+            raise
+        raise DeboxError(
+            exc.category,
+            exc.code,
+            exc.message,
+            f"{exc.hint or ''} To make it: debox storage create {params.to_scope}".strip(),
+        ) from exc
+    if not (planner.dry_run or params.dry_run):
+        planner.defer(
+            "storage.write_file",
+            scope=params.to_scope,
+            path=to_dir,
+            path_under=to_dir,
+            overwrite=params.if_exists == "overwrite",
+            allow_classification=getattr(params, "allow_classification", None),
+        )
+    return to_dir
+
+
+def plan_stage(planner: Planner, path: str) -> str:
+    """Copy an outside file into the call's temp scope, as the executor's module (which made
+    that scope). Returns its path inside the scope. Explain and dry run copy nothing."""
+    inside = Path(path).name
+    if planner.dry_run:
+        return inside
+    if not planner.temp_scope:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "STAGE_WITHOUT_TEMP",
+            f"cannot stage {inside!r}: this call has no temp scope",
+            "A file outside debox can only be read where runtimes provide a temp scope; "
+            "copy it into a storage scope first (debox storage copy-in), or run through "
+            "the runtimes module.",
+        )
+    dispatcher = planner.context.dispatcher
+    holder = dispatcher.executor_module()
+    if holder is None:
+        raise DeboxError(
+            ErrorCategory.UNSUPPORTED,
+            "NO_EXECUTOR",
+            "no module provides an executor, so there is nothing to stage the file into",
+            "Install the runtimes module, or use `debox.testing.inline_session` in tests.",
+        )
+    report = (
+        dispatcher.context_for(holder)
+        .dispatch("storage.copy_in", scope=planner.temp_scope, source=path)
+        .report
+    )
+    return str(report["path"])
+
+
+# -- the download report -----------------------------------------------------------------
+
+
+def download_report(outcome: Outcome) -> list[dict[str, Any]]:
+    """One row per file a download wrote: `source`, `to_scope`, `to_dir`, `to_name`, `size`,
+    `sha256` and `action` (written, overwritten or skipped). Built, in order, from the
+    `storage.write_file` effect reports in `outcome.report["effects"]`; other effects are
+    not files and are left out."""
+    rows = []
+    for effect in outcome.report.get("effects", ()):
+        if not isinstance(effect, Mapping) or "rel_path" not in effect:
+            continue
+        rel = PurePosixPath(effect["rel_path"])
+        action = (
+            "skipped"
+            if effect.get("skipped")
+            else "overwritten"
+            if effect["overwrote"]
+            else "written"
+        )
+        rows.append(
+            {
+                "source": effect.get("source"),
+                "to_scope": effect["scope"],
+                "to_dir": "" if rel.parent == PurePosixPath(".") else rel.parent.as_posix(),
+                "to_name": rel.name,
+                "size": effect["bytes"],
+                "sha256": effect["sha256"],
+                "action": action,
+            }
+        )
+    return rows
+
+
+def split_dir_name(name: str) -> tuple[str, str]:
+    """`DIR/NAME` split at the last `/`; a bare name has no folder."""
+    folder, _, leaf = name.rpartition("/")
+    return folder, leaf
+
+
+__all__ = [
+    "CsvOptions",
+    "ExcelOptions",
+    "FileFormat",
+    "FileSource",
+    "FileTarget",
+    "JsonOptions",
+    "ParquetOptions",
+    "XmlOptions",
+    "download_report",
+    "fill_dir_template",
+    "fill_name_template",
+    "safe_name",
+]

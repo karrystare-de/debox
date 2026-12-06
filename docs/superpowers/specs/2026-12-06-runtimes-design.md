@@ -227,7 +227,13 @@ plugin's light part, and goes through the normal gates.
   - `NOT_A_MAIN_OPERATION`: `ask` or `defer` was given an operation that runs in a runtime
     (a runtime could never be granted it: use `child`);
   - `PATH_UNDER_NOT_SUPPORTED`: `defer` was given `path_under=` for an operation other than
-    `storage.write_file`, the only one a folder grant can match.
+    `storage.write_file`, the only one a folder grant can match;
+  - `STAGE_WITHOUT_TEMP`: `planner.stage` was called on a call that has no temp scope;
+  - `NEEDS_DATASET`: `planner.fetch_targets` was given `to=` and no `dataset.write` is registered;
+  - `INVALID_PARAMS`: `planner.download_targets` was given a `to_dir` no folder grant can match
+    (`..`, a backslash, a drive or a leading `/`) or an unknown `{placeholder}`;
+  - `SCOPE_NOT_FOUND`: `planner.download_targets` was given a `to_scope` that does not exist
+    (the hint adds `debox storage create`).
   The same child planned twice by siblings is fine. A profile planned twice is fetched once.
 - **The ticket** (`debox.contracts.Ticket`, schema version 1) holds:
   - `ticket_id` (a ULID);

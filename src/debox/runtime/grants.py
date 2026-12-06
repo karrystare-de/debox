@@ -53,6 +53,12 @@ def _under(path: Any, folder: str) -> bool:
     return len(p.parts) > len(f.parts) and p.parts[: len(f.parts)] == f.parts
 
 
+def folder_grantable(folder: str) -> bool:
+    """Whether a folder grant (`path_under=folder`) can match any file at all: the same rule
+    `_under` applies, so a folder that fails it is refused when planned, not at run time."""
+    return _under(f"{folder}/x" if folder else "x", folder)
+
+
 @dataclass(frozen=True, repr=False)
 class Grants:
     operation: str  # the ticket's own operation: the only top-level call

@@ -429,6 +429,19 @@ def test_write_needs_a_file_name(d):
     )
 
 
+def test_write_file_reports_where_size_and_hash(d, tmp_path):
+    import hashlib
+
+    ok(d.dispatch("storage.create", scope="work"))
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"abc")
+    got = ok(d.dispatch("storage.write_file", scope="work", path="a/b.bin", from_file=str(src)))
+    assert got["scope"] == "work" and got["rel_path"] == "a/b.bin" and got["source"] == "in.bin"
+    assert got["sha256"] == hashlib.sha256(b"abc").hexdigest() and got["bytes"] == 3
+    got = ok(d.dispatch("storage.write_file", b"zz", scope="work", path="a/b.bin", overwrite=True))
+    assert got["sha256"] == hashlib.sha256(b"zz").hexdigest() and "source" not in got
+
+
 def test_from_file_streams_and_reports_overwrite(d, tmp_path, monkeypatch):
     ok(d.dispatch("storage.create", scope="work"))
     src = tmp_path / "in.bin"
