@@ -35,7 +35,7 @@ def _busy(exc: sqlite3.OperationalError, path: Path) -> DeboxError | None:
 
 
 class Catalog:
-    """One SQLite catalog file. One connection per thread (check_same_thread)."""
+    """One SQLite catalog file. A Catalog's connection is bound to the thread that opened it."""
 
     NAME: str = ""
     MIGRATIONS: tuple[str, ...] = ()
@@ -89,7 +89,7 @@ class Catalog:
                 f"check disk space and permissions for {self.path}",
             )
         return DeboxError(
-            ErrorCategory.INTERNAL,
+            ErrorCategory.RESOURCE,
             "CATALOG_CORRUPT",
             f"{self.path.name} is not a readable catalog: {exc}",
             f"move {self.path} aside or restore a backup (debox backup restore)",
@@ -134,7 +134,11 @@ class Catalog:
                     f"{self.migrations[version]};\nPRAGMA user_version = {version + 1};"
                 )
             except sqlite3.Error as exc:
-                if _busy(exc, self.path) if isinstance(exc, sqlite3.OperationalError) else None:
+                # Disk full, read-only, busy: not the migration's fault; open() maps them.
+                if (
+                    isinstance(exc, sqlite3.OperationalError)
+                    and (exc.sqlite_errorcode or 0) & 0xFF != sqlite3.SQLITE_ERROR
+                ):
                     raise
                 raise DeboxError(
                     ErrorCategory.INTERNAL,

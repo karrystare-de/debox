@@ -109,17 +109,32 @@ def test_corrupt_file(tmp_path: Path) -> None:
     with pytest.raises(DeboxError) as ei:
         Catalog(path, MIGRATIONS).open()
     assert ei.value.code == "CATALOG_CORRUPT"
+    assert ei.value.category.value == "RESOURCE"
     assert "c.sqlite" in ei.value.message
     assert ei.value.hint == f"move {path} aside or restore a backup (debox backup restore)"
 
 
 def test_migration_failure_names_file_and_number(tmp_path: Path) -> None:
-    cat = Catalog(tmp_path / "c.sqlite", ("CREATE TABLE a (id INTEGER)", "NOT VALID SQL"))
+    path = tmp_path / "c.sqlite"
+    cat = Catalog(path, ("CREATE TABLE a (id INTEGER)", "CREATE TABLE b (id INTEGER); NOT SQL"))
     with pytest.raises(DeboxError) as ei:
         cat.open()
     assert ei.value.code == "CATALOG_MIGRATION_FAILED"
-    assert "c.sqlite" in ei.value.message and "2" in ei.value.message
+    assert "c.sqlite" in ei.value.message and "migration 2" in ei.value.message
     assert isinstance(ei.value.__cause__, sqlite3.Error)
+    con = sqlite3.connect(path)
+    assert con.execute("PRAGMA user_version").fetchone()[0] == 1
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    con.close()
+    assert tables == {"a"}
+
+
+def test_migration_resource_error_is_unavailable(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path / "c.sqlite", ("PRAGMA query_only = 1; CREATE TABLE a (id INTEGER)",))
+    with pytest.raises(DeboxError) as ei:
+        cat.open()
+    assert ei.value.code == "CATALOG_UNAVAILABLE"
+    assert ei.value.category.value == "RESOURCE"
 
 
 def test_busy_message_names_file(tmp_path: Path) -> None:
@@ -131,6 +146,7 @@ def test_busy_message_names_file(tmp_path: Path) -> None:
         try:
             with pytest.raises(DeboxError) as ei:
                 cat.execute("INSERT INTO a (v) VALUES ('x')")
+            assert ei.value.code == "CATALOG_BUSY"
             assert "c.sqlite" in ei.value.message
         finally:
             other.close()
