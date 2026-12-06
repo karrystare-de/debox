@@ -12,13 +12,17 @@ from pathlib import Path
 from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
+from debox.core.ids import new_id
+from debox.core.paths import locate
+from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.scopes import (
     LEVELS,
     Cat,
     _err,
     _free,
     _mkdirs,
+    _undo_dirs,
+    busy_error,
     check_classification,
     deepest_scope,
     folder,
@@ -164,38 +168,36 @@ def _state_error(source: str) -> DeboxError:
     )
 
 
-def _check_not_state(tenant: TenantContext, files: Path, path: Path, source: str) -> None:
-    """Refuse DEBOX_HOME itself, anything holding it, and anything in it but this tenant's
-    files/ (other tenants, catalogs, temp and the trash)."""
-    home, real = _real(tenant.root.parent.parent), _real(path)
-    if _inside(_real(files), path):
-        return
-    if _inside(home, path) or home.startswith(real.rstrip(os.sep) + os.sep):
+def _where(tenant: TenantContext, path: Path, source: str, allowed: str) -> str:
+    """Refuse a path (links followed, compared by identity) that is not in the `allowed`
+    area (`outside`, or `files` of this tenant); returns its rest below files/."""
+    place = locate(tenant.root.parent.parent, tenant.name, path)
+    if place.area == "tenant":
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "OTHER_TENANT_PATH",
+            f"{source} is in another tenant's folder",
+            f"Open a session for that tenant; this one is {tenant.name!r}.",
+        )
+    if place.area not in ("outside", "files") or (allowed and place.area != allowed):
         raise _state_error(source)
+    return place.rest
 
 
-def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[Path, str]:
-    """The source path and the level of its data: a scope's (`scope:path`, or an outside
-    path that lands in files/), with every child scope it reaches; `internal` otherwise."""
+def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[Path, str, str]:
+    """The source path, the level of its data and its area (`files` or `outside`): a scope's
+    level (`scope:path`, or a path into this tenant's files/) with every child scope it
+    reaches; `internal` for outside data."""
     m = SCOPE_SOURCE.match(source)
     if m and not DRIVE.match(source) and cat.one("SELECT 1 FROM scopes WHERE name = ?", (m[1],)):
         path, name = resolve(tenant, files, m[1], m[2])
     else:
         path = Path(os.path.abspath(Path(source).expanduser()))
-        if path_in_other_tenant(tenant.root.parent.parent, tenant, path):
-            raise _err(
-                ErrorCategory.PERMISSION,
-                "OTHER_TENANT_PATH",
-                f"{source} is in another tenant's folder",
-                f"Open a session for that tenant; this one is {tenant.name!r}.",
-            )
-        _check_not_state(tenant, files, path, source)
-        real_files = _real(files)
+        rest = _where(tenant, path, source, "")
         name = None
-        if _inside(real_files, path):  # this tenant's files: the scope's level applies
-            name = Path(os.path.relpath(os.path.realpath(path), real_files)).as_posix()
-            name = name.lower() if case_insensitive(files) else name
-            if deepest_scope(cat, name) is None:
+        if locate(tenant.root.parent.parent, tenant.name, path).area == "files":
+            name = rest.lower() if case_insensitive(files) else rest
+            if not name or deepest_scope(cat, name) is None:
                 raise _state_error(source)
     if not path.exists():
         raise _err(
@@ -213,7 +215,7 @@ def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[
             "Copy a regular file or a folder.",
         )
     if name is None:
-        return path, "internal"
+        return path, "internal", "outside"
     reached = [deepest_scope(cat, name)] + [
         r["name"]
         for r in cat.rows(
@@ -221,21 +223,21 @@ def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[
         )
     ]
     levels = [scope_level(cat, s) for s in reached if s]
-    return path, max(levels, key=LEVELS.index) if levels else "internal"
+    return path, max(levels, key=LEVELS.index) if levels else "internal", "files"
 
 
-def _pairs(src: Path, dest: Path) -> tuple[list[tuple[Path, Path]], int]:
-    """(source file, destination) pairs and how many links were skipped: links count only
-    when they point at a file inside the source folder."""
+def _pairs(src: Path) -> tuple[list[tuple[Path, Path]], int]:
+    """(source file, path relative to src) pairs and how many links were skipped: links
+    count only when they point at a file inside the source folder."""
     if not src.is_dir():
-        return [(src, dest)], 0
+        return [(src, Path(src.name))], 0
     root = _real(src)
     pairs, skipped = [], 0
     for p in _walk(src):
         if p.is_symlink() and (p.is_dir() or not _inside(root, p)):
             skipped += 1
         elif p.is_file():
-            pairs.append((p, dest / p.relative_to(src)))
+            pairs.append((p, p.relative_to(src)))
     return pairs, skipped
 
 
@@ -254,6 +256,47 @@ def _too_large(source: str, total: int | None, max_bytes: int) -> DeboxError:
     )
 
 
+def _replace(a: Path, b: Path) -> None:
+    try:
+        os.replace(a, b)
+    except OSError as exc:
+        raise busy_error(exc, b.name) or exc from exc
+
+
+def _merge(files: Path, staged: Path, dest: Path, rels: list[Path], backup: Path) -> None:
+    """Move staged files into an existing folder; on any failure put every replaced file
+    back and remove the added ones, so the folder is never left half-merged."""
+    done: list[tuple[Path, Path | None]] = []
+    made: list[list[Path]] = []
+    try:
+        for rel in rels:
+            target = dest / rel
+            if target.is_dir() or target.is_symlink():
+                raise _err(
+                    ErrorCategory.CONFLICT,
+                    "FILE_EXISTS",
+                    f"{rel.as_posix()} is a folder or link in {dest.name}",
+                    "Move it away, or copy to another --path.",
+                )
+            made.append(_mkdirs(files, target.parent))
+            saved = None
+            if target.exists():
+                saved = backup / rel
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                _replace(target, saved)
+            done.append((target, saved))
+            _replace(staged / rel, target)
+    except BaseException:
+        for target, saved in reversed(done):
+            if saved is not None and saved.exists():
+                os.replace(saved, target)
+            elif saved is None:
+                target.unlink(missing_ok=True)
+        for dirs in reversed(made):
+            _undo_dirs(dirs)
+        raise
+
+
 def copy_in(
     cat: Cat,
     tenant: TenantContext,
@@ -267,7 +310,7 @@ def copy_in(
     max_bytes: int,
     overwrite: bool = False,
 ) -> dict[str, Any]:
-    src, level = _source(cat, tenant, files, source)
+    src, level, area = _source(cat, tenant, files, source)
     rel = path or src.name
     dest, name = gate(cat, tenant, files, scope, rel, caller)
     if dest == folder(files, scope):
@@ -278,7 +321,8 @@ def copy_in(
             "Pass --path with a name inside the scope, e.g. inputs/data.",
         )
     override = check_classification(cat, name, level, allow)
-    if dest.exists() or dest.is_symlink():
+    exists = dest.exists() or dest.is_symlink()
+    if exists:
         free = _free(dest.name, lambda n: dest.with_name(n).exists())
         if not overwrite or dest.is_symlink() or dest.is_dir() != src.is_dir():
             raise _err(
@@ -288,9 +332,9 @@ def copy_in(
                 ("" if overwrite else "Pass --overwrite (overwrite=True) to replace it, or ")
                 + f"pass --path (path=) with a free name, e.g. {free[0]}.",
             )
-    pairs, skipped = _pairs(src, dest)
-    for s, _ in pairs:  # each file's real path, not only the folder's
-        _check_not_state(tenant, files, s, str(s))
+    pairs, skipped = _pairs(src)
+    for s, _ in pairs:  # each file's real path, by identity, not only the folder's
+        _where(tenant, s, str(s), area)
     total = _total(pairs)
     if total > max_bytes:
         raise _too_large(source, total, max_bytes)
@@ -304,21 +348,33 @@ def copy_in(
                     raise _too_large(source, None, max_bytes)
                 fo.write(chunk)
 
-    made = _mkdirs(files, dest) if src.is_dir() else []
-    copied = 0
-    try:
-        for s, t in pairs:
-            write_atomic(files, t, overwrite, lambda tmp, s=s: copy(s, tmp))
-            copied += 1
-    except BaseException:
-        if made:  # the folder is new: nothing of the user's is in it
-            shutil.rmtree(made[0], ignore_errors=True)
-        raise
+    if not src.is_dir():
+        write_atomic(files, dest, overwrite, lambda tmp: copy(src, tmp))
+    else:
+        # Stage the whole folder next to dest; only a complete copy lands in the scope.
+        tag = new_id()
+        staged = dest.with_name(f".{dest.name}.{tag}.staging")
+        backup = dest.with_name(f".{dest.name}.{tag}.backup")
+        made = _mkdirs(files, dest.parent)
+        try:
+            staged.mkdir(mode=0o700)
+            for s, r in pairs:
+                (staged / r).parent.mkdir(parents=True, exist_ok=True)
+                copy(s, staged / r)
+            if exists:
+                _merge(files, staged, dest, [r for _, r in pairs], backup)
+            else:
+                staged.rename(dest)
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+            shutil.rmtree(backup, ignore_errors=True)
+            if not dest.exists():
+                _undo_dirs(made)
     report: dict[str, Any] = {
         "from": source,
         "to": str(dest),
         "path": dest.relative_to(folder(files, scope)).as_posix(),
-        "files": copied,
+        "files": len(pairs),
         "bytes": max_bytes - budget[0],
         "classification": level,
     }

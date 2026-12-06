@@ -198,3 +198,79 @@ def test_overwrite(d, tmp_path):
     (folder / "b").write_bytes(b"3")
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), overwrite=True))
     assert (files() / "proj/f/a").read_bytes() == b"2" and (files() / "proj/f/b").exists()
+
+
+# -- review round 2 -------------------------------------------------------------------
+
+
+def _swapped_above(path):
+    """`path` with a folder above DEBOX_HOME spelled in the other case."""
+    home = debox_home()
+    rel = path.relative_to(home.parent)
+    return home.parent.parent / home.parent.name.swapcase() / rel
+
+
+@pytest.mark.parametrize("where", ["tenants", "other_files", "own_catalogs", "own_trash"])
+def test_case_variant_above_home_refused(d, where):
+    from debox.core.tenant import case_insensitive
+
+    if not case_insensitive(debox_home().parent):
+        pytest.skip("case-sensitive filesystem")
+    service.create(debox_home(), "other")
+    (debox_home() / "tenants/other/files/secret.txt").write_bytes(b"theirs")
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="a.txt"))["trash_id"]
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    acme = debox_home() / "tenants/acme"
+    source = {
+        "tenants": debox_home() / "tenants",
+        "other_files": debox_home() / "tenants/other/files",
+        "own_catalogs": acme / "catalogs",
+        "own_trash": acme / "temp/trash" / tid,
+    }[where]
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(_swapped_above(source)), path="x")
+    err(res, "OTHER_TENANT_PATH" if where == "other_files" else "DEBOX_STATE_PATH")
+    assert not (files() / "proj/x").exists()
+
+
+def test_case_variant_of_files_keeps_scope_level(d):
+    from debox.core.tenant import case_insensitive
+
+    if not case_insensitive(debox_home().parent):
+        pytest.skip("case-sensitive filesystem")
+    ok(d.dispatch("storage.create", scope="raw", classification="restricted"))
+    ok(d.dispatch("storage.write_file", b"1", scope="raw", path="a.csv"))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    acme = _swapped_above(debox_home() / "tenants/acme")
+    for src in (acme / "FILES/RAW/a.csv", acme / "FILES/raw"):
+        err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "CLASSIFICATION_BLOCKED")
+
+
+def test_overwrite_into_folder_rolls_back_on_failure(d, tmp_path, monkeypatch):
+    import os
+
+    src = tmp_path / "f"
+    src.mkdir()
+    (src / "a").write_bytes(b"old")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    (src / "a").write_bytes(b"new")
+    (src / "b").write_bytes(b"new")
+    (src / "sub").mkdir()
+    (src / "sub/c").write_bytes(b"new")
+    real = os.replace
+
+    def replace(a, b, *args, **kw):
+        if str(b).endswith(os.sep + "c"):
+            raise OSError("disk full")
+        return real(a, b, *args, **kw)
+
+    monkeypatch.setattr(os, "replace", replace)
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True)
+    assert not res.ok
+    monkeypatch.setattr(os, "replace", real)  # not undo(): that also drops DEBOX_HOME
+    dest = files() / "proj/f"
+    assert sorted(p.name for p in dest.iterdir()) == ["a"]
+    assert (dest / "a").read_bytes() == b"old"
+    assert sorted(p.name for p in (files() / "proj").iterdir() if p.name.startswith(".f")) == []

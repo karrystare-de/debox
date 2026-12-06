@@ -424,3 +424,49 @@ def test_failed_move_back_is_not_buried(d, monkeypatch):
     monkeypatch.undo()
     stranded = ok(d.dispatch("storage.trash_list"))["trash"]
     assert [i["kind"] for i in stranded] == ["stranded"]
+
+
+# -- review round 2 -------------------------------------------------------------------
+
+
+def test_whole_scope_records_strictest_level_and_round_trips(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.create", scope="work/hr", classification="restricted"))
+    tid = ok(d.dispatch("storage.trash", scope="work"))["trash_id"]
+    assert ok(d.dispatch("storage.trash_list"))["trash"][0]["level"] == "restricted"
+    ok(d.dispatch("storage.restore", trash_id=tid))
+    assert ok(d.dispatch("storage.show", scope="work/hr"))["classification"] == "restricted"
+
+
+def _strand(d, path="a.txt"):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path=path))
+    tid = ok(d.dispatch("storage.trash", scope="work", path=path))["trash_id"]
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme")) as cat:
+        cat.execute("DELETE FROM trash WHERE id = ?", (tid,))  # as after TRASH_STRANDED
+    return tid
+
+
+def test_restore_a_stranded_slot(d):
+    tid = _strand(d)
+    assert [i["kind"] for i in ok(d.dispatch("storage.trash_list"))["trash"]] == ["stranded"]
+    rep = ok(d.dispatch("storage.restore", trash_id=tid))
+    assert rep["kind"] == "stranded"
+    assert (files() / "work/a.txt").read_bytes() == b"x"
+    assert not (trash_dir() / tid).exists()
+    assert ok(d.dispatch("storage.trash_list"))["trash"] == []
+
+
+def test_restore_a_stranded_slot_conflict(d):
+    tid = _strand(d)
+    ok(d.dispatch("storage.write_file", b"new", scope="work", path="a.txt"))
+    err(d.dispatch("storage.restore", trash_id=tid), "RESTORE_CONFLICT")
+
+
+def test_gc_dry_run_and_list_report_stranded_and_leftovers(d):
+    tid = _strand(d)
+    (trash_dir() / "OLD.deleting").mkdir()
+    rep = ok(d.dispatch("storage.gc", dry_run=True))
+    assert rep["stranded"] == [tid] and rep["leftover_deleting"] == 1
+    rep = ok(d.dispatch("storage.trash_list"))
+    assert rep["leftover_deleting"] == 1

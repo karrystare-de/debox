@@ -19,9 +19,11 @@ from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
+from debox.core.paths import locate
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.scopes import (
     LAKE_OWNER,
+    LEVELS,
     Cat,
     _check_inside,
     _err,
@@ -151,7 +153,12 @@ def _whole(cat: Cat, files: Path, scope: str) -> tuple[Path, dict[str, Any], dic
     states = cat.rows(
         f"SELECT * FROM project_state WHERE scope IN ({','.join('?' * len(names))})", names
     )
-    snapshot = {"scopes": rows, "project_state": states, "had_folder": src.is_dir()}
+    snapshot = {
+        "scopes": rows,
+        "project_state": states,
+        "had_folder": src.is_dir(),
+        "levels": {r["name"]: scope_level(cat, r["name"]) for r in rows},
+    }
     report: dict[str, Any] = {
         "kind": "scope",
         "path": None,
@@ -180,7 +187,7 @@ def trash(
         if lake_table:
             raise _invalid("lake_table needs the table's path", "Pass path=TABLE.")
         src, snapshot, report = _whole(cat, files, scope)
-        level = scope_level(cat, scope)
+        level = max(snapshot["levels"].values(), key=LEVELS.index)  # strictest inside
     else:
         src, name = _locate(tenant, files, scope, rel)
         if src == folder(files, scope):
@@ -278,8 +285,11 @@ def trash(
     return {"trash_id": tid, **report, "restore": f"debox storage restore {tid}"}
 
 
-def _item(cat: Cat, tenant: TenantContext, tid: str) -> dict[str, Any]:
+def _item(cat: Cat, tenant: TenantContext, tid: str) -> dict[str, Any] | None:
+    """The trash row, or None for a stranded slot (no row, see TRASH_STRANDED)."""
     row = cat.one("SELECT * FROM trash WHERE id = ?", (tid,))
+    if row is None and any(s.name == tid for s, _ in _stranded(trash_root(tenant), set())):
+        return None
     if row is None:
         ids = [r["id"] for r in cat.rows("SELECT id FROM trash")]
         near = difflib.get_close_matches(tid.upper(), ids, n=1)
@@ -358,14 +368,38 @@ def restore(
     _check_as(as_)
     slot = trash_root(tenant) / tid
     data = slot / "data"
-    if item["kind"] == "scope":
+    if item is None:
+        report = _restore_stranded(tenant, files, tid, data)
+    elif item["kind"] == "scope":
         report = _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved)
     else:
         report = _restore_path(cat, tenant, files, item, data, as_, to, allow, caller)
     (slot / ORIGIN).unlink(missing_ok=True)
     with suppress(OSError):
         slot.rmdir()
-    return {"trash_id": tid, "kind": item["kind"], **report}
+    return {"trash_id": tid, "kind": item["kind"] if item else "stranded", **report}
+
+
+def _restore_stranded(tenant: TenantContext, files: Path, tid: str, data: Path) -> dict[str, Any]:
+    """Move a stranded slot's data back where its origin.json says it came from."""
+    origin = json.loads((data.parent / ORIGIN).read_text(encoding="utf-8"))
+    location = Path(origin["location"])
+    if locate(tenant.root.parent.parent, tenant.name, location.parent).area != "files":
+        raise _outside(str(location))
+    if _there(location):
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "RESTORE_CONFLICT",
+            f"{location} exists again",
+            f"Move the new one away and retry, or take the data from {data} by hand.",
+        )
+    made = _mkdirs(files, location.parent)
+    try:
+        _move(data, location, location.name)
+    except BaseException:
+        _undo_dirs(made)
+        raise
+    return {"scope": origin.get("scope"), "path": origin.get("path"), "location": str(location)}
 
 
 def _moved_back(dst: Path, data: Path, made: list[Path]) -> None:
@@ -417,7 +451,11 @@ def _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved) -> 
                     f"({', '.join('?' * len(s))})",
                     tuple(s.values()),
                 )
-            override = check_classification(cat, new, item["level"] or "internal", allow)
+            override = None
+            for r in snap["scopes"]:  # each restored scope keeps the level it had
+                level = snap.get("levels", {}).get(r["name"]) or item["level"] or "internal"
+                name = new + r["name"][len(old) :]
+                override = check_classification(cat, name, level, allow) or override
             cat.execute("DELETE FROM trash WHERE id = ?", (item["id"],))
             made = _mkdirs(files, dst.parent)
             if data.is_dir():
@@ -495,7 +533,7 @@ def _in(scope: str | None, name: str | None) -> bool:
 def trash_list(cat: Cat, tenant: TenantContext, scope: str | None = None) -> dict[str, Any]:
     now = datetime.now(UTC)
     rows = cat.rows(
-        "SELECT id AS trash_id, scope, relative_path AS path, kind, bytes, deleted_at "
+        "SELECT id AS trash_id, scope, relative_path AS path, kind, bytes, level, deleted_at "
         "FROM trash ORDER BY deleted_at, id"
     )
     known = {r["trash_id"] for r in rows}
@@ -505,15 +543,7 @@ def trash_list(cat: Cat, tenant: TenantContext, scope: str | None = None) -> dic
         if _in(scope, r["scope"])
     ]
     root = trash_root(tenant)
-    stranded = [
-        s
-        for s in (sorted(root.iterdir()) if root.is_dir() else [])
-        if s.name not in known and not s.name.endswith(DELETING) and _there(s / "data")
-    ]
-    for s in stranded:  # moved to the trash but never recorded (see TRASH_STRANDED)
-        origin: dict[str, Any] = {}
-        with suppress(OSError, ValueError):
-            origin = json.loads((s / ORIGIN).read_text(encoding="utf-8"))
+    for s, origin in _stranded(root, known):
         if _in(scope, origin.get("scope")):
             mtime = datetime.fromtimestamp(s.stat().st_mtime, UTC)
             items.append(
@@ -523,17 +553,38 @@ def trash_list(cat: Cat, tenant: TenantContext, scope: str | None = None) -> dic
                     "path": origin.get("path"),
                     "kind": "stranded",
                     "bytes": _size(s / "data"),
+                    "level": None,
                     "deleted_at": mtime.isoformat(timespec="seconds"),
                     "age": _age((now - mtime).total_seconds()),
                 }
             )
     report: dict[str, Any] = {"trash": items, "total_bytes": sum(i["bytes"] for i in items)}
+    notes = []
     if any(i["kind"] == "stranded" for i in items):
-        report["note"] = (
-            f"stranded items are not restorable by debox: move {root}/<id>/data back by hand "
-            f"(its {ORIGIN} says where it came from)"
-        )
+        notes.append("stranded items go back with: debox storage restore ID")
+    if leftovers := _leftovers(root):
+        report["leftover_deleting"] = leftovers
+        notes.append(f"{leftovers} half-emptied folder(s) are removed by the next gc")
+    if notes:
+        report["note"] = "; ".join(notes)
     return report
+
+
+def _stranded(root: Path, known: set[str]) -> list[tuple[Path, dict[str, Any]]]:
+    """Slots moved to the trash but never recorded (see TRASH_STRANDED), with their origin."""
+    out = []
+    for s in sorted(root.iterdir()) if root.is_dir() else []:
+        if s.name in known or s.name.endswith(DELETING) or not _there(s / "data"):
+            continue
+        origin: dict[str, Any] = {}
+        with suppress(OSError, ValueError):
+            origin = json.loads((s / ORIGIN).read_text(encoding="utf-8"))
+        out.append((s, origin))
+    return out
+
+
+def _leftovers(root: Path) -> int:
+    return len(list(root.glob(f"*{DELETING}"))) if root.is_dir() else 0
 
 
 def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[str, Any]:
@@ -554,10 +605,17 @@ def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[
             (cutoff,),
         )
     ]
-    if dry_run:
-        total = sum(i["bytes"] for i in items)
-        return {"older_than": older_than, "items": items, "total_bytes": total, "dry_run": True}
     root = trash_root(tenant)
+    if dry_run:
+        known = {r["id"] for r in cat.rows("SELECT id FROM trash")}
+        return {
+            "older_than": older_than,
+            "items": items,
+            "total_bytes": sum(i["bytes"] for i in items),
+            "stranded": [s.name for s, _ in _stranded(root, known)],
+            "leftover_deleting": _leftovers(root),
+            "dry_run": True,
+        }
     for leftover in root.glob(f"*{DELETING}"):  # an earlier gc stopped halfway
         shutil.rmtree(leftover, ignore_errors=True)
     emptied, skipped = [], []

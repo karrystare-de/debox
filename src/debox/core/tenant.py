@@ -11,6 +11,7 @@ from pathlib import Path
 from debox.core.catalog import Catalog
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.names import is_reserved
+from debox.core.paths import locate
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 NAME_RULE = "^[a-z0-9][a-z0-9_-]{0,99}$"
@@ -141,25 +142,4 @@ def case_insensitive(folder: Path) -> bool:
 
 
 def path_in_other_tenant(home: Path, ctx: TenantContext, path: Path) -> bool:
-    tenants = home / "tenants"
-    insensitive = case_insensitive(tenants)
-    resolved = Path(path).resolve()
-    # Walk up to the existing ancestor, remembering the missing tail (outermost first).
-    tail: list[str] = []
-    cur = resolved
-    while not cur.exists() and cur != cur.parent:
-        tail.insert(0, cur.name)
-        cur = cur.parent
-    # Compare by file identity, never by spelling, so Tenants/ or TENANTS/ cannot slip by.
-    for anc in (cur, *cur.parents):
-        if _same(anc, tenants):
-            child = tail[0] if tail else None
-            if child is None:
-                return False
-            return not _names_equal(child, ctx.name, insensitive)
-        if anc.parent.exists() and _same(anc.parent, tenants):
-            own = tenants / ctx.name
-            return not (
-                _same(anc, own) if own.exists() else _names_equal(anc.name, ctx.name, insensitive)
-            )
-    return False
+    return locate(home, ctx.name, path).area == "tenant"
