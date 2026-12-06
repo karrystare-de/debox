@@ -23,18 +23,20 @@ class _HasCatalogPath(Protocol):
     def catalog_path(self, name: str) -> Path: ...
 
 
-def _busy(exc: sqlite3.OperationalError) -> DeboxError | None:
+def _busy(exc: sqlite3.OperationalError, path: Path) -> DeboxError | None:
     if "locked" in str(exc) or "busy" in str(exc):
         return DeboxError(
             ErrorCategory.RESOURCE,
             "CATALOG_BUSY",
-            "the catalog is locked by another process",
+            f"{path.name} is locked by another process",
             "another debox process is writing; retry",
         )
     return None
 
 
 class Catalog:
+    """One SQLite catalog file. One connection per thread (check_same_thread)."""
+
     NAME: str = ""
     MIGRATIONS: tuple[str, ...] = ()
 
@@ -69,14 +71,29 @@ class Catalog:
             self._enable_wal(con)
             while self._migrate_one(con):
                 pass
-        except sqlite3.OperationalError as exc:
+        except sqlite3.DatabaseError as exc:
             con.close()
-            raise _busy(exc) or exc from exc
+            raise self._open_error(exc) from exc
         except BaseException:
             con.close()
             raise
         self._con = con
         return con
+
+    def _open_error(self, exc: sqlite3.DatabaseError) -> DeboxError:
+        if isinstance(exc, sqlite3.OperationalError):
+            return _busy(exc, self.path) or DeboxError(
+                ErrorCategory.RESOURCE,
+                "CATALOG_UNAVAILABLE",
+                f"cannot open {self.path.name}: {exc}",
+                f"check disk space and permissions for {self.path}",
+            )
+        return DeboxError(
+            ErrorCategory.INTERNAL,
+            "CATALOG_CORRUPT",
+            f"{self.path.name} is not a readable catalog: {exc}",
+            f"move {self.path} aside or restore a backup (debox backup restore)",
+        )
 
     def close(self) -> None:
         if self._con is not None:
@@ -112,7 +129,19 @@ class Catalog:
             if version == len(self.migrations):
                 con.execute("COMMIT")
                 return False
-            con.executescript(f"{self.migrations[version]};\nPRAGMA user_version = {version + 1};")
+            try:
+                con.executescript(
+                    f"{self.migrations[version]};\nPRAGMA user_version = {version + 1};"
+                )
+            except sqlite3.Error as exc:
+                if _busy(exc, self.path) if isinstance(exc, sqlite3.OperationalError) else None:
+                    raise
+                raise DeboxError(
+                    ErrorCategory.INTERNAL,
+                    "CATALOG_MIGRATION_FAILED",
+                    f"{self.path.name} migration {version + 1} failed: {exc}",
+                    "this is a debox bug; report it with this message",
+                ) from exc
             con.execute("COMMIT")
             return True
         except BaseException:
@@ -130,7 +159,7 @@ class Catalog:
         try:
             con.execute("BEGIN IMMEDIATE")
         except sqlite3.OperationalError as exc:
-            raise _busy(exc) or exc from exc
+            raise _busy(exc, self.path) or exc from exc
         self._in_tx = True
         try:
             yield
@@ -146,7 +175,7 @@ class Catalog:
         try:
             return self.open().execute(sql, tuple(args))
         except sqlite3.OperationalError as exc:
-            raise _busy(exc) or exc from exc
+            raise _busy(exc, self.path) or exc from exc
 
     def execute(self, sql: str, args: Sequence[Any] = ()) -> None:
         self._run(sql, args).close()

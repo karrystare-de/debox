@@ -101,3 +101,48 @@ def test_lazy_open_idempotent_and_for_tenant(tmp_path: Path) -> None:
     cat.open()
     assert (tmp_path / "sub.sqlite").exists()
     cat.close()
+
+
+def test_corrupt_file(tmp_path: Path) -> None:
+    path = tmp_path / "c.sqlite"
+    path.write_bytes(b"this is not a sqlite database at all" * 10)
+    with pytest.raises(DeboxError) as ei:
+        Catalog(path, MIGRATIONS).open()
+    assert ei.value.code == "CATALOG_CORRUPT"
+    assert "c.sqlite" in ei.value.message
+    assert ei.value.hint == f"move {path} aside or restore a backup (debox backup restore)"
+
+
+def test_migration_failure_names_file_and_number(tmp_path: Path) -> None:
+    cat = Catalog(tmp_path / "c.sqlite", ("CREATE TABLE a (id INTEGER)", "NOT VALID SQL"))
+    with pytest.raises(DeboxError) as ei:
+        cat.open()
+    assert ei.value.code == "CATALOG_MIGRATION_FAILED"
+    assert "c.sqlite" in ei.value.message and "2" in ei.value.message
+    assert isinstance(ei.value.__cause__, sqlite3.Error)
+
+
+def test_busy_message_names_file(tmp_path: Path) -> None:
+    path = tmp_path / "c.sqlite"
+    with Catalog(path, MIGRATIONS) as cat:
+        cat.execute("PRAGMA busy_timeout = 50")
+        other = sqlite3.connect(path, autocommit=True)
+        other.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(DeboxError) as ei:
+                cat.execute("INSERT INTO a (v) VALUES ('x')")
+            assert "c.sqlite" in ei.value.message
+        finally:
+            other.close()
+
+
+def test_other_operational_error_unavailable(tmp_path: Path, monkeypatch) -> None:
+    def boom(con: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(Catalog, "_enable_wal", staticmethod(boom))
+    with pytest.raises(DeboxError) as ei:
+        Catalog(tmp_path / "c.sqlite", MIGRATIONS).open()
+    assert ei.value.code == "CATALOG_UNAVAILABLE"
+    assert ei.value.category.value == "RESOURCE"
+    assert "c.sqlite" in ei.value.message
