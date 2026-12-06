@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 
 [[package]]
@@ -371,6 +371,7 @@ source = { editable = "." }
 
 [package.optional-dependencies]
 data = [
+    { name = "defusedxml" },
     { name = "deltalake" },
     { name = "duckdb" },
     { name = "openpyxl" },
@@ -410,6 +411,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "debox-kit", marker = "extra == 'toolkit'", editable = "toolkit" },
+    { name = "defusedxml", marker = "extra == 'data'", specifier = ">=0.7" },
     { name = "deltalake", marker = "extra == 'data'", specifier = ">=1.7" },
     { name = "duckdb", marker = "extra == 'data'", specifier = ">=1.1" },
     { name = "exchangelib", marker = "extra == 'mail'", specifier = ">=5.5" },

@@ -1,8 +1,81 @@
 # debox
 
+> **Rewrite in progress.** debox is being rebuilt on branch `rewrite/foundation`; each phase lands through a `phase/*` branch. The design is
+> in [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
+> The text below describes the old code (still readable with `git show main:<path>`) and is
+> rewritten in the final PR.
+
 A portable data engineering toolbox: small, independently useful CLI tools and Python
-libraries that share versioned, machine-readable contracts. Design docs live in
-[`docs/proposal/`](docs/proposal/design-proposal.md).
+libraries that share versioned, machine-readable contracts. Design: [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
+
+## CLI and Python session (rewrite)
+
+What works on the rewrite branch today: tenants, the generated CLI and the Python session.
+Other commands in this README are from the old code and come back phase by phase.
+
+```sh
+uv run debox tenant create acme      # then: tenant list | show | archive | unarchive
+uv run debox tenant list --json      # --json prints the result contract on any command
+uv run debox --tenant acme <group> <operation> --help
+uv run debox doctor                  # every module's checks with fixes ("no checks yet" for now)
+```
+
+Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
+required values are asked for (choices numbered, secrets hidden); a secret flag also takes
+`-` to type it hidden or read one line from stdin. Run-id arguments accept `@last-run`;
+name arguments accept `@last`: the newest artifact of that type a run touched (for a
+scope argument, the newest scope, project or lake).
+
+**Artifacts:** every scope storage makes is registered as an artifact (`scope`, `project`
+or `lake`; its id is the scope's id), and the run that made or changed it lists it. Rename
+and move follow it, trash archives it, restore reactivates it and `storage gc` removes it.
+Anyone can tag, describe, archive and link artifacts; only the module that registered one
+renames or removes it. Links go to another artifact or to a run (`run:RUN_ID`).
+
+```sh
+uv run debox artifacts find --text finance            # name, description, tags; any case
+uv run debox artifacts get work/q3                    # an id, its first characters or a name
+uv run debox artifacts tag @last finance,q3
+uv run debox artifacts link sales derived_from work/q3
+uv run debox artifacts related work/q3 --depth 2     # links both ways as a small tree
+uv run debox artifacts unlink sales derived_from work/q3   # or a link id prefix
+uv run debox artifacts doctor                        # lists what --repair would fix
+uv run debox artifacts doctor --repair               # drop broken links, sync scopes
+```
+
+**Run history:** every operation run in a tenant is recorded in its `catalogs/runs.sqlite`
+(params with secrets, bind values and task arguments redacted). Results are not kept:
+only the status, error codes, artifacts and a few counts the operation chooses; never
+messages, file lines or paths. A run whose process died shows as `interrupted`; `debox
+doctor` counts those and lists runs still going after 24h. `runs gc` removes every run
+past its cutoff, running or not.
+
+```sh
+uv run debox runs list                       # top-level runs, newest first, with child counts
+uv run debox runs list --all                 # child runs too
+uv run debox runs list storage --failed --since 2d   # operation prefix, filters
+uv run debox runs show @last-run             # params, result codes and child runs as a tree
+uv run debox runs gc --older-than 90d --dry-run
+```
+
+**Exit codes:** 0 ok, 2 invalid input, 3 not found, 4 permission, 5 partial (or quality),
+1 anything else, 130 interrupted.
+
+**Shell completion:** `eval "$(debox completion bash)"` in `~/.bashrc`,
+`eval "$(debox completion zsh)"` in `~/.zshrc`, or
+`debox completion powershell | Out-String | Invoke-Expression` in your PowerShell `$PROFILE`.
+It completes commands, flags, choices and tenant names.
+
+**Python session:** the same operations, with signatures and docstrings for `?` and Tab in
+Jupyter. Results are `Item` (a record) or `Rows` (records, shown as a table, with
+`.to_arrow()` and `.to_pandas()`); a failure raises `OperationError` with its hint.
+
+```python
+import debox
+
+with debox.session("acme") as s:  # tenant: argument, else DEBOX_TENANT, else the only one
+    s.tenant.list()
+```
 
 ## Setup
 
@@ -72,30 +145,58 @@ scope.
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 
 ```sh
-debox storage create project jobs/fx --purpose "Monthly FX load" --dep httpx \
-  --task "run=python -m fx" --env FX_BASE=EUR --secret API=fx-api [--python 3.12]
+debox storage create jobs/fx --kind project \
+  --project '{"purpose": "Monthly FX load", "dependencies": ["httpx"],
+              "tasks": {"run": "python -m fx"}, "env": {"FX_BASE": "EUR"},
+              "secrets": {"API": "fx-api"}}'
 ```
 
-Creating one writes the whole layout: `pyproject.toml`, `.python-version`, `README.md`,
-`.gitignore`, `src/<package>/__init__.py` and empty `inputs/`, `outputs/` and `notebooks/`
-(the first two are git-ignored). Then it runs `git init` and commits those files, so a fresh
-project has nothing unsaved (in a folder that is already a git repo, debox commits nothing). Files that already exist are kept as they are (`FILES_KEPT`), and
-an empty purpose is filled from `pyproject.toml` or the README. From then on `pyproject.toml`
-is the project's settings, yours to edit: `[tool.debox.tasks]` (for `storage run --task`),
-`[tool.debox.env]` (variables, never secrets) and `[tool.debox.secrets]` (a variable prefix
-→ a vault profile: `API = "fx-api"` gives `API_HOST`, `API_PASSWORD` and the rest).
-`storage run` passes all three to the process. Because `pyproject.toml` is project code (a run
-or a `git pull` can change it), it may only use vault profiles approved through debox: the
-ones given at create, or after `debox storage approve-secrets SCOPE` once you've checked
-them (`SECRET_NOT_APPROVED` otherwise). Approvals live in debox's state, never in the project.
-Names debox owns (`DEBOX_*`, `UV_*`, and `PATH`, `HOME` and the other variables storage run
-passes through) can't be set, and no secret prefix may overwrite another's variables. `storage show` adds git state, runtime and disk use split into environment,
-git-ignored data and code. Projects hold plain folders only (no child scopes), `.venv`,
-`node_modules` and `__pycache__` are never searched, and deleting a project with
-uncommitted changes, commits on no remote, stashes or git-ignored files needs
-`--force` (so does one where git can't answer); a running project can't be deleted.
-debox keeps its own records for a project in `$DEBOX_HOME/state/projects/`, never inside
-the project folder.
+Creating one writes `pyproject.toml`, `.python-version`, `README.md`, `.gitignore`,
+`src/<package>/__init__.py` and `inputs/`, `outputs/` and `notebooks/` (each with a
+`.gitkeep`; the contents of `inputs/` and `outputs/` and `.venv/` are git-ignored); files that
+already exist are kept (`kept` in the report). If debox made the repo, it runs `git init` and
+commits those files as `debox <debox@localhost>` (no git config needed), so a fresh project
+has nothing unsaved; in a folder that is already a repo it commits nothing. Without git the
+project is made anyway, with a note. If anything fails, what the create made is removed.
+
+From then on `pyproject.toml` is the project's settings, yours to edit:
+`[tool.debox.tasks]`, `[tool.debox.env]` (plain variables) and `[tool.debox.secrets]` (a
+variable prefix -> a vault profile). Names debox owns or that change how Python starts
+(`DEBOX_*`, `UV_*`, `PYTHON*`, `LD_*`, `DYLD_*`, `PATH`, `HOME`, `TEMP` and the other
+passed-through variables) can't be set, and no secret prefix may overwrite another variable.
+`debox storage show SCOPE` adds the tasks, the secrets asked for and approved, the scaffold
+commit, the branch and HEAD, and how many unsaved items there are.
+
+`debox storage run SCOPE TASK [-- --day 1]` (or `--args '["--day", "1"]'`; without TASK it
+asks in a terminal and lists the tasks elsewhere; Tab completes task names) runs a task with `uv run` in the
+project's own environment (`uv` must be installed; `NOT_INSTALLED` says how). The process
+gets a **clean environment**: only `PATH` (without debox's own `bin`), `HOME` and the
+Windows and locale basics, `TEMP`/`TMP`/`TMPDIR` in the tenant's
+`temp/projects/<id>/`, your proxy, certificate and uv index settings (`HTTP(S)_PROXY`,
+`NO_PROXY`, `SSL_CERT_FILE`, `UV_INDEX_URL`, `UV_CACHE_DIR` and the like), the project's
+`env` and its approved secrets. No `DEBOX_*` variable
+reaches it, and debox is not on its path (also no folder holding a `debox` command, such
+as one installed with `uv tool`). Secret values reach only the process, never run history. Output goes to your terminal; a non-zero exit is
+`TASK_FAILED`.
+
+Because `pyproject.toml` is project code, its secrets are used only once approved: `debox
+storage approve_secrets SCOPE` lists the profiles and asks in a terminal; scripts and
+notebooks pass `--confirm` (`confirm=True`). The report shows the previous and the new
+approvals, and a changed `[tool.debox.secrets]` needs a new approval (`SECRET_NOT_APPROVED`).
+Approvals live in debox's catalog, never in the project. Anything that can run debox in your
+main workspace can approve: the boundary prevents mistakes, it is not a sandbox. Secret
+values come from the vault module (*rewrite in progress: until it lands, a task that uses
+secrets is refused with `NOT_AVAILABLE`; tasks without secrets run*).
+
+Trashing a project (or a scope holding one) with work that exists only there is refused with
+`PROJECT_HAS_WORK`, naming what was found: commits other than the scaffold commit, other
+branches, tags, stashes, a detached HEAD, linked worktrees, and changed, untracked or
+git-ignored files, including commits only the reflog still reaches. `.venv` and caches
+don't count; an untracked `uv.lock` and files in `inputs/` are listed as `rebuildable` and
+don't block. `--dry-run` lists it all; `--force` trashes anyway (`storage restore` brings it
+back). A project whose notebook is running is refused (`PROJECT_NOTEBOOK_RUNNING`) unless
+`--force`, which stops the notebook first. Without git, or in a repo debox did not make,
+anything there counts, so trashing needs `--force`.
 
 A scope can also be a **lake** (`storage create lake SCOPE [--alias A] [--classification C]`):
 a folder whose direct sub-folders are Delta tables, plus a `lake.toml` debox writes so the
@@ -112,23 +213,19 @@ becomes `2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes 
 one. Like projects, lakes hold plain folders only. Deleting the scope deletes its tables;
 nothing about them is kept anywhere else.
 
-From Python, `debox.Storage()` does the same with typed configs:
+From Python the same operations take typed configs:
 
 ```python
-from debox import LakeConfig, ProjectConfig, Storage
+import debox
+from debox.storage.configs import ProjectConfig
 
-st = Storage()
-st.create_lake("work/sales", LakeConfig(alias="sales", classification="confidential"))
-st.create_project(
-    "jobs/fx",
-    ProjectConfig(
-        dependencies=("httpx",),
-        tasks={"run": "python -m fx"},
-        env={"FX_BASE": "EUR"},
-        secrets={"API": "fx-api"},
-    ),
-)
-st.show("jobs/fx")  # git state, runtime, disk use and the settings storage run will use
+with debox.session() as s:
+    s.storage.create(
+        scope="jobs/fx",
+        kind="project",
+        project=ProjectConfig(tasks={"run": "python -m fx"}, env={"FX_BASE": "EUR"}),
+    )
+    s.storage.run(scope="jobs/fx", task="run")
 ```
 
 Two built-in scopes are created the first time debox needs them: `duckdb` (the DuckDB scratch
@@ -173,15 +270,24 @@ by the data (a failed cast, a duplicate key) keeps only its type, since DuckDB q
 values. Scratch queries may not change the lake views themselves (`LAKE_VIEWS_CHANGED`). A session sees other
 sessions' new commits after `lake refresh`.
 
-**Notebook.** `run.sh` (Linux, macOS) or `run.bat` (Windows) opens debox in a notebook with
-the folder you start it from as the debox home: run it from your work folder, for example
-`cd ~/work && ~/src/debox/run.sh`. It sets `DEBOX_HOME` to that folder, points `TEMP`, `TMP`
-and `TMPDIR` at its `temp/` sub-folder, and runs `debox notebook --wait`, which starts
-JupyterLab on the built-in `workspace` scope until you press Ctrl-C (a folder inside the debox
-source tree is refused). Without `--wait`, `debox notebook` starts the server in the background
-and logs to `logs/runs/` (the log holds the server's login URL with its token; it stays in
-your debox home). The notebook is blank and runs in debox's own environment; reach
-your data as you need it:
+**Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
+notebook for one tenant, with the folder you start it from as the debox home: run it from your
+work folder, for example `cd ~/work && ~/src/debox/run.sh acme`. TENANT may be left out when
+exactly one tenant exists or `DEBOX_TENANT` is set; a wrong name stops the script with the fix.
+It sets `DEBOX_HOME` to that folder and `DEBOX_TENANT`, points `TEMP`, `TMP` and `TMPDIR` at
+`tenants/<tenant>/temp/`, and runs `debox notebook start --wait`, which runs JupyterLab in the
+`notebooks` scope (`files/notebooks/`, owned by the notebook module) until you press Ctrl-C.
+
+`debox notebook start [--port N]` starts it in the background instead (needs `uv sync
+--extra notebook`, else `NOT_INSTALLED`): it prints the login URL with its token to the
+terminal only, while the result shows the URL without it; a second `start` reuses the running
+server (and says so if you asked for another port). `debox notebook list` shows the running servers (pid, port, URL) and `debox notebook
+stop` stops them. The server runs in debox's own environment with `DEBOX_HOME`,
+`DEBOX_TENANT`, `DEBOX_ENVIRONMENT` (when the session has one; `debox.session()` reads it
+like `DEBOX_TENANT`) and the tenant's temp folder, so `debox.session()` in a notebook opens
+the same tenant.
+
+*Rewrite in progress: the rest of this section describes the old code.*
 
 ```python
 from debox import Datasets
@@ -194,19 +300,8 @@ ds.history("sales.orders_clean")
 ds.read("sales.orders", version=3)
 ```
 
-Notebooks are saved without outputs while the workspace scope is classified `internal` or
+Notebooks are saved without outputs while the `notebooks` scope is classified `internal` or
 above (its default); execution counts are always cleared.
-
-`storage run SCOPE [--task NAME] [--timeout S] [--in SUBDIR] [--secrets PROFILE...] -- CMD...`
-runs a command in the project's own uv runtime as a separate process: no `DEBOX_*`
-variables and nothing of debox's environment reach it. Tasks come from `[tool.debox.tasks]`
-in `pyproject.toml`; `--secrets` hands a vault profile's fields to that one process as
-`DEBOX_SECRET_<NAME>_<FIELD>` (only the names are recorded, and password-like arguments are masked
-in run history). Output goes to `$DEBOX_HOME/logs/runs/<run_id>.log`; the run records the
-files it created, changed or deleted. Ctrl-C or the timeout kills the whole process tree.
-`storage runs SCOPE` lists a project's runs, `storage show SCOPE --files` says which run
-produced each file, and `storage status SCOPE` lists changes since the last run, files of
-unknown origin, stale inputs and git's uncommitted work.
 
 Data reaches a project only by copy: `storage copy-in SCOPE rates@3` (a dataset version) or
 `storage copy-in SCOPE downloads:bank/stmt.csv` (a file or folder in a folder scope) copies
@@ -216,13 +311,10 @@ restricted data is refused into a project with a git remote unless `--allow-clas
 `storage status` lists inputs whose dataset has a newer version; `storage copy-in SCOPE
 --refresh` re-copies them. Results go back with `file ingest SCOPE --glob 'outputs/*.parquet' --dataset NAME`.
 
-`storage notebook SCOPE` opens JupyterLab on a project. The server comes from debox's
-`notebook` extra, but the only kernel it offers is the project's own environment (`uv run
---with ipykernel`, offline first). Terminals are off and notebooks are saved without
-outputs, because project notebooks are committed. `storage sync SCOPE` runs `uv sync` and
-reports the Python version and whether `uv.lock` is current; `storage open SCOPE [--editor
-code]` opens the folder in an editor. In Python: `Workspace.run_in(...)` and
-`Workspace.open_project(...)`.
+`debox storage notebook SCOPE [--port N] [--wait]` starts JupyterLab inside the project's own
+uv environment (`uv run --with jupyterlab`), with the same clean environment as `storage run`:
+no `DEBOX_*`, no debox, only the approved secrets. The project reaches no debox data; bring
+data in with `storage copy_in`. `--stop` stops the project's servers.
 
 `debox items` keeps the pile findable. `items recent [--kind K] [--scope S]` lists the
 profiles, saved queries, scopes, datasets and workspaces you used last (read from the run
@@ -354,8 +446,8 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `connections/postgres/` | PostgreSQL setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
-| `docs/proposal/` | Proposal, design notes and decisions |
-| `docs/plans/` | Implementation plans |
+| `docs/superpowers/specs/` | Design specs (newest only) |
+| `docs/superpowers/plans/` | Implementation plans (newest only) |
 
 Other directories from the design proposal (`tools/`, `components/`,
 `apps/`, `notebooks/`) are added as the first assets land.

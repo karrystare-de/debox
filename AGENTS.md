@@ -6,9 +6,8 @@ request in the conversation conflicts with it, ask, then do what the person says
 
 ## Read first
 
-- Design: `docs/proposal/design-proposal.md` and the proposal it links for your area.
-- Plans: `docs/plans/` (whole product) and `docs/superpowers/plans/` (per feature);
-  specs in `docs/superpowers/specs/`.
+- Design: `docs/superpowers/specs/2026-12-06-foundation-design.md` (and the pipeline spec it links).
+- Plan: `docs/superpowers/plans/2026-12-06-foundation.md`.
 - Setup and layout: `README.md`. Toolkit: `toolkit/README.md`, `toolkit/tools/README.md`,
   `toolkit/template/README.md`.
 - Read the code you will touch and its tests before you change it. Copy the closest existing
@@ -16,51 +15,51 @@ request in the conversation conflicts with it, ask, then do what the person says
 
 ## Architecture rules (never break these)
 
-- **Every call goes through a handler and the Dispatcher.** This covers CLI commands, direct
-  command line calls, library calls from notebooks or scripts (`debox.run`, `debox.session`)
-  and anything else that runs an operation. The only exception is unit tests, which may drive
-  a handler or call internals directly. This lets the Dispatcher see and manage what is
-  active, and makes lifecycle management automatic.
-- **Handlers have a proper lifecycle.** Subclass `debox.runtime.Handler`, give it a stable
-  `name` (`<area>.<operation>`), and implement the hooks:
-  - `on_init(context)`: validate settings and drivers, open long-lived resources. Raise
-    `HandlerError` with `INVALID_INPUT` or `UNSUPPORTED` to refuse before any work runs.
-  - `on_handle(request)`: do the work and return an `Outcome` (status, metrics, warnings,
-    errors, artifacts, plus an operation-specific `report`). Raise `HandlerError` for expected
-    failures.
-  - `on_shutdown()`: release resources. It must tolerate a partial init, because it also runs
-    when `on_init` fails.
-  - Never call the hooks yourself. `init`, `handle` and `shutdown` enforce the tracked state
-    machine (created, initializing, ready, busy, stopping, stopped, failed).
-- **Register every handler** in `debox.handlers.build_dispatcher` (or a `register(dispatcher)`
-  function it calls). A CLI subcommand only maps arguments to an operation name and params and
-  dispatches; it holds no business logic.
-- **Errors are safe to persist.** `HandlerError` messages and results carry no credentials,
-  connection strings or bind values. Unexpected exceptions are reported by type name only.
-- **Contracts are versioned.** Machine-readable outputs follow `debox.contracts`. Readers
-  ignore unknown fields and reject other schema versions. Adding an optional field is fine;
-  removing a field or changing its meaning needs a new schema version.
-- **Git holds fresh source only.** Code, tests, synthetic fixtures, docs and pristine
-  templates. Never commit state that `debox init` or use creates (profiles, registries,
-  queries, recipes, mappings, workspaces, datasets, snapshots, asset records, logs, backups).
-  It lives in `DEBOX_HOME`. Tools never write into the source tree at runtime.
+Design: `docs/superpowers/specs/2026-12-06-foundation-design.md`. The old code stays readable
+with `git show main:<path>`.
 
-## Modules, interfaces and dependency injection
+- **Every call goes through a handler and the Dispatcher** (CLI, notebooks, scripts, sessions).
+  Only unit tests may drive a handler or internals directly.
+- **Handlers have a lifecycle.** Subclass `debox.runtime.Handler`, give it a stable
+  `<module>.<operation>` name, a `params_cls`, a `safety_tier` and a `module`. Implement
+  `on_init`, `on_handle` and `on_shutdown` (it must tolerate a partial init). Never call the
+  hooks yourself. Raise `HandlerError` for expected failures; give it a `hint` that says how to fix it.
+- **Params and configs are typed.** Every operation takes keyword-only `Params`
+  (refused with `INVALID_PARAMS` on unknown, missing or mistyped keys). Every module and engine has a
+  frozen `kw_only` `Config`. There is no settings file.
+- **Errors are safe to persist.** No credentials, connection strings or bound values in results,
+  messages, run history or logs.
+- **Contracts are versioned** (`debox.contracts`). Readers ignore unknown fields and reject other
+  schema versions; removing or changing a field needs a new schema version.
+- **Git holds fresh source only.** State lives under `DEBOX_HOME`
+  (`tenants.sqlite`, `tenants/<t>/{catalogs/<module>.sqlite, files/, temp/}`), never in the repo.
 
-- Every external system (database, file transfer, mail, HTTP API, file format, and any new
-  service) is a module under `src/debox/modules/<module>/` with `handlers.py` and `cli.py`.
-  When it has more than one engine, it defines an interface in `adapter.py` and puts each
-  engine in `src/debox/modules/<module>/types/<platform>/`. Example: `DatabaseAdapter` with
-  `types/oracle`, `types/postgres`, `types/sqlite`.
-- Handlers are engine-neutral (`db.<operation>`, engine chosen by the `platform` param) and
-  receive adapters by constructor injection from `build_dispatcher(adapters=...)`.
-- Never import a driver or an engine package from a handler or a CLI module. Engine code
-  lives in the adapter and its capability components (`Protocol` classes such as
-  `ConnectionProbe`, `CatalogCollector`).
-- Import optional drivers lazily inside the adapter, so `--help` and unrelated commands work
-  without the extra installed.
-- New non-source areas follow the same shape: `src/debox/<area>/` with core functions,
-  `handlers.py` (`register(dispatcher, ...)`) and `cli.py` (`register(subparsers)`).
+## Core packages and modules
+
+- Core packages: `debox.core` (catalog, config, params, tenant, ids), `debox.runtime`
+  (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a module may import.
+- A module lives in `src/debox/<module>/` and exports `MODULE` (a `ModuleSpec`: name,
+  `config_cls`, `handlers`, `owns_scope`, `artifact_types`, `connector_configs`). Engines live in
+  `<module>/types/<engine>/`.
+- Create tenants with `debox tenant create NAME`; every other operation runs in a tenant.
+
+## Import boundary (enforced by `tests/unit/core/test_architecture.py`)
+
+- A module imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`. Another
+  module is reached through child dispatch (`context.dispatch`), never by import.
+- Drivers (`oracledb psycopg paramiko exchangelib keyring deltalake duckdb`) are imported only in
+  `<module>/types/<engine>/`. `keyring` only in `vault`; `deltalake` and `duckdb` only in
+  `dataset` and `pipeline`. Import drivers lazily.
+- `debox.cli` and `debox.api` import only each module's `cli` and `facade` submodules and `MODULE`.
+- The checker is `scripts/architecture.py`; run it with `uv run python scripts/architecture.py`.
+
+## Quality of life is a requirement
+
+Every operation meets the QoL baseline: errors say how to fix them (`hint`, close-name
+suggestions), optional things have defaults, missing params are prompted for in a terminal,
+`--json` everywhere, shell completion, `@last` / `@last-run`, notebook niceties
+(`_repr_html_`, `to_arrow()`, real signatures), `dry_run=True` for multi-item changes, and
+`debox doctor`. **Reviews flag missing QoL as a finding.**
 
 ## Instant toolkit and utility box
 
@@ -110,6 +109,16 @@ request in the conversation conflicts with it, ask, then do what the person says
   secret appears in output, errors or stored runs.
 - A bug fix starts with a test that reproduces it.
 - Never skip, delete, loosen or `xfail` a test to get green. Fix the cause.
+- **Run only the tests your change can affect.** Tests mirror the package
+  (`tests/unit/<module>/` for `src/debox/<module>/`), and a module depends only on itself and
+  the core packages (`core`, `runtime`, `contracts`), so:
+  - a change inside one module runs that module's tests (`uv run pytest tests/unit/<module>`);
+  - a change to a core package runs every unit test, because everything depends on it;
+  - a change to tests only runs the tests you changed.
+
+  `uv run python scripts/affected_tests.py` prints this selection from `git diff` against the
+  branch's base; pass it to pytest. Don't re-run the whole suite after every edit. CI runs
+  the full suite on every pull request, so nothing is skipped before a merge.
 
 ## Docs
 
@@ -128,7 +137,7 @@ request in the conversation conflicts with it, ask, then do what the person says
    non-goals, anti-goals, approaches, design).
 3. **Plan.** Break the work into small tasks, each with its own test and commit.
 4. **Build test-first**, one task at a time.
-5. **Verify.** Run the checks below and read the output. Never claim "done" or "passing"
+5. **Verify.** Run the checks below (locally, the affected tests only) and read the output. Never claim "done" or "passing"
    without fresh evidence.
 6. **Review and fix loop.** Review your own diff as a stranger would: correctness, the rules in
    this file, secrets, Windows, missing tests, docs. Fix every finding, re-run the checks,
@@ -187,7 +196,8 @@ request in the conversation conflicts with it, ask, then do what the person says
 ```sh
 uv sync
 uv run ruff check . && uv run ruff format --check .
-uv run pytest -m "not integration"
+sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration" $sel   # local: affected tests only
+uv run pytest -m "not integration"                                             # full suite: CI, or before the final PR
 # toolkit changes, from toolkit/ (all tests, or only the items you changed):
 uv run pytest -m "not integration"
 uv run pytest -m "not integration" tests utils/<name>/tests

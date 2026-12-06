@@ -1,1048 +1,1115 @@
-"""``storage.*`` operations: manage storage scopes. Local only (S0)."""
+"""Storage operations as handlers; the work is in `scopes`."""
 
 from __future__ import annotations
 
-import dataclasses
-import importlib.util
-import re
+import difflib
+import json
 import shutil
-import subprocess
 import sys
-import time
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, ClassVar
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
 
-from debox.contracts import ErrorCategory, Issue, Status
-from debox.datasets.registry import DatasetIndex
-from debox.items import core as items
-from debox.registry.db import open_registry
-from debox.runs.store import redact_argv
-from debox.runtime import Handler, HandlerError, Outcome, Request
-from debox.state import settings as settings_file
-from debox.state.sqlite import transaction
+from debox.contracts import Issue
+from debox.contracts import Status as ResultStatus
+from debox.core import jupyter
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import Params
+from debox.core.tenant import path_in_other_tenant
+from debox.runtime import Handler, Outcome, Request
+from debox.storage import projects, reading, scopes, trash
+from debox.storage.catalog import StorageCatalog
+from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 
-from . import config, jupyter
-from . import project as projects
-from . import scope as scopes
-from .provider import StorageProvider
+_SCOPE = {"help": "Scope name, e.g. work/2026-q3.", "positional": True, "complete": "scope"}
+_PATH = {
+    "help": "Path inside the scope, e.g. raw/a.csv.",
+    "positional": True,
+    "complete": "scope_path",
+}
+Kind = Literal["folder", "lake", "project"]
+Status = Literal["open", "done", "archived"]
 
-if TYPE_CHECKING:
-    from debox.runtime import Dispatcher
 
-DEFAULT_TRASH_DAYS = 7
+@dataclass(frozen=True, kw_only=True)
+class ScopeParams(Params):
+    scope: str = field(metadata=_SCOPE)
 
 
-class StorageHandler(Handler):
-    safety_tier = "S0"  # local only
-    requires: ClassVar[frozenset[str]] = frozenset()
-    accepts: ClassVar[frozenset[str]] = frozenset()
-    integers: ClassVar[tuple[str, ...]] = ("min_bytes", "max_bytes", "limit", "timeout")
-    booleans: ClassVar[tuple[str, ...]] = (
-        "dry_run", "force", "files", "replace", "allow_classification", "refresh", "start",
-    )  # fmt: skip
-    lists: ClassVar[tuple[str, ...]] = ("command", "secrets")
-    mappings: ClassVar[tuple[str, ...]] = ()
+@dataclass(frozen=True, kw_only=True)
+class CreateParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    kind: Kind = field(default="folder", metadata={"help": "Fixed once created."})
+    lake: LakeConfig | dict[str, Any] | None = field(
+        default=None, metadata={"help": "LakeConfig (JSON on the CLI) for a lake."}
+    )
+    project: ProjectConfig | dict[str, Any] | None = field(
+        default=None, metadata={"help": "ProjectConfig (JSON on the CLI) for a project."}
+    )
+    purpose: str | None = field(default=None, metadata={"help": "What the scope is for."})
+    classification: Classification | None = field(
+        default=None, metadata={"help": "Data level: public|internal|confidential|restricted."}
+    )
+    alias: str | None = field(
+        default=None, metadata={"help": "Lake schema name (default: last segment)."}
+    )
 
-    def __init__(self, storage: StorageProvider, profiles: Any = None) -> None:
-        super().__init__()
-        self._storage = storage
-        self._profiles = profiles
+
+@dataclass(frozen=True, kw_only=True)
+class ListParams(Params):
+    kind: Literal["folder", "lake", "project", "module"] | None = field(
+        default=None, metadata={"help": "Only this kind."}
+    )
+    status: Status | None = field(default=None, metadata={"help": "Only this status."})
+    under: str | None = field(
+        default=None, metadata={"help": "Only this scope and its children.", "complete": "scope"}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class MarkParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    status: Status | None = field(default=None, metadata={"help": "New status."})
+    alias: str | None = field(default=None, metadata={"help": "New lake alias."})
+    classification: Classification | Literal[""] | None = field(
+        default=None, metadata={"help": "New level ('' clears it)."}
+    )
+    purpose: str | None = field(default=None, metadata={"help": "New purpose ('' clears it)."})
+    kind: str | None = field(default=None, metadata={"help": "Not changeable; see the error."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class RenameParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    new: str = field(metadata={"help": "New last segment.", "positional": True})
+    dry_run: bool = field(default=False, metadata={"help": "Only show what would move."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class MoveParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    under: str = field(
+        default="",
+        metadata={"help": "New parent scope (default: the top level).", "complete": "scope"},
+    )
+    dry_run: bool = field(default=False, metadata={"help": "Only show what would move."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnsureParams(Params):
+    module: str = field(metadata={"help": "The calling module's name.", "positional": True})
+
+
+@dataclass(frozen=True, kw_only=True)
+class PathParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    relative: str = field(
+        default="", metadata={"help": "Path inside the scope.", "complete": "scope_path"}
+    )
+    write: bool = field(
+        default=False,
+        metadata={
+            "help": "A path to write to: the owner in its scope, you in your scopes "
+            "(modules write user scopes with write_file / write_parquet)."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CompleteParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    prefix: str = field(default="", metadata={"help": "What is typed so far."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class MkdirParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    path: str = field(metadata=_PATH)
+
+
+@dataclass(frozen=True, kw_only=True)
+class WriteParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    path: str = field(metadata=_PATH)
+    overwrite: bool = field(default=False, metadata={"help": "Replace an existing file."})
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Write data up to this level into a laxer scope, once."}
+    )
+    classification: Classification | None = field(
+        default=None, metadata={"help": "The value's level (from its producer).", "internal": True}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class WriteFileParams(WriteParams):
+    from_file: str | None = field(
+        default=None, metadata={"help": "Local file whose bytes to write (CLI input)."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrashParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    path: str | None = field(
+        default=None,
+        metadata={
+            "help": "File or folder inside the scope (default: the whole scope).",
+            "positional": True,
+            "complete": "scope_path",
+        },
+    )
+    lake_table: bool = field(
+        default=False, metadata={"help": "A lake table (dataset drop only).", "internal": True}
+    )
+    dry_run: bool = field(default=False, metadata={"help": "Only show what would be trashed."})
+    force: bool = field(
+        default=False, metadata={"help": "Trash a project even with unsaved work in it."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class RestoreParams(Params):
+    trash_id: str = field(
+        metadata={
+            "help": "Trash id (debox storage trash_list).",
+            "positional": True,
+            "complete": "trash",
+        }
+    )
+    as_: str | None = field(
+        default=None, metadata={"help": "Restore under this last segment instead (a free name)."}
+    )
+    to: str | None = field(
+        default=None,
+        metadata={"help": "Restore into this existing scope instead.", "complete": "scope"},
+    )
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Restore data up to this level into a laxer scope, once."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrashListParams(Params):
+    scope: str | None = field(
+        default=None,
+        metadata={"help": "Only items from this scope and its children.", "complete": "scope"},
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class GcParams(Params):
+    older_than: str | None = field(
+        default=None,
+        metadata={"help": "Age like 7d, 12h or 30m (default: StorageConfig trash_days)."},
+    )
+    dry_run: bool = field(default=False, metadata={"help": "Only list what would be emptied."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class SearchParams(Params):
+    scope: str | None = field(
+        default=None, metadata={"help": "Only this scope (default: all).", "complete": "scope"}
+    )
+    name: str | None = field(
+        default=None, metadata={"help": "File name glob (*.csv) or part of it, any case."}
+    )
+    text: str | None = field(
+        default=None, metadata={"help": "Text inside files, any case; shows the lines."}
+    )
+    limit: int = field(default=200, metadata={"help": "At most this many matches."})
+    newer_than: str | None = field(
+        default=None, metadata={"help": "Only files changed within this age, e.g. 2d."}
+    )
+    older_than: str | None = field(
+        default=None, metadata={"help": "Only files not changed for this age, e.g. 30d."}
+    )
+    min_bytes: int | None = field(default=None, metadata={"help": "Only files at least this big."})
+    max_bytes: int | None = field(default=None, metadata={"help": "Only files at most this big."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class CopyInParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    source: str = field(
+        metadata={
+            "help": "An outside file or folder, or SCOPE:PATH (e.g. raw:2026/a.csv).",
+            "positional": True,
+        }
+    )
+    path: str | None = field(
+        default=None,
+        metadata={
+            "help": "Where in the scope (default: the source's name).",
+            "complete": "scope_path",
+        },
+    )
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Copy data up to this level into a laxer scope, once."}
+    )
+    overwrite: bool = field(
+        default=False, metadata={"help": "Replace existing files (a folder is merged)."}
+    )
+
+
+class _Storage(Handler):
+    module = "storage"
+    params_cls = ScopeParams
+    safety_tier = "S1"
 
     def on_handle(self, request: Request) -> Outcome:
-        params = request.params
-        unknown = set(params) - self.requires - self.accepts
-        if unknown:
-            raise _invalid("UNKNOWN_PARAMS", f"{self.name} does not accept: {_names(unknown)}")
-        missing = self.requires - set(params)
-        if missing:
-            raise _invalid("MISSING_PARAMS", f"{self.name} needs: {_names(missing)}")
-        self.request = request
-        for key, value in params.items():
-            if key in self.mappings:
-                if not isinstance(value, Mapping) or not all(
-                    isinstance(k, str) and isinstance(v, str) for k, v in value.items()
-                ):
-                    raise _invalid("INVALID_PARAMS", f"{key} must map names to strings")
-            elif key in self.lists:
-                if not isinstance(value, list | tuple) or not all(
-                    isinstance(v, str) for v in value
-                ):
-                    raise _invalid("INVALID_PARAMS", f"{key} must be a list of strings")
-            elif key in self.integers:
-                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                    raise _invalid("INVALID_PARAMS", f"{key} must be a non-negative integer")
-            elif key in self.booleans:
-                if not isinstance(value, bool):
-                    raise _invalid("INVALID_PARAMS", f"{key} must be true or false")
-            elif not isinstance(value, str):
-                raise _invalid("INVALID_PARAMS", f"{key} must be a string")
-        return self.run(params)
+        try:
+            with StorageCatalog.for_tenant(self.context.tenant) as cat:
+                report = self.run(cat, self.context.tenant.files_root, request.params, request)
+        except DeboxError as exc:
+            left = getattr(exc, WARNINGS, ())
+            if not left:
+                raise
+            return Outcome(
+                ResultStatus.FAILED, errors=(Issue.from_error(exc),), warnings=tuple(left)
+            )
+        warnings = tuple(report.pop(WARNINGS, ()))
+        touched = (report["artifact_id"],) if "artifact_id" in report else ()
+        return Outcome(report=report, warnings=warnings, artifacts=touched)
 
-    def run(self, params: Mapping[str, Any]) -> Outcome:
+    # -- the artifact registry: a scope's artifact id is its scope id --------------------
+
+    def registry(self) -> bool:
+        return any(o.name == "artifacts.register" for o in self.context.dispatcher.operations())
+
+    @contextmanager
+    def registering(self, cat: StorageCatalog) -> Iterator[Callable[[dict], None] | None]:
+        """`register(row)` for scopes made in one storage transaction (None without the
+        registry). If the step fails, the artifacts it registered are removed again, so
+        the rolled-back scopes leave none behind (best effort: what stays is a warning)."""
+        if not self.registry():
+            yield None
+            return
+        done: list[str] = []
+        try:
+            yield lambda row: self.register(cat, row, done)
+        except BaseException as exc:
+            left = []
+            for aid in done:
+                try:
+                    self.context.dispatch("artifacts.remove", id=aid)
+                except DeboxError:
+                    left.append(aid)
+            if left and isinstance(exc, DeboxError):
+                setattr(exc, WARNINGS, [_left_behind(left)])
+            raise
+
+    def register(self, cat: StorageCatalog, row: dict[str, Any], done: list[str]) -> None:
+        op, params = _registration(row)
+        try:
+            res = self.context.dispatch(op, **params)
+        except DeboxError as exc:
+            if exc.code != "ARTIFACT_EXISTS" or not self.take_over(cat, params):
+                raise
+            res = self.context.dispatch(op, **params)
+        if "note" not in res.report:  # new, not "already registered"
+            done.append(row["id"])
+
+    def take_over(self, cat: StorageCatalog, params: dict[str, Any]) -> bool:
+        """The name is held by an orphan (doctor's rule: an active storage artifact whose id
+        is no scope), left by a crash between the two commits: archive it."""
+        got = self.context.dispatch(
+            "artifacts.get", type=params["type"], name=params["name"], check=False
+        )
+        other = got.report if got.ok else {}
+        if other.get("module") != "storage" or other.get("status") != "active":
+            return False
+        if cat.one("SELECT 1 FROM scopes WHERE id = ?", (other["id"],)):
+            return False
+        op, args = _status(other["id"], "archived")
+        self.context.dispatch(op, **args)
+        return True
+
+    def sync(self, report: dict[str, Any], steps: list[tuple[str, dict[str, Any]]]) -> None:
+        """Artifact updates after the scope change committed: a failure cannot be undone
+        here, so it is a warning that artifacts.doctor --repair fixes."""
+        failed = []
+        for op, params in steps:
+            try:
+                self.context.dispatch(op, **params)
+            except DeboxError as exc:
+                failed.append(exc.code)
+        if failed:
+            report[WARNINGS] = [
+                Issue(
+                    "ARTIFACT_MISSING",
+                    f"the scope changed, but {len(failed)} artifact update(s) failed ({failed[0]})",
+                    "Run: debox artifacts doctor --repair",
+                )
+            ]
+
+    def subtree(self, cat: StorageCatalog, name: str) -> list[dict[str, Any]]:
+        return cat.rows(
+            "SELECT * FROM scopes WHERE name = ? OR substr(name, 1, ?) = ? ORDER BY name",
+            (name, len(name) + 1, name + "/"),
+        )
+
+    def ancestors(self, cat: StorageCatalog, name: str) -> list[tuple[str, dict[str, Any]]]:
+        """Registration of each parent scope (idempotent: they may exist already)."""
+        parts = name.split("/")[:-1]
+        names = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+        return [_registration(cat.one("SELECT * FROM scopes WHERE name = ?", (n,))) for n in names]
+
+    def run(self, cat: StorageCatalog, files: Path, p: Any, r: Request) -> dict[str, Any]:
         raise NotImplementedError
 
-    @property
-    def home(self):
-        return self._storage.home(self.context.settings)
+    def reserved(self) -> dict[str, str]:
+        """Top-level scope name -> module, for scope-owning modules (from the runtime)."""
+        return {
+            m.scope or m.name: m.name for m in self.context.dispatcher.modules() if m.owns_scope
+        }
 
-    def _scope(self, name: str) -> scopes.Scope:
-        return self._storage.scope(self.context.settings, name)
 
-
-class CreateHandler(StorageHandler):
-    """Create a scope. Its kind is set here, once: a lake gets ``lake.toml`` and an alias, a
-    project gets its whole layout from a ``ProjectConfig`` (see ``storage/config.py``)."""
+class Create(_Storage):
+    """Create a scope (folder, lake or project); returns its folder path."""
 
     name = "storage.create"
-    requires = frozenset({"scope"})
-    accepts = frozenset(
-        {"purpose", "classification", "kind", "alias", "python", "dependencies", "tasks"}
-        | {"env", "secrets"}
-    )
-    lists = ("dependencies",)
-    mappings = ("tasks", "env", "secrets")
-    LAKE_ONLY = frozenset({"alias"})
-    PROJECT_ONLY = frozenset({"python", "dependencies", "tasks", "env", "secrets"})
+    history_keys = ("kind", "scaffold_commit", "adopted", "artifact_id")
+    params_cls = CreateParams
 
-    def run(self, params):
-        if scopes.Scope(self.home, scopes.check_scope_name(params["scope"])).record_path.exists():
-            raise _invalid("SCOPE_EXISTS", f"Scope {params['scope']!r} already exists.")
-        kind = params.get("kind", "folder")
-        if kind not in scopes.KINDS:
-            raise _invalid("INVALID_PARAMS", f"kind must be one of {', '.join(scopes.KINDS)}")
-        wrong = (self.LAKE_ONLY if kind != "lake" else frozenset()) | (
-            self.PROJECT_ONLY if kind != "project" else frozenset()
-        )
-        if wrong & set(params):
-            raise _invalid(
-                "INVALID_PARAMS", f"{_names(wrong & set(params))} can't be used for a {kind}"
+    def run(self, cat, files, p, r):
+        with self.registering(cat) as register:
+            report = scopes.create(
+                cat,
+                files,
+                p.scope,
+                p.kind,
+                p.lake,
+                p.project,
+                p.purpose,
+                p.classification,
+                p.alias,
+                caller=r.caller,
+                reserved=self.reserved(),
+                register=register,
             )
-        project = config.from_params(config.ProjectConfig, params) if kind == "project" else None
-        folder = scopes.Scope(self.home, params["scope"]).root
-        if (
-            kind == "lake"
-            and folder.is_dir()
-            and any(p.name not in config.OS_LITTER for p in folder.iterdir())
-        ):
-            raise _invalid(
-                "LAKE_FOLDER_NOT_EMPTY",
-                f"{params['scope']} already holds files; a lake holds only tables. Create the "
-                "lake elsewhere and write the data in with Datasets.",
-            )
-        scope = self._storage.scope(
-            self.context.settings,
-            params["scope"],
-            create=True,
-            purpose=params.get("purpose"),
-            classification=params.get("classification"),
-        )
-        report: dict[str, Any] = {}
-        warnings: list[Issue] = []
-        try:
-            if kind == "lake":
-                scope.set_kind("lake")
-                if params.get("alias"):
-                    scope.set_alias(params["alias"])
-            if kind == "project":
-                report["files"], kept = _make_project(scope, project)
-                if kept:
-                    report["kept"] = kept
-                    warnings.append(
-                        Issue(
-                            "FILES_KEPT",
-                            f"{len(kept)} file(s) already existed and were left as they were: "
-                            + ", ".join(kept[:5]),
-                        )
-                    )
-        except BaseException:
-            scope.record_path.unlink(missing_ok=True)  # a half-made lake or project is no kind
-            if kind == "lake":
-                (scope.root / config.LAKE_TOML).unlink(missing_ok=True)
-            raise
-        return Outcome(
-            warnings=tuple(warnings),
-            report={**scope.summary(), "path": str(scope.root), **report},
-        )
+        if register:
+            report["artifact_id"] = scopes.get(cat, p.scope)["id"]
+        return report
 
 
-class ListHandler(StorageHandler):
-    """Every scope, open ones first, with size, file count and age."""
+class Show(_Storage):
+    """Show one scope with its folder path and child scopes."""
+
+    name = "storage.show"
+    safety_tier = "S0"
+
+    def run(self, cat, files, p, r):
+        report = scopes.show(cat, files, p.scope)
+        if report["kind"] == "project":
+            report.update(projects.show(cat, scopes.folder(files, p.scope), p.scope))
+        return report
+
+
+class ListScopes(_Storage):
+    """List scopes with kind, status, classification and last change."""
 
     name = "storage.list"
-    accepts = frozenset({"status"})
+    params_cls = ListParams
+    safety_tier = "S0"
 
-    def run(self, params):
-        status = params.get("status")
-        if status is not None and status not in scopes.STATUSES:
-            raise _invalid("INVALID_PARAMS", f"status must be one of {', '.join(scopes.STATUSES)}")
-        rows = [s.summary() for s in scopes.all_scopes(self.home)]
-        if status:
-            rows = [r for r in rows if r["status"] == status]
-        rows.sort(key=lambda r: (scopes.STATUSES.index(r["status"]), r["scope"]))
-        open_count = sum(r["status"] == "open" for r in rows)
-        return Outcome(metrics={"scopes": len(rows), "open": open_count}, report={"scopes": rows})
+    def run(self, cat, files, p, r):
+        return {"scopes": scopes.list_scopes(cat, p.kind, p.status, p.under)}
 
 
-class ShowHandler(StorageHandler):
-    name = "storage.show"
-    requires = frozenset({"scope"})
+class Mark(_Storage):
+    """Set a scope's status, classification or purpose, or a lake's alias."""
 
-    accepts = frozenset({"files"})
+    name = "storage.mark"
+    history_keys = ("artifact_id",)
+    params_cls = MarkParams
 
-    def run(self, params):
-        scope = self._scope(params["scope"])
-        report = {
-            **scope.summary(),
-            "path": str(scope.root),
-            "children": [c.name for c in scopes.children(scope)],
-        }
-        if scope.kind == "project":
-            report.update(
-                git=projects.git_info(scope.root),
-                runtime=projects.runtime(scope.root),
-                disk=projects.disk_use(scope.root),
-                settings=_project_overview(scope),
-                last_run=next(iter(_brief(projects.read_lines(scope, RUNS_FILE))), None),
-                came_from=_came_from(scope),
+    def run(self, cat, files, p, r):
+        if p.kind is not None:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "KIND_FIXED",
+                "a scope's kind is set when it is created and never changes",
+                "Create a new scope of that kind (debox storage create NAME --kind lake) and "
+                "move the data in.",
             )
-            if params.get("files"):
-                report["produced_by"] = _produced_by(scope)
-        return Outcome(report=report)
+        keys = ("status", "alias", "classification", "purpose")
+        changes = {k: getattr(p, k) for k in keys if getattr(p, k) is not None}
+        for k in ("classification", "purpose"):  # '' clears an optional field
+            if changes.get(k) == "":
+                changes[k] = None
+        if not changes:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                "nothing to change",
+                "Pass --status, --alias, --classification or --purpose.",
+            )
+        report = scopes.mark(cat, files, p.scope, changes, caller=r.caller)
+        if self.registry():
+            steps = []
+            if "classification" in changes:
+                level = {"id": report["id"], "level": report["classification"]}
+                steps.append(("artifacts.set_classification", level))
+            if "purpose" in changes:
+                text = {"id": report["id"], "text": report["purpose"] or ""}
+                steps.append(("artifacts.describe", text))
+            self.sync(report, steps)
+            report["artifact_id"] = report["id"]
+        return report
 
 
-class LsHandler(StorageHandler):
-    name = "storage.ls"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"path"})
-
-    def run(self, params):
-        entries = self._scope(params["scope"]).entries(params.get("path"))
-        return Outcome(metrics={"entries": len(entries)}, report={"entries": entries})
-
-
-class SearchHandler(StorageHandler):
-    """Files by name glob, age, size or contained text; every scope unless one is named."""
-
-    name = "storage.search"
-    accepts = frozenset(
-        {"scope", "name", "text", "newer_than", "older_than", "min_bytes", "max_bytes", "limit"}
-    )
-
-    def run(self, params):
-        if "scope" in params:
-            targets = [self._scope(params["scope"])]  # its children are under its folder
-        else:
-            targets = [s for s in scopes.all_scopes(self.home) if "/" not in s.name]
-        limit = min(params.get("limit", scopes.SEARCH_LIMIT), scopes.SEARCH_LIMIT)
-        filters = {k: params[k] for k in params if k not in ("scope", "limit")}
-        hits, truncated = [], False
-        for scope in targets:
-            found, truncated = scope.search(**filters, limit=limit - len(hits))
-            hits += found
-            if truncated:
-                break
-        return Outcome(
-            status=Status.SUCCESS,
-            metrics={"files": len(hits)},
-            report={"files": hits, "truncated": truncated},
-        )
-
-
-class MkdirHandler(StorageHandler):
-    name = "storage.mkdir"
-    requires = frozenset({"scope", "path"})
-
-    def run(self, params):
-        folder = self._scope(params["scope"]).path(params["path"])
-        folder.mkdir(exist_ok=True)
-        return Outcome(report={"scope": params["scope"], "path": params["path"]})
-
-
-class MoveHandler(StorageHandler):
-    """Move a file or folder within a scope or into another; never overwrites."""
-
-    name = "storage.move"
-    requires = frozenset({"scope", "path", "to_path"})
-    accepts = frozenset({"to_scope"})
-
-    def run(self, params):
-        origin = self._scope(params["scope"])
-        origin.check_writable("moving files out")
-        source = origin.path(params["path"], parents=False)
-        if not source.exists():
-            raise _invalid("NOT_FOUND", f"No {params['path']!r} in scope {params['scope']}.")
-        target_scope = self._scope(params.get("to_scope", params["scope"]))
-        target = target_scope.path(params["to_path"])
-        if target.exists():
-            raise _invalid("FILE_EXISTS", f"{target_scope.name}/{params['to_path']} exists.")
-        shutil.move(source, target)
-        return Outcome(
-            report={
-                "from": {"scope": params["scope"], "path": params["path"]},
-                "to": {"scope": target_scope.name, "path": params["to_path"]},
-            }
-        )
-
-
-class DeleteHandler(StorageHandler):
-    """Move a file, folder or whole scope (with its children) to the trash."""
-
-    name = "storage.delete"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"path", "force"})
-
-    def run(self, params):
-        scope = self._scope(params["scope"])
-        if not params.get("path"):
-            scopes.refuse_system(scope, "deleted")
-        going = [] if params.get("path") else [scope, *scopes.children(scope)]
-        for project in (s for s in going if s.kind == "project"):
-            if projects.busy(project):
-                raise _invalid("PROJECT_BUSY", f"{project.name} is running something.")
-            scaffold = (projects.load_state(project, SCAFFOLD_FILE) or {}).get("commit")
-            lost = {} if params.get("force") else projects.unsaved_work(project.root, scaffold)
-            if lost:
-                raise HandlerError(
-                    ErrorCategory.INVALID_INPUT,
-                    "PROJECT_UNSAVED_WORK",
-                    f"{project.name} has work that may exist nowhere else ("
-                    + ", ".join(f"{k}: {v}" for k, v in lost.items())
-                    + "). Commit and push it, or delete with force.",
-                )
-        trash_id = scopes.trash(scope, params.get("path"))
-        return Outcome(report={"trash_id": trash_id})
-
-
-class RenameHandler(StorageHandler):
-    """Move a scope (with its children, records, project state and item marks) to a new name.
-    Run history keeps the old name; ``items`` counts it toward the new one."""
+class Rename(_Storage):
+    """Rename a scope's last segment; its folder and child scopes move with it."""
 
     name = "storage.rename"
-    requires = frozenset({"scope", "new_name"})
+    history_keys = ("count", "dry_run", "artifact_id")
+    params_cls = RenameParams
 
-    def run(self, params):
-        scope = self._scope(params["scope"])
-        scopes.refuse_system(scope, "renamed")
-        moving = [scope, *scopes.children(scope)]
-        for project in (s for s in moving if s.kind == "project"):
-            if projects.busy(project):
-                raise _invalid("PROJECT_BUSY", f"{project.name} is running something.")
-        target = scopes.rename(scope, params["new_name"])
-        con = open_registry(self.home)
-        try:
-            with transaction(con):
-                items.record_rename(con, "scope", scope.name, target.name)
-        finally:
-            con.close()
-        warnings = [
-            Issue(
-                "VENV_MOVED",
-                f"{s.name}: the .venv holds absolute paths; run storage sync to rebuild it.",
+    def run(self, cat, files, p, r):
+        if "/" in p.new:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_NAME",
+                f"{p.new!r} is a path; rename changes only the last segment",
+                f"To change the parent, run: debox storage move {p.scope} --under PARENT",
             )
-            for s in scopes.all_scopes(self.home)
-            if s.name == target.name or s.name.startswith(target.name + "/")
-            if s.kind == "project" and (s.root / ".venv").exists()
-        ]
-        return Outcome(
-            report={"renamed": {"from": scope.name, "to": target.name}}, warnings=warnings
+        parent = p.scope.rpartition("/")[0]
+        report = scopes.relocate(
+            cat,
+            files,
+            p.scope,
+            f"{parent}/{p.new}".lstrip("/"),
+            dry_run=p.dry_run,
+            caller=r.caller,
+            reserved=self.reserved(),
         )
+        return self.follow(cat, report)
+
+    def follow(self, cat: StorageCatalog, report: dict[str, Any]) -> dict[str, Any]:
+        """The moved scopes' artifacts take the new names; new parents are registered."""
+        if report.get("dry_run") or not self.registry():
+            return report
+        rows = self.subtree(cat, report["to"])
+        steps = self.ancestors(cat, report["to"])
+        steps += [("artifacts.rename", {"id": x["id"], "name": x["name"]}) for x in rows]
+        self.sync(report, steps)
+        return {**report, "artifact_id": rows[0]["id"]}
 
 
-class RestoreHandler(StorageHandler):
-    name = "storage.restore"
-    accepts = frozenset({"trash_id"})
+class Move(Rename):
+    """Move a scope under another one (default: the top level); child scopes move with it."""
 
-    def run(self, params):
-        if "trash_id" not in params:  # list what can be restored
-            items = scopes.trash_items(self.home)
-            return Outcome(metrics={"items": len(items)}, report={"trash": items})
-        item = scopes.restore(self.home, params["trash_id"])
-        return Outcome(report={"restored": {"scope": item["scope"], "path": item["path"]}})
+    name = "storage.move"
+    params_cls = MoveParams
 
-
-class MarkHandler(StorageHandler):
-    name = "storage.mark"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"status", "kind", "alias"})
-
-    def run(self, params):
-        if "kind" in params:
-            raise _invalid(
-                "KIND_FIXED",
-                "A scope's kind is set when it is created and never changes. Create a new "
-                "scope of that kind (storage create lake|project SCOPE) and move the data in.",
-            )
-        if not {"status", "alias"} & set(params):
-            raise _invalid("MISSING_PARAMS", "storage.mark needs a status or an alias")
-        scope = self._scope(params["scope"])
-        if "status" in params:
-            scope.mark(params["status"])
-        if "alias" in params:
-            scope.set_alias(params["alias"])
-        return Outcome(report=scope.summary())
-
-
-class RunHandler(StorageHandler):
-    """Run a command in a project's own uv runtime, as a separate process.
-
-    The process gets an allow-listed environment (no ``DEBOX_*``, no debox venv), its
-    output goes to ``logs/runs/<run_id>.log``, and the files it created, changed or
-    deleted are recorded in the project's run history.
-    """
-
-    name = "storage.run"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"command", "task", "timeout", "subdir", "secrets"})
-
-    def run(self, params):
-        scope = _runnable(self._scope(params["scope"]))
-        if ("command" in params) == ("task" in params):
-            raise _invalid("INVALID_PARAMS", "give exactly one of command or task")
-        if "task" in params:
-            known = projects.tasks(scope.root)
-            if params["task"] not in known:
-                raise _invalid(
-                    "TASK_NOT_FOUND",
-                    f"No task {params['task']!r} in [tool.debox.tasks]; "
-                    f"known: {', '.join(sorted(known)) or 'none'}.",
-                )
-            command = known[params["task"]]
-        else:
-            command = list(params["command"])
-        if not command:
-            raise _invalid("INVALID_PARAMS", "command must not be empty")
-        timeout = params.get("timeout", RUN_TIMEOUT)
-        if not 1 <= timeout <= RUN_TIMEOUT_MAX:
-            raise _invalid("INVALID_PARAMS", f"timeout must be 1 to {RUN_TIMEOUT_MAX} seconds")
-        cwd = scope.path(params["subdir"], parents=False) if "subdir" in params else scope.root
-        if not cwd.is_dir():
-            raise _invalid("NOT_FOUND", f"No folder {params['subdir']!r} in {scope.name}.")
-        uv = _uv()
-        settings = config.project_settings(scope.root)
-        _check_approved(scope, settings["secrets"])
-        secret_env = {
-            **settings["env"],
-            **self._secret_env(params.get("secrets", [])),
-            **self._secret_env(list(settings["secrets"].values()), settings["secrets"]),
-        }
-        run_id = self.request.run_id
-        log = self.home / "logs" / "runs" / f"{run_id}.log"
-        with projects.run_lock(scope):
-            before = projects.walk(scope.root)
-            git = projects.git_info(scope.root) or {}
-            started = time.monotonic()
-            record: dict[str, Any] = {
-                "run_id": run_id,
-                "at": projects.now(),
-                "command": redact_argv(command),
-                "task": params.get("task"),
-                "secrets": sorted([*params.get("secrets", []), *settings["secrets"].values()]),
-                "git_commit": git.get("commit"),
-                "dirty": git.get("dirty"),
-            }
-            exit_code: int | None = None
-            try:
-                exit_code = projects.launch(
-                    [uv, "run", "--project", str(scope.root), "--", *command],
-                    cwd=cwd,
-                    env=projects.clean_env(secret_env),
-                    log=log,
-                    timeout=timeout,
-                    tick=lambda elapsed: self.context.progress(
-                        elapsed_s=round(elapsed), log_bytes=log.stat().st_size
-                    ),
-                )
-            finally:  # also on KeyboardInterrupt: the record is written, then it propagates
-                after = projects.walk(scope.root)
-                changes = projects.diff(before, after)
-                hidden = projects.ignored(scope.root)
-                record["ignored"] = sorted(
-                    p for p in changes["created"] + changes["changed"] if p in hidden
-                )
-                record.update(
-                    exit_code=exit_code,
-                    status="success" if exit_code == 0 else "failed",
-                    duration_s=round(time.monotonic() - started, 3),
-                    **changes,
-                )
-                projects.append_line(scope, RUNS_FILE, record)
-                projects.save_snapshot(scope, after)
-        report = {
-            **{
-                k: v
-                for k, v in record.items()
-                if k not in ("created", "changed", "deleted", "ignored")
-            },
-            "ignored": record["ignored"][: projects.LIST_CAP],
-            **{k: v[: projects.LIST_CAP] for k, v in changes.items()},
-            "totals": {k: len(v) for k, v in changes.items()},
-            "bytes": sum(after[p][0] for p in changes["created"] + changes["changed"]),
-            "log": str(log),
-        }
-        metrics = {**report["totals"], "exit_code": exit_code if exit_code is not None else -1}
-        if exit_code == 0:
-            return Outcome(metrics=metrics, report=report)
-        issue = (
-            Issue("CANCELLED", f"Timed out after {timeout} s.", ErrorCategory.EXECUTION)
-            if exit_code is None
-            else Issue(
-                "RUN_EXIT_NONZERO", f"Exited with code {exit_code}.", ErrorCategory.EXECUTION
-            )
+    def run(self, cat, files, p, r):
+        last = p.scope.rpartition("/")[2]
+        under = p.under.strip("/")
+        new = f"{under}/{last}".lstrip("/")
+        report = scopes.relocate(
+            cat,
+            files,
+            p.scope,
+            new,
+            dry_run=p.dry_run,
+            under=under,
+            caller=r.caller,
+            reserved=self.reserved(),
         )
-        return Outcome(status=Status.FAILED, metrics=metrics, errors=(issue,), report=report)
-
-    def _secret_env(
-        self, names: list[str], named: Mapping[str, str] | None = None
-    ) -> dict[str, str]:
-        """Profile params as env vars: ``DEBOX_SECRET_<PROFILE>_*``, or ``<PREFIX>_*`` for the
-        ``named`` prefixes of ``[tool.debox.secrets]`` (prefix -> profile)."""
-        if named is not None:
-            names = list(named.values())
-        if names and self._profiles is None:
-            raise HandlerError(ErrorCategory.UNSUPPORTED, "NO_VAULT", "No vault is available.")
-        env: dict[str, str] = {}
-        prefixes: dict[str, str] = {}
-        for given in named.items() if named is not None else ((None, n) for n in names):
-            own_prefix, name = given
-            profile = self._profiles.resolve(
-                self.context.settings, name, operation=self.name, run_id=self.request.run_id
-            )
-            prefix = own_prefix or "DEBOX_SECRET_" + re.sub(r"[^A-Z0-9]", "_", profile.name.upper())
-            if prefixes.setdefault(prefix, profile.name) != profile.name:
-                raise _invalid(
-                    "INVALID_PARAMS",
-                    f"{prefixes[prefix]!r} and {profile.name!r} give the same {prefix}_* names.",
-                )
-            for key, value in (profile.params or {}).items():
-                if value is not None and not isinstance(value, dict | list):
-                    env[f"{prefix}_{re.sub(r'[^A-Z0-9]', '_', str(key).upper())}"] = str(value)
-            if profile.secret_ref:
-                env[f"{prefix}_PASSWORD"] = self._profiles.secret(profile.secret_ref)
-        return env
+        return self.follow(cat, report)
 
 
-class RunsHandler(StorageHandler):
-    """A project's runs, newest first (without their file lists)."""
+class EnsureModuleScope(_Storage):
+    """Create the calling module's own scope files/<module>/ (modules only, idempotent)."""
 
-    name = "storage.runs"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"limit"})
+    name = "storage.ensure_module_scope"
+    params_cls = EnsureParams
+    hidden = True
 
-    def run(self, params):
-        scope = _project(self._scope(params["scope"]))
-        rows = _brief(projects.read_lines(scope, RUNS_FILE))[: params.get("limit", 20)]
-        return Outcome(metrics={"runs": len(rows)}, report={"runs": rows})
-
-
-class StatusHandler(StorageHandler):
-    """What to look at before committing: changes since the last run, files of unknown
-    origin, stale inputs and git's uncommitted work."""
-
-    name = "storage.status"
-    requires = frozenset({"scope"})
-
-    def run(self, params):
-        scope = _project(self._scope(params["scope"]))
-        now = projects.walk(scope.root)
-        snapshot = projects.load_snapshot(scope)
-        changed = projects.diff(snapshot, now) if snapshot is not None else None
-        known = set(_produced_by(scope)) | {
-            f for r in projects.read_lines(scope, RECEIPTS_FILE) for f in r.get("files", [])
-        }
-        unknown = sorted(p for p in projects.untracked(scope.root) if p in now and p not in known)
-        git = projects.git_info(scope.root) or {}
-        report = {
-            "scope": scope.name,
-            "changed_since_last_run": changed,
-            "unknown_origin": unknown[: projects.LIST_CAP],
-            "unknown_origin_total": len(unknown),
-            "stale_inputs": self._stale_inputs(scope),
-            "git": {"dirty": git.get("dirty"), "ahead": git.get("ahead")},
-        }
-        return Outcome(metrics={"unknown_origin": len(unknown)}, report=report)
-
-    def _stale_inputs(self, scope: scopes.Scope) -> list[dict[str, Any]]:
-        return _stale_inputs(self.home, scope)
-
-
-class CopyInHandler(StorageHandler):
-    """Copy a dataset version or a file/folder from another scope into a project.
-
-    The workspace is the only side that reaches out: the project gets verified copies, a
-    receipt in its state folder, and the destination listed in ``.git/info/exclude``.
-    """
-
-    name = "storage.copy_in"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"source", "to", "replace", "allow_classification", "refresh"})
-
-    def run(self, params):
-        scope = _project(self._scope(params["scope"]))
-        if params.get("refresh"):
-            if "source" in params or "to" in params:
-                raise _invalid("INVALID_PARAMS", "refresh takes no source or to")
-            return self._refresh(scope, params)
-        if "source" not in params:
-            raise _invalid("MISSING_PARAMS", "storage.copy_in needs a source (or refresh)")
-        receipt, warnings = self._copy(scope, params["source"], params)
-        return Outcome(
-            metrics={"files": len(receipt["files"]), "bytes": receipt["bytes"]},
-            warnings=warnings,
-            report=receipt,
-        )
-
-    def _copy(self, scope, source: str, params, to: str | None = None, replace=None):
-        if ":" in source:
-            pairs, meta, default, classification = self._scope_source(source, scope)
-        else:
-            pairs, meta, default, classification = self._dataset_source(source)
-        to = to or params.get("to") or default
-        relative = scopes.check_relative(to).as_posix()
-        target = scope.path(relative)
-        if (
-            classification in ("confidential", "restricted")
-            and (projects.git_info(scope.root) or {}).get("remote")
-            and not params.get("allow_classification")
-        ):
-            raise HandlerError(
+    def run(self, cat, files, p, r):
+        if r.caller != p.module:
+            raise DeboxError(
                 ErrorCategory.PERMISSION,
-                "CLASSIFICATION_BLOCKED",
-                f"{source} is {classification} and {scope.name} has a git remote; "
-                "pass allow_classification to copy it anyway.",
+                "SCOPE_OWNED",
+                f"only {p.module} can create its scope",
+                "A module creates its scope from on_init with "
+                "context.dispatch('storage.ensure_module_scope', module=<its name>); "
+                "for your own folders run: debox storage create NAME",
             )
-        run8 = self.request.run_id[:8]
-        copied = projects.copy_verified(
-            pairs,
-            target,
-            target.with_name(f"{target.name}.partial-{run8}"),
-            replace=params.get("replace", False) if replace is None else replace,
-        )
-        warnings = ()
-        if not projects.exclude(scope.root, relative):
-            warnings = (
-                Issue("NOT_EXCLUDED", f"{scope.name} has no .git; {relative} is not excluded."),
-            )
-        names = [f"{relative}/{c['path']}" if c["path"] else relative for c in copied]
-        receipt = {
-            "run_id": self.request.run_id,
-            "at": projects.now(),
-            "source": source,
-            **meta,
-            "to": relative,
-            "files": names,
-            "bytes": sum(c["bytes"] for c in copied),
-            "sha256": {n: c["sha256"] for n, c in zip(names, copied, strict=True)},
-        }
-        projects.append_line(scope, RECEIPTS_FILE, receipt)
-        return receipt, warnings
+        name = {m: s for s, m in self.reserved().items()}.get(p.module)
+        with self.registering(cat) as register:
+            return scopes.ensure_module_scope(cat, files, p.module, name, register)
 
-    def _dataset_source(self, ref: str):
-        con = open_registry(self.home)
-        try:
-            index = DatasetIndex(con, self.home)
-            version = index.resolve(ref)
-            manifest, directory = index.manifest(version)
-            classification = index.dataset(version["dataset"])["classification"]
-        finally:
-            con.close()
-        pairs = [(directory / f.path, f.path, f.sha256) for f in manifest.files]
-        meta = {
-            "kind": "dataset",
-            "dataset": version["dataset"],
-            "version": version["version"],
-            "version_id": version["version_id"],
-        }
-        return pairs, meta, f"inputs/{version['dataset']}", classification
 
-    def _scope_source(self, source: str, project: scopes.Scope):
-        name, _, relative = source.partition(":")
-        origin = self._scope(name)
-        path = origin.path(relative, parents=False) if relative else origin.root
-        if not path.exists():
-            raise _invalid("NOT_FOUND", f"No {relative!r} in scope {origin.name}.")
-        # Child scopes live inside their parent's folder: every scope the copy reaches
-        # into counts, for the project rule and for the strictest classification.
-        reached = [origin] + [c for c in scopes.children(origin) if _overlaps(c.root, path)]
-        if any(s.kind == "project" for s in reached) or project.name in {s.name for s in reached}:
-            raise _invalid("INVALID_PARAMS", "copy from a folder scope, not from a project")
-        if path.is_file():
-            pairs = [(path, "", None)]
+class ResolvePath(_Storage):
+    """A path inside a scope; write=True: owners in their scope, users in user scopes."""
+
+    name = "storage.path"
+    params_cls = PathParams
+    safety_tier = "S0"
+
+    def run(self, cat, files, p, r):
+        t = self.context.tenant
+        if p.write:
+            path, _ = scopes.gate(cat, t, files, p.scope, p.relative, r.caller, write_path=True)
         else:
-            pairs = [
-                (p, p.relative_to(path).as_posix(), None)
-                for p in sorted(path.rglob("*"))
-                if p.is_file()
-                and not p.is_symlink()
-                and scopes.SKIP_DIRS.isdisjoint(p.relative_to(path).parts)
-                and origin._inside(p)
-            ]
-        levels = [s.classification() or "internal" for s in reached]
-        strictest = max(levels, key=scopes.CLASSIFICATIONS.index)
-        meta = {"kind": "file" if path.is_file() else "folder", "scope": origin.name}
-        return pairs, meta, f"inputs/{path.name}", strictest
+            scopes.get(cat, p.scope)
+            path, _ = scopes.resolve(t, files, p.scope, p.relative)
+        return {"path": str(path)}
 
-    def _refresh(self, scope, params):
-        refreshed, warnings = [], ()
-        for stale in _stale_inputs(self.home, scope):
-            receipt, more = self._copy(
-                scope, stale["dataset"], params, to=stale["to"], replace=True
+
+class CompletePath(_Storage):
+    """Entries under a path in a scope, for shell completion."""
+
+    name = "storage.complete_path"
+    params_cls = CompleteParams
+    safety_tier = "S0"
+    hidden = True
+
+    def run(self, cat, files, p, r):
+        scopes.get(cat, p.scope)
+        return {"names": scopes.list_entries(self.context.tenant, files, p.scope, p.prefix)}
+
+
+class Mkdir(_Storage):
+    """Make a folder (and its parents) inside a scope."""
+
+    name = "storage.mkdir"
+    params_cls = MkdirParams
+
+    def run(self, cat, files, p, r):
+        path, _ = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
+        return scopes.mkdir(files, path)
+
+
+class _Write(_Storage):
+    takes_value = True
+
+    def run(self, cat, files, p, r):
+        writer, report = self.prepare(p, r)
+        path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
+        if path == scopes.folder(files, p.scope):
+            raise _invalid(
+                f"{p.path!r} is the scope folder itself",
+                "Give a file name inside the scope, e.g. raw/data.parquet.",
             )
-            warnings += more
-            refreshed.append(
-                {"to": stale["to"], "from": stale["version_id"], "now": receipt["version_id"]}
-            )
-        return Outcome(
-            metrics={"refreshed": len(refreshed)},
-            warnings=warnings,
-            report={"refreshed": refreshed},
-        )
+        level = p.classification or "internal"  # a user's own value counts as internal
+        override = scopes.check_classification(cat, name, level, p.allow_classification)
+        overwrote = scopes.write_atomic(files, path, p.overwrite, writer)
+        report.update(path=str(path), bytes=path.stat().st_size, overwrote=overwrote)
+        if override:
+            report["classification_override"] = override
+        return report
+
+    def prepare(self, p: Any, r: Request) -> tuple[Callable[[Path], None], dict[str, Any]]:
+        raise NotImplementedError
 
 
-class NotebookHandler(StorageHandler):
-    """Open JupyterLab on a project, with the project's environment as the only kernel."""
+class WriteFile(_Write):
+    """Write bytes to a file in a scope (atomic; refuses owned scopes and lakes)."""
 
-    name = "storage.notebook"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"start"})
+    name = "storage.write_file"
+    params_cls = WriteFileParams
 
-    def run(self, params):
-        scope = _runnable(self._scope(params["scope"]))
-        if params.get("start", True) and importlib.util.find_spec("jupyterlab") is None:
-            raise HandlerError(
-                ErrorCategory.UNSUPPORTED,
-                "DRIVER_MISSING",
-                "JupyterLab is not installed: install the 'notebook' extra "
-                "(uv sync --extra notebook).",
-            )
-        prefix = jupyter.check_kernel(scope.root, _uv())
-        config = jupyter.write_config(scope, prefix)
-        report: dict[str, Any] = {
-            "scope": scope.name,
-            "root": str(scope.root),
-            "kernel": jupyter.KERNEL,
-            "offline": "--offline" in prefix,
-            "pid": None,
-        }
-        if params.get("start", True):
-            log = self.home / "logs" / "runs" / f"{self.request.run_id}.log"
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with open(log, "wb") as out:  # the server must not hold the caller's pipes
-                process = subprocess.Popen(  # left running for the user; not a child we wait on
-                    [sys.executable, "-m", "jupyterlab", f"--config={config}"],
-                    cwd=scope.root,
-                    env=projects.clean_env(
-                        {"JUPYTER_PATH": str(config.parent), "PYTHONNOUSERSITE": "1"}
-                    ),
-                    stdin=subprocess.DEVNULL,
-                    stdout=out,
-                    stderr=subprocess.STDOUT,
-                    **_detached(),
+    def prepare(self, p, r):
+        data = r.value
+        if data is None and p.from_file:
+            src = Path(p.from_file).expanduser()
+            t = self.context.tenant
+            if path_in_other_tenant(t.root.parent.parent, t, src):
+                raise DeboxError(
+                    ErrorCategory.PERMISSION,
+                    "OTHER_TENANT_PATH",
+                    f"{p.from_file} is in another tenant's folder",
+                    f"Open a session for that tenant; this one is {t.name!r}.",
                 )
-            report.update(pid=process.pid, log=str(log))
-        return Outcome(report=report)
-
-
-class SyncHandler(StorageHandler):
-    """``uv sync`` a project's environment; report its Python and whether the lock is current."""
-
-    name = "storage.sync"
-    requires = frozenset({"scope"})
-
-    def run(self, params):
-        scope = _runnable(self._scope(params["scope"]))
-        uv, root, env = _uv(), str(scope.root), projects.clean_env()
-        log = self.home / "logs" / "runs" / f"{self.request.run_id}.log"
-        code = projects.launch(
-            [uv, "sync", "--project", root],
-            cwd=scope.root,
-            env=env,
-            log=log,
-            timeout=SYNC_TIMEOUT,
-            tick=lambda elapsed: self.context.progress(elapsed_s=round(elapsed)),
-        )
-        if code != 0:
-            raise HandlerError(
-                ErrorCategory.EXECUTION, "SYNC_FAILED", f"uv sync failed; see {log}."
+            if not src.is_file():
+                raise DeboxError(
+                    ErrorCategory.NOT_FOUND,
+                    "FILE_NOT_FOUND",
+                    f"no file {p.from_file}",
+                    "Check the --from-file path.",
+                )
+            return (lambda tmp: shutil.copyfile(src, tmp)), {}
+        if isinstance(data, str):
+            raise _invalid("the value is text, not bytes", "Pass value=text.encode('utf-8').")
+        if not isinstance(data, bytes | bytearray | memoryview):
+            raise _invalid(
+                "write_file needs bytes",
+                "Pass value=b'...' from Python, or --from-file PATH on the CLI.",
             )
-        version = subprocess.run(
-            [uv, "run", "--project", root, "python", "-c", PRINT_VERSION],
-            cwd=scope.root, env=env, capture_output=True, text=True, timeout=120, check=False,
-        )  # fmt: skip
-        lock = subprocess.run(
-            [uv, "lock", "--check", "--project", root],
-            cwd=scope.root, env=env, capture_output=True, timeout=120, check=False,
-        )  # fmt: skip
-        return Outcome(
-            report={
-                "scope": scope.name,
-                "python": version.stdout.strip() or None,
-                "lock_current": lock.returncode == 0,
-                "log": str(log),
-            }
-        )
+        return (lambda tmp: tmp.write_bytes(data)), {}
 
 
-class OpenHandler(StorageHandler):
-    """Open a project (or any scope) in an editor, with the cleaned environment."""
+class WriteParquet(_Write):
+    """Write an Arrow table or batch stream as Parquet (atomic; streams batches)."""
 
-    name = "storage.open"
-    requires = frozenset({"scope"})
-    accepts = frozenset({"editor"})
+    name = "storage.write_parquet"
+    params_cls = WriteParams
 
-    def run(self, params):
-        scope = self._scope(params["scope"])
-        editor = params.get("editor", "code")
-        exe = shutil.which(editor)
-        if exe is None:
-            raise HandlerError(
-                ErrorCategory.UNSUPPORTED, "EDITOR_MISSING", f"No {editor!r} on PATH."
+    def prepare(self, p, r):
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError:
+            raise DeboxError(
+                ErrorCategory.UNSUPPORTED,
+                "NOT_INSTALLED",
+                "pyarrow is not installed",
+                "Run: uv sync --extra data",
+            ) from None
+        if not hasattr(r.value, "__arrow_c_stream__"):
+            raise _invalid(
+                "write_parquet needs an Arrow table or record batch reader",
+                "Call it from Python with value=table (pyarrow, polars or any Arrow stream); "
+                "on the CLI write a file instead: debox storage write_file SCOPE PATH "
+                "--from-file FILE",
             )
-        process = subprocess.Popen(
-            [exe, str(scope.root)],
-            env=projects.clean_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            **_detached(),
+        value = r.value
+        if isinstance(value, pa.Table):
+            reader = value.to_reader()
+        elif isinstance(value, pa.RecordBatchReader):
+            reader = value  # as is: a producer's own error type survives
+        else:  # polars and other Arrow streams
+            reader = pa.RecordBatchReader.from_stream(value)
+        report = {"rows": 0}
+
+        def write(tmp: Path) -> None:
+            with pq.ParquetWriter(tmp, reader.schema) as w:
+                batches = iter(reader)
+                while True:
+                    try:
+                        batch = next(batches)
+                    except StopIteration:
+                        break
+                    except Exception as exc:  # the producer's error; its text may hold data
+                        raise DeboxError(
+                            ErrorCategory.INVALID_INPUT,
+                            "VALUE_STREAM_FAILED",
+                            f"reading the value failed ({type(exc).__name__})",
+                            "The value's data source failed while reading; fix or re-run "
+                            "what produced it, then retry.",
+                        ) from None
+                    w.write_batch(batch)
+                    report["rows"] += batch.num_rows
+
+        return write, report
+
+
+class Trash(_Storage):
+    """Move a file, folder or whole scope to the trash (its artifacts are archived); prints
+    the restore command."""
+
+    name = "storage.trash"
+    history_keys = ("trash_id", "kind", "bytes", "dry_run", "artifact_id")
+    params_cls = TrashParams
+
+    def run(self, cat, files, p, r):
+        whole = p.path is None and not p.dry_run and self.registry()
+        rows = self.subtree(cat, p.scope) if whole else []
+        report = trash.trash(
+            cat,
+            self.context.tenant,
+            files,
+            p.scope,
+            p.path,
+            lake_table=p.lake_table,
+            dry_run=p.dry_run,
+            force=p.force,
+            caller=r.caller,
         )
-        return Outcome(report={"scope": scope.name, "editor": editor, "pid": process.pid})
+        if rows:  # the trashed scopes' artifacts are archived until restore or gc
+            self.sync(report, [_status(x["id"], "archived") for x in rows])
+            report["artifact_id"] = rows[0]["id"]
+        return report
 
 
-class GcHandler(StorageHandler):
-    """Empty trash items older than ``storage.trash_days``."""
+class Restore(_Storage):
+    """Put a trashed item back where it was (or under --as NAME); a scope's artifacts are
+    set active again, whatever status they had."""
+
+    name = "storage.restore"
+    history_keys = ("trash_id", "kind", "artifact_id")
+    params_cls = RestoreParams
+
+    def run(self, cat, files, p, r):
+        report = trash.restore(
+            cat,
+            self.context.tenant,
+            files,
+            p.trash_id,
+            p.as_,
+            p.to,
+            p.allow_classification,
+            caller=r.caller,
+            reserved=self.reserved(),
+        )
+        if report["kind"] != "scope" or not self.registry():
+            return report
+        rows = self.subtree(cat, report["scope"])
+        steps = self.ancestors(cat, report["scope"])
+        for x in rows:  # renamed first: its old name may belong to a newer scope by now
+            steps += [("artifacts.rename", _named(x)), _status(x["id"], "active")]
+        self.sync(report, steps)
+        return {**report, "artifact_id": rows[0]["id"]}
+
+
+class TrashList(_Storage):
+    """List the trash: ids, where things came from, sizes, ages and the total."""
+
+    name = "storage.trash_list"
+    params_cls = TrashListParams
+    safety_tier = "S0"
+
+    def run(self, cat, files, p, r):
+        return trash.trash_list(cat, self.context.tenant, p.scope)
+
+
+class Gc(_Storage):
+    """Empty trash items older than --older-than (default: trash_days from the config)."""
 
     name = "storage.gc"
-    accepts = frozenset({"dry_run"})
+    history_keys = ("total_bytes", "dry_run")
+    params_cls = GcParams
 
-    def run(self, params):
-        days = _setting(self.home, "trash_days", DEFAULT_TRASH_DAYS)
-        removed = scopes.empty_trash(self.home, days, dry_run=bool(params.get("dry_run")))
-        return Outcome(
-            metrics={"removed": len(removed)},
-            report={"removed": removed, "dry_run": bool(params.get("dry_run")), "days": days},
-        )
-
-
-HANDLERS = (
-    CreateHandler,
-    ListHandler,
-    ShowHandler,
-    LsHandler,
-    SearchHandler,
-    MkdirHandler,
-    MoveHandler,
-    DeleteHandler,
-    RestoreHandler,
-    RenameHandler,
-    MarkHandler,
-    GcHandler,
-    RunHandler,
-    RunsHandler,
-    StatusHandler,
-    CopyInHandler,
-    NotebookHandler,
-    SyncHandler,
-    OpenHandler,
-)
-SYNC_TIMEOUT = 1800
-PRINT_VERSION = "import sys; print(sys.version.split()[0])"
-RUNS_FILE = "runs.jsonl"
-SCAFFOLD_FILE = "scaffold.json"  # the commit debox made when it created the project
-SECRETS_FILE = "secrets.json"  # [tool.debox.secrets] as approved through debox
-RECEIPTS_FILE = "receipts.jsonl"
-RUN_TIMEOUT = 3600
-RUN_TIMEOUT_MAX = 86400
-
-
-def register(dispatcher: Dispatcher, storage: StorageProvider, profiles: Any = None) -> None:
-    for cls in (*HANDLERS, ApproveSecretsHandler):
-        dispatcher.register(
-            cls.name, lambda cls=cls: cls(storage, profiles), safety_tier=cls.safety_tier
-        )
-
-
-def _stale_inputs(home, scope: scopes.Scope) -> list[dict[str, Any]]:
-    """Dataset inputs whose dataset now has a newer unexpired version (newest receipt per
-    destination wins)."""
-    latest: dict[str, dict[str, Any]] = {}
-    for receipt in projects.read_lines(scope, RECEIPTS_FILE):  # newest first
-        latest.setdefault(receipt.get("to"), receipt)
-    dataset_receipts = [r for r in latest.values() if r.get("kind") == "dataset"]
-    if not dataset_receipts:
-        return []
-    con = open_registry(home)
-    try:
-        index = DatasetIndex(con, home)
-        stale = []
-        for r in dataset_receipts:
-            try:
-                newest = index.resolve(r["dataset"])
-            except HandlerError:
-                continue  # dataset gone or expired: nothing newer to copy
-            if newest["version"] > r["version"]:
-                stale.append(
-                    {
-                        "to": r["to"],
-                        "dataset": r["dataset"],
-                        "version_id": r["version_id"],
-                        "have": r["version"],
-                        "newest": newest["version"],
-                    }
-                )
-        return stale
-    finally:
-        con.close()
-
-
-def _project(scope: scopes.Scope) -> scopes.Scope:
-    if scope.kind != "project":
-        raise _invalid(
-            "NOT_A_PROJECT", f"{scope.name} is a folder; see storage mark --kind project."
-        )
-    return scope
-
-
-def _overlaps(a, b) -> bool:
-    """Whether one of two paths is the other or contains it."""
-    a, b = a.resolve(), b.resolve()
-    return a == b or a in b.parents or b in a.parents
-
-
-def _runnable(scope: scopes.Scope) -> scopes.Scope:
-    _project(scope)
-    if projects.runtime(scope.root) == "none":
-        raise _invalid("NO_RUNTIME", f"{scope.name} has no pyproject.toml to run with.")
-    return scope
-
-
-def _detached() -> dict[str, Any]:
-    if sys.platform == "win32":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS  # type: ignore[attr-defined]
-        return {"creationflags": flags}
-    return {"start_new_session": True}
-
-
-def _uv() -> str:
-    uv = shutil.which("uv")
-    if uv is None:
-        raise HandlerError(ErrorCategory.UNSUPPORTED, "UV_MISSING", "uv is not installed.")
-    return uv
-
-
-def _brief(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    lists = ("created", "changed", "deleted")
-    return [
-        {
-            **{k: v for k, v in r.items() if k not in lists},
-            "files": sum(len(r.get(k, [])) for k in lists),
+    def run(self, cat, files, p, r):
+        older = p.older_than if p.older_than is not None else f"{self.context.config.trash_days}d"
+        snaps = {
+            x["id"]: json.loads(x["snapshot"])
+            for x in cat.rows("SELECT id, snapshot FROM trash WHERE kind = 'scope'")
         }
-        for r in records
-    ]
+        report = trash.gc(cat, self.context.tenant, older, p.dry_run)
+        if p.dry_run or not self.registry():
+            return report
+        gone = [
+            x for i in report["emptied"] for x in snaps.get(i["trash_id"], {}).get("scopes", [])
+        ]
+        self.sync(report, [("artifacts.remove", {"id": x["id"]}) for x in gone])
+        return report
 
 
-def _came_from(scope: scopes.Scope) -> list[dict[str, Any]]:
-    """The newest receipt per destination: what the project was given, and from where."""
-    latest: dict[str, dict[str, Any]] = {}
-    for r in projects.read_lines(scope, RECEIPTS_FILE):  # newest first
-        latest.setdefault(r.get("to"), r)
-    keys = ("to", "source", "kind", "dataset", "version", "scope", "at", "bytes")
-    return [{k: r[k] for k in keys if k in r} for _, r in sorted(latest.items())]
+class Search(_Storage):
+    """Find files by name and text across scopes (all of them, lakes too); text matches
+    show their lines."""
 
+    name = "storage.search"
+    history_keys = ("truncated",)
+    params_cls = SearchParams
+    safety_tier = "S0"
 
-def _produced_by(scope: scopes.Scope) -> dict[str, str]:
-    """Each file a run created or changed → the newest such run (only files still there)."""
-    out: dict[str, str] = {}
-    for record in projects.read_lines(scope, RUNS_FILE):  # newest first
-        for path in record.get("created", []) + record.get("changed", []):
-            out.setdefault(path, record["run_id"])
-    present = projects.walk(scope.root)
-    return {p: r for p, r in sorted(out.items()) if p in present}
-
-
-def _make_project(
-    scope: scopes.Scope, project: config.ProjectConfig
-) -> tuple[list[str], list[str]]:
-    """Set the kind, write the layout (existing files kept), git init and commit what debox
-    wrote, and fill an empty purpose from the project's own files."""
-    scope.set_kind("project")
-    if project.purpose is None and scope.record().get("purpose"):
-        project = dataclasses.replace(project, purpose=scope.record()["purpose"])
-    name = scope.name.rsplit("/", 1)[-1]
-    existing_purpose = projects.fill_purpose(scope.root)
-    written, kept = projects.scaffold(scope.root, config.project_files(name, project))
-    for folder in config.PROJECT_FOLDERS:  # empty: inputs/ and outputs/ are git-ignored
-        (scope.root / folder).mkdir(exist_ok=True)
-    made = projects.git_init(scope.root)
-    projects.save_state(scope, SECRETS_FILE, dict(project.secrets))  # approved by creating
-    if made:  # never commit in a repo the user already had
-        commit = projects.initial_commit(scope.root, written)
-        if commit:
-            projects.save_state(scope, SCAFFOLD_FILE, {"commit": commit})
-    record = scope.record()
-    purpose = existing_purpose or projects.fill_purpose(scope.root)
-    if not record.get("purpose") and purpose:
-        scope._write_record({**record, "purpose": purpose})
-    return written, kept
-
-
-def _check_approved(scope: scopes.Scope, wanted: Mapping[str, str]) -> None:
-    """pyproject.toml is project code (a run or a git pull can change it), so it may only
-    use vault profiles approved through debox: at create, or by storage approve-secrets."""
-    approved = projects.load_state(scope, SECRETS_FILE) or {}
-    new = sorted(f"{p} = {n!r}" for p, n in wanted.items() if approved.get(p) != n)
-    if new:
-        raise HandlerError(
-            ErrorCategory.PERMISSION,
-            "SECRET_NOT_APPROVED",
-            f"[tool.debox.secrets] in {scope.name} names vault profiles debox hasn't approved "
-            f"for it: {', '.join(new)}. This is the owner's decision, not the caller's: the "
-            f"owner checks them and runs debox storage approve-secrets {scope.name}",
+    def run(self, cat, files, p, r):
+        return reading.search(
+            cat,
+            self.context.tenant,
+            files,
+            p.scope,
+            p.name,
+            p.text,
+            p.limit,
+            newer_than=p.newer_than,
+            older_than=p.older_than,
+            min_bytes=p.min_bytes,
+            max_bytes=p.max_bytes,
         )
 
 
-class ApproveSecretsHandler(StorageHandler):
-    """Approve the project's current ``[tool.debox.secrets]`` for storage run."""
+class CopyIn(_Storage):
+    """Copy a file or folder from another scope or from outside into a scope."""
+
+    name = "storage.copy_in"
+    history_keys = ("files", "bytes", "classification")
+    params_cls = CopyInParams
+
+    def run(self, cat, files, p, r):
+        return reading.copy_in(
+            cat,
+            self.context.tenant,
+            files,
+            p.scope,
+            p.source,
+            p.path,
+            p.allow_classification,
+            caller=r.caller,
+            max_bytes=self.context.config.max_unpack_bytes,
+            overwrite=p.overwrite,
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ApproveParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    confirm: bool = field(
+        default=False, metadata={"help": "Approve without the prompt (needed off a terminal)."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    task: str | None = field(
+        default=None,
+        metadata={
+            "help": "A task from [tool.debox.tasks] in pyproject.toml (asked when left out).",
+            "positional": True,
+            "complete": "task",
+        },
+    )
+    args: list[str] = field(
+        default_factory=list,
+        # secret: arguments can carry passwords; run history stores them redacted
+        metadata={"help": 'Extra arguments for the task, e.g. ["--day", "1"].', "secret": True},
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class NotebookParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    port: int | None = field(default=None, metadata={"help": "Port (default: a free one)."})
+    wait: bool = field(default=False, metadata={"help": "Run in the foreground until Ctrl-C."})
+    stop: bool = field(default=False, metadata={"help": "Stop the project's notebook servers."})
+
+
+class _Project(_Storage):
+    """Shared: the project's row, folder, settings and its clean environment."""
+
+    def project(self, cat: StorageCatalog, files: Path, scope: str) -> tuple[dict, Path]:
+        row = scopes.get(cat, scope)
+        if row["kind"] != "project":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "NOT_A_PROJECT",
+                f"{scope} is a {row['kind']}, not a project",
+                "Create one: debox storage create NAME --kind project",
+            )
+        state = cat.one("SELECT * FROM project_state WHERE scope = ?", (scope,)) or {}
+        return {**row, "approved": projects.approvals(state.get("approved_secrets"))}, (
+            scopes.folder(files, scope)
+        )
+
+    def env(self, row: dict, root: Path, settings: dict[str, dict[str, str]]) -> dict[str, str]:
+        """Clean env + the project's env + its approved secrets from the vault."""
+        secrets = settings["secrets"]
+        changed = sorted(k for k, v in secrets.items() if row["approved"].get(k) != v)
+        if changed:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "SECRET_NOT_APPROVED",
+                f"{row['name']} uses secrets not approved as they are now: {', '.join(changed)}",
+                f"Review pyproject.toml, then run: debox storage approve_secrets {row['name']}",
+            )
+        env = {**projects.base_env(projects.temp_dir(self.context.tenant, row["id"]))}
+        env.update(settings["env"])
+        if secrets:
+            ops = {o.name for o in self.context.dispatcher.operations()}
+            if "vault.secret_env" not in ops:
+                raise DeboxError(
+                    ErrorCategory.UNSUPPORTED,
+                    "NOT_AVAILABLE",
+                    "secrets need the vault module, which is not available yet",
+                    "Remove [tool.debox.secrets] from pyproject.toml to run without them.",
+                )
+            # Contract (vault, Task 14): report = names only; value = {VAR: secret}, which the
+            # dispatcher never records.
+            got = self.context.dispatch("vault.secret_env", names=dict(secrets)).value
+            env.update(projects.check_secret_env(got or {}, secrets))
+        return env
+
+    def uv(self) -> str:
+        uv = projects.find_uv()
+        if uv is None:
+            raise DeboxError(
+                ErrorCategory.UNSUPPORTED, "NOT_INSTALLED", "uv is not installed", projects.UV_HINT
+            )
+        return uv
+
+
+class ApproveSecrets(_Project):
+    """Approve the secrets a project's pyproject.toml asks for (asks in a terminal)."""
 
     name = "storage.approve_secrets"
-    requires = frozenset({"scope"})
+    params_cls = ApproveParams
 
-    def run(self, params):
-        scope = _project(self._scope(params["scope"]))
-        secrets = config.project_settings(scope.root)["secrets"]
-        previous = projects.load_state(scope, SECRETS_FILE) or {}
-        projects.save_state(scope, SECRETS_FILE, secrets)
-        return Outcome(
-            report={
-                "scope": scope.name,
-                "secrets": dict(sorted(secrets.items())),
-                "previous": dict(sorted(previous.items())),  # what this approval changed
-            }
+    def run(self, cat, files, p, r):
+        row, root = self.project(cat, files, p.scope)
+        wanted = projects.settings(root)["secrets"]
+        previous = row["approved"]
+        if not p.confirm:
+            if not projects.interactive():
+                raise DeboxError(
+                    ErrorCategory.PERMISSION,
+                    "CONFIRM_REQUIRED",
+                    "approving secrets needs a confirmation",
+                    f"Run it in a terminal to be asked, or pass --confirm (confirm=True): "
+                    f"debox storage approve_secrets {p.scope} --confirm",
+                )
+            lines = [f"  {k} -> vault profile {v}" for k, v in sorted(wanted.items())]
+            print(
+                f"{p.scope} asks for these secrets (its pyproject.toml, project code):",
+                *(lines or ["  (none)"]),
+                sep="\n",
+                file=sys.stderr,
+            )
+            if projects.ask("Approve them? [y/N] ").lower() not in ("y", "yes"):
+                raise DeboxError(
+                    ErrorCategory.PERMISSION,
+                    "NOT_APPROVED",
+                    "the secrets were not approved",
+                    "Nothing changed; answer y to approve.",
+                )
+        cat.execute(
+            "UPDATE project_state SET approved_secrets = ? WHERE scope = ?",
+            (json.dumps(wanted, sort_keys=True), p.scope),
         )
+        return {
+            "scope": p.scope,
+            "previous": previous,
+            "approved": wanted,
+            "added": sorted(k for k in wanted if previous.get(k) != wanted[k]),
+            "removed": sorted(k for k in previous if k not in wanted),
+        }
 
 
-def _project_overview(scope: scopes.Scope) -> dict[str, Any]:
-    """What ``storage run`` uses from pyproject.toml: task names, env names, secret prefixes."""
-    try:
-        settings = config.project_settings(scope.root)
-    except HandlerError as exc:
-        return {"error": exc.message}
-    return {
-        "tasks": sorted(projects.tasks(scope.root)),
-        "env": sorted(settings["env"]),
-        "secrets": dict(sorted(settings["secrets"].items())),
+class Run(_Project):
+    """Run a project task in the project's uv environment with a clean environment."""
+
+    name = "storage.run"
+    history_keys = ("task", "exit_code")
+    params_cls = RunParams
+
+    def run(self, cat, files, p, r):
+        row, root = self.project(cat, files, p.scope)
+        settings = projects.settings(root)
+        tasks = settings["tasks"]
+        task = p.task or self.pick(p.scope, sorted(tasks))
+        if task not in tasks:
+            near = difflib.get_close_matches(task, list(tasks), n=1)
+            raise DeboxError(
+                ErrorCategory.NOT_FOUND,
+                "TASK_NOT_FOUND",
+                f"{p.scope} has no task {task!r}",
+                (f"Did you mean `{near[0]}`? " if near else "")
+                + f"Tasks: {', '.join(sorted(tasks)) or '(none)'}; add them under "
+                "[tool.debox.tasks] in pyproject.toml.",
+            )
+        uv = self.uv()
+        env = self.env(row, root, settings)
+        argv = [uv, "run", "--project", str(root), *projects.split(tasks[task]), *p.args]
+        code = projects.spawn(argv, cwd=root, env=env)
+        if code != 0:
+            raise DeboxError(
+                ErrorCategory.EXTERNAL,
+                "TASK_FAILED",
+                f"task {task} of {p.scope} exited with code {code}",
+                "Its output is above; fix the task and run it again.",
+            )
+        return {"scope": p.scope, "task": task, "argv": argv[1:], "exit_code": code}
+
+    def pick(self, scope: str, tasks: list[str]) -> str:
+        """Ask for the task in a terminal (numbered); elsewhere say which there are."""
+        listing = ", ".join(tasks) or "(none: add them under [tool.debox.tasks])"
+        if not tasks or not projects.interactive():
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "TASK_REQUIRED",
+                f"which task of {scope}?",
+                f"Pass one: debox storage run {scope} TASK. Tasks: {listing}.",
+            )
+        for i, t in enumerate(tasks, 1):
+            print(f"  {i}) {t}", file=sys.stderr)
+        answer = projects.ask("task: ")
+        if answer.isdigit() and 1 <= int(answer) <= len(tasks):
+            return tasks[int(answer) - 1]
+        return answer
+
+
+class ProjectNotebook(_Project):
+    """Start JupyterLab in a project's own uv environment (clean env, no debox)."""
+
+    name = "storage.notebook"
+    params_cls = NotebookParams
+
+    def run(self, cat, files, p, r):
+        row, root = self.project(cat, files, p.scope)
+        runtime = projects.notebook_runtime(self.context.tenant, row["id"])
+        running = jupyter.servers(runtime)
+        if p.stop:
+            for info in running:
+                jupyter.shutdown(info)
+            return {"stopped": [jupyter.public(i) for i in running]}
+        if running and not p.wait:
+            return {**jupyter.public(running[0]), "note": "already running"}
+        uv = self.uv()
+        env = self.env(row, root, projects.settings(root))
+        argv = [uv, "run", "--project", str(root), "--with", "jupyterlab", "jupyter", "lab"]
+        argv += [f"--ServerApp.root_dir={root}"] + ([] if p.wait else ["--no-browser"])
+        if p.port is not None:
+            argv += [f"--port={p.port}", "--ServerApp.port_retries=0"]
+        info = jupyter.start(argv, cwd=root, env=env, runtime=runtime, wait=p.wait)
+        if p.wait:
+            return info
+        if sys.stderr.isatty():  # the token goes to the terminal, never into results
+            print(f"open: {jupyter.full_url(info)}", file=sys.stderr)
+        return {**jupyter.public(info), "log": info["log"]}
+
+
+def _invalid(message: str, hint: str) -> DeboxError:
+    return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
+
+
+WARNINGS = "_warnings"  # popped from the report (or a failed run's error) into warnings
+
+
+def _left_behind(ids: list[str]) -> Issue:
+    return Issue(
+        "ARTIFACT_ORPHANED",
+        f"the scope was undone, but {len(ids)} of its artifacts could not be removed",
+        "Run: debox artifacts doctor --repair",
+    )
+
+
+ARTIFACT_TYPES = {"folder": "scope", "module": "scope", "project": "project", "lake": "lake"}
+
+
+def _registration(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    return "artifacts.register", {
+        "type": ARTIFACT_TYPES[row["kind"]],
+        "name": row["name"],
+        "id": row["id"],
+        "description": row["purpose"],
+        "classification": row["classification"],
     }
 
 
-def _setting(home, key: str, default: int) -> int:
-    path = home / "config" / "settings.toml"
-    if not path.exists():
-        return default
-    return settings_file.load(path).get("storage", {}).get(key, default)
+def _status(artifact_id: str, status: str) -> tuple[str, dict[str, Any]]:
+    return "artifacts.set_status", {"id": artifact_id, "status": status}
 
 
-def _names(keys: set[str]) -> str:
-    return ", ".join(sorted(keys))
+def _named(row: dict[str, Any]) -> dict[str, Any]:
+    return {"id": row["id"], "name": row["name"]}
 
 
-def _invalid(code: str, message: str) -> HandlerError:
-    return HandlerError(ErrorCategory.INVALID_INPUT, code, message)
+HANDLERS = (
+    Create,
+    Show,
+    ListScopes,
+    Mark,
+    Rename,
+    Move,
+    EnsureModuleScope,
+    CompletePath,
+    ResolvePath,
+    Mkdir,
+    WriteFile,
+    WriteParquet,
+    Trash,
+    Restore,
+    TrashList,
+    Gc,
+    Search,
+    CopyIn,
+    ApproveSecrets,
+    Run,
+    ProjectNotebook,
+)

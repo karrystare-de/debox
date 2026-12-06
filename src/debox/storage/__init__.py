@@ -1,6 +1,13 @@
-"""Storage scopes: persistent, searchable folders that keep tool files inside debox."""
+"""Storage module: scopes (folders, lakes, projects) under the tenant's files/."""
 
-from .provider import StorageProvider
-from .scope import Scope, open_scope
+from debox.runtime import ModuleSpec
+from debox.storage.configs import StorageConfig
+from debox.storage.handlers import HANDLERS
 
-__all__ = ["Scope", "StorageProvider", "open_scope"]
+MODULE = ModuleSpec(
+    "storage",
+    StorageConfig,
+    HANDLERS,
+    owns_scope=False,
+    artifact_types=("scope", "project", "lake"),
+)
