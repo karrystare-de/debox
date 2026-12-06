@@ -20,6 +20,7 @@ from debox.runtime.handler import (
     SafetyTier,
 )
 from debox.runtime.module import ModuleSpec
+from debox.runtime.planner import Plan, Planner, call_of
 
 __all__ = [
     "MAX_DEPTH",
@@ -32,10 +33,13 @@ __all__ = [
     "ModuleSpec",
     "NullRunStore",
     "OperationInfo",
+    "Plan",
+    "Planner",
     "Outcome",
     "Request",
     "RunStore",
     "RunsIn",
     "SafetyTier",
+    "call_of",
     "operation_info",
 ]

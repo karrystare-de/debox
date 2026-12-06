@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.runtime.handler import Handler
+
+if TYPE_CHECKING:
+    from debox.runtime.handler import HandlerContext
 
 
 @dataclass(frozen=True)
@@ -22,6 +25,9 @@ class ModuleSpec:
     connector_configs: Mapping[str, type[ConnectorConfig]] = MappingProxyType({})
     # the module keeping run history: tenant -> its RunStore (the session injects it)
     run_store: Callable[[Any], Any] | None = None
+    # the one module that runs runtime operations (the runtimes module): context -> executor.
+    # Typed loosely until the executor exists; at most one module may set it.
+    executor: Callable[[HandlerContext], Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(

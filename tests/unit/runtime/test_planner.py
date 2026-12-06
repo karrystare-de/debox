@@ -1,0 +1,316 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+from debox.contracts import Call
+from debox.core.config import ConnectorConfig, ModuleConfig
+from debox.core.errors import DeboxError
+from debox.core.params import Params
+from debox.core.tenant import TenantContext
+from debox.runtime import (
+    Dispatcher,
+    Handler,
+    HandlerContext,
+    ModuleSpec,
+    NullRunStore,
+    Outcome,
+    Request,
+)
+from debox.runtime.planner import Plan, Planner, call_of
+
+SEEN: list[tuple[str, str | None]] = []  # (operation, caller)
+SECRET = "s3cr3t-value-xyz"
+
+
+@dataclass(frozen=True, kw_only=True)
+class NameParams(Params):
+    name: str
+
+
+class Resolve(Handler):
+    """Resolve a connection profile."""
+
+    name = "vault.resolve"
+    module = "vault"
+    params_cls = NameParams
+    safety_tier = "S0"
+
+    def on_handle(self, request: Request) -> Outcome:
+        SEEN.append((self.name, request.caller))
+        return Outcome(
+            report={
+                "platform": "oracle",
+                "settings": {"host": "h"},
+                "connector": "oracle",
+                "classification": "internal",
+                "environment": "dev",
+            }
+        )
+
+
+class Secret(Handler):
+    """Return a profile's secret."""
+
+    name = "vault.secret"
+    module = "vault"
+    params_cls = NameParams
+    safety_tier = "S2"
+
+    def on_handle(self, request: Request) -> Outcome:
+        SEEN.append((self.name, request.caller))
+        return Outcome(report={"secret": SECRET})
+
+
+@dataclass(frozen=True, kw_only=True)
+class PathParams(Params):
+    write: bool = False
+    tags: tuple[str, ...] = ()
+
+
+class PathOp(Handler):
+    """Resolve a path."""
+
+    name = "storage.path"
+    module = "storage"
+    params_cls = PathParams
+    safety_tier = "S0"
+
+    def on_handle(self, request: Request) -> Outcome:
+        SEEN.append((self.name, request.caller))
+        return Outcome(report={"path": "/x"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class QueryParams(Params):
+    conn: str | None = field(default=None, metadata={"complete": "profile"})
+    sql: str = "select 1"
+
+
+class Query(Handler):
+    """Run a query."""
+
+    name = "fake.query"
+    module = "fake"
+    params_cls = QueryParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.ask("storage.path", tags=("b", "a"))
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+class Outer(Handler):
+    """Runs a child."""
+
+    name = "fake.outer"
+    module = "fake"
+    params_cls = QueryParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("fake.query", conn="other")
+        planner.feature("extra")
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+class MainOp(Handler):
+    """Main-only op."""
+
+    name = "fake.mainop"
+    module = "fake"
+    safety_tier = "S0"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+class Refuser(Handler):
+    """Calls dispatch_for without being the executor module."""
+
+    name = "fake.refuse"
+    module = "fake"
+    safety_tier = "S0"
+
+    def on_handle(self, request: Request) -> Outcome:
+        self.context.dispatch_for("fake", "storage.path")
+        return Outcome()
+
+
+class Acts(Handler):
+    """The executor's module acting for a plugin."""
+
+    name = "exec.act"
+    module = "exec"
+    safety_tier = "S0"
+
+    def on_handle(self, request: Request) -> Outcome:
+        self.context.dispatch_for("fake", "storage.path")
+        return Outcome()
+
+
+class OracleConfig(ConnectorConfig):
+    pass
+
+
+FAKE = ModuleSpec(
+    "fake",
+    ModuleConfig,
+    (Query, Outer, MainOp, Refuser),
+    connector_configs={"oracle": OracleConfig},
+)
+VAULT = ModuleSpec("vault", ModuleConfig, (Resolve, Secret))
+STORAGE = ModuleSpec("storage", ModuleConfig, (PathOp,))
+EXEC = ModuleSpec("exec", ModuleConfig, (Acts,), executor=lambda ctx: None)
+
+
+@pytest.fixture(autouse=True)
+def _reset():
+    SEEN.clear()
+
+
+def make() -> Dispatcher:
+    t = TenantContext("acme", Path("/nowhere/acme"), "dev", False)
+    d = Dispatcher(t, {}, NullRunStore())
+    for spec in (FAKE, VAULT, STORAGE, EXEC):
+        d.register(spec)
+    return d
+
+
+def planner(d: Dispatcher, **kw) -> Planner:
+    ctx = HandlerContext(d.tenant, ModuleConfig(), "fake", d)
+    return Planner(ctx, run_id="R1", temp_scope=kw.pop("temp_scope", None), **kw)
+
+
+def test_profile_field_planned_automatically():
+    d = make()
+    plan = planner(d).plan(Query, QueryParams(conn="prod"))
+    assert "fake[oracle]" in plan.features
+    assert [a.call.operation for a in plan.answers].count("vault.resolve") == 1
+    assert [a.call.operation for a in plan.answers].count("vault.secret") == 1
+    assert ("vault.resolve", "fake") in SEEN
+    assert SECRET not in repr(plan)
+
+
+def test_base_feature_always_added():
+    plan = planner(make()).plan(Query, QueryParams())
+    assert plan.features[0] == "fake"
+
+
+def test_ask_runs_as_plugin_module():
+    d = make()
+    plan = planner(d).plan(Query, QueryParams())
+    assert ("storage.path", "fake") in SEEN
+    (answer,) = plan.answers
+    assert answer.call.module == "fake"
+    assert answer.call.operation == "storage.path"
+    assert answer.call.params == {"write": False, "tags": ["b", "a"]}
+    assert answer.report["path"] == "/x"
+
+
+def test_call_of_matches_defaults_left_out():
+    p = PathParams(tags=("b", "a"))
+    assert call_of("fake", "storage.path", p) == Call(
+        "fake", "storage.path", {"write": False, "tags": ["b", "a"]}
+    )
+
+
+def test_child_planned_recursively():
+    d = make()
+    plan = planner(d).plan(Outer, QueryParams())
+    assert "extra" in plan.features
+    assert "fake[oracle]" in plan.features
+    assert [c.operation for c in plan.children] == ["fake.query"]
+    assert plan.children[0].module == "fake"
+    ops = [a.call.operation for a in plan.answers]
+    assert "storage.path" in ops and "vault.resolve" in ops
+
+
+def test_child_main_operation_refused():
+    p = planner(make())
+    with pytest.raises(DeboxError) as ei:
+        p.child("fake.mainop")
+    assert ei.value.code == "NOT_A_RUNTIME_OPERATION"
+    assert ei.value.hint
+
+
+def test_child_unknown_and_bad_params_raise_normal_errors():
+    p = planner(make())
+    with pytest.raises(DeboxError) as e1:
+        p.child("fake.nothing")
+    assert e1.value.code == "UNKNOWN_OPERATION"
+    with pytest.raises(DeboxError) as e2:
+        p.ask("storage.path", bogus=1)
+    assert e2.value.code == "INVALID_PARAMS"
+
+
+def test_dry_run_records_no_deferred_and_refuses_write_asks():
+    d = make()
+    p = planner(d, dry_run=True)
+    ids = p.defer("storage.path", allocate=("a", "b"))
+    assert set(ids) == {"a", "b"} and all(ids.values())
+    with pytest.raises(DeboxError) as ei:
+        p.ask("storage.path", write=True)
+    assert ei.value.code == "PLAN_WRITE_IN_DRY_RUN"
+    assert ei.value.hint
+    assert p.finish().deferred == ()
+
+
+def test_explain_never_fetches_secrets():
+    d = make()
+    p = Planner.for_explain(HandlerContext(d.tenant, ModuleConfig(), "fake", d))
+    report = p.profile("prod")
+    assert report["platform"] == "oracle"
+    assert ("vault.secret", "fake") not in SEEN
+    assert [a.call.operation for a in p.finish().answers] == ["vault.resolve"]
+
+
+def test_defer_allocates_ids():
+    p = planner(make())
+    ids = p.defer("storage.path", path_under="out", allocate=("file", "dir"))
+    assert set(ids) == {"file", "dir"} and ids["file"] != ids["dir"]
+    (grant,) = p.finish().deferred
+    assert grant.path_under == "out"
+    assert dict(grant.ids) == dict(ids)
+    assert grant.call.module == "fake"
+
+
+def test_dispatch_for_refused_outside_executor_module():
+    d = make()
+    res = d.dispatch("fake.refuse")
+    assert res.errors[0].code == "NOT_EXECUTOR"
+    assert res.errors[0].hint
+    assert d.dispatch("exec.act").status.value == "success"
+    assert ("storage.path", "fake") in SEEN
+
+
+def test_second_executor_refused():
+    d = make()
+    with pytest.raises(DeboxError) as ei:
+        d.register(ModuleSpec("other", ModuleConfig, (), executor=lambda ctx: None))
+    assert ei.value.code == "EXECUTOR_EXISTS"
+    assert "exec" in ei.value.hint
+
+
+def test_ticket_fills_fields_and_hides_secret():
+    d = make()
+    plan = planner(d, temp_scope="t1").plan(Query, QueryParams(conn="prod"))
+    t = plan.ticket(operation="fake.query", params={"sql": "x"}, configs={}, value_in=None)
+    assert (t.tenant, t.environment, t.run_id, t.temp) == ("acme", "dev", "R1", "t1")
+    assert t.features == plan.features and t.ticket_id
+    assert t.plugin_versions == {} and t.runtime is None
+    assert SECRET not in repr(planner(d)) and SECRET not in repr(plan)
+
+
+def test_plan_type_is_exported():
+    assert Plan

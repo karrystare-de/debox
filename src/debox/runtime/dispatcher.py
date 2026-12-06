@@ -144,6 +144,16 @@ class Dispatcher:
                     f"module {spec.name!r} is already registered",
                     "Register each module once per dispatcher.",
                 )
+            if spec.executor is not None:
+                holder = self.executor_module()
+                if holder is not None:
+                    raise _err(
+                        ErrorCategory.INTERNAL,
+                        "EXECUTOR_EXISTS",
+                        f"module {spec.name!r} provides an executor, but {holder!r} already does",
+                        f"Only one module may provide the executor; `{holder}` already has it. "
+                        f"Remove it from `{spec.name}`.",
+                    )
             cfg = self._configs.get(spec.name)
             if cfg is not None and not isinstance(cfg, spec.config_cls):
                 raise _err(
@@ -190,6 +200,26 @@ class Dispatcher:
         """Every registered module's spec (storage reads `owns_scope` from it)."""
         with self._lock:
             return list(self._specs.values())
+
+    def executor_module(self) -> str | None:
+        """The name of the module whose spec provides the executor, if any."""
+        with self._lock:
+            return next((s.name for s in self._specs.values() if s.executor is not None), None)
+
+    def handler_for(self, operation: str) -> type[Handler]:
+        """The handler class of `operation`; raises UNKNOWN_OPERATION (with a suggestion)."""
+        self._check_open()
+        cls = self._ops.get(operation)
+        if cls is None:
+            raise self._unknown(operation)
+        return cls
+
+    def context_for(self, module: str) -> HandlerContext:
+        """A context for `module` (its config, this tenant), for planning on its behalf."""
+        config = self._configs.get(module)
+        if config is None:
+            config = self._specs[module].config_cls()
+        return HandlerContext(self.tenant, config, module, self)
 
     def operations(self) -> list[OperationInfo]:
         """Every registered operation with its one-line help (for the CLI and completion)."""

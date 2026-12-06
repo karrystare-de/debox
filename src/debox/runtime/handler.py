@@ -22,12 +22,13 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.config import ModuleConfig
-from debox.core.errors import DeboxError
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
 
 if TYPE_CHECKING:
     from debox.runtime.dispatcher import Dispatcher
+    from debox.runtime.planner import Planner
 
 HandlerError = DeboxError
 SafetyTier = Literal["S0", "S1", "S2"]
@@ -88,14 +89,37 @@ class HandlerContext:
         A failed child raises its error as a DeboxError unless `check=False`.
         """
         res = self.dispatcher._child(self.module, operation, value, params)
-        if not check:
-            return res
-        try:
-            return res.raise_for_error()
-        except DeboxError as exc:
-            exc.child_run_id = res.run_id
-            exc.hint = f"{exc.hint or ''} (child run {res.run_id})".lstrip()
-            raise
+        return _checked(res, check)
+
+    def dispatch_for(
+        self, module: str, operation: str, /, value: Any = None, check: bool = True, **params: Any
+    ) -> DispatchResult:
+        """Like `dispatch`, but with `caller=module`: the executor's module acts for a plugin.
+
+        Only the module that provides the executor may call it.
+        """
+        holder = self.dispatcher.executor_module()
+        if holder != self.module:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "NOT_EXECUTOR",
+                f"module {self.module!r} cannot dispatch on behalf of {module!r}",
+                "Only the module that provides the executor may do this; "
+                "call `dispatch` to act as your own module."
+                + (f" The executor is `{holder}`." if holder else ""),
+            )
+        return _checked(self.dispatcher._child(module, operation, value, params), check)
+
+
+def _checked(res: DispatchResult, check: bool) -> DispatchResult:
+    if not check:
+        return res
+    try:
+        return res.raise_for_error()
+    except DeboxError as exc:
+        exc.child_run_id = res.run_id
+        exc.hint = f"{exc.hint or ''} (child run {res.run_id})".lstrip()
+        raise
 
 
 class Handler(ABC):
@@ -148,6 +172,10 @@ class Handler(ABC):
             return
         self.state = HandlerState.STOPPED
         self.on_shutdown()
+
+    @classmethod  # noqa: B027 - optional hook
+    def plan(cls, params: Params, planner: Planner) -> None:
+        """Optional (runtime operations): tell main's planner what a call needs, see Planner."""
 
     def on_init(self, context: HandlerContext) -> None:  # noqa: B027 - optional hook
         """Optional: check config and drivers, open long-lived resources."""
