@@ -33,6 +33,12 @@ MIGRATIONS = (
         last_snapshot TEXT
     )
     """,
+    # Trash: its size for gc, and the scope rows a whole-scope trash removed (JSON) so
+    # restore can re-create them. Items live in temp/trash/<id>/data.
+    """
+    ALTER TABLE trash ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE trash ADD COLUMN snapshot TEXT
+    """,
 )
 
 

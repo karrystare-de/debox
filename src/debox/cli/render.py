@@ -30,7 +30,8 @@ def exit_code(result: DispatchResult) -> int:
 
 
 def flag(f: FieldInfo) -> str:
-    return f.name.upper() if f.positional else "--" + f.name.replace("_", "-")
+    name = f.name.rstrip("_")  # `as_` (a Python keyword) is --as
+    return name.upper() if f.positional else "--" + name.replace("_", "-")
 
 
 def flagify(text: str, fields: list[FieldInfo]) -> str:

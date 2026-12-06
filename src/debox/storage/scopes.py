@@ -460,15 +460,23 @@ def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path
     except BaseException as exc:
         tmp.unlink(missing_ok=True)
         _undo_dirs(made)
-        if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in (5, 32):
-            raise _err(
-                ErrorCategory.RESOURCE,
-                "RESOURCE_BUSY",
-                f"{path.name} is open in another program",
-                "Close it (Excel, an editor, a notebook), then retry.",
-            ) from exc
+        if busy := busy_error(exc, path.name):
+            raise busy from exc
         raise
     return overwrote
+
+
+def busy_error(exc: BaseException, name: str) -> DeboxError | None:
+    """Windows refuses to replace or move a file another program holds open."""
+    if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in (5, 32):
+        return _err(
+            ErrorCategory.RESOURCE,
+            "RESOURCE_BUSY",
+            f"{name} is open in another program",
+            "Close the program using it and retry (Excel, an editor, a notebook, a DuckDB "
+            "or Delta handle).",
+        )
+    return None
 
 
 # -- lakes ----------------------------------------------------------------------------

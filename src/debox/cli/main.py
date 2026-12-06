@@ -107,7 +107,9 @@ def _add_field(p: argparse.ArgumentParser, f: FieldInfo) -> None:
             help=help_,
         )
     else:
-        meta = "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.upper()
+        meta = (
+            "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.rstrip("_").upper()
+        )
         p.add_argument(flag(f), dest=dest, default=argparse.SUPPRESS, metavar=meta, help=help_)
 
 

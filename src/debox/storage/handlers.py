@@ -12,7 +12,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
 from debox.runtime import Handler, Outcome, Request
-from debox.storage import scopes
+from debox.storage import reading, scopes, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 
@@ -139,6 +139,81 @@ class WriteParams(Params):
 class WriteFileParams(WriteParams):
     from_file: str | None = field(
         default=None, metadata={"help": "Local file whose bytes to write (CLI input)."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrashParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    path: str | None = field(
+        default=None,
+        metadata={
+            "help": "File or folder inside the scope (default: the whole scope).",
+            "positional": True,
+            "complete": "scope_path",
+        },
+    )
+    lake_table: bool = field(
+        default=False, metadata={"help": "A lake table (dataset drop only).", "internal": True}
+    )
+    dry_run: bool = field(default=False, metadata={"help": "Only show what would be trashed."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class RestoreParams(Params):
+    trash_id: str = field(
+        metadata={
+            "help": "Trash id (debox storage trash_list).",
+            "positional": True,
+            "complete": "trash",
+        }
+    )
+    as_: str | None = field(
+        default=None, metadata={"help": "Restore under this last segment instead (a free name)."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class GcParams(Params):
+    older_than: str | None = field(
+        default=None,
+        metadata={"help": "Age like 7d, 12h or 30m (default: StorageConfig trash_days)."},
+    )
+    dry_run: bool = field(default=False, metadata={"help": "Only list what would be emptied."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class SearchParams(Params):
+    scope: str | None = field(
+        default=None, metadata={"help": "Only this scope (default: all).", "complete": "scope"}
+    )
+    name: str | None = field(
+        default=None, metadata={"help": "File name glob (*.csv) or part of it, any case."}
+    )
+    text: str | None = field(
+        default=None, metadata={"help": "Text inside files, any case; shows the lines."}
+    )
+    limit: int = field(default=200, metadata={"help": "At most this many matches."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class CopyInParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    source: str = field(
+        metadata={
+            "help": "An outside file or folder, or SCOPE:PATH (e.g. raw:2026/a.csv).",
+            "positional": True,
+        }
+    )
+    path: str | None = field(
+        default=None,
+        metadata={
+            "help": "Where in the scope (default: the source's name).",
+            "complete": "scope_path",
+        },
+    )
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Copy data up to this level into a laxer scope, once."}
     )
 
 
@@ -456,6 +531,97 @@ class WriteParquet(_Write):
         return write, report
 
 
+class Trash(_Storage):
+    """Move a file, folder or whole scope to the trash; prints the restore command."""
+
+    name = "storage.trash"
+    params_cls = TrashParams
+
+    def run(self, cat, files, p, r):
+        return trash.trash(
+            cat,
+            self.context.tenant,
+            files,
+            p.scope,
+            p.path,
+            lake_table=p.lake_table,
+            dry_run=p.dry_run,
+            caller=r.caller,
+        )
+
+
+class Restore(_Storage):
+    """Put a trashed item back where it was (or under --as NAME)."""
+
+    name = "storage.restore"
+    params_cls = RestoreParams
+
+    def run(self, cat, files, p, r):
+        return trash.restore(
+            cat,
+            self.context.tenant,
+            files,
+            p.trash_id,
+            p.as_,
+            caller=r.caller,
+            reserved=self.reserved(),
+        )
+
+
+class TrashList(_Storage):
+    """List the trash: ids, where things came from, sizes and when."""
+
+    name = "storage.trash_list"
+    params_cls = Params
+    safety_tier = "S0"
+
+    def run(self, cat, files, p, r):
+        return {"trash": trash.trash_list(cat)}
+
+
+class Gc(_Storage):
+    """Empty trash items older than --older-than (default: trash_days from the config)."""
+
+    name = "storage.gc"
+    params_cls = GcParams
+
+    def run(self, cat, files, p, r):
+        older = p.older_than if p.older_than is not None else f"{self.context.config.trash_days}d"
+        return trash.gc(cat, self.context.tenant, older, p.dry_run)
+
+
+class Search(_Storage):
+    """Find files by name and text across scopes (all of them, lakes too); text matches
+    show their lines."""
+
+    name = "storage.search"
+    params_cls = SearchParams
+    safety_tier = "S0"
+
+    def run(self, cat, files, p, r):
+        return reading.search(cat, self.context.tenant, files, p.scope, p.name, p.text, p.limit)
+
+
+class CopyIn(_Storage):
+    """Copy a file or folder from another scope or from outside into a scope."""
+
+    name = "storage.copy_in"
+    params_cls = CopyInParams
+
+    def run(self, cat, files, p, r):
+        return reading.copy_in(
+            cat,
+            self.context.tenant,
+            files,
+            p.scope,
+            p.source,
+            p.path,
+            p.allow_classification,
+            caller=r.caller,
+            max_bytes=self.context.config.max_unpack_bytes,
+        )
+
+
 def _invalid(message: str, hint: str) -> DeboxError:
     return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
@@ -473,4 +639,10 @@ HANDLERS = (
     Mkdir,
     WriteFile,
     WriteParquet,
+    Trash,
+    Restore,
+    TrashList,
+    Gc,
+    Search,
+    CopyIn,
 )
