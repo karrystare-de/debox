@@ -64,3 +64,56 @@ def test_replace_revalidates():
 
 def test_module_config_defaults():
     assert ModuleConfig().scope is None and ModuleConfig().catalog is None
+
+
+def test_literal_hint_lists_choices_and_suggests():
+    with pytest.raises(DeboxError) as e:
+        Outer(mode="aa")
+    assert "one of: a, b" in e.value.hint
+    assert "Did you mean `a`?" in e.value.hint
+    assert "aa" not in e.value.hint and "aa" not in e.value.message
+
+
+def test_from_dict_and_replace_refuse_unknown_keys():
+    assert Outer.from_dict({"name": "z"}).name == "z"
+    with pytest.raises(DeboxError) as e:
+        Outer.from_dict({"nmae": "z"})
+    assert e.value.code == "INVALID_CONFIG"
+    assert "Did you mean `name`?" in e.value.hint
+    with pytest.raises(DeboxError) as e:
+        Outer().replace(nmae="z")
+    assert "Did you mean `name`?" in e.value.hint
+
+
+def test_error_repr_str_pickle_copy():
+    import copy
+    import pickle
+
+    err = DeboxError(ErrorCategory.NOT_FOUND, "NOPE", "gone", hint="try x")
+    assert str(err) == "NOPE: gone"
+    assert "NOT_FOUND" in repr(err) and "NOPE" in repr(err)
+    for clone in (pickle.loads(pickle.dumps(err)), copy.copy(err)):
+        assert (clone.category, clone.code, clone.message, clone.hint) == (
+            err.category,
+            "NOPE",
+            "gone",
+            "try x",
+        )
+
+
+def test_bare_mapping_sequence_unconstrained():
+    from collections.abc import Mapping, Sequence
+
+    assert check_type({"a": 1}, Mapping) and check_type([1], Sequence)
+    assert not check_type("s", Sequence)
+
+
+def test_unresolved_annotations_typed_error():
+    @dataclass(frozen=True, kw_only=True)
+    class Bad(Config):
+        x: Missing = 1  # noqa: F821
+
+    with pytest.raises(DeboxError) as e:
+        Bad()
+    assert e.value.code == "CONFIG_TYPES_UNRESOLVED"
+    assert e.value.category is ErrorCategory.INTERNAL

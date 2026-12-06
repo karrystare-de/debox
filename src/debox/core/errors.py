@@ -31,4 +31,10 @@ class DeboxError(Exception):
         self.hint = hint
 
     def __str__(self) -> str:
-        return f"{self.code}: {self.message}" + (f" ({self.hint})" if self.hint else "")
+        return f"{self.code}: {self.message}"
+
+    def __repr__(self) -> str:
+        return f"DeboxError({self.category.value}, {self.code!r}, {self.message!r})"
+
+    def __reduce__(self):
+        return (type(self), (self.category, self.code, self.message, self.hint))
