@@ -271,7 +271,7 @@ def test_gc_removes_old_runs_with_their_children(s):
     assert len(left) == 3 and a.run_id not in {r["run_id"] for r in left}
 
 
-def test_stale_running_row_is_interrupted_and_collected(s):
+def test_long_running_row_stays_running_and_gc_still_removes_it(s):
     res = s.dispatch("probe.ok")
     with RunCatalog.for_tenant(s.context) as cat:  # our own pid: alive, but 2 days old
         cat.execute(
@@ -279,7 +279,12 @@ def test_stale_running_row_is_interrupted_and_collected(s):
             "started_at = ? WHERE id = ?",
             (os.getpid(), iso(datetime.now(UTC) - timedelta(days=2)), res.run_id),
         )
-    assert runs(s)[0]["status"] == "interrupted"
+    assert runs(s)[0]["status"] == "running"  # its process is alive: e.g. notebook --wait
+    doc = s.dispatch("runs.doctor")
+    assert doc.report["running_over_24h"] == [res.run_id]
+    (w,) = doc.warnings
+    assert w.code == "RUNS_LONG_RUNNING" and res.run_id in w.message and w.hint
+    # nothing is kept forever: gc removes it past its cutoff even while running
     assert s.dispatch("runs.gc", older_than="1d").report["removed"] == 1
 
 

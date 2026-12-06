@@ -12,11 +12,11 @@ from debox.contracts import Issue
 from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runs.catalog import RunCatalog, iso, status_of
+from debox.runs.catalog import RunCatalog, iso, running_long, status_of
 from debox.runtime import Handler, Outcome, Request
 
 RunStatus = Literal["running", "interrupted", "success", "partial", "failed", "cancelled"]
-LIVE = ("running", "interrupted")  # both stored as `running`; told apart by pid and age
+LIVE = ("running", "interrupted")  # both stored as `running`; told apart by the pid
 LARGE_BYTES = 256 * 1024 * 1024  # doctor suggests gc above this history size
 
 
@@ -264,7 +264,7 @@ class Recent(_Runs):
 
 
 class Gc(_Runs):
-    """Remove old runs from the history (live runs are kept)."""
+    """Remove runs started before the cutoff, with their child runs (running ones too)."""
 
     name = "runs.gc"
     params_cls = GcParams
@@ -280,7 +280,6 @@ class Gc(_Runs):
             "EXISTS (SELECT 1 FROM runs q WHERE q.id = r.parent_run_id)) ORDER BY id",
             (cutoff,),
         )
-        roots = [r for r in roots if status_of(r) != "running"]
         ids: list[str] = []
         for r in roots:  # each with its whole subtree, so no child is left orphaned
             ids += [x["id"] for x in cat.rows(SUBTREE, (r["id"],))]
@@ -312,8 +311,11 @@ class Doctor(_Runs):
     def on_handle(self, request: Request) -> Outcome:
         with RunCatalog.for_tenant(self.context.tenant) as cat:
             total = cat.one("SELECT count(*) AS n FROM runs")["n"]
-            live = cat.rows("SELECT status, pid, started_at FROM runs WHERE status = 'running'")
+            live = cat.rows(
+                "SELECT id, status, pid, started_at FROM runs WHERE status = 'running' ORDER BY id"
+            )
             stuck = sum(status_of(r) == "interrupted" for r in live)
+            long = [r["id"] for r in live if running_long(r)]
             size = sum(f.stat().st_size for f in cat.path.parent.glob(cat.path.name + "*"))
         warnings = []
         if stuck:
@@ -325,6 +327,17 @@ class Doctor(_Runs):
                     "debox runs gc",
                 )
             )
+        if long:
+            warnings.append(
+                Issue(
+                    "RUNS_LONG_RUNNING",
+                    f"{len(long)} run(s) running over 24h: {', '.join(long[:5])}"
+                    + (" ..." if len(long) > 5 else ""),
+                    "Stuck if their process is not doing that work: check with "
+                    "debox runs show ID; stop the process, or let debox runs gc remove "
+                    "them once past its cutoff.",
+                )
+            )
         if size > LARGE_BYTES:
             warnings.append(
                 Issue(
@@ -333,7 +346,12 @@ class Doctor(_Runs):
                     "Remove old runs: debox runs gc --older-than 30d (try --dry-run first)",
                 )
             )
-        report = {"total_runs": total, "interrupted": stuck, "bytes": size}
+        report = {
+            "total_runs": total,
+            "interrupted": stuck,
+            "running_over_24h": long,
+            "bytes": size,
+        }
         return Outcome(report=report, warnings=tuple(warnings))
 
 

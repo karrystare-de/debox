@@ -43,7 +43,7 @@ MIGRATIONS = (
     """,
 )
 MAX_JSON_BYTES = 64 * 1024  # stored params larger than this keep a marker only
-STALE = timedelta(hours=24)  # a `running` row this old counts as interrupted
+LONG = timedelta(hours=24)  # doctor flags live runs older than this (stuck, or long work)
 
 
 class RunCatalog(Catalog):
@@ -139,12 +139,16 @@ class RunHistory:
 
 
 def status_of(row: Mapping[str, Any]) -> str:
-    """The stored status, or `interrupted` for a `running` row whose process is gone or
-    that started over 24h ago (a reused pid, or a finish that could not be written)."""
-    if row["status"] != "running":
-        return row["status"]
-    old = datetime.fromisoformat(row["started_at"]) < datetime.now(UTC) - STALE
-    return "interrupted" if old or not pid_alive(row["pid"] or 0) else "running"
+    """The stored status, or `interrupted` for a `running` row whose process is gone. A live
+    process keeps its run `running` however long it takes (runs.doctor flags old ones)."""
+    if row["status"] == "running" and not pid_alive(row["pid"] or 0):
+        return "interrupted"
+    return row["status"]
+
+
+def running_long(row: Mapping[str, Any]) -> bool:
+    started = datetime.fromisoformat(row["started_at"])
+    return status_of(row) == "running" and started < datetime.now(UTC) - LONG
 
 
 def pid_alive(pid: int) -> bool:

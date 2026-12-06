@@ -29,8 +29,9 @@ name arguments will accept `@last` once artifacts exist.
 **Run history:** every operation run in a tenant is recorded in its `catalogs/runs.sqlite`
 (params with secrets, bind values and task arguments redacted). Results are not kept:
 only the status, error codes, artifacts and a few counts the operation chooses; never
-messages, file lines or paths. A run whose process died, or that has run for over 24h,
-shows as `interrupted`; `debox doctor` counts them.
+messages, file lines or paths. A run whose process died shows as `interrupted`; `debox
+doctor` counts those and lists runs still going after 24h. `runs gc` removes every run
+past its cutoff, running or not.
 
 ```sh
 uv run debox runs list                       # top-level runs, newest first, with child counts
