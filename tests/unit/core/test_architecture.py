@@ -41,5 +41,30 @@ def test_architecture_keyring_and_duckdb_modules(tmp_path):
     assert len(arch.check(tmp_path)) == 2
 
 
+def test_architecture_flags_relative_cross_import(tmp_path):
+    _write(tmp_path, "a/x.py", "from ..b import q\n")
+    _write(tmp_path, "a/y.py", "from .x import z\nfrom . import x\n")
+    (v,) = arch.check(tmp_path)
+    assert "a/x.py" in v and "debox.b" in v
+
+
+def test_architecture_checks_root_files(tmp_path):
+    _write(tmp_path, "__init__.py", "")
+    _write(tmp_path, "cli.py", "from debox.a.cli import app\nfrom debox.a.handlers import h\n")
+    _write(tmp_path, "session.py", "from debox.a import MODULE\nfrom debox.a.facade import F\n")
+    _write(tmp_path, "tool.py", "import debox.a.x\nimport debox.core.ids\n")
+    vs = arch.check(tmp_path)
+    assert len(vs) == 2
+    assert any("cli.py" in v and "debox.a.handlers" in v for v in vs)
+    assert any("tool.py" in v for v in vs)
+
+
+def test_architecture_output_has_fix_hints(tmp_path):
+    _write(tmp_path, "a/x.py", "import debox.b.y\n")
+    assert "context.dispatch" in arch.check(tmp_path)[0]
+    _write(tmp_path, "a/z.py", "import duckdb\n")
+    assert any("types/<engine>" in v or "dataset" in v for v in arch.check(tmp_path))
+
+
 def test_architecture_clean_tree():
     assert arch.check(ROOT / "src" / "debox") == []

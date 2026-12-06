@@ -197,7 +197,7 @@ suggestions), optional things have defaults, missing params are prompted for in 
 ```sh
 uv sync
 uv run ruff check . && uv run ruff format --check .
-uv run pytest -m "not integration" $(uv run python scripts/affected_tests.py)   # local: affected tests only
+sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration" $sel   # local: affected tests only
 uv run pytest -m "not integration"                                             # full suite: CI, or before the final PR
 # toolkit changes, from toolkit/ (all tests, or only the items you changed):
 uv run pytest -m "not integration"

@@ -6,7 +6,12 @@ import ast
 from pathlib import Path
 
 CORE = {"core", "runtime", "contracts"}
-ROOTS = {"cli", "api"}  # may reach modules only through their cli/facade submodules
+ROOTS = {
+    "cli",
+    "api",
+    "session",
+    "modules",
+}  # may reach modules only through their cli/facade submodules
 DRIVERS = {"oracledb", "psycopg", "paramiko", "exchangelib", "keyring", "deltalake", "duckdb"}
 DRIVER_MODULES = {
     "keyring": {"vault"},
@@ -15,15 +20,25 @@ DRIVER_MODULES = {
 }
 
 
-def _imports(tree: ast.AST) -> list[str]:
+def _imports(tree: ast.AST, pkg: list[str]) -> list[str]:
+    """Absolute dotted names imported by a file whose package is `debox.<pkg>`."""
     names: list[str] = []
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             names += [a.name for a in n.names]
-        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
-            names.append(n.module)
-            if n.module == "debox":  # `from debox import storage`
-                names += [f"debox.{a.name}" for a in n.names]
+        elif isinstance(n, ast.ImportFrom):
+            if n.level:
+                base = ["debox", *pkg][: len(pkg) + 1 - (n.level - 1)]
+                mod = ".".join([*base, *([n.module] if n.module else [])])
+            elif n.module:
+                mod = n.module
+            else:
+                continue
+            names.append(mod)
+            if mod == "debox" or (
+                n.level and not n.module
+            ):  # `from debox import storage`, `from . import x`
+                names += [f"{mod}.{a.name}" for a in n.names]
     return names
 
 
@@ -31,11 +46,11 @@ def check(root: Path) -> list[str]:
     out: list[str] = []
     for f in sorted(root.rglob("*.py")):
         rel = f.relative_to(root)
-        if len(rel.parts) < 2:
+        if rel.name == "__init__.py" and len(rel.parts) == 1:
             continue
-        mod = rel.parts[0]
+        mod = rel.parts[0] if len(rel.parts) > 1 else rel.stem
         in_types = "types" in rel.parts[1:-1]
-        for name in _imports(ast.parse(f.read_text(encoding="utf-8"))):
+        for name in _imports(ast.parse(f.read_text(encoding="utf-8")), list(rel.parts[:-1])):
             parts = name.split(".")
             where = f"{rel.as_posix()}: imports {name}"
             if parts[0] == "debox" and len(parts) > 1:
@@ -46,16 +61,18 @@ def check(root: Path) -> list[str]:
                         and len(parts) > 2
                         and parts[2] not in {"cli", "facade"}
                     ):
-                        out.append(f"{where} (cli/api may import only cli, facade or MODULE)")
+                        out.append(
+                            f"{where} (fix: import only <module>.cli, <module>.facade or MODULE)"
+                        )
                 elif target != mod and target not in CORE:
-                    out.append(f"{where} (cross-module import)")
+                    out.append(f"{where} (fix: reach other modules with context.dispatch(...))")
             elif parts[0] in DRIVERS:
                 allowed = DRIVER_MODULES.get(parts[0])
                 if allowed is not None:
                     if mod not in allowed:
-                        out.append(f"{where} (driver outside {sorted(allowed)})")
+                        out.append(f"{where} (fix: use it only in {sorted(allowed)})")
                 elif not in_types:
-                    out.append(f"{where} (driver outside types/<engine>/)")
+                    out.append(f"{where} (fix: move it into <module>/types/<engine>/)")
     return out
 
 
@@ -64,4 +81,5 @@ if __name__ == "__main__":
 
     problems = check(Path(__file__).parents[1] / "src" / "debox")
     print("\n".join(problems))
+    print(f"{len(problems)} import-boundary violation(s)")
     sys.exit(1 if problems else 0)

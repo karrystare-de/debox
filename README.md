@@ -1,6 +1,6 @@
 # debox
 
-> **Rewrite in progress.** debox is being rebuilt on branch `rewrite/foundation`. The design is
+> **Rewrite in progress.** debox is being rebuilt on branch `rewrite/foundation`; each phase lands through a `phase/*` branch. The design is
 > in [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
 > The text below describes the old code (still readable with `git show main:<path>`) and is
 > rewritten in the final PR.

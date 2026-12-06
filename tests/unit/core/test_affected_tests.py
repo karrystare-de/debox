@@ -10,12 +10,16 @@ mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mod)
 
 
+def ANY(_p):
+    return True
+
+
 def test_affected_module_change():
-    assert mod.affected(["src/debox/storage/x.py"]) == ["tests/unit/storage"]
+    assert mod.affected(["src/debox/storage/x.py"], exists=ANY) == ["tests/unit/storage"]
 
 
 def test_affected_module_tests_change():
-    assert mod.affected(["tests/unit/storage/test_a.py"]) == ["tests/unit/storage"]
+    assert mod.affected(["tests/unit/storage/test_a.py"], exists=ANY) == ["tests/unit/storage"]
 
 
 def test_affected_core_change_runs_all():
@@ -26,3 +30,21 @@ def test_affected_core_change_runs_all():
 
 def test_affected_docs_only_runs_none():
     assert mod.affected(["docs/a.md", "README.md"]) == []
+
+
+def test_affected_root_files_run_all():
+    assert mod.affected(["src/debox/__init__.py"], exists=ANY) == ["tests/unit"]
+    assert mod.affected(["src/debox/cli.py"], exists=ANY) == ["tests/unit"]
+
+
+def test_affected_scripts_run_core():
+    assert mod.affected(["scripts/affected_tests.py"], exists=ANY) == ["tests/unit/core"]
+
+
+def test_affected_skips_missing_paths_and_falls_back():
+    only = {"tests/unit", "tests/unit/a"}.__contains__
+    assert mod.affected(["src/debox/a/x.py", "tests/unit/gone/t.py"], exists=only) == [
+        "tests/unit/a"
+    ]
+    assert mod.affected(["src/debox/nomodule/x.py"], exists=only) == ["tests/unit"]
+    assert mod.affected(["tests/unit/a/test_deleted.py"], exists=only) == ["tests/unit/a"]
