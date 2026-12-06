@@ -7,32 +7,23 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
+from debox.api.cursor import Cursor
+from debox.api.errors import OperationError, checked
 from debox.api.rows import Item, Rows
 from debox.contracts import DispatchResult
-from debox.core.errors import DeboxError
 from debox.core.params import describe
-from debox.runtime import ModuleSpec
+from debox.runtime import ModuleSpec, opens_cursor
 
-__all__ = ["Facade", "Item", "OperationError", "Rows", "facade_for", "wrap"]
-
-
-class OperationError(DeboxError):
-    """A failed operation; `result` is the full DispatchResult."""
-
-    def __init__(self, category, code, message, hint=None, result: DispatchResult | None = None):
-        super().__init__(category, code, message, hint)
-        self.result = result
-
-    @classmethod
-    def from_result(cls, result: DispatchResult) -> OperationError:
-        try:
-            result.raise_for_error()
-        except DeboxError as e:
-            return cls(e.category, e.code, e.message, e.hint, result)
-        raise ValueError("the result did not fail")
-
-    def __str__(self) -> str:  # tracebacks in notebooks show the fix too
-        return super().__str__() + (f"\nhint: {self.hint}" if self.hint else "")
+__all__ = [
+    "Cursor",
+    "Facade",
+    "Item",
+    "OperationError",
+    "Rows",
+    "checked",
+    "facade_for",
+    "wrap",
+]
 
 
 def wrap(result: DispatchResult) -> Item | Rows:
@@ -68,10 +59,17 @@ class Facade:
         )
 
 
+def _returns(handler: type) -> Any:
+    """What a facade method returns: a fetch gives its value, anything else a report."""
+    if not handler.returns_value:
+        return Item | Rows
+    return Cursor if opens_cursor(handler) else "pyarrow.Table"
+
+
 def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[..., Any]:
     fields = describe(handler.params_cls)
 
-    def method(**params: Any) -> Item | Rows:
+    def method(**params: Any) -> Any:
         return run(operation, **params)
 
     method.__name__ = method.__qualname__ = operation.split(".", 1)[1]
@@ -90,7 +88,7 @@ def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[
             if handler.takes_value
             else []
         ),
-        return_annotation=Item | Rows,
+        return_annotation=_returns(handler),
     )
     head = (handler.__doc__ or operation).strip()
     args = [

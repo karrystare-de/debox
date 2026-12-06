@@ -30,3 +30,9 @@ class OperationParams(Params):
 @dataclass(frozen=True, kw_only=True)
 class ProfileParams(Params):
     profile: str = field(metadata={"help": "Connection profile.", "complete": "profile"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class RowsParams(Params):
+    n: int = field(metadata={"help": "How many rows: ids 0 to n-1."})
+    batch: int = field(default=3, metadata={"help": "Rows per batch the source yields."})

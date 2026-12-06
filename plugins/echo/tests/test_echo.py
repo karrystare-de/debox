@@ -4,8 +4,7 @@ import os
 from pathlib import Path
 
 import debox_echo
-from debox.core.config import ModuleConfig
-from debox.runtime import Dispatcher, NullRunStore
+from debox.runtime import Dispatcher, FetchConfig, NullRunStore
 from debox.testing import inline_session
 
 
@@ -14,9 +13,10 @@ def test_echo_plugin_registers():
     d.register(debox_echo.MODULE)
     ops = {o.name: o for o in d.operations()}
     assert {"echo.say", "echo.ask_path", "echo.register", "echo.sneak", "echo.nested"} <= set(ops)
+    assert {"echo.fetch_one", "echo.fetch_many", "echo.fetch_all"} <= set(ops)
     assert all(o.runs_in == "runtime" for o in ops.values())
     assert ops["echo.say"].module == "echo"
-    assert debox_echo.MODULE.config_cls is ModuleConfig
+    assert debox_echo.MODULE.config_cls is FetchConfig  # echo fetches rows (echo.fetch_*)
     assert debox_echo.MODULE.artifact_types == ("echo",)
 
 

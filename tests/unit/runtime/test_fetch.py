@@ -1,0 +1,167 @@
+"""The fetch verbs: one `batches()` per module gives fetch_one, fetch_many and fetch_all."""
+
+from __future__ import annotations
+
+import inspect
+
+import pyarrow as pa
+import pytest
+
+import debox_echo
+from debox.api import Cursor, OperationError
+from debox.contracts import Status
+from debox.core.errors import DeboxError
+from debox.runtime import FetchConfig
+from debox.testing import inline_session
+
+
+def ids(table: pa.Table) -> list[int]:
+    return table.column("id").to_pylist()
+
+
+def run_of(s, run_id: str) -> dict:
+    return dict(s.dispatch("runs.show", run_id=run_id).raise_for_error().report)
+
+
+@pytest.fixture
+def s():
+    with inline_session(modules=(debox_echo.MODULE,)) as session:
+        yield session
+
+
+def test_fetch_all_truncates_partial_with_hint(s):
+    res = s.dispatch("echo.fetch_all", n=10, max_rows=4)
+    assert res.status is Status.PARTIAL, res.errors
+    assert ids(res.value) == [0, 1, 2, 3]
+    (w,) = res.warnings
+    assert w.code == "TRUNCATED" and "fetch_many" in w.hint and "to=" in w.hint
+    assert res.metrics["rows"] == 4
+    # the source is cancelled once it is known to hold more, not read to its end
+    assert res.report["closed"] == 1 and res.report["yielded"] == 2
+    shown = run_of(s, res.run_id)
+    assert shown["status"] == "partial" and shown["result"]["metrics"]["rows"] == 4
+
+    exact = s.dispatch("echo.fetch_all", n=4, max_rows=4)  # exactly max_rows is not truncated
+    assert exact.status is Status.SUCCESS and not exact.warnings
+    assert ids(exact.value) == [0, 1, 2, 3]
+
+    # the module's max_rows is the default; a notebook gets the table and the warning
+    capped = inline_session(modules=(debox_echo.MODULE,), echo=FetchConfig(max_rows=5))
+    with capped, pytest.warns(UserWarning, match="TRUNCATED"):
+        table = capped.echo.fetch_all(n=10)
+    assert isinstance(table, pa.Table) and ids(table) == [0, 1, 2, 3, 4]
+
+
+def test_fetch_all_to_needs_dataset(s):
+    res = s.dispatch("echo.fetch_all", n=3, to="sales.orders", mode="overwrite", keys=("id",))
+    assert res.status is Status.FAILED
+    (e,) = res.errors
+    assert e.code == "NEEDS_DATASET" and "fetch_all" in e.hint and "dataset" in e.message
+
+
+def test_fetch_one_closes_source_and_keeps_columns_when_empty(s):
+    res = s.dispatch("echo.fetch_one", n=9)
+    assert res.status is Status.SUCCESS, res.errors
+    assert ids(res.value) == [0] and res.value.column_names == ["id", "name"]
+    # one batch of three was read, then the source was closed: the rest was never made
+    assert dict(res.report) == {"opened": 1, "closed": 1, "yielded": 1}
+    assert res.metrics["rows"] == 1
+
+    empty = s.echo.fetch_one(n=0)  # the facade gives the table itself
+    assert isinstance(empty, pa.Table) and empty.num_rows == 0
+    assert empty.schema == pa.schema([("id", pa.int64()), ("name", pa.string())])
+
+
+def test_fetch_many_returns_successive_batches_until_empty(s):
+    first = s.dispatch("echo.fetch_many", n=7, size=3)
+    assert first.status is Status.SUCCESS, first.errors
+    cursor = first.report["cursor"]
+    assert cursor == first.run_id and first.report["done"] is False
+    assert ids(first.value) == [0, 1, 2]
+    assert run_of(s, cursor)["status"] == "running"  # one run, open while the cursor is
+
+    second = s.dispatcher.next_batch(cursor)
+    assert second.run_id == cursor and second.report["done"] is False
+    assert ids(second.value) == [3, 4, 5]
+    last = s.dispatcher.next_batch(cursor, 2)  # the source runs out while filling it
+    assert ids(last.value) == [6] and last.report["done"] is True
+    assert dict(last.metrics) == {"rows": 7, "batches": 3}
+    gone = s.dispatcher.next_batch(cursor)  # an empty cursor is closed
+    assert gone.errors[0].code == "CURSOR_NOT_FOUND"
+
+    shown = run_of(s, cursor)
+    assert shown["status"] == "success"
+    assert shown["result"]["metrics"] == {"rows": 7, "batches": 3}
+    assert shown["result"]["summary"] == {"opened": 1, "closed": 1, "yielded": 3}
+    runs = s.dispatch("runs.recent", limit=20).report["runs"]
+    assert [r["operation"] for r in runs] == ["echo.fetch_many"]  # batches are not runs
+
+    # a source that ends on a batch boundary gives a last, empty batch with the columns
+    edge = s.dispatch("echo.fetch_many", n=6, size=3)
+    assert ids(s.dispatcher.next_batch(edge.run_id).value) == [3, 4, 5]
+    tail = s.dispatcher.next_batch(edge.run_id)
+    assert tail.report["done"] is True and tail.value.num_rows == 0
+    assert tail.value.column_names == ["id", "name"]
+
+    # a source done in its first batch closes at once
+    small = s.dispatch("echo.fetch_many", n=2, size=3)
+    assert ids(small.value) == [0, 1] and small.report["done"] is True
+    assert run_of(s, small.run_id)["status"] == "success"
+
+    # size defaults to the module's fetch_size
+    with inline_session(modules=(debox_echo.MODULE,), echo=FetchConfig(fetch_size=2)) as sized:
+        opened = sized.dispatch("echo.fetch_many", n=5)
+        assert ids(opened.value) == [0, 1]
+        assert ids(sized.dispatcher.next_batch(opened.run_id).value) == [2, 3]
+
+
+def test_unknown_cursor_id_refused(s):
+    for res in (s.dispatcher.next_batch("01NOPE"), s.dispatcher.close_cursor("01NOPE")):
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "CURSOR_NOT_FOUND" and "fetch_many" in e.hint
+    assert s.dispatch("runs.recent", limit=20).report["runs"] == []  # refusals are not runs
+
+    # a bad size is refused before it reaches the cursor, which stays where it was
+    opened = s.dispatch("echo.fetch_many", n=5, size=2)
+    bad = s.dispatcher.next_batch(opened.run_id, 0)
+    assert bad.status is Status.FAILED
+    assert bad.errors[0].code == "INVALID_PARAMS" and "size" in bad.errors[0].hint
+    assert ids(s.dispatcher.next_batch(opened.run_id).value) == [2, 3]
+
+
+def test_fetch_sizes_must_be_positive(s):
+    for op, params in (("echo.fetch_many", {"size": 0}), ("echo.fetch_all", {"max_rows": -1})):
+        res = s.dispatch(op, n=3, **params)
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "INVALID_PARAMS" and e.hint
+    with pytest.raises(DeboxError) as e:
+        FetchConfig(fetch_size=0)
+    assert e.value.code == "INVALID_CONFIG" and "fetch_size" in e.value.hint
+
+
+def test_fetch_verbs_have_real_signatures(s):
+    many = s.echo.fetch_many
+    sig = inspect.signature(many)
+    assert list(sig.parameters) == ["n", "batch", "size", "allow_classification"]
+    assert sig.parameters["batch"].default == 3 and sig.parameters["size"].default is None
+    assert sig.return_annotation is Cursor
+    assert inspect.signature(s.echo.fetch_all).return_annotation == "pyarrow.Table"
+    assert list(inspect.signature(s.echo.fetch_all).parameters) == [
+        "n",
+        "batch",
+        "max_rows",
+        "to",
+        "mode",
+        "keys",
+        "allow_classification",
+    ]
+    assert many.__doc__.startswith("Open a cursor")
+    ops = {o.name: o for o in s.operations()}
+    assert ops["echo.fetch_many"].opens_cursor and ops["echo.fetch_many"].returns_value
+    assert ops["echo.fetch_one"].returns_value and not ops["echo.fetch_one"].opens_cursor
+    assert all(ops[f"echo.{v}"].runs_in == "runtime" for v in ("fetch_one", "fetch_all"))
+    with pytest.raises(OperationError) as e:
+        s.echo.fetch_one(n=3, size=2)  # fetch_one takes no size
+    assert e.value.code == "INVALID_PARAMS"

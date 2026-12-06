@@ -361,3 +361,58 @@ def test_plain_shows_empty_containers_as_none():
     from debox.cli.render import plain
 
     assert plain({"a": [], "b": {}, "c": [1], "d": None}) == "a: none\nb: none\nc: 1\nd: -"
+
+
+@pytest.fixture
+def echo_plugin(acme, monkeypatch):
+    """The echo plugin in the CLI, run through an inline executor (until runtimes exist)."""
+    import importlib
+
+    import debox_echo
+    from debox import modules
+    from debox.testing import inline_session
+
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, debox_echo.MODULE))
+
+    def session(tenant=None, environment=None):
+        return inline_session(tenant or "acme")
+
+    monkeypatch.setattr(importlib.import_module("debox.cli.main"), "session", session)
+
+
+def test_cli_fetch_many_non_tty_first_batch_only(echo_plugin, no_tty, monkeypatch, capsys):
+    monkeypatch.setattr(builtins, "input", lambda p="": pytest.fail("asked for more"))
+    code, out, err = run(capsys, "echo", "fetch-many", "--n", "7", "--size", "3")
+    assert code == 0, err
+    lines = out.splitlines()
+    assert lines[0].split() == ["id", "name"]
+    assert [line.split()[0] for line in lines[1:]] == ["0", "1", "2"]
+
+    code, out, err = run(capsys, "echo", "fetch_many", "--n", "7", "--size", "3", "--json")
+    assert code == 0, err
+    data = json.loads(out)
+    assert [r["id"] for r in data["value"]] == [0, 1, 2]
+    # the cursor was closed after the first batch: its source too, and its run finished
+    assert data["status"] == "success" and data["report"]["done"] is True
+    assert data["report"]["closed"] == 1 and data["metrics"] == {"rows": 3, "batches": 1}
+    code, out, _ = run(capsys, "runs", "show", data["run_id"], "--json")
+    assert json.loads(out)["report"]["status"] == "success"
+
+
+def test_cli_fetch_many_pages_in_a_terminal(echo_plugin, monkeypatch, capsys):
+    tty(monkeypatch)
+    asked = []
+    answers = iter(["y", "n"])
+    monkeypatch.setattr(builtins, "input", lambda p="": asked.append(p) or next(answers))
+    code, out, err = run(capsys, "echo", "fetch-many", "--n", "8", "--size", "3")
+    assert code == 0, err
+    assert asked == ["more? [y/N] ", "more? [y/N] "]
+    rows = [line.split()[0] for line in out.splitlines() if line.split()[0].isdigit()]
+    assert rows == ["0", "1", "2", "3", "4", "5"]
+
+
+def test_cli_fetch_all_prints_the_table(echo_plugin, capsys):
+    code, out, err = run(capsys, "echo", "fetch-all", "--n", "5", "--max-rows", "2")
+    assert code == 5  # partial: truncated
+    assert [line.split()[0] for line in out.splitlines()[1:]] == ["0", "1"]
+    assert "TRUNCATED" in err and "fetch_many" in err

@@ -4,6 +4,10 @@ It plans the call, builds its ticket, runs `TicketRun` here (stand-ins, grants, 
 applies the result, with no process and no uv. Plugin tests use it through
 `debox.testing.inline_session`. The ticket and the result go through their wire format
 (bytes) on the way, so a call that works inline also travels to a real runtime.
+
+A cursor (fetch_many) keeps its `TicketRun` and its temp folder until it closes: when it runs
+out of rows, on `close_cursor`, or when the executor closes. Its effects are applied when it
+closes, through `close_cursor`; `close()` only abandons what main's Dispatcher left open.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ import dataclasses
 import logging
 import shutil
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,13 +24,21 @@ from debox.contracts import Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.runtime.apply import apply_result
-from debox.runtime.executor import RuntimeCall
+from debox.runtime.executor import RuntimeCall, cursor_not_found
+from debox.runtime.fetch import opens_cursor
 from debox.runtime.handler import HandlerContext, Outcome
 from debox.runtime.module import ModuleSpec
 from debox.runtime.planner import Plan, Planner, fields_to_json, ticket_params
 from debox.runtime.ticketrun import TicketRun
 
 log = logging.getLogger("debox.inline")
+
+
+@dataclass(frozen=True)
+class _OpenCursor:
+    ticket: Ticket
+    run: TicketRun
+    temp: Path  # kept while the cursor is open
 
 
 class InlineExecutor:
@@ -35,6 +48,7 @@ class InlineExecutor:
     def __init__(self, context: HandlerContext, modules: Sequence[ModuleSpec]) -> None:
         self.context = context
         self.modules = tuple(modules)
+        self._cursors: dict[str, _OpenCursor] = {}
 
     def __repr__(self) -> str:
         return f"InlineExecutor(modules={[m.name for m in self.modules]!r})"
@@ -48,19 +62,34 @@ class InlineExecutor:
         except BaseException:  # a bug or Ctrl-C: the folder left behind is logged
             _discard(temp)
             raise
-        problem = _discard(temp)
-        if problem is None:
+        if outcome.cursor is not None:  # an open cursor keeps its temp folder
             return outcome
-        return dataclasses.replace(outcome, warnings=(*outcome.warnings, problem))
+        return _with(outcome, _discard(temp))
 
     def next_batch(self, cursor_id: str, size: int | None) -> Outcome:
-        raise _no_cursor(cursor_id)
+        cursor = self._cursors.get(cursor_id)
+        if cursor is None:
+            raise cursor_not_found(cursor_id)
+        try:
+            message = cursor.run.batch(size)
+        except BaseException:  # Ctrl-C or a bug: the cursor is abandoned, its effects too
+            self._abandon(cursor_id)
+            raise
+        table = cursor.run.value
+        if not message.done:
+            return Outcome(value=table, cursor=cursor_id)
+        return dataclasses.replace(self._close(cursor_id), value=table)
 
     def close_cursor(self, cursor_id: str) -> Outcome:
-        raise _no_cursor(cursor_id)
+        if cursor_id not in self._cursors:
+            raise cursor_not_found(cursor_id)
+        return self._close(cursor_id)
 
     def close(self) -> None:
-        """Nothing stays open between calls: each call removes its own temp folder."""
+        """Abandon the cursors still open: close their sources and remove their temp folders,
+        without their effects (main's Dispatcher closes its cursors before this)."""
+        for cursor_id in list(self._cursors):
+            self._abandon(cursor_id)
 
     # -- one call ----------------------------------------------------------------------
 
@@ -90,10 +119,51 @@ class InlineExecutor:
         )
         ticket = Ticket.from_bytes(_wire("ticket", ticket.to_bytes))  # what a worker would read
         run = TicketRun(ticket, self.modules, request.value)
+        if opens_cursor(call.handler):
+            return self._open(request.run_id, ticket, run, temp)
         sent = run.result()
         result = RuntimeResult.from_bytes(_wire("result", sent.to_bytes))  # what it sends back
         outcome = apply_result(self.context, ticket, result)
         return dataclasses.replace(outcome, value=run.value)
+
+    # -- cursors -----------------------------------------------------------------------
+
+    def _open(self, cursor_id: str, ticket: Ticket, run: TicketRun, temp: Path) -> Outcome:
+        """Run a cursor's call up to its first batch; keep it open unless that was all."""
+        message = run.batch()
+        table = run.value
+        if message.done:
+            return dataclasses.replace(self._finish(ticket, run), value=table)
+        self._cursors[cursor_id] = _OpenCursor(ticket, run, temp)
+        return Outcome(value=table, cursor=cursor_id)
+
+    def _close(self, cursor_id: str) -> Outcome:
+        cursor = self._cursors.pop(cursor_id)
+        try:
+            outcome = self._finish(cursor.ticket, cursor.run)
+        finally:
+            problem = _discard(cursor.temp)
+        return _with(outcome, problem)
+
+    def _finish(self, ticket: Ticket, run: TicketRun) -> Outcome:
+        """Close the cursor in its "runtime" and apply its final envelope here."""
+        try:
+            sent = run.close()
+            result = RuntimeResult.from_bytes(_wire("result", sent.to_bytes))
+            return apply_result(self.context, ticket, result)
+        except DeboxError as exc:
+            return Outcome(Status.FAILED, errors=(Issue.from_error(exc),))
+
+    def _abandon(self, cursor_id: str) -> None:
+        """Close a cursor without applying its effects (interrupted, or main is gone)."""
+        cursor = self._cursors.pop(cursor_id, None)
+        if cursor is None:
+            return
+        try:
+            cursor.run.close()
+        except Exception as exc:  # a boundary: closing is best effort here, the type is logged
+            log.warning("abandoned cursor %s not closed: %s", cursor_id, type(exc).__name__)
+        _discard(cursor.temp)
 
     def _configs(self, call: RuntimeCall, plan: Plan) -> dict[str, Mapping[str, Any]]:
         """The configs of the modules whose handlers run in the runtime, nothing more."""
@@ -133,10 +203,7 @@ def _discard(temp: Path) -> Issue | None:
     return None
 
 
-def _no_cursor(cursor_id: str) -> DeboxError:
-    return DeboxError(
-        ErrorCategory.NOT_FOUND,
-        "CURSOR_NOT_FOUND",
-        f"no open cursor {cursor_id!r}",
-        "Open one with <module>.fetch_many; a cursor closes when it is empty or closed.",
-    )
+def _with(outcome: Outcome, problem: Issue | None) -> Outcome:
+    if problem is None:
+        return outcome
+    return dataclasses.replace(outcome, warnings=(*outcome.warnings, problem))

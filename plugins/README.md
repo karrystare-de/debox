@@ -101,6 +101,51 @@ a verb that makes no sense for it and never adds a synonym.
 | `fetch_one`, `fetch_many`, `fetch_all` | runtime | S0 | Arrow |
 | `download(..., +FileTarget)` | runtime | S1 | files in a scope |
 
+## The fetch verbs: `FetchHandler`
+
+A module that reads data writes one method and gets `fetch_one`, `fetch_many` and
+`fetch_all` from it. It never writes its own cursor. Copy `Rows` in `plugins/echo`:
+
+```python
+from debox.runtime import FetchConfig, FetchHandler, ModuleSpec
+
+
+class Orders(FetchHandler):
+    """Rows of a query."""
+
+    module = "db"
+    source_cls = QueryParams  # what to read: a profile and the SQL
+
+    def batches(self, params, context):
+        conn = connect(...)  # a driver: import it lazily, in types/<engine>/
+        try:
+            ...  # yield pyarrow.RecordBatch objects, all with one schema
+        finally:
+            conn.close()  # closing the generator cancels the source
+
+
+MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends FetchConfig
+```
+
+- **`batches(params, context)`** yields `pyarrow.RecordBatch`es. With no rows it yields one
+  empty batch with the schema, so every verb keeps the columns. Release what it opens in a
+  `finally`: a verb closes the generator to cancel the source (`fetch_one` after its row,
+  `fetch_all` at `max_rows`, a cursor when it is closed).
+- **`verbs()`** makes the three operations, `runs_in="runtime"`, tier S0. Their params are
+  `source_cls` plus the verb's own: `fetch_many` adds `size`; `fetch_all` adds `max_rows`,
+  `to`, `mode` and `keys`; all three add `allow_classification`. A source param with one of
+  those names is refused (`FETCH_PARAM_CLASH`). `plan()` on the subclass plans the source;
+  the verbs call it.
+- **The config** extends `FetchConfig` (`max_rows=1_000_000`, `fetch_size=10_000`).
+- **`source_report()`** (optional) adds keys about the source to the call's report, once the
+  source is closed. Name the ones run history may keep in `history_keys`.
+- **What a caller gets:** a `pyarrow.Table` from `fetch_one` and `fetch_all` (PARTIAL with
+  `TRUNCATED` at `max_rows`), and a `Cursor` from `fetch_many` in a notebook
+  (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the
+  Dispatcher, the result's report holds the cursor's id (`cursor`) and whether it is `done`;
+  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it. `fetch_all(to=...)` needs
+  the dataset plugin, which is not in debox yet (`NEEDS_DATASET`).
+
 ## Tests
 
 - Unit tests live in `plugins/<name>/tests/` and use fake drivers: no network, no database.

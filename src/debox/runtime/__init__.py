@@ -9,7 +9,8 @@ from debox.runtime.dispatcher import (
     RunStore,
     operation_info,
 )
-from debox.runtime.executor import Executor, RuntimeCall
+from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
+from debox.runtime.fetch import FetchConfig, FetchHandler, SourceCursor, opens_cursor
 from debox.runtime.grants import BufferedRunStore, Grants, not_granted
 from debox.runtime.handler import (
     Handler,
@@ -32,6 +33,8 @@ __all__ = [
     "BufferedRunStore",
     "Dispatcher",
     "Executor",
+    "FetchConfig",
+    "FetchHandler",
     "Grants",
     "Handler",
     "HandlerContext",
@@ -50,9 +53,12 @@ __all__ = [
     "RuntimeCall",
     "RunsIn",
     "SafetyTier",
+    "SourceCursor",
     "TicketRun",
     "apply_result",
     "call_of",
+    "cursor_not_found",
     "not_granted",
+    "opens_cursor",
     "operation_info",
 ]

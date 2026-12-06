@@ -450,7 +450,7 @@ fake `vault` and a fake `storage` module).
   - **`echo.rows(n: int, batch: int = 3)`:** a `FetchHandler` that counts opens and closes in
     its report.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_fetch_all_truncates_partial_with_hint`.
   - `test_fetch_one_closes_source_and_keeps_columns_when_empty`.
   - `test_fetch_many_returns_successive_batches_until_empty`.
@@ -461,7 +461,7 @@ fake `vault` and a fake `storage` module).
   - `test_session_close_closes_open_cursors`.
   - `test_unknown_cursor_id_refused`.
   - `test_cli_fetch_many_non_tty_first_batch_only`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
   commit `Add fetch verbs and DB-API-style cursors`.
 
 ### Task 7: `FileSource`, `FileTarget`, format options and the planner's file helpers

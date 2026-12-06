@@ -12,7 +12,7 @@ from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import TenantContext
-from debox.runtime import Dispatcher, ModuleSpec, Outcome
+from debox.runtime import Dispatcher, FetchConfig, ModuleSpec, Outcome
 from debox.testing import inline_session
 
 
@@ -74,7 +74,7 @@ def test_runtime_op_goes_to_the_executor_and_is_recorded(tmp_path):
         return made[-1]
 
     store = Store()
-    cfg = ModuleConfig(scope="x")
+    cfg = FetchConfig(scope="x")  # echo fetches rows: its config is a FetchConfig
     d = Dispatcher(tenant(tmp_path), {"echo": cfg}, store)
     d.register(debox_echo.MODULE)
     d.register(ModuleSpec("exec", ModuleConfig, (), executor=provide))

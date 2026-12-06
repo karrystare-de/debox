@@ -69,6 +69,9 @@ class Outcome:
     value: Any = field(default=None, compare=False, repr=False)
     classification: str | None = None
     artifacts: tuple[str, ...] = ()
+    # set by an executor only: the id of the cursor this call left open (fetch_many). The
+    # Dispatcher finishes the call's run when the cursor closes, not when the call returns.
+    cursor: str | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,8 @@ class Handler(ABC):
     needs_tenant: ClassVar[bool] = True  # False only for tenant commands
     hidden: ClassVar[bool] = False  # module-only: left out of the CLI, completion and facades
     takes_value: ClassVar[bool] = False  # facades add `value=None` (in-process data)
+    # True: `Session.run` returns the in-process value (an Arrow table, a Cursor), not Rows/Item
+    returns_value: ClassVar[bool] = False
     recorded: ClassVar[bool] = True  # False: kept out of run history (reads of the history)
     # report keys kept in run history, scalars only; the rest of a report is never stored
     history_keys: ClassVar[tuple[str, ...]] = ()

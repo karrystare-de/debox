@@ -11,6 +11,9 @@ from typing import Any, Literal, Self
 
 from debox.core.errors import DeboxError, ErrorCategory
 
+# The levels data is classified at, laxest first (storage scopes, lakes, fetched values).
+Classification = Literal["public", "internal", "confidential", "restricted"]
+
 
 def _name(annotation: Any) -> str:
     if typing.get_origin(annotation) is Literal:

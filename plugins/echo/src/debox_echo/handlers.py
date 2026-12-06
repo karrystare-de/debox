@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
-from debox.runtime import Handler, Outcome, Request
-from debox_echo.params import NameParams, OperationParams, ProfileParams, SayParams, ScopeParams
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, Any
+
+from debox.runtime import FetchHandler, Handler, HandlerContext, Outcome, Request
+from debox_echo.params import (
+    NameParams,
+    OperationParams,
+    ProfileParams,
+    RowsParams,
+    SayParams,
+    ScopeParams,
+)
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 
 class _Echo(Handler):
@@ -90,4 +103,36 @@ class Secret(_Echo):
         return Outcome(report={"length": len(found.report["secret"])})
 
 
-HANDLERS = (Say, AskPath, Register, Sneak, Nested, Secret)
+class Rows(FetchHandler):
+    """Rows with ids 0 to n-1, in batches; the report counts opens, closes and batches made
+    (a fixture for the fetch verbs)."""
+
+    module = "echo"
+    source_cls = RowsParams
+    history_keys = ("opened", "closed", "yielded")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.opened = self.closed = self.yielded = 0
+
+    def batches(self, params: RowsParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
+        import pyarrow as pa
+
+        schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
+        self.opened += 1
+        try:
+            starts = range(0, params.n, params.batch) if params.n else [0]  # no rows: one batch
+            for start in starts:
+                ids = list(range(start, min(start + params.batch, params.n)))
+                self.yielded += 1
+                yield pa.RecordBatch.from_pydict(
+                    {"id": ids, "name": [f"row {i}" for i in ids]}, schema=schema
+                )
+        finally:  # closing the generator cancels the source: count it
+            self.closed += 1
+
+    def source_report(self) -> Mapping[str, Any]:
+        return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}
+
+
+HANDLERS = (Say, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())

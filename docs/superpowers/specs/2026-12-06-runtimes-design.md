@@ -469,23 +469,32 @@ cursor must keep its place between calls, and it does so in the worker *(call)*:
 - **Opening.** `fetch_many` is planned and ticketed like any call. The worker runs it up to
   the first batch, sends that batch, and waits. It keeps the connection and the source's
   position.
-- **The next batch.** `cur.fetch_many()` dispatches `db.fetch_many(cursor=<id>)`. The
-  Dispatcher hands it to the executor, which asks the open worker for the next batch over its
-  stdin. Nothing is planned and no ticket is made. The request carries only a size, so it
-  grants nothing: children, answers and deferred writes are still only the ticket's.
-  `cur.fetch_one()` and `cur.fetch_all()` work the same way.
+- **The next batch.** The cursor's id is the `fetch_many` run's id. `cur.fetch_many()` calls
+  `Dispatcher.next_batch(<id>, size)`, and `cur.close()` calls `Dispatcher.close_cursor(<id>)`.
+  The Dispatcher hands both to the executor, which asks the open worker for the next batch
+  over its stdin. Nothing is planned and no ticket is made. The request carries only a size,
+  so it grants nothing: children, answers and deferred writes are still only the ticket's.
+  `cur.fetch_one()` and `cur.fetch_all()` work the same way. An id with no open cursor is
+  refused with `CURSOR_NOT_FOUND`; a size under 1 with `INVALID_PARAMS`, and the cursor stays
+  open.
 - **Batches.** Each batch comes back as an Arrow IPC file in the temp scope, with a short batch
-  message (rows, done). The final envelope, with the effects and the child runs, comes when the
-  cursor closes, and main applies it then.
+  message (rows, done). The batch in which the source runs out is the last one: it says
+  `done`, and the cursor closes with it. After that, like a DB-API cursor, fetches return an
+  empty table with the columns; after `close()` they raise `CURSOR_CLOSED`. The final
+  envelope, with the effects and the child runs, comes when the cursor closes, and main
+  applies it then.
 - **Closing.** The cursor closes when:
-  - it is empty;
+  - the source runs out;
   - `close()` is called, or the cursor object is garbage-collected;
   - no request comes for `RuntimesConfig.cursor_idle_s` (600 seconds);
   - the session ends.
 
   Then the worker sends the final envelope and exits, and storage discards the temp scope.
+  Closing twice, or after the cursor ran out, does nothing. If the source fails in a batch,
+  the cursor closes as FAILED, and the effects deferred until then are still applied.
 - **Run history.** A cursor is one run. It is recorded when it opens and finished when it
   closes, with rows and batches in its metrics. Next-batch requests are not separate runs.
+  Ctrl-C during a batch records the run as cancelled and drops its effects.
 - **A runtime with an open cursor is busy.** It is not changed until the cursor closes
   (`RUNTIME_BUSY` after `busy_wait_s`).
 - **The trade-off.** Secrets stay in the worker's memory while the cursor is open, not for one
@@ -493,7 +502,7 @@ cursor must keep its place between calls, and it does so in the worker *(call)*:
 - **`fetch_one` and `fetch_all` open no cursor.** The worker stops after the first row, or
   after everything, and exits.
 - **The CLI** can't keep a cursor past one command. The plugins spec says what
-  `debox <plugin> fetch-many` shows.
+  `debox <plugin> fetch-many` shows (`fetch_many` works as well as the dashed name).
 
 ### Smaller calls from the builder check *(calls)*
 

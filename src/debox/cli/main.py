@@ -26,7 +26,7 @@ from debox.cli.complete import (
     is_bool,
     values,
 )
-from debox.cli.render import EXIT, exit_code, flag, issue_lines, render
+from debox.cli.render import EXIT, exit_code, flag, issue_lines, issues, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
@@ -124,7 +124,8 @@ def build_parser(ops: list[OperationInfo]) -> Parser:
         _globals(gp, top=False)
         opsub = gp.add_subparsers(dest="op", metavar="OPERATION")
         for name, info in sorted(members.items()):
-            op = opsub.add_parser(name, help=info.help, description=info.help)
+            dashed = [name.replace("_", "-")] if "_" in name else []  # `fetch-many` works too
+            op = opsub.add_parser(name, aliases=dashed, help=info.help, description=info.help)
             op.set_defaults(info=info)
             _globals(op, top=False)
             for f in describe(info.params_cls):
@@ -192,6 +193,35 @@ def _read_secrets(raw: dict, fields: list[FieldInfo]) -> dict:
             )
         raw[f.name] = line.rstrip("\r\n")
     return raw
+
+
+def _more() -> bool:
+    try:
+        return input("more? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _fetched(
+    active: Session, result: DispatchResult, as_json: bool, fields: list[FieldInfo]
+) -> int:
+    """A fetch prints its table. A cursor (fetch-many) can't outlive the command: in a
+    terminal it shows each batch and asks for more; with --json or outside a terminal it
+    shows the first batch only. Either way it is closed here, so its run is finished."""
+    cursor = result.report.get("cursor") if result.ok else None
+    if cursor is None or result.report.get("done", True):  # not a cursor, or closed already
+        return render(result, as_json=as_json, fields=fields, value=result.value)
+    if as_json or not _interactive():
+        final = active.dispatcher.close_cursor(cursor)
+        final = dataclasses.replace(final, warnings=(*result.warnings, *final.warnings))
+        return render(final, as_json=as_json, fields=fields, value=result.value)
+    render(result, as_json=False, fields=fields, value=result.value)
+    while not result.report.get("done", True):
+        if not _more():
+            return issues(active.dispatcher.close_cursor(cursor), fields)
+        result = active.dispatcher.next_batch(cursor)
+        render(result, as_json=False, fields=fields, value=result.value if result.ok else None)
+    return exit_code(result)
 
 
 def _failed(operation: str, exc: DeboxError) -> DispatchResult:
@@ -334,6 +364,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = active.dispatch(info.name, from_cli=True, **raw)
         if args.tenant and not info.needs_tenant:
             result = dataclasses.replace(result, warnings=(TENANT_IGNORED, *result.warnings))
+        if info.returns_value:
+            return _fetched(active, result, args.json, fields)
         return render(result, as_json=args.json, fields=fields)
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)

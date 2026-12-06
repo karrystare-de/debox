@@ -17,6 +17,9 @@ Plugin `debox-echo` (import `debox_echo`), module `echo`.
 | Operation | Runs in | Tier | Help |
 |---|---|---|---|
 | `echo.ask_path` | runtime | S0 | Report main's storage.path answer for a scope (a fixture for answers). |
+| `echo.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`. |
+| `echo.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
+| `echo.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
 | `echo.nested` | runtime | S0 | Say the text through a child echo.say (a fixture for child runs). |
 | `echo.register` | runtime | S1 | Register an echo artifact after the call (a fixture for deferred writes). |
 | `echo.say` | runtime | S0 | Say the text back (a fixture for runtime routing). |

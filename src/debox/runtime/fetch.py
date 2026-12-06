@@ -1,0 +1,374 @@
+"""The fetch verbs every module that reads data shares: `fetch_one`, `fetch_many`, `fetch_all`.
+
+A module writes one `FetchHandler` subclass with one method, `batches(params, context)`, that
+yields `pyarrow.RecordBatch`es, and registers its `verbs()`: three runtime operations built
+from it. No module writes its own cursor.
+
+- `<module>.fetch_one` returns the first row as a one-row table, then closes the source.
+- `<module>.fetch_many` opens a cursor and returns its first `size` rows. The cursor
+  (`SourceCursor`) stays where the call runs and keeps its place between batches; main asks
+  for each next batch through `Dispatcher.next_batch`.
+- `<module>.fetch_all` returns every row up to `max_rows`. At the cap the call is PARTIAL
+  with TRUNCATED, and the source is cancelled.
+
+Closing the generator `batches` returned is how a verb cancels the source, so `batches` must
+release what it opened in a `finally`. pyarrow is imported where it is used: main's CLI
+imports this module and should start fast.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+from abc import abstractmethod
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
+
+from debox.contracts import Issue, Status
+from debox.core.config import Classification, ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import Params
+from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
+
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+    from debox.runtime.planner import Planner
+
+WriteMode = Literal["append", "overwrite", "merge"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class FetchConfig(ModuleConfig):
+    """What every fetching module's config extends."""
+
+    max_rows: int = 1_000_000  # fetch_all stops here: PARTIAL with TRUNCATED
+    fetch_size: int = 10_000  # fetch_many's rows per batch
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        for name in ("max_rows", "fetch_size"):
+            if getattr(self, name) < 1:
+                raise DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_CONFIG",
+                    f"{type(self).__name__}.{name} must be 1 or more",
+                    f"Set `{name}` to 1 or more (default: {getattr(FetchConfig, name):_}).",
+                )
+
+
+def _at_least_one(name: str, value: int | None) -> None:
+    if value is not None and value < 1:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"`{name}` must be 1 or more",
+            f"Pass `{name}` of 1 or more, or leave it out for the module's default.",
+        )
+
+
+class BatchReader:
+    """A source's record batches, handed out `size` rows at a time: a batch larger than asked
+    for is split, and its rest comes first in the next take."""
+
+    def __init__(self, batches: Iterator[pa.RecordBatch]) -> None:
+        import pyarrow as pa
+
+        self._source = batches
+        self._rest: pa.RecordBatch | None = None
+        self._seen = False
+        self.schema: pa.Schema = pa.schema([])  # the first batch's, once one came
+        self.done = False  # the source has no more rows (or was closed)
+
+    def take(self, size: int) -> pa.Table:
+        """Up to `size` rows; fewer only when the source runs out, which sets `done`."""
+        import pyarrow as pa
+
+        parts: list[pa.RecordBatch] = []
+        wanted = size
+        while wanted > 0 and not self.done:
+            batch = self._next()
+            if batch is None:
+                self.done = True
+                break
+            if batch.num_rows > wanted:
+                batch, self._rest = batch.slice(0, wanted), batch.slice(wanted)
+            parts.append(batch)
+            wanted -= batch.num_rows
+        return pa.Table.from_batches(parts, schema=self.schema)
+
+    def _next(self) -> pa.RecordBatch | None:
+        if self._rest is not None:
+            batch, self._rest = self._rest, None
+            return batch
+        try:
+            batch = next(self._source)
+        except StopIteration:
+            return None
+        if not self._seen:
+            self.schema, self._seen = batch.schema, True
+        return batch
+
+    def close(self) -> Issue | None:
+        """Close the source: a generator's `finally` runs, so a query is cancelled. A failure
+        is a warning: the rows already read are complete."""
+        self.done, self._rest = True, None
+        close = getattr(self._source, "close", None)
+        if close is None:  # a plain iterator holds nothing to release
+            return None
+        try:
+            close()
+        except Exception as exc:  # the source's own cleanup failed: report its type only
+            return Issue(
+                "SOURCE_NOT_CLOSED",
+                f"{type(exc).__name__} while closing the source",
+                "The rows read are complete. The source may hold a connection or a file "
+                "until the runtime ends; if this repeats, report it with the run id.",
+            )
+        return None
+
+
+class SourceCursor:
+    """fetch_many's open source, kept where the call runs (`TicketRun`) until it closes: it
+    hands out the next batch on each request and keeps its place. Main never holds one."""
+
+    def __init__(
+        self, handler: FetchHandler, reader: BatchReader, size: int, first: pa.Table
+    ) -> None:
+        self.size = size  # rows per batch when a request names none
+        self.first = first  # the batch taken when the cursor opened
+        self.rows = first.num_rows  # rows handed out so far
+        self.batches = 1
+        self._handler = handler
+        self._reader = reader
+
+    def __repr__(self) -> str:
+        return f"SourceCursor({self._handler.name}, rows={self.rows}, done={self.done})"
+
+    @property
+    def done(self) -> bool:
+        return self._reader.done
+
+    def take(self, size: int | None = None) -> pa.Table:
+        """The next batch: up to `size` rows (default: the cursor's own size)."""
+        table = self._reader.take(size or self.size)
+        self.rows += table.num_rows
+        self.batches += 1
+        return table
+
+    def empty(self) -> pa.Table:
+        """No rows, with the source's columns."""
+        return self._reader.schema.empty_table()
+
+    def close(self) -> Outcome:
+        """Close the source; the cursor's final report and its `rows` and `batches`."""
+        problem = self._reader.close()
+        return Outcome(
+            report=dict(self._handler.source_report()),
+            warnings=(problem,) if problem else (),
+            metrics={"rows": self.rows, "batches": self.batches},
+        )
+
+
+class FetchHandler(Handler):
+    """Base of a module's fetch verbs. Subclass it once per module: set `module` and
+    `source_cls` (the params that name what to read), write `batches()`, and register
+    `verbs()`. Each verb's params are `source_cls` plus the verb's own."""
+
+    runs_in = "runtime"
+    safety_tier = "S0"
+    returns_value = True
+    source_cls: ClassVar[type[Params]] = Params
+
+    @abstractmethod
+    def batches(self, params: Params, context: HandlerContext) -> Iterator[pa.RecordBatch]:
+        """Yield the source's rows as record batches with one schema; with no rows, one
+        empty batch with the schema. Release what you open in a `finally`: closing the
+        generator is how a verb cancels the source."""
+
+    def source_report(self) -> Mapping[str, Any]:
+        """Optional: what the call's report says about the source, asked once it is closed."""
+        return {}
+
+    @classmethod
+    def verbs(cls) -> tuple[type[Handler], type[Handler], type[Handler]]:
+        """`<module>.fetch_one`, `fetch_many` and `fetch_all`, built from this source."""
+        return (_verb(cls, FetchOne), _verb(cls, FetchMany), _verb(cls, FetchAll))
+
+
+class _Verb(FetchHandler):
+    """What the three verbs share; `verbs()` combines one with the module's source."""
+
+    op: ClassVar[str]
+    head: ClassVar[str]  # the first line of the operation's help
+
+    @classmethod
+    def own_fields(cls) -> list[tuple[str, Any, Any]]:
+        """The verb's own params, made fresh for each module (a dataclass field is not
+        shared between classes)."""
+        return []
+
+    def _config(self) -> FetchConfig:
+        config = self.context.config
+        if not isinstance(config, FetchConfig):
+            raise DeboxError(
+                ErrorCategory.INTERNAL,
+                "NOT_A_FETCH_CONFIG",
+                f"module {self.module!r} has a {type(config).__name__}, not a FetchConfig",
+                f"Make the config class of `{self.module}` extend debox.runtime.FetchConfig.",
+            )
+        return config
+
+    def _open(self, params: Params) -> BatchReader:
+        return BatchReader(self.batches(params, self.context))
+
+    def _outcome(
+        self, table: pa.Table, warnings: list[Issue], status: Status = Status.SUCCESS
+    ) -> Outcome:
+        return Outcome(
+            status,
+            dict(self.source_report()),
+            tuple(warnings),
+            metrics={"rows": table.num_rows},
+            value=table,
+        )
+
+
+def _allow() -> tuple[str, Any, Any]:
+    return (
+        "allow_classification",
+        Classification | None,
+        field(default=None, metadata={"help": "Accept data up to this level, for this call."}),
+    )
+
+
+class FetchOne(_Verb):
+    op = "fetch_one"
+    head = "Fetch the first row as a one-row table, then close the source."
+
+    @classmethod
+    def own_fields(cls) -> list[tuple[str, Any, Any]]:
+        return [_allow()]
+
+    def on_handle(self, request: Request) -> Outcome:
+        reader = self._open(request.params)
+        try:
+            table = reader.take(1)
+        finally:
+            problem = reader.close()
+        return self._outcome(table, [problem] if problem else [])
+
+
+class FetchMany(_Verb):
+    op = "fetch_many"
+    head = "Open a cursor and fetch its first `size` rows; the cursor gives the rest."
+
+    @classmethod
+    def own_fields(cls) -> list[tuple[str, Any, Any]]:
+        size = field(
+            default=None, metadata={"help": "Rows per batch (default: the module's fetch_size)."}
+        )
+        return [("size", int | None, size), _allow()]
+
+    @classmethod
+    def plan(cls, params: Any, planner: Planner) -> None:
+        _at_least_one("size", params.size)
+        super().plan(params, planner)
+
+    def on_handle(self, request: Request) -> Outcome:
+        size = request.params.size or self._config().fetch_size
+        reader = self._open(request.params)
+        try:
+            first = reader.take(size)
+        except BaseException:
+            reader.close()
+            raise
+        return Outcome(value=SourceCursor(self, reader, size, first))
+
+
+class FetchAll(_Verb):
+    op = "fetch_all"
+    head = "Fetch every row as one table, up to `max_rows`."
+
+    @classmethod
+    def own_fields(cls) -> list[tuple[str, Any, Any]]:
+        def meta(default: Any, text: str) -> Any:
+            return field(default=default, metadata={"help": text})
+
+        cap = "Stop after this many rows (default: the module's max_rows)."
+        return [
+            ("max_rows", int | None, meta(None, cap)),
+            ("to", str | None, meta(None, "Write the rows to this lake table instead.")),
+            ("mode", WriteMode, meta("append", "How `to` is written (merge: by `keys`).")),
+            ("keys", tuple[str, ...], meta((), "The key columns of a merge into `to`.")),
+            _allow(),
+        ]
+
+    @classmethod
+    def plan(cls, params: Any, planner: Planner) -> None:
+        _at_least_one("max_rows", params.max_rows)
+        if params.to is not None:
+            raise DeboxError(
+                ErrorCategory.UNSUPPORTED,
+                "NEEDS_DATASET",
+                "`to` writes the rows to a lake table, which needs the dataset plugin",
+                "The dataset plugin is not in this debox yet: call fetch_all without `to` "
+                "(and `mode`, `keys`) to get the table, or read it in batches with fetch_many.",
+            )
+        super().plan(params, planner)
+
+    def on_handle(self, request: Request) -> Outcome:
+        cap = request.params.max_rows or self._config().max_rows
+        reader = self._open(request.params)
+        try:
+            table = reader.take(cap)
+            more = not reader.done and reader.take(1).num_rows > 0
+        finally:
+            problem = reader.close()
+        warnings = [problem] if problem else []
+        if not more:
+            return self._outcome(table, warnings)
+        truncated = Issue(
+            "TRUNCATED",
+            f"{self.name} stopped at max_rows={cap:_}: the source has more rows",
+            f"Read it in batches with {self.module}.fetch_many, write it to a lake table "
+            "with to=..., or pass a larger max_rows.",
+        )
+        return self._outcome(table, [truncated, *warnings], Status.PARTIAL)
+
+
+def _verb(source: type[FetchHandler], verb: type[_Verb]) -> type[Handler]:
+    """One verb over `source`: its params are the source's plus the verb's own."""
+    own = verb.own_fields()
+    taken = {f.name for f in dataclasses.fields(source.source_cls)}
+    clash = sorted(taken & {name for name, _, _ in own})
+    if clash:
+        raise DeboxError(
+            ErrorCategory.INTERNAL,
+            "FETCH_PARAM_CLASH",
+            f"{source.source_cls.__name__}.{clash[0]} clashes with a param of {verb.op}",
+            "Rename it: the fetch verbs add size, max_rows, to, mode, keys and "
+            "allow_classification.",
+        )
+    params = dataclasses.make_dataclass(
+        f"{verb.__name__}Params",
+        own,
+        bases=(source.source_cls,),
+        frozen=True,
+        kw_only=True,
+        module=source.__module__,
+    )
+    about = inspect.cleandoc(source.__doc__ or "")
+    attrs = {
+        "__doc__": f"{verb.head}\n\n{about}".strip(),
+        "__module__": source.__module__,
+        "name": f"{source.module}.{verb.op}",
+        "params_cls": params,
+    }
+    return type(f"{source.__name__}{verb.__name__}", (verb, source), attrs)
+
+
+def opens_cursor(handler: type[Handler]) -> bool:
+    """Whether calls of `handler` open a cursor (a module's fetch_many)."""
+    return issubclass(handler, FetchMany)

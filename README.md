@@ -70,7 +70,11 @@ It completes commands, flags, choices and tenant names.
 
 **Python session:** the same operations, with signatures and docstrings for `?` and Tab in
 Jupyter. Results are `Item` (a record) or `Rows` (records, shown as a table, with
-`.to_arrow()` and `.to_pandas()`); a failure raises `OperationError` with its hint.
+`.to_arrow()` and `.to_pandas()`); a failure raises `OperationError` with its hint. The
+fetch verbs return data: `fetch_one` and `fetch_all` a `pyarrow.Table`, and `fetch_many` a
+`Cursor` that works like a DB-API cursor (`cur.fetch_many()`, `cur.fetch_one()`,
+`cur.fetch_all()`, `cur.close()`, or `with ... as cur:`). In the CLI, `fetch-many` shows one
+batch and, in a terminal, asks `more? [y/N]`.
 
 ```python
 import debox
