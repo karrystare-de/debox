@@ -92,7 +92,8 @@ def test_architecture_output_has_fix_hints(tmp_path):
 
 
 def test_architecture_clean_tree():
-    assert arch.check(ROOT / "src" / "debox") == []
+    # the test passes the real plugins/ explicitly, like scripts/architecture.py does
+    assert arch.check(ROOT / "src" / "debox", ROOT / "plugins") == []
 
 
 def test_architecture_flags_files_root_outside_storage(tmp_path):
@@ -158,9 +159,24 @@ def test_architecture_flags_plugin_importing_other_main_module(tmp_path):
 
 def test_architecture_flags_driver_outside_plugin_types(tmp_path):
     _plugin(tmp_path, "a", "x.py", "import oracledb\n")
-    _plugin(tmp_path, "a", "types/oracle/c.py", "import oracledb\nimport keyring\n")
+    _plugin(tmp_path, "a", "types/oracle/c.py", "import oracledb\n")
     (v,) = _check_plugins(tmp_path)
     assert "a/x.py" in v and "oracledb" in v
+
+
+def test_architecture_flags_keyring_in_any_plugin(tmp_path):
+    _plugin(tmp_path, "a", "types/x/c.py", "import keyring\n")
+    _plugin(tmp_path, "vault", "types/keyring/c.py", "import keyring\n")
+    assert len(_check_plugins(tmp_path)) == 2
+
+
+def test_architecture_limits_duckdb_to_dataset_and_pipeline_plugins(tmp_path):
+    _plugin(tmp_path, "a", "types/duckdb/c.py", "import duckdb\nimport deltalake\n")
+    _plugin(tmp_path, "dataset", "types/duckdb/c.py", "import duckdb\nimport deltalake\n")
+    _plugin(tmp_path, "pipeline", "x.py", "import duckdb\n")
+    vs = _check_plugins(tmp_path)
+    assert len(vs) == 3
+    assert all("a/types" in v or "pipeline/x.py" in v for v in vs)
 
 
 def test_architecture_flags_keyring_in_main_outside_vault_types(tmp_path):

@@ -22,6 +22,7 @@ DRIVER_MODULES = {
     "duckdb": {"dataset", "pipeline"},
 }
 TYPES_ONLY = {"keyring"}  # even inside its module: only under <module>/types/<engine>/
+MAIN_ONLY = {"keyring"}  # main's vault only, never a plugin
 PLUGIN_PREFIX = "debox_"
 
 
@@ -92,14 +93,13 @@ def _check_file(f: Path, rel: Path, mod: str, *, plugin: bool, label: str = "") 
             else:
                 out.append(f"{where} (fix: reach other modules with context.dispatch(...))")
         elif parts[0] in DRIVERS:
-            allowed = None if plugin else DRIVER_MODULES.get(parts[0])
-            if allowed is not None:
-                if mod not in allowed:
-                    out.append(f"{where} (fix: use it only in {sorted(allowed)})")
-                elif parts[0] in TYPES_ONLY and not in_types:
-                    out.append(f"{where} (fix: move it into {mod}/types/<engine>/)")
-            elif not in_types:
-                out.append(f"{where} (fix: move it into <module>/types/<engine>/)")
+            allowed = DRIVER_MODULES.get(parts[0])
+            if plugin and parts[0] in MAIN_ONLY:
+                allowed = set()  # keyring lives in main's vault; no plugin may use it
+            if allowed is not None and mod not in allowed:
+                out.append(f"{where} (fix: use it only in {sorted(allowed) or 'main'})")
+            elif not in_types and (plugin or allowed is None or parts[0] in TYPES_ONLY):
+                out.append(f"{where} (fix: move it into {mod}/types/<engine>/)")
     return out
 
 
