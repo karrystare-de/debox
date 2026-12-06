@@ -72,12 +72,20 @@ In the runtime, a call gets only what its plan declared. Plugin code still calls
 - `planner.child(op, ...)`: a runtime operation the call may run in the runtime.
 - `planner.defer(op, ...)`: a main-side write. In the runtime it returns
   `{"deferred": True}` (plus any ids it allocated) at once; main applies it after the call,
-  in order. A failed write makes the call `partial`.
+  in order, even if the call then failed. A failed write makes the call `partial` and skips
+  the writes after it.
+- `planner.defer("storage.write_file", scope=..., path=..., path_under="out")`: any file
+  under `out/`, for names known only at run time. Stage the file in
+  `self.context.tenant.temp` and pass it as `from_file`. Use `/` in the path: a path with a
+  backslash never matches.
 
-Any other child call fails with `NOT_GRANTED`, and its hint names the operation to declare.
-Params must match the planned call; a param left out matches its default. A field with
-`complete="profile"` is planned for you: its `vault.resolve` and `vault.secret` answers are
-in the ticket.
+`ask` and `defer` take main-side operations only (`NOT_A_MAIN_OPERATION`), and `path_under`
+works only for `storage.write_file` (`PATH_UNDER_NOT_SUPPORTED`). Any other child call fails
+with `NOT_GRANTED`, and its hint names the operation to declare. Params must match the
+planned call; a param left out matches its default. A field with `complete="profile"` is
+planned for you: its `vault.resolve` and `vault.secret` answers are in the ticket. A runtime
+handler sees the same `request.caller` as it would in main, and internal fields set by the
+calling module arrive with the call.
 
 ## The same verbs for every module that connects to something
 

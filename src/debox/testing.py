@@ -28,15 +28,16 @@ def inline_session(
         with inline_session(modules=(debox_echo.MODULE,)) as s:
             assert s.echo.say(text="hi")["text"] == "hi"
     """
+    # the stand-in replaces the real runtimes module, which is never registered here
+    managing = tuple(m for m in registry.MODULES if m.name != EXECUTOR_MODULE)
     home = debox_home()
     if tenant not in tenant_statuses(home):
-        with Session(None, record=False) as admin:
+        with Session(None, record=False, _modules=managing) as admin:
             admin.dispatch("tenant.create", name=tenant).raise_for_error()
-    # the stand-in replaces the real runtimes module, which must never be registered here
-    specs = (*registry.MODULES, *modules)
+    specs = (*managing, *modules)
 
     def executor(context: HandlerContext) -> InlineExecutor:
         return InlineExecutor(context, specs)
 
     runtimes = ModuleSpec(EXECUTOR_MODULE, ModuleConfig, (), executor=executor)
-    return Session(resolve_tenant(home, tenant), configs, _extra_modules=(*modules, runtimes))
+    return Session(resolve_tenant(home, tenant), configs, _modules=(*specs, runtimes))

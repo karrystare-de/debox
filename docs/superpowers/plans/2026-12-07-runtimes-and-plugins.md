@@ -244,7 +244,7 @@ to run a ticket in-process.
 - **Readers** ignore unknown fields and refuse other schema versions with `TICKET_VERSION` or
   `RESULT_VERSION`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_ticket_round_trip`.
   - `test_ticket_repr_hides_params_and_answers`: a secret marker in params and in an answer
     is absent from `repr` and `str`.
@@ -253,7 +253,7 @@ to run a ticket in-process.
   - `test_call_key_is_order_independent`.
   - `test_result_round_trip_with_effects`.
   - `test_batch_request_has_only_size_and_close`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
   `Add Ticket and RuntimeResult contracts`.
 
 ### Task 4: The planner and the `plan()` hook
@@ -299,7 +299,7 @@ fake `vault` and a fake `storage` module).
       its own for this call (pipelines, Task 49).
     - `stage`, `fetch_targets` and `download_targets`: Task 7.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_profile_field_planned_automatically`: an `oracle` profile on a fake spec with
     `connector_configs={"oracle": ...}` gives feature `fake[oracle]` and two answers.
   - `test_base_feature_always_added`.
@@ -310,7 +310,7 @@ fake `vault` and a fake `storage` module).
   - `test_explain_never_fetches_secrets`: the fake `vault.secret` is not called.
   - `test_defer_allocates_ids`.
   - `test_dispatch_for_refused_outside_executor_module`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
   `Add the planner and the plan() hook`.
 
 ### Task 5: Grants, stand-ins, ticket runs, effects and the inline executor
@@ -387,7 +387,7 @@ fake `vault` and a fake `storage` module).
     - `echo.nested(text)` plans `child echo.say`;
     - `echo.secret(profile)` returns the length of the profile's secret.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_runtime_op_without_executor_refused`.
   - `test_inline_echo_round_trip_records_run`.
   - `test_child_not_in_ticket_not_granted_with_hint`.
@@ -400,7 +400,7 @@ fake `vault` and a fake `storage` module).
   - `test_foreign_result_refused`: `TICKET_MISMATCH`.
   - `test_runtime_tenant_cannot_open_catalog`.
   - `test_no_secret_in_result_runs_or_errors`: a fake vault secret marker.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
   commit `Run tickets through stand-ins with an inline executor`.
 
 ### Task 6: Fetch verbs and cursors

@@ -170,6 +170,11 @@ def test_imported_runs_hang_under_the_call(s):
     with pytest.raises(DeboxError) as ei:
         RunHistory(s.context).imported([good, {**good, "run_id": new_id(), "status": "odd"}], "X")
     assert ei.value.code == "INVALID_CONTRACT" and ei.value.hint
+    for key in ("started_at", "finished_at"):  # times must read back as ISO 8601
+        with pytest.raises(DeboxError) as ei:
+            RunHistory(s.context).imported([{**good, key: "yesterday"}], "X")
+        assert ei.value.code == "INVALID_CONTRACT" and key in ei.value.message, key
+        assert ei.value.hint
     assert len(runs(s, all=True)) == 6
 
 

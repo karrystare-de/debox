@@ -84,6 +84,23 @@ class PathOp(Handler):
 
 
 @dataclass(frozen=True, kw_only=True)
+class WriteParams(Params):
+    path: str
+
+
+class WriteOp(Handler):
+    """Write a file."""
+
+    name = "storage.write_file"
+    module = "storage"
+    params_cls = WriteParams
+    safety_tier = "S1"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+@dataclass(frozen=True, kw_only=True)
 class QueryParams(Params):
     conn: str | None = field(default=None, metadata={"complete": "profile"})
     sql: str = "select 1"
@@ -170,7 +187,7 @@ FAKE = ModuleSpec(
     connector_configs={"oracle": OracleConfig},
 )
 VAULT = ModuleSpec("vault", ModuleConfig, (Resolve, Secret))
-STORAGE = ModuleSpec("storage", ModuleConfig, (PathOp,))
+STORAGE = ModuleSpec("storage", ModuleConfig, (PathOp, WriteOp))
 EXEC = ModuleSpec("exec", ModuleConfig, (Acts,), executor=lambda ctx: None)
 
 
@@ -277,12 +294,26 @@ def test_explain_never_fetches_secrets():
 
 def test_defer_allocates_ids():
     p = planner(make())
-    ids = p.defer("storage.path", path_under="out", allocate=("file", "dir"))
+    ids = p.defer("storage.write_file", path_under="out", path="out", allocate=("file", "dir"))
     assert set(ids) == {"file", "dir"} and ids["file"] != ids["dir"]
     (grant,) = p.finish().deferred
     assert grant.path_under == "out"
     assert dict(grant.ids) == dict(ids)
     assert grant.call.module == "fake"
+
+
+def test_grants_that_can_never_match_refused():
+    for p in (planner(make()), planner(make(), dry_run=True)):
+        for verb in (p.ask, p.defer):  # a runtime operation is only ever a child
+            with pytest.raises(DeboxError) as ei:
+                verb("fake.query")
+            assert ei.value.code == "NOT_A_MAIN_OPERATION"
+            assert "child" in ei.value.hint
+        with pytest.raises(DeboxError) as ei:  # a folder grant only allows storage.write_file
+            p.defer("storage.path", path_under="out")
+        assert ei.value.code == "PATH_UNDER_NOT_SUPPORTED"
+        assert "storage.write_file" in ei.value.hint
+        assert p.finish().deferred == () and p.finish().answers == ()
 
 
 def test_dispatch_for_refused_outside_executor_module():

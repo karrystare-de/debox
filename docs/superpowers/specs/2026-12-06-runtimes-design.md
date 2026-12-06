@@ -223,14 +223,22 @@ plugin's light part, and goes through the normal gates.
   - `PLAN_WRITE_IN_DRY_RUN`: `ask` was given `write=True` in a dry run or explain;
   - `PROFILE_PLATFORM_UNOWNED`: the profile's platform is not in any plugin's
     `connector_configs`. It is raised before the secret is fetched;
-  - `PLAN_CYCLE`: `child` calls loop back to an operation already being planned.
+  - `PLAN_CYCLE`: `child` calls loop back to an operation already being planned;
+  - `NOT_A_MAIN_OPERATION`: `ask` or `defer` was given an operation that runs in a runtime
+    (a runtime could never be granted it: use `child`);
+  - `PATH_UNDER_NOT_SUPPORTED`: `defer` was given `path_under=` for an operation other than
+    `storage.write_file`, the only one a folder grant can match.
   The same child planned twice by siblings is fine. A profile planned twice is fetched once.
 - **The ticket** (`debox.contracts.Ticket`, schema version 1) holds:
   - `ticket_id` (a ULID);
   - the debox version and the plugin versions main runs;
   - the tenant name and environment (no paths to the tenant's catalogs);
   - the run id, the operation and its full params, binds included (the ticket is never
-    stored);
+    stored). A top-level call's internal fields are left out: only a calling module can set
+    them;
+  - `caller`: the module that called the operation in main, or none for a top-level call.
+    The runtime parses the params with it, as main did, and the handler sees it as
+    `request.caller`;
   - `features`;
   - `answers`: (module, operation, params) → the report main got, with secrets included;
   - `children`: the runtime operations allowed, with their params;
@@ -409,8 +417,10 @@ How matching works:
 - Calls are compared as `call_of(caller, operation, parsed params)`, so a param left out at
   run time matches its default in the plan.
 - A folder grant matches only `storage.write_file`. Its `path` must name a file inside the
-  folder: relative, no `..`, and backslashes count as separators. A `from_file` must be a file
-  staged inside the ticket's own temp scope. Every other param must match the plan.
+  folder: relative, no `..`, no drive. A path with a backslash never matches: Windows reads it
+  as a separator, but POSIX storage writes it into one file name beside the folder. A
+  `from_file` must be a file staged inside the ticket's own temp scope. Every other param must
+  match the plan.
 - An operation the runtime has no handler for is `NOT_GRANTED` too, never
   `UNKNOWN_OPERATION`.
 - A deferred write cannot carry an in-process value (`VALUE_NOT_DEFERRABLE`): the runtime
@@ -433,7 +443,9 @@ When the worker exits, main:
 2. **Applies the effects in order,** each as a child dispatch from the effect's module, through
    the normal gates, and only those the ticket allowed. A failed effect makes the call
    PARTIAL, with the effect's error. The effects after it are not applied, since they may
-   depend on it; an `EFFECTS_SKIPPED` warning says how many. The applied effects' reports go
+   depend on it; an `EFFECTS_SKIPPED` warning says how many. A call that failed still gets
+   the effects it asked for before it failed: the runtime recorded them, so main applies them,
+   and the call stays FAILED with its own error first. The applied effects' reports go
    in the call's report as `effects`, in order. The existing `ARTIFACT_MISSING` /
    `artifacts.doctor` path covers a registration that failed after a Delta commit.
 3. **Records the child runs** under the parent run, with `caller` and `parent_run_id`, as if

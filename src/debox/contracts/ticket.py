@@ -193,6 +193,9 @@ class Ticket:
     temp: str
     value_in: str | None
     runtime: str | None
+    # the module that called the operation in main (None for a top-level call): the runtime
+    # parses the params as main did, and the handler sees it as `request.caller`
+    caller: str | None = None
     schema_version: int = TICKET_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -224,6 +227,7 @@ class Ticket:
             "temp": self.temp,
             "value_in": self.value_in,
             "runtime": self.runtime,
+            "caller": self.caller,
         }
 
     @classmethod
@@ -258,6 +262,7 @@ class Ticket:
             temp=field_of(data, "temp", str, w),
             value_in=field_of(data, "value_in", (str, type(None)), w, None),
             runtime=field_of(data, "runtime", (str, type(None)), w, None),
+            caller=field_of(data, "caller", (str, type(None)), w, None),
         )
 
     def to_bytes(self) -> bytes:

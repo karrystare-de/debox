@@ -39,6 +39,7 @@ def make_ticket() -> Ticket:
         temp="temp/r1",
         value_in=None,
         runtime="main",
+        caller="boss",
     )
 
 
@@ -48,6 +49,17 @@ def test_ticket_round_trip() -> None:
     assert again == ticket
     assert again.answers[0].call.params["token"] == SECRET
     assert again.schema_version == 1
+    assert again.caller == "boss"
+
+
+def test_ticket_caller_defaults_to_none() -> None:
+    data = _ticket_data()
+    del data["caller"]  # a top-level call: nobody called it in main
+    assert Ticket.from_bytes(json.dumps(data).encode()).caller is None
+    data["caller"] = 1
+    with pytest.raises(DeboxError) as err:
+        Ticket.from_bytes(json.dumps(data).encode())
+    assert err.value.code == "INVALID_CONTRACT"
 
 
 def test_ticket_repr_hides_params_and_answers() -> None:

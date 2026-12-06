@@ -162,10 +162,10 @@ class Session:
         configs: Mapping[str, ModuleConfig] | None = None,
         *,
         record: bool = True,
-        _extra_modules: Sequence[ModuleSpec] = (),
+        _modules: Sequence[ModuleSpec] | None = None,
     ) -> None:
-        # `_extra_modules`: registered after debox.modules (debox.testing.inline_session)
-        specs = (*modules.MODULES, *_extra_modules)
+        # `_modules`: registered instead of debox.modules (debox.testing.inline_session)
+        specs = tuple(modules.MODULES if _modules is None else _modules)
         configs = dict(configs or {})
         names = [s.name for s in specs]
         for key in configs:

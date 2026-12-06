@@ -13,7 +13,8 @@
   here as usual.
 - Worker mode (`grants=`, inside a runtime): runtime operations run in-process, and a child
   call runs only as the ticket allows (`Grants`); anything else is NOT_GRANTED. The ticket's
-  own call takes the ticket's run id and is not recorded here: main records it.
+  own call takes the ticket's run id and caller (its params are parsed as main parsed them)
+  and is not recorded here: main records it.
 - `close()` closes the executor, then shuts down every handler whose init ran, newest first.
 """
 
@@ -295,12 +296,13 @@ class Dispatcher:
         runs = self._runs.get()
         try:
             cls = self._preflight(operation, depth=len(runs), caller=caller)
-            if self._grants is not None:
+            if ticket_call:
+                self._ticket_call(cls, operation)
+                caller = self._grants.caller  # as main called it: parsed and seen the same
+            elif self._grants is not None:
                 self._granted(cls, caller, operation, None)  # before params: a clearer refusal
-            # main parsed the ticket's call already (with its caller): internal fields stand
-            trusted = caller or (self._grants.module if ticket_call else None)
-            params = parse(cls.params_cls, raw, from_cli=from_cli, caller=trusted)
-            if self._grants is not None:
+            params = parse(cls.params_cls, raw, from_cli=from_cli, caller=caller)
+            if self._grants is not None and not ticket_call:
                 self._granted(cls, caller, operation, params)
         except DeboxError as exc:
             return DispatchResult(run_id, operation, Status.FAILED, errors=(Issue.from_error(exc),))
@@ -381,17 +383,21 @@ class Dispatcher:
                 self._executor = self._specs[module].executor(self.context_for(module))
             return self._executor
 
-    def _granted(
-        self, cls: type[Handler], caller: str | None, operation: str, params: Params | None
-    ) -> None:
-        """Worker mode: refuse what the ticket does not allow (NOT_GRANTED). The top-level
-        call is the ticket's own; a child runs a runtime handler only as a granted `child`,
-        and a main-side stand-in only as a granted answer or deferred write."""
+    def _ticket_call(self, cls: type[Handler], operation: str) -> None:
+        """Worker mode: the only top-level call is the ticket's own runtime operation (a
+        main-side stand-in never runs as one)."""
         grants = self._grants
-        if caller is None:
-            if operation != grants.operation:
-                raise not_granted(grants.module, operation)
-        elif params is None:
+        if operation != grants.operation or cls.runs_in != "runtime":
+            raise not_granted(grants.module, operation)
+
+    def _granted(
+        self, cls: type[Handler], caller: str, operation: str, params: Params | None
+    ) -> None:
+        """Worker mode: refuse a child call the ticket does not allow (NOT_GRANTED). A child
+        runs a runtime handler only as a granted `child`, and a main-side stand-in only as a
+        granted answer or deferred write. Without params, only the name is checked."""
+        grants = self._grants
+        if params is None:
             if not grants.names(caller, operation):
                 raise not_granted(caller, operation)
         else:

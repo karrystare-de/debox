@@ -47,6 +47,7 @@ def make_ticket(operation: str, params: dict, temp: Path, **grants) -> Ticket:
         temp=str(temp),
         value_in=None,
         runtime=None,
+        caller=grants.get("caller"),
     )
 
 
@@ -67,6 +68,8 @@ def test_child_not_in_ticket_not_granted_with_hint(s):
         (e,) = res.errors
         assert e.code == "NOT_GRANTED", (op, e)
         assert f"`{op}`" in e.hint and "declare it in `echo`'s plan()" in e.hint
+        assert "params must match the planned call" in e.hint
+        assert "a param left out matches its default" in e.hint
 
 
 def test_answer_returned_from_ticket_exactly(s, tmp_path):
@@ -115,6 +118,8 @@ def test_deferred_path_under_matches_only_inside_folder(tmp_path):
     refused = [
         call("out/../x"),
         call("out/..\\x"),
+        call("out\\a.csv"),  # POSIX storage writes `out\a.csv` beside the folder, not in it
+        call("out\\sub\\a.csv"),
         call("other/a.csv"),
         call("/out/a.csv"),
         call("C:/out/a.csv"),
@@ -173,6 +178,33 @@ def test_foreign_result_refused(s, tmp_path):
     assert out.status is Status.PARTIAL
     assert [e.code for e in out.errors] == ["NOT_GRANTED"]
     assert s.dispatch("artifacts.find", status="all").report["artifacts"] == []
+
+
+def test_effect_with_a_value_file_refused_in_main(s, tmp_path):
+    params = call_of("echo", "artifacts.register", RegisterParams(type="echo", name="v")).params
+    granted = DeferredGrant(Call("echo", "artifacts.register", params))
+    ticket = make_ticket("echo.register", {"name": "v"}, tmp_path, deferred=(granted,))
+    outcome = DispatchResult(ticket.run_id, "echo.register", Status.SUCCESS).to_dict()
+    (tmp_path / "v.arrow").write_bytes(b"x")
+    effect = Effect("echo", "artifacts.register", params, value_file=str(tmp_path / "v.arrow"))
+    ctx = s.dispatcher.context_for("runtimes")
+    out = apply_result(ctx, ticket, RuntimeResult(ticket.ticket_id, outcome, effects=(effect,)))
+    assert out.status is Status.PARTIAL
+    (e,) = out.errors
+    assert e.code == "VALUE_NOT_DEFERRABLE" and "from_file" in e.hint
+    assert s.dispatch("artifacts.find", status="all").report["artifacts"] == []
+
+
+def test_ticket_operation_must_be_a_runtime_operation(tmp_path):
+    # a ticket for a main-side operation never reaches its stand-in, whoever called it
+    answer = Answer(call_of("echo", "storage.path", PathParams(scope="work")), {"path": "/p"})
+    for caller in (None, "echo"):
+        ticket = make_ticket(
+            "storage.path", {"scope": "work"}, tmp_path, answers=(answer,), caller=caller
+        )
+        out = TicketRun(ticket, WORKER_MODULES).result().outcome
+        assert out["status"] == "failed", caller
+        assert [e["code"] for e in out["errors"]] == ["NOT_GRANTED"]
 
 
 def test_ticket_runs_once_and_needs_a_temp(tmp_path):

@@ -20,10 +20,9 @@ from typing import Any, Literal
 
 from debox.contracts import Answer, Call, DeferredGrant, DispatchResult, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime.planner import to_json
+from debox.runtime.planner import FOLDER_WRITE, to_json
 
 GrantKind = Literal["child", "answer", "deferred"]
-FOLDER_WRITE = "storage.write_file"  # the one operation a `path_under` grant can allow
 _LOOSE = ("path", "from_file")  # the params a folder grant checks itself
 
 
@@ -35,17 +34,20 @@ def not_granted(module: str, operation: str) -> DeboxError:
         f"{operation} is not allowed in this runtime call",
         f"`{operation}` was not planned for this call: declare it in `{module}`'s plan() "
         "(planner.ask for a read, planner.child for a runtime operation, planner.defer for "
-        "a write).",
+        "a write). If it is declared, params must match the planned call; a param left out "
+        "matches its default.",
     )
 
 
 def _under(path: Any, folder: str) -> bool:
-    """`path` names a file strictly inside `folder`: relative, no `..`, after normalising
-    (backslashes count as separators, so Windows cannot climb out either)."""
-    if not isinstance(path, str) or PureWindowsPath(path).drive:
+    """`path` names a file strictly inside `folder`: relative, no `..`, no drive. A path with
+    a backslash never matches: Windows reads it as a separator, but POSIX storage keeps it in
+    one file name beside the folder, so the path would be inside on one system only."""
+    if not isinstance(path, str) or "\\" in path or "\\" in folder:
         return False
-    p = PurePosixPath(path.replace("\\", "/"))
-    f = PurePosixPath(folder.replace("\\", "/"))
+    if PureWindowsPath(path).drive:
+        return False
+    p, f = PurePosixPath(path), PurePosixPath(folder)
     if p.is_absolute() or f.is_absolute() or ".." in p.parts or ".." in f.parts:
         return False
     return len(p.parts) > len(f.parts) and p.parts[: len(f.parts)] == f.parts
@@ -56,6 +58,7 @@ class Grants:
     operation: str  # the ticket's own operation: the only top-level call
     run_id: str
     temp: str  # the call's temp scope; a folder grant may write files staged there
+    caller: str | None = None  # who called the operation in main: the top-level call's caller
     children: Mapping[str, Call] = field(default_factory=dict)
     answers: Mapping[str, Answer] = field(default_factory=dict)
     deferred: Mapping[str, DeferredGrant] = field(default_factory=dict)  # exact grants
@@ -74,6 +77,7 @@ class Grants:
             operation=ticket.operation,
             run_id=ticket.run_id,
             temp=ticket.temp,
+            caller=ticket.caller,
             children={c.key(): c for c in ticket.children},
             answers={a.call.key(): a for a in ticket.answers},
             deferred={d.call.key(): d for d in deferred},

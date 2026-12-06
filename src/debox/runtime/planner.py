@@ -28,6 +28,8 @@ from debox.core.ids import new_id
 from debox.core.params import Params, parse
 from debox.runtime.handler import Handler, HandlerContext
 
+FOLDER_WRITE = "storage.write_file"  # the one operation a `path_under` grant can allow
+
 
 def to_json(value: Any) -> Any:
     """`value` with JSON types only: mappings, lists (from tuples and sorted sets), paths as
@@ -84,6 +86,17 @@ def _revive(value: Any, annotation: Any) -> Any:
     return value
 
 
+def ticket_params(params: Params, caller: str | None) -> dict[str, Any]:
+    """The params a ticket carries, for the runtime to parse them as main did: every field
+    as JSON, except the internal fields of a top-level call (`caller` None). Only a calling
+    module can set those, so they hold their defaults, and a top-level parse refuses them."""
+    data = fields_to_json(params)
+    if caller is None:
+        internal = {f.name for f in dataclasses.fields(params) if f.metadata.get("internal")}
+        data = {k: v for k, v in data.items() if k not in internal}
+    return data
+
+
 def call_of(caller: str, operation: str, params: Params) -> Call:
     """The `Call` for `operation` made by module `caller`, with every param (defaults too) as
     JSON values. Planning and run-time grants both build calls with this, so they match."""
@@ -124,6 +137,7 @@ class Plan:
         params: Mapping[str, Any],
         configs: Mapping[str, Mapping[str, Any]],
         value_in: str | None,
+        caller: str | None = None,
     ) -> Ticket:
         return Ticket(
             ticket_id=new_id(),
@@ -142,6 +156,7 @@ class Plan:
             temp=self.temp,
             value_in=value_in,
             runtime=self.runtime,
+            caller=caller,
         )
 
 
@@ -274,7 +289,7 @@ class Planner:
 
     def ask(self, operation: str, **params: Any) -> Mapping[str, Any]:
         """Run `operation` now, as the plugin's module, and keep its report in the ticket."""
-        _, parsed = self._parse(operation, params)
+        _, parsed = self._parse(operation, params, main_side="ask")
         if getattr(parsed, "write", False) is True and self.dry_run:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
@@ -311,8 +326,17 @@ class Planner:
         **params: Any,
     ) -> Mapping[str, str]:
         """Allow the runtime to run `operation` later; returns ids it was allocated. In dry
-        run nothing is recorded, but ids are still returned."""
-        _, parsed = self._parse(operation, params)
+        run nothing is recorded, but ids are still returned. `path_under` grants a folder
+        instead of one path, for `storage.write_file` only."""
+        _, parsed = self._parse(operation, params, main_side="defer")
+        if path_under is not None and operation != FOLDER_WRITE:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "PATH_UNDER_NOT_SUPPORTED",
+                f"path_under= cannot grant {operation}: a runtime could never match it",
+                f"A folder grant allows only {FOLDER_WRITE}. Defer {operation} with its exact "
+                f"params, or defer {FOLDER_WRITE} with path_under= for files named at run time.",
+            )
         ids = {name: new_id() for name in allocate}
         if not self.dry_run:
             call = call_of(self.context.module, operation, parsed)
@@ -324,6 +348,18 @@ class Planner:
         self._state.runtime = name
         self._state.made_for = made_for
 
-    def _parse(self, operation: str, raw: dict[str, Any]) -> tuple[type[Handler], Params]:
+    def _parse(
+        self, operation: str, raw: dict[str, Any], *, main_side: str | None = None
+    ) -> tuple[type[Handler], Params]:
+        """The handler and parsed params of a call the plan declares. `main_side` names the
+        planner verb that only takes main-side operations (ask, defer)."""
         cls = self.context.dispatcher.handler_for(operation)
-        return cls, parse(cls.params_cls, raw, caller=self.context.module)
+        parsed = parse(cls.params_cls, raw, caller=self.context.module)
+        if main_side and cls.runs_in == "runtime":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "NOT_A_MAIN_OPERATION",
+                f"{operation} runs in a runtime, so `{main_side}` can never be granted it",
+                f"Use `planner.child({operation!r}, ...)` to let the runtime run it itself.",
+            )
+        return cls, parsed

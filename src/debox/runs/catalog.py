@@ -97,6 +97,20 @@ def _imported_row(record: Mapping[str, Any], parent: str, earlier: set[str]) -> 
     def maybe(key: str) -> str | None:
         return field_of(r, key, (str, type(None)), w, None)
 
+    def stamp(value: str | None, key: str) -> str | None:  # readers parse it back
+        try:
+            if value is not None:
+                datetime.fromisoformat(value)
+        except ValueError:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_CONTRACT",
+                f"{w}: {key} is not an ISO 8601 time",
+                "The runtime sent damaged run history; run the call again, and if it "
+                "repeats, check the runtime: debox runtimes check NAME.",
+            ) from None
+        return value
+
     status = text("status")
     if status not in STATUSES:
         raise DeboxError(
@@ -123,8 +137,8 @@ def _imported_row(record: Mapping[str, Any], parent: str, earlier: set[str]) -> 
         run_parent if run_parent in earlier else parent,
         maybe("caller"),
         status,
-        text("started_at"),
-        maybe("finished_at"),
+        stamp(text("started_at"), "started_at"),
+        stamp(maybe("finished_at"), "finished_at"),
         json.dumps(_fit(field_of(r, "params", dict, w)), default=str),
         json.dumps(body, default=str) if body is not None else None,
         json.dumps(list(result.artifacts) if result else []),

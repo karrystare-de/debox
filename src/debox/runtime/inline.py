@@ -15,14 +15,14 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from debox.contracts import Issue, RuntimeResult, Ticket
+from debox.contracts import Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.runtime.apply import apply_result
 from debox.runtime.executor import RuntimeCall
 from debox.runtime.handler import HandlerContext, Outcome
 from debox.runtime.module import ModuleSpec
-from debox.runtime.planner import Plan, Planner, fields_to_json
+from debox.runtime.planner import Plan, Planner, fields_to_json, ticket_params
 from debox.runtime.ticketrun import TicketRun
 
 log = logging.getLogger("debox.inline")
@@ -43,7 +43,9 @@ class InlineExecutor:
         temp = self._make_temp()
         try:
             outcome = self._run(call, temp)
-        except BaseException:
+        except DeboxError as exc:  # failed: still report a temp folder left behind
+            outcome = Outcome(Status.FAILED, errors=(Issue.from_error(exc),))
+        except BaseException:  # a bug or Ctrl-C: the folder left behind is logged
             _discard(temp)
             raise
         problem = _discard(temp)
@@ -81,9 +83,10 @@ class InlineExecutor:
         plan = planner.plan(call.handler, request.params)
         ticket = plan.ticket(
             operation=request.operation,
-            params=fields_to_json(request.params),
+            params=ticket_params(request.params, request.caller),
             configs=self._configs(call, plan),
             value_in=None,
+            caller=request.caller,
         )
         ticket = Ticket.from_bytes(_wire("ticket", ticket.to_bytes))  # what a worker would read
         run = TicketRun(ticket, self.modules, request.value)
@@ -121,7 +124,7 @@ def _discard(temp: Path) -> Issue | None:
     except FileNotFoundError:
         return None
     except OSError as exc:  # Windows: a file still open; the folder is left behind
-        log.warning("inline temp folder not removed: %s", type(exc).__name__)
+        log.warning("inline temp folder %s not removed: %s", temp, type(exc).__name__)
         return Issue(
             "TEMP_NOT_REMOVED",
             f"the call's temp folder was not removed ({type(exc).__name__})",

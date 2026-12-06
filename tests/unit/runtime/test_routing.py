@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import debox_echo
+from debox import modules
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
@@ -140,3 +141,29 @@ def test_inline_temp_left_behind_is_a_warning(monkeypatch):
         monkeypatch.undo()
     assert res.status is Status.SUCCESS
     assert [w.code for w in res.warnings] == ["TEMP_NOT_REMOVED"] and res.warnings[0].hint
+
+
+def test_inline_temp_left_behind_after_a_failure_is_a_warning(monkeypatch):
+    def refuse(path):
+        raise PermissionError("in use")
+
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        monkeypatch.setattr("debox.runtime.inline.shutil.rmtree", refuse)
+        res = s.dispatch("echo.secret", profile="prod")  # planning fails: no vault module here
+        monkeypatch.undo()
+    assert res.status is Status.FAILED
+    assert [e.code for e in res.errors] == ["UNKNOWN_OPERATION"]
+    assert [w.code for w in res.warnings] == ["TEMP_NOT_REMOVED"] and res.warnings[0].hint
+
+
+def test_inline_session_never_registers_the_real_runtimes(monkeypatch):
+    def real(context):
+        raise AssertionError("the real runtimes executor ran")
+
+    real_spec = ModuleSpec("runtimes", ModuleConfig, (), executor=real)
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, real_spec))
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        (spec,) = [m for m in s.dispatcher.modules() if m.name == "runtimes"]
+        assert spec.executor is not real
+        res = s.dispatch("echo.say", text="hi")
+        assert res.status is Status.SUCCESS, res.errors
