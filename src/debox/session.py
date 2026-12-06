@@ -1,0 +1,160 @@
+"""`debox.session()`: one Dispatcher bound to one tenant for its whole life."""
+
+from __future__ import annotations
+
+import dataclasses
+import difflib
+import logging
+import warnings
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from debox import modules
+from debox.api import Facade, Item, OperationError, Rows, facade_for, wrap
+from debox.contracts import DispatchResult, Issue, Status
+from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import new_id
+from debox.core.params import describe
+from debox.core.tenant import TenantContext, check_name, debox_home, resolve_tenant, tenant_statuses
+from debox.runtime import Dispatcher, NullRunStore, OperationInfo
+
+log = logging.getLogger("debox.session")
+
+# Hooks later modules fill in (artifacts, runs): "@last" / "@last-run" -> fn(session, field's
+# `complete` type) -> the name or id; and `complete` type -> fn() -> names for completion.
+SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
+NAMES: dict[str, Callable[[], list[str]]] = {
+    "tenants": lambda: sorted(tenant_statuses(debox_home())),
+}
+
+
+class Session:
+    """Runs operations for one tenant (or none: then only tenant commands work).
+
+    Module facades are attributes: `session.tenant.create(name="acme")`."""
+
+    def __init__(
+        self, context: TenantContext | None, configs: Mapping[str, ModuleConfig] | None = None
+    ) -> None:
+        specs = modules.MODULES
+        configs = dict(configs or {})
+        names = [s.name for s in specs]
+        for key in configs:
+            if key not in names:
+                near = difflib.get_close_matches(key, names, n=1)
+                raise DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_CONFIG",
+                    f"no module named {key!r} takes a config",
+                    (f"Did you mean `{near[0]}`? " if near else "")
+                    + f"Modules: {', '.join(names)}.",
+                )
+        self.context = context
+        self.dispatcher = Dispatcher(context, configs, NullRunStore())
+        self._facades: dict[str, Facade] = {}
+        for spec in specs:
+            self.dispatcher.register(spec)
+            self._facades.update(facade_for(spec, self.run))
+        self._ops: dict[str, OperationInfo] = {o.name: o for o in self.dispatcher.operations()}
+
+    # -- running ----------------------------------------------------------------------
+
+    def operations(self) -> list[OperationInfo]:
+        return list(self._ops.values())
+
+    def dispatch(
+        self, operation: str, /, value: Any = None, *, from_cli: bool = False, **params: Any
+    ) -> DispatchResult:
+        """Like Dispatcher.dispatch (never raises), after resolving `@last` shortcuts."""
+        try:
+            params = self._shortcuts(operation, params)
+        except DeboxError as exc:
+            return DispatchResult(
+                new_id(), operation, Status.FAILED, errors=(Issue.from_error(exc),)
+            )
+        return self.dispatcher.dispatch(operation, value, from_cli=from_cli, **params)
+
+    def run(self, operation: str, /, value: Any = None, **params: Any) -> Item | Rows:
+        """Run an operation; raise OperationError (code, message, hint) if it fails."""
+        result = self.dispatch(operation, value, **params)
+        if not result.ok:
+            raise OperationError.from_result(result)
+        for w in result.warnings:
+            warnings.warn(
+                f"{w.code}: {w.message}" + (f" (hint: {w.hint})" if w.hint else ""),
+                stacklevel=3,
+            )
+        return wrap(result)
+
+    def _shortcuts(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
+        info = self._ops.get(operation)
+        if info is None:
+            return params
+        fields = {f.name: f for f in describe(info.params_cls)}
+        out = dict(params)
+        for key, value in params.items():
+            if key in fields and value in ("@last", "@last-run"):
+                resolve = SHORTCUTS.get(value)
+                if resolve is None:
+                    raise DeboxError(
+                        ErrorCategory.NOT_FOUND,
+                        "NOT_AVAILABLE",
+                        f"{value} is not available yet",
+                        "@last and @last-run are available once runs/artifacts exist; "
+                        "pass the name instead.",
+                    )
+                out[key] = resolve(self, fields[key].complete)
+        return out
+
+    # -- facades and lifecycle --------------------------------------------------------
+
+    def __getattr__(self, name: str) -> Facade:
+        facades = self.__dict__.get("_facades", {})
+        if name in facades:
+            return facades[name]
+        near = difflib.get_close_matches(name, list(facades), n=1)
+        raise AttributeError(
+            f"session has no {name!r}"
+            + (f"; did you mean {near[0]!r}?" if near else "")
+            + f" (groups: {', '.join(sorted(facades))})"
+        )
+
+    def __dir__(self) -> list[str]:
+        return [*super().__dir__(), *self._facades]
+
+    def __repr__(self) -> str:
+        t = self.context
+        where = f"tenant={t.name!r}, environment={t.environment!r}" if t else "no tenant"
+        return f"<debox session: {where}; groups: {', '.join(sorted(self._facades))}>"
+
+    def close(self) -> None:
+        for issue in self.dispatcher.close():
+            log.warning("%s: %s", issue.code, issue.message)
+
+    def __enter__(self) -> Session:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+def session(
+    tenant: str | None = None, environment: str | None = None, **configs: ModuleConfig
+) -> Session:
+    """Open a session. The tenant is `tenant`, else DEBOX_TENANT, else the only tenant.
+
+    With no tenant chosen and none to pick, the session runs tenant commands only; other
+    operations then fail with TENANT_REQUIRED and a hint. `configs` are per-module
+    configs keyed by module name."""
+    if environment is not None:
+        check_name(environment, "environment")
+    try:
+        context = resolve_tenant(debox_home(), tenant)
+    except DeboxError as exc:
+        if exc.code != "TENANT_REQUIRED":
+            raise
+        context = None
+    if context is not None and environment is not None:
+        context = dataclasses.replace(context, environment=environment)
+    return Session(context, configs)

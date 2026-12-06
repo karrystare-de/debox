@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import builtins
+import json
+import sys
+
+import pytest
+
+from debox import __version__
+from debox.cli import main
+
+
+def run(capsys, *argv):
+    code = main(list(argv))
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+@pytest.fixture
+def acme(capsys):
+    assert run(capsys, "tenant", "create", "acme")[0] == 0
+
+
+def tty(monkeypatch):
+    """Call inside the test body: capsys swaps sys.stdout only once the test starts."""
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+
+@pytest.fixture
+def no_tty(monkeypatch):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+
+
+def test_version(capsys):
+    with pytest.raises(SystemExit) as e:
+        main(["--version"])
+    assert e.value.code == 0 and __version__ in capsys.readouterr().out
+
+
+def test_cli_generated_from_params(dummy, acme, capsys):
+    code, out, err = run(
+        capsys, "echo", "say", "hi", "--color", "red", "--times", "2", "--display-name", "X"
+    )
+    assert code == 0, err
+    assert "text: hi" in out and "times: 2" in out and "tenant: acme" in out
+    with pytest.raises(SystemExit):
+        main(["echo", "say", "--help"])
+    out = capsys.readouterr().out
+    for word in ("--display-name", "TEXT", "{loud,soft}", "Text to echo.", "--times"):
+        assert word in out
+    assert "--text" not in out and "--token" in out
+
+
+def test_global_flags_after_the_command(dummy, acme, capsys):
+    code, out, _ = run(capsys, "echo", "say", "hi", "--color", "red", "--tenant", "acme", "--json")
+    assert code == 0 and json.loads(out)["report"]["tenant"] == "acme"
+
+
+def test_cli_prompts_for_missing_in_tty(dummy, acme, monkeypatch, capsys):
+    tty(monkeypatch)
+    answers = iter(["hi", "2"])
+    prompts = []
+    monkeypatch.setattr(builtins, "input", lambda p="": prompts.append(p) or next(answers))
+    code, out, err = run(capsys, "echo", "say")
+    assert code == 0, err
+    assert "text: hi" in out and "color: blue" in out
+    assert "1) red" in out and "2) blue" in out
+    assert any("text" in p for p in prompts) and any("color" in p for p in prompts)
+
+
+def test_cli_prompts_secret_with_getpass(dummy, acme, monkeypatch, capsys):
+    tty(monkeypatch)
+    import getpass
+
+    monkeypatch.setattr(builtins, "input", lambda p="": pytest.fail("secret read with input"))
+    seen = []
+    monkeypatch.setattr(getpass, "getpass", lambda p="": seen.append(p) or "s3cret")
+    code, out, err = run(capsys, "echo", "login")
+    assert code == 0, err
+    assert len(seen) == 1 and "password" in seen[0] and "length: 6" in out and "s3cret" not in out
+
+
+def test_cli_does_not_prompt_in_json_mode(dummy, acme, monkeypatch, capsys):
+    tty(monkeypatch)
+    monkeypatch.setattr(builtins, "input", lambda p="": pytest.fail("prompted"))
+    code, out, _ = run(capsys, "--json", "echo", "say")
+    assert code == 2 and json.loads(out)["errors"][0]["code"] == "INVALID_PARAMS"
+
+
+def test_cli_non_tty_missing_gives_hint(dummy, acme, no_tty, capsys):
+    code, out, err = run(capsys, "echo", "say")
+    assert code == 2 and out == ""
+    lines = err.splitlines()
+    assert lines[0].startswith("error INVALID_PARAMS: ")
+    assert lines[1].startswith("hint: ")
+    assert "--color" in err and "TEXT" in err and "`color`" not in err
+
+
+def test_flag_hint_uses_dashes(dummy, acme, capsys):
+    code, _, err = run(capsys, "echo", "say", "hi", "--color", "red", "--times", "x")
+    assert code == 2 and "--times" in err
+
+
+def test_json_flag_prints_contract(capsys):
+    code, out, _ = run(capsys, "--json", "tenant", "create", "acme")
+    assert code == 0
+    data = json.loads(out)
+    assert data["schema_version"] == 1 and data["status"] == "success"
+    assert data["operation"] == "tenant.create" and data["report"]["name"] == "acme"
+    code, out, _ = run(capsys, "tenant", "list", "--json")
+    assert [t["name"] for t in json.loads(out)["report"]["tenants"]] == ["acme"]
+    code, out, _ = run(capsys, "--json", "tenant", "show", "acmee")
+    data = json.loads(out)
+    assert code == 3 and data["status"] == "failed"
+    assert data["errors"][0]["code"] == "TENANT_NOT_FOUND" and "acme" in data["errors"][0]["hint"]
+
+
+def test_plain_output_is_table_and_key_values(capsys):
+    run(capsys, "tenant", "create", "acme", "--display-name", "Acme Corp")
+    run(capsys, "tenant", "create", "beta")
+    code, out, _ = run(capsys, "tenant", "list")
+    lines = out.splitlines()
+    assert code == 0 and lines[0].split()[:2] == ["name", "display_name"]
+    assert lines[1].startswith("acme ") and "Acme Corp" in lines[1]
+    assert "{" not in out
+    code, out, _ = run(capsys, "tenant", "show", "acme")
+    assert "name: acme" in out.splitlines() and "status: active" in out.splitlines()
+
+
+def test_errors_print_code_message_and_hint(capsys):
+    code, out, err = run(capsys, "tenant", "show", "nope")
+    assert code == 3 and out == ""
+    assert err.splitlines()[0] == "error TENANT_NOT_FOUND: tenant 'nope' does not exist"
+    assert err.splitlines()[1].startswith("hint: ")
+
+
+def test_tenant_required_for_module_commands(dummy, capsys):
+    run(capsys, "tenant", "create", "acme")
+    run(capsys, "tenant", "create", "beta")
+    code, _, err = run(capsys, "echo", "say", "hi", "--color", "red")
+    assert code == 2 and "TENANT_REQUIRED" in err and "acme, beta" in err
+    code, out, _ = run(capsys, "--tenant", "beta", "echo", "say", "hi", "--color", "red")
+    assert code == 0 and "tenant: beta" in out
+    code, _, err = run(capsys, "--tenant", "acmee", "echo", "say", "hi", "--color", "red")
+    assert code == 3 and "TENANT_NOT_FOUND" in err and "acme" in err
+
+
+def test_tenant_commands_ignore_a_missing_env_tenant(monkeypatch, capsys):
+    monkeypatch.setenv("DEBOX_TENANT", "demo")
+    code, _, err = run(capsys, "tenant", "create", "demo")
+    assert code == 0, err
+
+
+@pytest.mark.parametrize(
+    "kind,code", [("not_found", 3), ("permission", 4), ("partial", 5), ("conflict", 1)]
+)
+def test_exit_codes(dummy, acme, capsys, kind, code):
+    assert run(capsys, "echo", "fail", kind)[0] == code
+
+
+def test_warnings_go_to_stderr_with_hint(dummy, acme, capsys):
+    code, _, err = run(capsys, "echo", "say", "hi", "--color", "red", "--mode", "loud")
+    assert code == 0 and "warning ECHO_WARN: just a warning" in err and "hint: ignore it" in err
+
+
+def test_last_shortcut_not_available_yet(dummy, acme, capsys):
+    code, _, err = run(capsys, "echo", "say", "@last", "--color", "red")
+    assert code == 3 and "error NOT_AVAILABLE" in err and "hint: " in err
+    code, _, err = run(capsys, "echo", "say", "@last-run", "--color", "red")
+    assert code == 3 and "NOT_AVAILABLE" in err
+
+
+def test_unknown_command_suggests(capsys):
+    code, _, err = run(capsys, "tenat", "list")
+    assert code == 2 and "Did you mean `tenant`?" in err and err.startswith("error ")
+    code, out, _ = run(capsys, "--json", "tenat", "list")
+    assert code == 2 and json.loads(out)["errors"][0]["category"] == "INVALID_INPUT"
+    code, _, err = run(capsys, "tenant", "lst")
+    assert code == 2 and "Did you mean `list`?" in err
+
+
+def test_group_without_operation_lists_operations(capsys):
+    code, _, err = run(capsys, "tenant")
+    assert code == 2 and "create" in err and "archive" in err
+
+
+def test_completion_lists_operations_and_fields(dummy, acme, capsys):
+    def complete(*words):
+        code, out, _ = run(capsys, "_complete", *words)
+        assert code == 0
+        return out.split()
+
+    top = complete("")
+    assert {"tenant", "echo", "completion", "--json", "--tenant"} <= set(top)
+    assert "_complete" not in top
+    assert complete("te") == ["tenant"]
+    assert complete("tenant", "") == ["archive", "create", "list", "show", "unarchive"]
+    flags = complete("echo", "say", "--")
+    assert {"--color", "--times", "--display-name", "--mode", "--json"} <= set(flags)
+    assert "--text" not in flags
+    assert complete("echo", "say", "--mode", "") == ["loud", "soft"]
+    assert complete("echo", "say", "hi", "--color", "r") == ["red"]
+    assert complete("echo", "say", "--lake", "") == []  # artifact names arrive with Task 13
+    assert complete("tenant", "show", "") == ["acme"]
+    assert complete("--tenant", "a") == ["acme"]
+    assert complete("--json", "tenant", "") == complete("tenant", "")
+    for shell, word in (("bash", "complete -"), ("zsh", "compdef"), ("powershell", "Register-")):
+        code, out, _ = run(capsys, "completion", shell)
+        assert code == 0 and word in out and "_complete" in out
+
+
+def test_hidden_tenant_command_resolves(capsys):
+    code, _, err = run(capsys, "_tenant")
+    assert code == 2 and "TENANT_REQUIRED" in err
+    run(capsys, "tenant", "create", "acme")
+    assert run(capsys, "_tenant")[1] == "acme\n"
+    assert run(capsys, "_tenant", "acme")[1] == "acme\n"
+    code, _, err = run(capsys, "_tenant", "acmee")
+    assert code == 3 and "Did you mean 'acme'?" in err
