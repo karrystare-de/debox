@@ -322,7 +322,10 @@ def test_cli_builds_one_session(dummy, acme, monkeypatch, capsys):
     assert len(made) == 2
 
 
-@pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
+# Windows "bash" is the WSL launcher, not a POSIX bash for the completion script.
+@pytest.mark.skipif(
+    sys.platform == "win32" or not shutil.which("bash"), reason="needs POSIX bash"
+)
 def test_bash_script_passes_each_word(capsys):
     main(["completion", "bash"])
     script = capsys.readouterr().out

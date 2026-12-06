@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import stat
+import sys
 
 import pytest
 
@@ -20,8 +21,11 @@ def test_create_makes_layout_and_modes():
     assert row["status"] == "active" and row["created_at"]
     root = home / "tenants/acme"
     for p in (home, home / "tenants", root, root / "catalogs", root / "files", root / "temp"):
-        assert p.is_dir() and mode(p) == 0o700, p
-    assert mode(home / "tenants.sqlite") == 0o600
+        assert p.is_dir(), p
+        if sys.platform != "win32":  # Windows has no POSIX modes
+            assert mode(p) == 0o700, p
+    if sys.platform != "win32":
+        assert mode(home / "tenants.sqlite") == 0o600
 
 
 def test_create_existing_refused_and_half_made_finished():
