@@ -24,7 +24,23 @@ uv run debox doctor                  # every module's checks with fixes ("no che
 Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
 required values are asked for (choices numbered, secrets hidden); a secret flag also takes
 `-` to type it hidden or read one line from stdin. Run-id arguments accept `@last-run`;
-name arguments will accept `@last` once artifacts exist.
+name arguments accept `@last`: the newest artifact of that type a run touched (for a
+scope argument, the newest scope, project or lake).
+
+**Artifacts:** every scope storage makes is registered as an artifact (`scope`, `project`
+or `lake`; its id is the scope's id), and the run that made or changed it lists it. Rename
+and move follow it, trash archives it, restore reactivates it and `storage gc` removes it.
+Anyone can tag, describe, archive and link artifacts; only the module that registered one
+renames or removes it. Links go to another artifact or to a run (`run:RUN_ID`).
+
+```sh
+uv run debox artifacts find --text finance            # name, description, tags; any case
+uv run debox artifacts get work/q3                    # an id, its first characters or a name
+uv run debox artifacts tag @last --tags finance,q3
+uv run debox artifacts link sales derived_from work/q3
+uv run debox artifacts related work/q3 --depth 2     # links both ways as a small tree
+uv run debox artifacts doctor --repair               # drop broken links, sync scopes
+```
 
 **Run history:** every operation run in a tenant is recorded in its `catalogs/runs.sqlite`
 (params with secrets, bind values and task arguments redacted). Results are not kept:

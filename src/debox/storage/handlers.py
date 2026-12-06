@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from debox.contracts import Issue
 from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
@@ -258,7 +259,48 @@ class _Storage(Handler):
     def on_handle(self, request: Request) -> Outcome:
         with StorageCatalog.for_tenant(self.context.tenant) as cat:
             report = self.run(cat, self.context.tenant.files_root, request.params, request)
-            return Outcome(report=report)
+        warnings = tuple(report.pop(WARNINGS, ()))
+        touched = (report["artifact_id"],) if "artifact_id" in report else ()
+        return Outcome(report=report, warnings=warnings, artifacts=touched)
+
+    # -- the artifact registry: a scope's artifact id is its scope id --------------------
+
+    def registry(self) -> bool:
+        return any(o.name == "artifacts.register" for o in self.context.dispatcher.operations())
+
+    def register(self, row: dict[str, Any]) -> None:
+        op, params = _registration(row)
+        self.context.dispatch(op, **params)
+
+    def sync(self, report: dict[str, Any], steps: list[tuple[str, dict[str, Any]]]) -> None:
+        """Artifact updates after the scope change committed: a failure cannot be undone
+        here, so it is a warning that artifacts.doctor --repair fixes."""
+        failed = []
+        for op, params in steps:
+            try:
+                self.context.dispatch(op, **params)
+            except DeboxError as exc:
+                failed.append(exc.code)
+        if failed:
+            report[WARNINGS] = [
+                Issue(
+                    "ARTIFACT_MISSING",
+                    f"the scope changed, but {len(failed)} artifact update(s) failed ({failed[0]})",
+                    "Run: debox artifacts doctor --repair",
+                )
+            ]
+
+    def subtree(self, cat: StorageCatalog, name: str) -> list[dict[str, Any]]:
+        return cat.rows(
+            "SELECT * FROM scopes WHERE name = ? OR substr(name, 1, ?) = ? ORDER BY name",
+            (name, len(name) + 1, name + "/"),
+        )
+
+    def ancestors(self, cat: StorageCatalog, name: str) -> list[tuple[str, dict[str, Any]]]:
+        """Registration of each parent scope (idempotent: they may exist already)."""
+        parts = name.split("/")[:-1]
+        names = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+        return [_registration(cat.one("SELECT * FROM scopes WHERE name = ?", (n,))) for n in names]
 
     def run(self, cat: StorageCatalog, files: Path, p: Any, r: Request) -> dict[str, Any]:
         raise NotImplementedError
@@ -274,7 +316,7 @@ class Create(_Storage):
     """Create a scope (folder, lake or project); returns its folder path."""
 
     name = "storage.create"
-    history_keys = ("kind", "scaffold_commit", "adopted")
+    history_keys = ("kind", "scaffold_commit", "adopted", "artifact_id")
     params_cls = CreateParams
 
     def run(self, cat, files, p, r):
@@ -290,7 +332,8 @@ class Create(_Storage):
             p.alias,
             caller=r.caller,
             reserved=self.reserved(),
-        )
+            register=self.register if self.registry() else None,
+        ) | ({"artifact_id": scopes.get(cat, p.scope)["id"]} if self.registry() else {})
 
 
 class Show(_Storage):
@@ -351,6 +394,7 @@ class Rename(_Storage):
     """Rename a scope's last segment; its folder and child scopes move with it."""
 
     name = "storage.rename"
+    history_keys = ("count", "dry_run", "artifact_id")
     params_cls = RenameParams
 
     def run(self, cat, files, p, r):
@@ -362,7 +406,7 @@ class Rename(_Storage):
                 f"To change the parent, run: debox storage move {p.scope} --under PARENT",
             )
         parent = p.scope.rpartition("/")[0]
-        return scopes.relocate(
+        report = scopes.relocate(
             cat,
             files,
             p.scope,
@@ -371,9 +415,20 @@ class Rename(_Storage):
             caller=r.caller,
             reserved=self.reserved(),
         )
+        return self.follow(cat, report)
+
+    def follow(self, cat: StorageCatalog, report: dict[str, Any]) -> dict[str, Any]:
+        """The moved scopes' artifacts take the new names; new parents are registered."""
+        if report.get("dry_run") or not self.registry():
+            return report
+        rows = self.subtree(cat, report["to"])
+        steps = self.ancestors(cat, report["to"])
+        steps += [("artifacts.rename", {"id": x["id"], "name": x["name"]}) for x in rows]
+        self.sync(report, steps)
+        return {**report, "artifact_id": rows[0]["id"]}
 
 
-class Move(_Storage):
+class Move(Rename):
     """Move a scope under another one (default: the top level); child scopes move with it."""
 
     name = "storage.move"
@@ -383,7 +438,7 @@ class Move(_Storage):
         last = p.scope.rpartition("/")[2]
         under = p.under.strip("/")
         new = f"{under}/{last}".lstrip("/")
-        return scopes.relocate(
+        report = scopes.relocate(
             cat,
             files,
             p.scope,
@@ -393,6 +448,7 @@ class Move(_Storage):
             caller=r.caller,
             reserved=self.reserved(),
         )
+        return self.follow(cat, report)
 
 
 class EnsureModuleScope(_Storage):
@@ -413,7 +469,8 @@ class EnsureModuleScope(_Storage):
                 "for your own folders run: debox storage create NAME",
             )
         name = {m: s for s, m in self.reserved().items()}.get(p.module)
-        return scopes.ensure_module_scope(cat, files, p.module, name)
+        register = self.register if self.registry() else None
+        return scopes.ensure_module_scope(cat, files, p.module, name, register)
 
 
 class ResolvePath(_Storage):
@@ -575,11 +632,13 @@ class Trash(_Storage):
     """Move a file, folder or whole scope to the trash; prints the restore command."""
 
     name = "storage.trash"
-    history_keys = ("trash_id", "kind", "bytes", "dry_run")
+    history_keys = ("trash_id", "kind", "bytes", "dry_run", "artifact_id")
     params_cls = TrashParams
 
     def run(self, cat, files, p, r):
-        return trash.trash(
+        whole = p.path is None and not p.dry_run and self.registry()
+        rows = self.subtree(cat, p.scope) if whole else []
+        report = trash.trash(
             cat,
             self.context.tenant,
             files,
@@ -590,17 +649,21 @@ class Trash(_Storage):
             force=p.force,
             caller=r.caller,
         )
+        if rows:  # the trashed scopes' artifacts are archived until restore or gc
+            self.sync(report, [_status(x["id"], "archived") for x in rows])
+            report["artifact_id"] = rows[0]["id"]
+        return report
 
 
 class Restore(_Storage):
     """Put a trashed item back where it was (or under --as NAME)."""
 
     name = "storage.restore"
-    history_keys = ("trash_id", "kind")
+    history_keys = ("trash_id", "kind", "artifact_id")
     params_cls = RestoreParams
 
     def run(self, cat, files, p, r):
-        return trash.restore(
+        report = trash.restore(
             cat,
             self.context.tenant,
             files,
@@ -611,6 +674,14 @@ class Restore(_Storage):
             caller=r.caller,
             reserved=self.reserved(),
         )
+        if report["kind"] != "scope" or not self.registry():
+            return report
+        rows = self.subtree(cat, report["scope"])
+        steps = self.ancestors(cat, report["scope"])
+        for x in rows:  # active again, under the name it came back as
+            steps += [_status(x["id"], "active"), ("artifacts.rename", _named(x))]
+        self.sync(report, steps)
+        return {**report, "artifact_id": rows[0]["id"]}
 
 
 class TrashList(_Storage):
@@ -633,7 +704,18 @@ class Gc(_Storage):
 
     def run(self, cat, files, p, r):
         older = p.older_than if p.older_than is not None else f"{self.context.config.trash_days}d"
-        return trash.gc(cat, self.context.tenant, older, p.dry_run)
+        snaps = {
+            x["id"]: json.loads(x["snapshot"])
+            for x in cat.rows("SELECT id, snapshot FROM trash WHERE kind = 'scope'")
+        }
+        report = trash.gc(cat, self.context.tenant, older, p.dry_run)
+        if p.dry_run or not self.registry():
+            return report
+        gone = [
+            x for i in report["emptied"] for x in snaps.get(i["trash_id"], {}).get("scopes", [])
+        ]
+        self.sync(report, [("artifacts.remove", {"id": x["id"]}) for x in gone])
+        return report
 
 
 class Search(_Storage):
@@ -902,6 +984,28 @@ class ProjectNotebook(_Project):
 
 def _invalid(message: str, hint: str) -> DeboxError:
     return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
+
+
+WARNINGS = "_warnings"  # popped from the report into Outcome.warnings
+ARTIFACT_TYPES = {"folder": "scope", "module": "scope", "project": "project", "lake": "lake"}
+
+
+def _registration(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    return "artifacts.register", {
+        "type": ARTIFACT_TYPES[row["kind"]],
+        "name": row["name"],
+        "id": row["id"],
+        "description": row["purpose"],
+        "classification": row["classification"],
+    }
+
+
+def _status(artifact_id: str, status: str) -> tuple[str, dict[str, Any]]:
+    return "artifacts.set_status", {"id": artifact_id, "status": status}
+
+
+def _named(row: dict[str, Any]) -> dict[str, Any]:
+    return {"id": row["id"], "name": row["name"]}
 
 
 HANDLERS = (

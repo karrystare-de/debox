@@ -66,6 +66,12 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
     "run": lambda values, prefix: [
         r["run_id"] for r in _report("runs.recent", values, limit=20).get("runs", [])
     ],
+    "artifact": lambda values, prefix: [
+        x
+        for r in _report("artifacts.find", values, status="all", limit=200).get("artifacts", [])
+        for x in (r["name"], r["id"])
+    ],
+    "artifact_type": lambda values, prefix: _artifact_types(),
     "trash": lambda values, prefix: [
         r["trash_id"]
         for r in _report("storage.trash_list", values).get("trash", [])
@@ -95,6 +101,41 @@ def _last_run(s: Session, complete: str | None) -> str:
 
 
 SHORTCUTS["@last-run"] = _last_run
+
+
+def _artifact_types() -> list[str]:
+    return sorted({t for spec in modules.MODULES for t in spec.artifact_types})
+
+
+def _last(s: Session, complete: str | None) -> str:
+    """`@last`: the newest active artifact a run touched, of the argument's type. Scope
+    arguments take any storage type; `artifact` arguments any type (and get the id)."""
+    if complete == "scope":
+        types = ",".join(next(m.artifact_types for m in modules.MODULES if m.name == "storage"))
+    elif complete == "artifact":
+        types = None
+    elif complete in _artifact_types():
+        types = complete
+    else:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NOT_AVAILABLE",
+            "@last is not available for this argument",
+            "@last names the newest artifact of a type (a scope, a lake, ...); pass the name here.",
+        )
+    found = s.dispatch("artifacts.recent", type=types, limit=1).raise_for_error()
+    if not found.report["artifacts"]:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NO_ARTIFACTS",
+            f"no {types or 'artifact'} was touched by a recent run in this tenant",
+            "Make or change one first, or pass the name; list them: debox artifacts find",
+        )
+    top = found.report["artifacts"][0]
+    return top["id"] if complete == "artifact" else top["name"]
+
+
+SHORTCUTS["@last"] = _last
 
 
 def operations() -> list[OperationInfo]:

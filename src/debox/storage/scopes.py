@@ -31,7 +31,7 @@ RESERVED_ALIASES = frozenset(
 LAKE_OWNER = "dataset"
 OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # written by file browsers
 LEVELS = ("public", "internal", "confidential", "restricted")
-LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at"
+LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at, id"
 Cat = StorageCatalog
 
 
@@ -269,7 +269,11 @@ def check_reserved(
 
 
 def ensure_module_scope(
-    cat: Cat, files: Path, module: str, name: str | None = None
+    cat: Cat,
+    files: Path,
+    module: str,
+    name: str | None = None,
+    register: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     name = name or module
     check_scope(name)
@@ -292,6 +296,8 @@ def ensure_module_scope(
                 (new_id(), name, module, now, now),
             )
             row = get(cat, name)
+            if register:
+                register(row)
         _mkdirs(files, folder(files, name))
     return describe(files, row)
 
@@ -539,7 +545,10 @@ def create(
     *,
     caller: str | None = None,
     reserved: Mapping[str, str] = MappingProxyType({}),
+    register: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
+    """`register(row)` runs for each new scope row (parents first) before the commit; if it
+    raises, the rows roll back and the folder is undone."""
     check_scope(name)
     wrong = [
         n
@@ -594,7 +603,7 @@ def create(
                     "Create the lake elsewhere and write the data in with dataset operations.",
                 )
         now = _now()
-        _insert_parents(cat, name, now)
+        parents = _insert_parents(cat, name, now)
         cat.execute(
             "INSERT INTO scopes (id, name, kind, alias, classification, purpose, owner, "
             "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -633,6 +642,8 @@ def create(
                             f"approve_secrets {name}",
                         ]
                     )
+            for new in (*parents, name) if register else ():
+                register(get(cat, new))
         except BaseException:
             if undo is not None:
                 undo()

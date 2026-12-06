@@ -17,6 +17,7 @@ NOT_ARTIFACTS = {
     "active-tenants",
     "scope",
     "scope_path",
+    "artifact_type",
     "trash",
     "task",
     "run",
