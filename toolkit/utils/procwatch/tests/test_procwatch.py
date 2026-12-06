@@ -20,9 +20,16 @@ def _isolated(monkeypatch, tmp_path):
 
 @pytest.fixture
 def child():
+    # The child lives until the test closes its stdin, not for a fixed time: procwatch scans
+    # every process on the machine, and on a busy one that scan alone can outlast any sleep
+    # we could pick (it took over a minute under load), leaving nothing to match.
     marker = f"procwatch-marker-{os.getpid()}"
-    process = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep(30)  # {marker}"])
+    process = subprocess.Popen([sys.executable, "-c", f"import sys; sys.stdin.read()  # {marker}"],
+                               stdin=subprocess.PIPE)  # fmt: skip
     yield process, marker
+    # On Windows a venv's python.exe is a launcher; killing it leaves the real interpreter
+    # running until its stdin closes, so close the pipe too.
+    process.stdin.close()
     process.kill()
     process.wait()
 
