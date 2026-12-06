@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 
 import pytest
 
@@ -54,3 +55,25 @@ def test_remove_tree_reports_what_it_could_not_remove(tmp_path, monkeypatch):
     assert fsutil.remove_tree(root) is False
     with pytest.raises(OSError):
         fsutil.remove_tree(root, strict=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_remove_tree_never_chmods_through_a_link(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    outside.chmod(0o400)
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "link").symlink_to(outside)
+    real, failed = os.unlink, []
+
+    def once(path, *a, dir_fd=None, **k):
+        if str(path).endswith("link") and not failed:
+            failed.append(path)
+            raise PermissionError(13, "denied", path)
+        return real(path, *a, dir_fd=dir_fd, **k)
+
+    monkeypatch.setattr(os, "unlink", once)
+    assert fsutil.remove_tree(root)  # the link is retried without a chmod
+    assert failed and not root.exists()
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o400

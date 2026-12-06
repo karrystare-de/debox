@@ -12,9 +12,15 @@ from typing import Any
 
 
 def _writable_retry(func: Callable[..., Any], path: str, exc: BaseException) -> None:
-    if not isinstance(exc, PermissionError) or not os.path.lexists(path):
+    if not isinstance(exc, PermissionError):
         raise exc
-    os.chmod(path, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(path) else 0))
+    try:
+        mode = os.lstat(path).st_mode  # the entry itself, never a link's target
+    except FileNotFoundError:
+        return  # gone meanwhile
+    if not stat.S_ISLNK(mode):  # a link is retried as is: chmod would change its target
+        os.chmod(path, stat.S_IMODE(mode) | stat.S_IWRITE | stat.S_IREAD
+                 | (stat.S_IEXEC if stat.S_ISDIR(mode) else 0))  # fmt: skip
     func(path)  # a second failure propagates
 
 

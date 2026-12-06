@@ -721,15 +721,21 @@ def gc(cat: Cat, tenant: TenantContext, older_than: str, dry_run: bool) -> dict[
             if doomed.exists():
                 os.rename(doomed, slot)
             raise
-        remove_tree(doomed)  # what stays is removed by the next gc
-        emptied.append(i)
-    return {
+        if remove_tree(doomed):  # what stays is removed by the next gc
+            emptied.append(i)
+    left = _leftovers(root)
+    report = {
         "older_than": older_than,
         "emptied": emptied,
         "skipped": skipped,
         "total_bytes": sum(i["bytes"] for i in emptied),
         **_copy_work(tenant, now, remove=True),
     }
+    if left or report.get("copy_not_removed"):
+        report["leftover_deleting"] = left
+        note = "some folders could not be removed (busy?); the next gc retries them"
+        report["note"] = "; ".join(x for x in (report.get("note"), note) if x)
+    return report
 
 
 def _running(work: Path) -> bool:
@@ -749,7 +755,7 @@ def _copy_work(tenant: TenantContext, now: datetime, remove: bool) -> dict[str, 
     checked for a backup again, so a copy that got in between fails cleanly
     (COPY_STAGING_LOST) and its backup is put back, not deleted."""
     root = tenant.temp / "copy"
-    backups, stale, running = [], 0, 0
+    backups, stale, running, failed = [], 0, 0, 0
     for w in sorted(root.iterdir()) if root.is_dir() else []:
         with suppress(OSError):  # gone meanwhile, or busy on Windows: the next gc retries
             if _running(w):
@@ -770,9 +776,11 @@ def _copy_work(tenant: TenantContext, now: datetime, remove: bool) -> dict[str, 
                         os.rename(w, home)
                     backups.append(str(home / "b"))
                 else:
-                    remove_tree(doomed)
                     stale += 1
+                    failed += not remove_tree(doomed)
     out: dict[str, Any] = {"copy_leftovers": stale}
+    if failed:
+        out["copy_not_removed"] = failed
     if running:
         out["copy_running"] = running
     if backups:

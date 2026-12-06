@@ -585,3 +585,20 @@ def test_gc_puts_back_staging_that_gained_a_backup(d, monkeypatch):
     monkeypatch.setattr(os, "rename", real)
     assert (work / "racy/b/orig").read_bytes() == b"original"
     assert rep["copy_leftovers"] == 0 and rep["copy_backups"] == [str(work / "racy/b")]
+
+
+def test_gc_reports_what_it_could_not_remove(d, monkeypatch):
+    from debox.storage import trash
+
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"hello", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="a.txt"))["trash_id"]
+    work = debox_home() / "tenants/acme/temp/copy"
+    (work / "dead/s").mkdir(parents=True)
+    os.utime(work / "dead", (1_000_000_000, 1_000_000_000))
+    monkeypatch.setattr(trash, "remove_tree", lambda path, **k: False)  # e.g. a busy file
+    rep = ok(d.dispatch("storage.gc", older_than="0m"))
+    assert rep["emptied"] == [] and rep["total_bytes"] == 0
+    assert rep["leftover_deleting"] == 1 and (trash_dir() / f"{tid}.deleting").exists()
+    assert rep["copy_leftovers"] == 1 and rep["copy_not_removed"] == 1
+    assert "next gc" in rep["note"]
