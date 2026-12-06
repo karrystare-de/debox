@@ -178,6 +178,11 @@ def _whole(cat: Cat, files: Path, scope: str) -> tuple[Path, dict[str, Any], dic
             for key, found in (("unsaved", work), ("rebuildable", redo)):
                 if found:
                     report.setdefault(key, {})[r["name"]] = found
+    redo = [f"{n}/{f}" for n, fs in report.get("rebuildable", {}).items() for f in fs]
+    if redo:
+        more = f" (+{len(redo) - 3} more)" if len(redo) > 3 else ""
+        note = f"{len(redo)} rebuildable item(s) go too: {', '.join(redo[:3])}{more}"
+        report["note"] = "; ".join(x for x in (report.get("note"), note) if x)
     return src, snapshot, report
 
 

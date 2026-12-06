@@ -268,7 +268,7 @@ ds.history("sales.orders_clean")
 ds.read("sales.orders", version=3)
 ```
 
-Notebooks are saved without outputs while the workspace scope is classified `internal` or
+Notebooks are saved without outputs while the `notebooks` scope is classified `internal` or
 above (its default); execution counts are always cleared.
 
 Data reaches a project only by copy: `storage copy-in SCOPE rates@3` (a dataset version) or

@@ -513,7 +513,7 @@ def test_show_project_details(d):
     ok(d.dispatch("storage.create", scope="p", kind="project", project=CONFIG))
     rep = ok(d.dispatch("storage.show", scope="p"))
     assert rep["tasks"] == ["fail", "show"]
-    assert rep["secrets_requested"] == {"API": "fx-api"} and rep["secrets_approved"] == {}
+    assert rep["secrets_requested"] == {"API": "fx-api"} and rep["secrets_approved"] == "none"
     assert rep["scaffold_commit"] and rep["head"] == rep["scaffold_commit"]
     assert rep["branch"] and rep["unsaved"] == 0
     (files() / "p/x.py").write_text("1\n", encoding="utf-8")
@@ -550,3 +550,40 @@ def test_cli_passes_args_after_double_dash(d, spawned, capsys):
     assert spawned[-1]["argv"][-3:] == ["x", "--day", "1"]
     assert main(["storage", "run", "p", "t", "--args", '["-v"]']) == 0
     assert spawned[-1]["argv"][-1] == "-v"
+
+
+@GIT
+@pytest.mark.parametrize("how", ["staged", "modified", "deleted", "committed"])
+def test_tracked_inputs_are_work(d, how):
+    ok(d.dispatch("storage.create", scope="p", kind="project"))
+    root = files() / "p"
+    (root / "inputs/ref.csv").write_text("a\n", encoding="utf-8")
+    git(root, "add", "-f", "inputs/ref.csv")  # tracked from here on
+    if how == "committed":
+        git(root, "commit", "-qm", "reference data")
+    elif how == "modified":
+        (root / "inputs/ref.csv").write_text("b\n", encoding="utf-8")
+    elif how == "deleted":
+        (root / "inputs/ref.csv").unlink()
+    rep = ok(d.dispatch("storage.trash", scope="p", dry_run=True))
+    assert any("inputs/ref.csv" in w or "commit" in w for w in rep["unsaved"]["p"])
+    assert "inputs/ref.csv" not in rep.get("rebuildable", {}).get("p", [])
+    err(d.dispatch("storage.trash", scope="p"), "PROJECT_HAS_WORK")
+
+
+@GIT
+def test_trash_names_rebuildable_items(d):
+    ok(d.dispatch("storage.create", scope="p", kind="project"))
+    root = files() / "p"
+    (root / "uv.lock").write_text("lock\n", encoding="utf-8")
+    (root / "inputs/a.csv").write_text("a\n", encoding="utf-8")
+    rep = ok(d.dispatch("storage.trash", scope="p"))
+    assert "2 rebuildable" in rep["note"] and "uv.lock" in rep["note"]
+
+
+@GIT
+def test_show_project_says_none(d):
+    ok(d.dispatch("storage.create", scope="p", kind="project"))
+    rep = ok(d.dispatch("storage.show", scope="p"))
+    assert rep["tasks"] == "none" and rep["secrets_requested"] == "none"
+    assert rep["secrets_approved"] == "none"

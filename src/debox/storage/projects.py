@@ -268,14 +268,14 @@ def show(cat: Any, root: Path, scope: str) -> dict[str, Any]:
     """What `storage show` adds for a project: tasks, secrets asked for and approved, the
     scaffold commit, branch and HEAD, and how much unsaved work there is."""
     state = cat.one("SELECT * FROM project_state WHERE scope = ?", (scope,)) or {}
-    out: dict[str, Any] = {}
+    out: dict[str, Any] = {"tasks": "none", "secrets_requested": "none"}
     try:
         settings_ = settings(root)
-        out["tasks"] = sorted(settings_["tasks"])
-        out["secrets_requested"] = settings_["secrets"]
+        out["tasks"] = sorted(settings_["tasks"]) or "none"
+        out["secrets_requested"] = settings_["secrets"] or "none"
     except DeboxError as exc:
         out["settings_error"] = exc.message
-    out["secrets_approved"] = approvals(state.get("approved_secrets"))
+    out["secrets_approved"] = approvals(state.get("approved_secrets")) or "none"
     out["scaffold_commit"] = state.get("scaffold_commit")
     out.update(git_state(root))
     work, redo = unsaved_work(root, state.get("scaffold_commit"))
@@ -314,9 +314,9 @@ def approvals(text: str | None) -> dict[str, str]:
 def unsaved_work(root: Path, scaffold_commit: str | None) -> tuple[list[str], list[str]]:
     """(work, rebuildable). Work is what trashing the project would lose that is not the
     scaffold debox can redo: commits (also reflog-only ones), refs, linked worktrees,
-    changed, untracked and ignored files. Rebuildable is an untracked `uv.lock` and files
-    under inputs/ (copied in); `.venv` and caches are skipped. Fails closed when git can't
-    answer."""
+    changed, untracked and ignored files. Rebuildable is an untracked `uv.lock` and untracked
+    or ignored files under inputs/ (copied in); `.venv` and caches are skipped. Fails
+    closed when git can't answer."""
     if not root.is_dir():
         return [], []
     if not (root / ".git").exists() or shutil.which("git") is None:
@@ -345,7 +345,9 @@ def unsaved_work(root: Path, scaffold_commit: str | None) -> tuple[list[str], li
         parts = Path(path.rstrip("/")).parts
         if not ENV_DIRS.isdisjoint(parts):
             continue
-        if parts[:1] == ("inputs",) or (code == "??" and path == "uv.lock"):
+        # untracked or ignored only: a tracked file there was added on purpose
+        new = code in ("??", "!!")
+        if new and (parts[:1] == ("inputs",) or path == "uv.lock"):
             rebuildable.append(path)
         else:
             found.append(("ignored " if code == "!!" else "changed ") + path)
