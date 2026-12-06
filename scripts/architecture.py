@@ -87,11 +87,11 @@ def _bypasses(tree: ast.AST, where: str, mod: str) -> list[str]:
                 f"{where}:{n.lineno}: uses files_root "
                 "(fix: get a path with context.dispatch('storage.path', ...))"
             )
-        elif mod not in ROOTS | {"runtime"} and (
-            n.attr == "_child"
-            or n.attr == "dispatch"
+        elif (n.attr == "_child" and mod != "runtime") or (
+            n.attr == "dispatch"
             and isinstance(n.value, ast.Attribute)
             and n.value.attr == "dispatcher"
+            and mod != "session"
         ):
             out.append(
                 f"{where}:{n.lineno}: calls the dispatcher directly "

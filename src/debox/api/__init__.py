@@ -84,14 +84,19 @@ def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[
                 annotation=f.type,
             )
             for f in fields
-        ],
+        ]
+        + (
+            [inspect.Parameter("value", inspect.Parameter.KEYWORD_ONLY, default=None)]
+            if handler.takes_value
+            else []
+        ),
         return_annotation=Item | Rows,
     )
     head = (handler.__doc__ or operation).strip()
     args = [
         f"    {f.name}: {f.help or '-'}" + ("" if f.required else f" (default: {f.default!r})")
         for f in fields
-    ]
+    ] + (["    value: the data to write (in-process only)"] if handler.takes_value else [])
     method.__doc__ = head + ("\n\nParameters:\n" + "\n".join(args) if args else "")
     return method
 

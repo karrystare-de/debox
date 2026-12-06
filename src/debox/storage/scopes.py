@@ -291,12 +291,23 @@ def ensure_module_scope(cat: Cat, files: Path, module: str) -> dict[str, Any]:
 # -- paths and writes -----------------------------------------------------------------
 
 
-def _outside(rel: str) -> DeboxError:
+def _link_on(files: Path, path: Path) -> Path | None:
+    """The first link on `path` between files/ and it (the cause of a surprising refusal)."""
+    p = Path(os.path.normpath(path))
+    while p != files and p.is_relative_to(files):
+        if p.is_symlink():
+            return p
+        p = p.parent
+    return None
+
+
+def _outside(rel: str, link: Path | None = None) -> DeboxError:
     return _err(
         ErrorCategory.PERMISSION,
         "PATH_OUTSIDE_SCOPE",
         f"{rel!r} resolves outside the scope",
-        "Use a path relative to the scope, without '..', a drive or a link out of it.",
+        (f"{link.name!r} is a link that leads outside the scope; " if link else "")
+        + "Use a path relative to the scope, without '..', a drive or a link out of it.",
     )
 
 
@@ -315,13 +326,16 @@ def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[P
             f"{rel!r} is in another tenant's folder",
             f"Open a session for that tenant; this one is {tenant.name!r}.",
         )
+    # shortcut: links are checked here, not when the file is written, so a link swapped in
+    # between can still redirect the write; upgrade to O_NOFOLLOW opens or a re-check
+    # after writing if anything but the user can change links under files/.
     real_base, real = os.path.realpath(base), os.path.realpath(target)
     root, got = os.path.normcase(real_base), os.path.normcase(real)
     if got != root and not got.startswith(root + os.sep):
-        raise _outside(rel)
+        raise _outside(rel, _link_on(files, target))
     name = Path(os.path.relpath(real, os.path.realpath(files))).as_posix()
     if name == ".." or name.startswith("../"):
-        raise _outside(rel)
+        raise _outside(rel, _link_on(files, target))
     # Scope names are lower case: on a case-insensitive volume SALES/ is the lake sales/.
     name = name.lower() if case_insensitive(files) else name
     inner = os.path.relpath(real, real_base)
@@ -337,11 +351,16 @@ def gate(
     caller) a user scope; modules write into user scopes through write_file/write_parquet."""
     get(cat, scope)
     path, name = resolve(tenant, files, scope, rel)
+    link = _link_on(files, folder(files, scope) / rel)
+    if deepest_scope(cat, name) is None:  # e.g. a scope folder linked to files/ itself
+        raise _outside(rel, link)
     row = owned_by(cat, name)
     if row and not (write_path and row["owner"] == caller):
         hint = _owner_hint(row["owner"])
         if not write_path:
             hint += "; the owning module writes there itself after storage.path(write=True)"
+        if link:
+            hint += f"; {link.name!r} is a link into it"
         raise owned_error(row, hint + ".")
     if write_path and row is None and caller is not None:
         raise _err(
@@ -353,12 +372,12 @@ def gate(
     return path, name
 
 
-def deepest_scope(cat: Cat, name: str) -> str:
-    """The deepest scope `name` lies in (itself or an ancestor)."""
+def deepest_scope(cat: Cat, name: str) -> str | None:
+    """The deepest scope `name` lies in (itself or an ancestor), or None."""
     for prefix in reversed(_prefixes(name)):
         if cat.one("SELECT 1 FROM scopes WHERE name = ?", (prefix,)):
             return prefix
-    return name
+    return None
 
 
 def scope_level(cat: Cat, scope: str) -> str:
@@ -375,7 +394,7 @@ def check_classification(
 ) -> dict[str, str] | None:
     """None when the value fits the deepest scope holding `name`, the recorded override when
     `allow` covers it."""
-    scope = deepest_scope(cat, name)
+    scope = deepest_scope(cat, name) or name
     level = scope_level(cat, scope)
     if LEVELS.index(value) <= LEVELS.index(level):
         return None

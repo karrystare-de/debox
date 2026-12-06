@@ -24,14 +24,16 @@ log = logging.getLogger("debox.session")
 
 # Hooks later modules fill in (artifacts, runs): "@last" / "@last-run" -> fn(session, field's
 # `complete` type) -> the name or id; and `complete` type -> fn(values, prefix) -> names for
-# completion, where `values` are the params typed so far and `prefix` the word being typed.
+# completion, where `values` are the params typed so far (plus "--tenant" when given) and
+# `prefix` the word being typed.
 SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
 
 
-def _report(operation: str, **params: Any) -> Mapping[str, Any]:
-    """Run an operation quietly in the default tenant (completion): {} if it fails."""
+def _report(operation: str, values: Mapping[str, str], **params: Any) -> Mapping[str, Any]:
+    """Run an operation quietly for completion, in the `--tenant` typed or the default
+    tenant: {} if it fails."""
     try:
-        with session() as s:
+        with session(values.get("--tenant")) as s:
             res = s.dispatch(operation, **params)
     except DeboxError:
         return {}
@@ -40,7 +42,8 @@ def _report(operation: str, **params: Any) -> Mapping[str, Any]:
 
 def _scope_paths(values: Mapping[str, str], prefix: str) -> list[str]:
     scope = values.get("scope")
-    return list(_report("storage.complete_path", scope=scope, prefix=prefix).get("names", []))
+    report = _report("storage.complete_path", values, scope=scope, prefix=prefix)
+    return list(report.get("names", []))
 
 
 NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
@@ -48,7 +51,9 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
     "active-tenants": lambda values, prefix: sorted(
         n for n, st in tenant_statuses(debox_home()).items() if st == "active"
     ),
-    "scope": lambda values, prefix: [r["name"] for r in _report("storage.list").get("scopes", [])],
+    "scope": lambda values, prefix: [
+        r["name"] for r in _report("storage.list", values).get("scopes", [])
+    ],
     "scope_path": lambda values, prefix: (
         _scope_paths(values, prefix) if values.get("scope") else []
     ),

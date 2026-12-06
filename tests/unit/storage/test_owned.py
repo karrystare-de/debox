@@ -482,3 +482,62 @@ def test_completion_lists_scopes_and_paths(d, capsys):
     assert complete("storage", "write_file", "work", "a/") == ["a/b.txt"]
     assert complete("storage", "path", "work", "--relative", "c") == ["c.txt"]
     assert complete("storage", "write_file", "work", "../") == []
+
+
+@POSIX
+def test_write_must_land_in_a_scope(d):
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    ok(d.dispatch("storage.write_file", b"x", scope="lakes", path="other/x"))  # auto parent
+    (files() / "bare").mkdir()
+    _link_scope(d, "ln-root", files())
+    _link_scope(d, "ln-bare", files() / "bare")
+    for scope in ("ln-root", "ln-bare"):
+        e = err(d.dispatch("storage.write_file", b"x", scope=scope, path="x"), "PATH_OUTSIDE_SCOPE")
+        assert f"'{scope}' is a link" in e.hint
+    assert not (files() / "x").exists() and not (files() / "bare" / "x").exists()
+
+
+@POSIX
+def test_link_refusals_name_the_link(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="work"))
+    (files() / "work" / "out").symlink_to(tmp_path)
+    e = err(
+        d.dispatch("storage.write_file", b"x", scope="work", path="out/x"), "PATH_OUTSIDE_SCOPE"
+    )
+    assert "'out' is a link that leads outside the scope" in e.hint
+    ensure(d)
+    _link_scope(d, "ln-mod", files() / "pipeline")
+    e = err(d.dispatch("storage.write_file", b"x", scope="ln-mod", path="x"), "SCOPE_OWNED")
+    assert "'ln-mod' is a link" in e.hint
+
+
+def test_completion_honours_tenant_and_skips_shortcuts(d, capsys):
+    from debox.cli.main import main
+
+    service.create(debox_home(), "other")  # two tenants: no default tenant
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="c.txt"))
+
+    def complete(*words):
+        assert main(["_complete", *words]) == 0
+        return capsys.readouterr().out.split()
+
+    assert complete("storage", "show", "") == []
+    assert complete("--tenant", "acme", "storage", "show", "") == ["work"]
+    assert complete("--tenant", "acme", "storage", "write_file", "work", "") == ["c.txt"]
+
+
+def test_facade_takes_value_for_write_ops():
+    import inspect
+
+    from debox.api import facade_for
+
+    facade = facade_for(MODULE, lambda *a, **k: (a, k))["storage"]
+    param = inspect.signature(facade.write_parquet).parameters["value"]
+    assert param.default is None and param.kind is inspect.Parameter.KEYWORD_ONLY
+    assert "value" in inspect.signature(facade.write_file).parameters
+    assert "value" not in inspect.signature(facade.create).parameters
+    assert facade.write_file(value=b"x", scope="s", path="p") == (
+        ("storage.write_file",),
+        {"value": b"x", "scope": "s", "path": "p"},
+    )

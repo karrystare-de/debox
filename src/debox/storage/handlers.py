@@ -343,6 +343,8 @@ class Mkdir(_Storage):
 
 
 class _Write(_Storage):
+    takes_value = True
+
     def run(self, cat, files, p, r):
         writer, report = self.prepare(p, r)
         path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)

@@ -12,7 +12,12 @@ from debox.session import NAMES
 
 GLOBAL_VALUES = {"--tenant": "active-tenants", "--environment": None}  # flag -> `complete` type
 TOP_COMMANDS = ["completion", "doctor"]
-NOT_ARTIFACTS = {"tenants", "active-tenants"}  # `complete` types that @last does not apply to
+NOT_ARTIFACTS = {
+    "tenants",
+    "active-tenants",
+    "scope",
+    "scope_path",
+}  # `complete` types that @last does not apply to
 GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
 SHELLS = ("bash", "zsh", "powershell")
 
@@ -77,7 +82,7 @@ def values(f: FieldInfo, typed: dict[str, str] | None = None, prefix: str = "") 
 def _completions(f: FieldInfo, typed: dict[str, str] | None = None, prefix: str = "") -> list[str]:
     """Values to offer on Tab: choices, known names and, for artifact names, the shortcuts."""
     words = values(f, typed, prefix)
-    if f.complete and f.complete not in NOT_ARTIFACTS and f.complete != "scope_path":
+    if f.complete and f.complete not in NOT_ARTIFACTS:
         words += ["@last", "@last-run"]
     return words
 
@@ -106,12 +111,12 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
     prev = done[-1] if done else None
     if prev in GLOBAL_VALUES:
         return _names(GLOBAL_VALUES[prev])
-    rest, skip = [], False
+    rest, skip, given = [], None, {}
     for w in done:
         if skip:
-            skip = False
+            given[skip], skip = w, None
         elif w in GLOBAL_VALUES:
-            skip = True
+            skip = w
         elif w != "--json":
             rest.append(w)
     tree = groups(ops)
@@ -129,7 +134,8 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
     fields = describe(info.params_cls)
     takes_value = {flag(f): f for f in fields if not f.positional and not is_bool(f)}
     positional = [f for f in fields if f.positional]
-    typed: dict[str, str] = {}  # params given so far, for completions that depend on them
+    # params given so far (and "--tenant"), for completions that depend on them
+    typed: dict[str, str] = {k: v for k, v in given.items() if k == "--tenant"}
     used, skip = 0, None
     for w in rest[2:]:
         if skip:
