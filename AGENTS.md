@@ -110,6 +110,16 @@ request in the conversation conflicts with it, ask, then do what the person says
   secret appears in output, errors or stored runs.
 - A bug fix starts with a test that reproduces it.
 - Never skip, delete, loosen or `xfail` a test to get green. Fix the cause.
+- **Run only the tests your change can affect.** Tests mirror the package
+  (`tests/unit/<module>/` for `src/debox/<module>/`), and a module depends only on itself and
+  the core packages (`core`, `runtime`, `contracts`), so:
+  - a change inside one module runs that module's tests (`uv run pytest tests/unit/<module>`);
+  - a change to a core package runs every unit test, because everything depends on it;
+  - a change to tests only runs the tests you changed.
+
+  `uv run python scripts/affected_tests.py` prints this selection from `git diff` against the
+  branch's base; pass it to pytest. Don't re-run the whole suite after every edit. CI runs
+  the full suite on every pull request, so nothing is skipped before a merge.
 
 ## Docs
 
@@ -128,7 +138,7 @@ request in the conversation conflicts with it, ask, then do what the person says
    non-goals, anti-goals, approaches, design).
 3. **Plan.** Break the work into small tasks, each with its own test and commit.
 4. **Build test-first**, one task at a time.
-5. **Verify.** Run the checks below and read the output. Never claim "done" or "passing"
+5. **Verify.** Run the checks below (locally, the affected tests only) and read the output. Never claim "done" or "passing"
    without fresh evidence.
 6. **Review and fix loop.** Review your own diff as a stranger would: correctness, the rules in
    this file, secrets, Windows, missing tests, docs. Fix every finding, re-run the checks,
@@ -187,7 +197,8 @@ request in the conversation conflicts with it, ask, then do what the person says
 ```sh
 uv sync
 uv run ruff check . && uv run ruff format --check .
-uv run pytest -m "not integration"
+uv run pytest -m "not integration" $(uv run python scripts/affected_tests.py)   # local: affected tests only
+uv run pytest -m "not integration"                                             # full suite: CI, or before the final PR
 # toolkit changes, from toolkit/ (all tests, or only the items you changed):
 uv run pytest -m "not integration"
 uv run pytest -m "not integration" tests utils/<name>/tests
