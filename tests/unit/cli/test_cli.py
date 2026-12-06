@@ -204,7 +204,7 @@ def test_completion_lists_operations_and_fields(dummy, acme, capsys):
     assert complete("echo", "say", "--mode", "") == ["loud", "soft"]
     assert complete("echo", "say", "hi", "--color", "r") == ["red"]
     # artifact names arrive with Task 13; the shortcuts are offered already
-    assert complete("echo", "say", "--lake", "") == ["@last", "@last-run"]
+    assert complete("echo", "say", "--lake", "") == ["@last"]  # @last-run only for runs
     assert complete("echo", "say", "--mode", "=", "") == ["loud", "soft"]  # bash: --mode=
     assert complete("echo", "say", "--mode", "=", "l") == ["loud"]
     assert complete("echo", "say", "--mode=l") == ["--mode=loud"]  # zsh, PowerShell
@@ -304,9 +304,24 @@ def test_doctor_summarizes_checks(dummy, acme, capsys):
     assert "hint: Run: echo fix" in out
 
 
-def test_doctor_without_checks(capsys):
+def test_doctor_without_checks(capsys, monkeypatch):
+    from debox import modules
+
+    monkeypatch.setattr(modules, "MODULES", (modules.TENANTS,))
     code, out, _ = run(capsys, "doctor")
     assert code == 0 and "no checks yet" in out
+
+
+def test_doctor_without_tenant_says_how_to_make_one(capsys):
+    code, out, _ = run(capsys, "doctor")  # a fresh install: checks that need a tenant skip
+    assert code == 0 and "runs.doctor: skipped" in out and "debox tenant create" in out
+    assert "artifacts.doctor: skipped" in out and "2 skipped" in out
+    code, out, _ = run(capsys, "--json", "doctor")
+    docs = json.loads(out)["doctors"]
+    assert code == 0 and len(docs) == 2
+    for res in docs:
+        assert res["status"] == "success"
+        assert res["warnings"][0]["code"] == "SKIPPED_NO_TENANT"
 
 
 def test_cli_builds_one_session(dummy, acme, monkeypatch, capsys):

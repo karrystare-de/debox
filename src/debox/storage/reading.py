@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.paths import locate
@@ -28,7 +29,6 @@ from debox.storage.scopes import (
     folder,
     gate,
     get,
-    parse_age,
     resolve,
     scope_level,
     try_lock,

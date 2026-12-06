@@ -4,7 +4,8 @@
 - Params are parsed into the handler's `params_cls` before `on_handle`.
 - Refusals before a handler runs (unknown operation, bad params, archived tenant, ...) come
   back as a failed result and are not recorded: nothing ran.
-- Runs are recorded through the injected RunStore; a failing store never fails the run.
+- Runs are recorded through the injected RunStore; a failing store never fails the run,
+  it adds a RUN_NOT_RECORDED warning. Handlers with `recorded = False` are not recorded.
 - Unexpected exceptions become INTERNAL with the exception type only: driver messages can
   carry DSNs or bound values.
 - `close()` shuts down every handler whose init ran, newest first.
@@ -207,17 +208,20 @@ class Dispatcher:
         except DeboxError as exc:
             return DispatchResult(run_id, operation, Status.FAILED, errors=(Issue.from_error(exc),))
         request = Request(run_id, operation, params, value, caller, parent_run_id)
-        self._record(
-            "started",
-            run_id=run_id,
-            operation=operation,
-            module=cls.module,
-            safety_tier=cls.safety_tier,
-            caller=caller,
-            parent_run_id=parent_run_id,
-            environment=self.tenant.environment if self.tenant else None,
-            params=sanitize(params),
-        )
+        record = cls.recorded
+        note = None
+        if record:
+            note = self._record(
+                "started",
+                run_id=run_id,
+                operation=operation,
+                module=cls.module,
+                safety_tier=cls.safety_tier,
+                caller=caller,
+                parent_run_id=parent_run_id,
+                environment=self.tenant.environment if self.tenant else None,
+                params=sanitize(params),
+            )
         token = self._runs.set((*runs, run_id))
         try:
             try:
@@ -240,10 +244,18 @@ class Dispatcher:
                     ),
                 )
             result = _result(run_id, operation, outcome)
-            self._record("finished", result)
+            if record:
+                kept = _for_history(result, cls.history_keys)
+                failed = self._record("finished", kept)
+                if failed:  # once more: a short lock should not leave the row `running`
+                    failed = self._record("finished", kept)
+                note = failed or note
+            if note:
+                result = dataclasses.replace(result, warnings=(*result.warnings, note))
             return result
         except BaseException as exc:  # Ctrl-C, SIGTERM: the run did not finish
-            self._record("cancelled", run_id, type(exc).__name__)
+            if record:
+                self._record("cancelled", run_id, type(exc).__name__)
             raise
         finally:
             self._runs.reset(token)
@@ -348,11 +360,26 @@ class Dispatcher:
             self._ready[cls.name] = handler
             return handler
 
-    def _record(self, event: str, *args: Any, **kwargs: Any) -> None:
+    def _record(self, event: str, *args: Any, **kwargs: Any) -> Issue | None:
+        """Write one run event; a failure becomes a note on the result, never an error."""
         try:
             getattr(self._store, event)(*args, **kwargs)
+            return None
         except Exception as exc:  # history must never break the run itself
-            log.warning("run history: %s failed (%s)", event, type(exc).__name__)
+            why = exc.code if isinstance(exc, DeboxError) else type(exc).__name__
+            log.warning("run history: %s failed (%s)", event, why)
+            hint = (
+                "Another debox process is writing the run history; later runs are recorded "
+                "once it is free (see them with: debox runs list)."
+                if why == "CATALOG_BUSY"
+                else "Check free disk space and permissions of the tenant's catalogs folder; "
+                "debox doctor checks the run history."
+            )
+            return Issue(
+                "RUN_NOT_RECORDED",
+                f"the operation ran, but its run history was not saved ({why})",
+                hint,
+            )
 
     # -- shutdown ---------------------------------------------------------------------
 
@@ -401,6 +428,20 @@ def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
         f"  {f.filename}:{f.lineno} in {f.name}" for f in traceback.extract_tb(exc.__traceback__)
     ]
     print("\n".join(lines), file=sys.stderr)
+
+
+def _for_history(result: DispatchResult, keys: tuple[str, ...]) -> DispatchResult:
+    """The result as run history may keep it: only the handler's `history_keys` of the
+    report, and only short scalars (reports can quote file lines, paths and values)."""
+
+    def short(v: Any) -> bool:
+        return (
+            v is None or isinstance(v, bool | int | float) or (isinstance(v, str) and len(v) <= 200)
+        )
+
+    report = {k: result.report[k] for k in keys if k in result.report and short(result.report[k])}
+    metrics = {k: v for k, v in result.metrics.items() if isinstance(v, bool | int | float)}
+    return dataclasses.replace(result, report=report, metrics=metrics)
 
 
 def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:

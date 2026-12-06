@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import Any
 
 from debox.core import jupyter
+from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext, case_insensitive
@@ -51,7 +52,6 @@ from debox.storage.scopes import (
     get,
     owned_by,
     owned_error,
-    parse_age,
     resolve,
     scope_level,
     try_lock,

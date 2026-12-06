@@ -15,10 +15,11 @@ TOP_COMMANDS = ["completion", "doctor"]
 NOT_ARTIFACTS = {
     "tenants",
     "active-tenants",
-    "scope",
     "scope_path",
+    "artifact_type",
     "trash",
     "task",
+    "run",
 }  # `complete` types that @last does not apply to
 GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
 SHELLS = ("bash", "zsh", "powershell")
@@ -85,7 +86,9 @@ def _completions(f: FieldInfo, typed: dict[str, str] | None = None, prefix: str 
     """Values to offer on Tab: choices, known names and, for artifact names, the shortcuts."""
     words = values(f, typed, prefix)
     if f.complete and f.complete not in NOT_ARTIFACTS:
-        words += ["@last", "@last-run"]
+        words.append("@last")
+    elif f.complete == "run":
+        words.append("@last-run")
     return words
 
 

@@ -32,9 +32,9 @@ SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
 
 def _report(operation: str, values: Mapping[str, str], **params: Any) -> Mapping[str, Any]:
     """Run an operation quietly for completion, in the `--tenant` typed or the default
-    tenant: {} if it fails."""
+    tenant, without recording it: {} if it fails."""
     try:
-        with session(values.get("--tenant")) as s:
+        with Session(resolve_tenant(debox_home(), values.get("--tenant")), record=False) as s:
             res = s.dispatch(operation, **params)
     except DeboxError:
         return {}
@@ -63,12 +63,79 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         if values.get("scope")
         else []
     ),
+    "run": lambda values, prefix: [
+        r["run_id"] for r in _report("runs.recent", values, limit=20).get("runs", [])
+    ],
+    "artifact": lambda values, prefix: [
+        x
+        for r in _report("artifacts.find", values, status="all", limit=200).get("artifacts", [])
+        for x in (r["name"], r["id"])
+    ],
+    "artifact_type": lambda values, prefix: _artifact_types(),
     "trash": lambda values, prefix: [
         r["trash_id"]
         for r in _report("storage.trash_list", values).get("trash", [])
         if r["kind"] != "stranded"
     ],
 }
+
+
+def _last_run(s: Session, complete: str | None) -> str:
+    """`@last-run`: the newest top-level run of this tenant, for run-id arguments."""
+    if complete != "run":
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NOT_AVAILABLE",
+            "@last-run is not available for this argument",
+            "@last-run names a run, e.g. debox runs show @last-run; pass the name here.",
+        )
+    found = s.dispatch("runs.recent", limit=1, top_level=True).raise_for_error()
+    if not found.report["runs"]:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NO_RUNS",
+            "no runs are recorded for this tenant yet",
+            "Run an operation first; @last-run then names it.",
+        )
+    return found.report["runs"][0]["run_id"]
+
+
+SHORTCUTS["@last-run"] = _last_run
+
+
+def _artifact_types() -> list[str]:
+    return sorted({t for spec in modules.MODULES for t in spec.artifact_types})
+
+
+def _last(s: Session, complete: str | None) -> str:
+    """`@last`: the newest active artifact a run touched, of the argument's type. Scope
+    arguments take any storage type; `artifact` arguments any type (and get the id)."""
+    if complete == "scope":
+        types = ",".join(next(m.artifact_types for m in modules.MODULES if m.name == "storage"))
+    elif complete == "artifact":
+        types = None
+    elif complete in _artifact_types():
+        types = complete
+    else:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NOT_AVAILABLE",
+            "@last is not available for this argument",
+            "@last names the newest artifact of a type (a scope, a lake, ...); pass the name here.",
+        )
+    found = s.dispatch("artifacts.recent", type=types, limit=1).raise_for_error()
+    if not found.report["artifacts"]:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NO_ARTIFACTS",
+            f"no {types or 'artifact'} was touched by a recent run in this tenant",
+            "Make or change one first, or pass the name; list them: debox artifacts find",
+        )
+    top = found.report["artifacts"][0]
+    return top["id"] if complete == "artifact" else top["name"]
+
+
+SHORTCUTS["@last"] = _last
 
 
 def operations() -> list[OperationInfo]:
@@ -90,7 +157,11 @@ class Session:
     Module facades are attributes: `session.tenant.create(name="acme")`."""
 
     def __init__(
-        self, context: TenantContext | None, configs: Mapping[str, ModuleConfig] | None = None
+        self,
+        context: TenantContext | None,
+        configs: Mapping[str, ModuleConfig] | None = None,
+        *,
+        record: bool = True,
     ) -> None:
         specs = modules.MODULES
         configs = dict(configs or {})
@@ -106,7 +177,10 @@ class Session:
                     + f"Modules: {', '.join(names)}.",
                 )
         self.context = context
-        self.dispatcher = Dispatcher(context, configs, NullRunStore())
+        # runs are recorded in the tenant's history; a session without a tenant has none
+        history = next((s.run_store for s in specs if s.run_store), None)
+        store = history(context) if history and context and record else NullRunStore()
+        self.dispatcher = Dispatcher(context, configs, store)
         # closes the dispatcher when a session not used with `with` is dropped
         self._finalizer = weakref.finalize(self, _close, self.dispatcher)
         self._facades: dict[str, Facade] = {}

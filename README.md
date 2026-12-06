@@ -6,8 +6,7 @@
 > rewritten in the final PR.
 
 A portable data engineering toolbox: small, independently useful CLI tools and Python
-libraries that share versioned, machine-readable contracts. Design docs live in
-[`docs/proposal/`](docs/proposal/design-proposal.md).
+libraries that share versioned, machine-readable contracts. Design: [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
 
 ## CLI and Python session (rewrite)
 
@@ -23,8 +22,41 @@ uv run debox doctor                  # every module's checks with fixes ("no che
 
 Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
 required values are asked for (choices numbered, secrets hidden); a secret flag also takes
-`-` to type it hidden or read one line from stdin. Name arguments will accept `@last` and
-`@last-run` once runs and artifacts exist.
+`-` to type it hidden or read one line from stdin. Run-id arguments accept `@last-run`;
+name arguments accept `@last`: the newest artifact of that type a run touched (for a
+scope argument, the newest scope, project or lake).
+
+**Artifacts:** every scope storage makes is registered as an artifact (`scope`, `project`
+or `lake`; its id is the scope's id), and the run that made or changed it lists it. Rename
+and move follow it, trash archives it, restore reactivates it and `storage gc` removes it.
+Anyone can tag, describe, archive and link artifacts; only the module that registered one
+renames or removes it. Links go to another artifact or to a run (`run:RUN_ID`).
+
+```sh
+uv run debox artifacts find --text finance            # name, description, tags; any case
+uv run debox artifacts get work/q3                    # an id, its first characters or a name
+uv run debox artifacts tag @last finance,q3
+uv run debox artifacts link sales derived_from work/q3
+uv run debox artifacts related work/q3 --depth 2     # links both ways as a small tree
+uv run debox artifacts unlink sales derived_from work/q3   # or a link id prefix
+uv run debox artifacts doctor                        # lists what --repair would fix
+uv run debox artifacts doctor --repair               # drop broken links, sync scopes
+```
+
+**Run history:** every operation run in a tenant is recorded in its `catalogs/runs.sqlite`
+(params with secrets, bind values and task arguments redacted). Results are not kept:
+only the status, error codes, artifacts and a few counts the operation chooses; never
+messages, file lines or paths. A run whose process died shows as `interrupted`; `debox
+doctor` counts those and lists runs still going after 24h. `runs gc` removes every run
+past its cutoff, running or not.
+
+```sh
+uv run debox runs list                       # top-level runs, newest first, with child counts
+uv run debox runs list --all                 # child runs too
+uv run debox runs list storage --failed --since 2d   # operation prefix, filters
+uv run debox runs show @last-run             # params, result codes and child runs as a tree
+uv run debox runs gc --older-than 90d --dry-run
+```
 
 **Exit codes:** 0 ok, 2 invalid input, 3 not found, 4 permission, 5 partial (or quality),
 1 anything else, 130 interrupted.
@@ -414,8 +446,8 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `connections/postgres/` | PostgreSQL setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
-| `docs/proposal/` | Proposal, design notes and decisions |
-| `docs/plans/` | Implementation plans |
+| `docs/superpowers/specs/` | Design specs (newest only) |
+| `docs/superpowers/plans/` | Implementation plans (newest only) |
 
 Other directories from the design proposal (`tools/`, `components/`,
 `apps/`, `notebooks/`) are added as the first assets land.
