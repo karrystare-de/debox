@@ -6,8 +6,7 @@
 > rewritten in the final PR.
 
 A portable data engineering toolbox: small, independently useful CLI tools and Python
-libraries that share versioned, machine-readable contracts. Design docs live in
-[`docs/proposal/`](docs/proposal/design-proposal.md).
+libraries that share versioned, machine-readable contracts. Design: [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
 
 ## CLI and Python session (rewrite)
 
@@ -447,8 +446,8 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `connections/postgres/` | PostgreSQL setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
-| `docs/proposal/` | Proposal, design notes and decisions |
-| `docs/plans/` | Implementation plans |
+| `docs/superpowers/specs/` | Design specs (newest only) |
+| `docs/superpowers/plans/` | Implementation plans (newest only) |
 
 Other directories from the design proposal (`tools/`, `components/`,
 `apps/`, `notebooks/`) are added as the first assets land.
