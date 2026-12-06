@@ -105,6 +105,7 @@ class Handler(ABC):
     params_cls: ClassVar[type[Params]] = Params
     safety_tier: ClassVar[SafetyTier]
     needs_tenant: ClassVar[bool] = True  # False only for tenant commands
+    hidden: ClassVar[bool] = False  # module-only: left out of the CLI, completion and facades
 
     def __init__(self) -> None:
         self.state = HandlerState.CREATED

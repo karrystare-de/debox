@@ -15,7 +15,7 @@ import pytest
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.params import Params
-from debox.core.tenant import debox_home, resolve_tenant
+from debox.core.tenant import case_insensitive, debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.storage import MODULE
 from debox.tenants import service
@@ -349,3 +349,136 @@ def test_other_tenant_path_refused(d):
     )
     assert not (files() / "work" / "a").exists()
     assert not (theirs.parent / "x.txt").exists()
+
+
+# -- review fixes ---------------------------------------------------------------------
+
+
+def _link_scope(d, name: str, target: Path) -> None:
+    """A user scope whose folder was swapped for a link."""
+    ok(d.dispatch("storage.create", scope=name))
+    (files() / name).rmdir()
+    (files() / name).symlink_to(target, target_is_directory=True)
+
+
+@POSIX
+def test_symlinked_scope_folder_cannot_reach_owned_scopes(d, tmp_path):
+    ensure(d)
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    _link_scope(d, "ln-mod", files() / "pipeline")
+    _link_scope(d, "ln-lake", files() / "lakes" / "sales")
+    _link_scope(d, "ln-out", tmp_path)
+    _link_scope(d, "ln-parent", files() / "lakes")  # the lake is a child of the link
+    for scope, path, code in (
+        ("ln-mod", "x", "SCOPE_OWNED"),
+        ("ln-lake", "x", "LAKE_READ_ONLY"),
+        ("ln-out", "x", "PATH_OUTSIDE_SCOPE"),
+        ("ln-parent", "sales/x", "LAKE_READ_ONLY"),
+    ):
+        err(d.dispatch("storage.write_file", b"x", scope=scope, path=path), code)
+        err(d.dispatch("storage.mkdir", scope=scope, path=path), code)
+        err(d.dispatch("storage.path", scope=scope, relative=path, write=True), code)
+    assert not (files() / "pipeline" / "x").exists() and not (tmp_path / "x").exists()
+
+
+def test_module_gets_no_write_path_on_user_scope(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    e = err(as_(d, "dataset", "storage.path", scope="work", write=True), "SCOPE_NOT_OWNED")
+    assert "storage.write_file" in e.hint and "storage.write_parquet" in e.hint
+    assert ok(as_(d, "dataset", "storage.path", scope="work"))["path"]  # reading is fine
+    assert ok(d.dispatch("storage.path", scope="work", write=True))["path"]  # the user may
+
+
+def test_case_folding_follows_the_volume(d):
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    res = d.dispatch("storage.write_file", b"x", scope="lakes", path="SALES/x")
+    if case_insensitive(files()):
+        err(res, "LAKE_READ_ONLY")
+    else:
+        assert ok(res)["path"] == str(files() / "lakes" / "SALES" / "x")
+
+
+def test_classification_uses_the_deepest_scope_of_the_target(d):
+    ok(d.dispatch("storage.create", scope="pub"))
+    ok(d.dispatch("storage.create", scope="pub/low", classification="public"))
+    e = err(
+        d.dispatch("storage.write_file", b"x", scope="pub", path="low/x"), "CLASSIFICATION_BLOCKED"
+    )
+    assert "debox storage mark pub/low" in e.hint
+    ok(d.dispatch("storage.create", scope="open", classification="public"))
+    ok(d.dispatch("storage.create", scope="open/safe", classification="restricted"))
+    secret = {"classification": "confidential"}
+    ok(as_(d, "dataset", "storage.write_file", b"x", scope="open", path="safe/x", **secret))
+
+
+def test_value_stream_failure_is_typed_and_cleaned_up(d):
+    ok(d.dispatch("storage.create", scope="work"))
+
+    def batches():
+        yield pa.record_batch({"id": [1]})
+        raise RuntimeError("source went away: secret=hunter2")
+
+    reader = pa.RecordBatchReader.from_batches(pa.schema({"id": pa.int64()}), batches())
+    res = d.dispatch("storage.write_parquet", reader, scope="work", path="t/x.parquet")
+    e = err(res, "VALUE_STREAM_FAILED")
+    assert e.category == "INVALID_INPUT" and "RuntimeError" in e.message
+    assert "hunter2" not in e.message + e.hint and "data source" in e.hint
+    assert list((files() / "work").iterdir()) == []
+
+
+def test_write_needs_a_file_name(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    for path in ("", ".", "a/.."):
+        e = err(d.dispatch("storage.write_file", b"x", scope="work", path=path), "INVALID_PARAMS")
+        assert "file name" in e.hint
+    err(
+        d.dispatch("storage.write_parquet", pa.table({"x": [1]}), scope="work", path=""),
+        "INVALID_PARAMS",
+    )
+
+
+def test_from_file_streams_and_reports_overwrite(d, tmp_path, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+    src = tmp_path / "in.bin"
+    src.write_bytes(b"abc")
+
+    def no_read(self):
+        raise AssertionError("read the whole file into memory")
+
+    monkeypatch.setattr(Path, "read_bytes", no_read)
+    got = ok(d.dispatch("storage.write_file", scope="work", path="a", from_file=str(src)))
+    assert got["overwrote"] is False and got["bytes"] == 3
+    got = ok(d.dispatch("storage.write_file", b"zz", scope="work", path="a", overwrite=True))
+    assert got["overwrote"] is True
+    table = pa.table({"x": [1]})
+    assert (
+        ok(d.dispatch("storage.write_parquet", table, scope="work", path="p"))["overwrote"] is False
+    )
+
+
+def test_ensure_module_scope_is_hidden():
+    from debox.api import facade_for
+    from debox.session import operations
+
+    names = [o.name for o in operations()]
+    assert "storage.write_file" in names and "storage.ensure_module_scope" not in names
+    facade = facade_for(MODULE, lambda *a, **k: None)["storage"]
+    assert hasattr(facade, "write_file") and "ensure_module_scope" not in dir(facade)
+
+
+def test_completion_lists_scopes_and_paths(d, capsys):
+    from debox.cli.main import main
+
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a/b.txt"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="c.txt"))
+
+    def complete(*words):
+        assert main(["_complete", *words]) == 0
+        return capsys.readouterr().out.split()
+
+    assert "work" in complete("storage", "show", "")
+    assert complete("storage", "write_file", "work", "") == ["a/", "c.txt"]
+    assert complete("storage", "write_file", "work", "a/") == ["a/b.txt"]
+    assert complete("storage", "path", "work", "--relative", "c") == ["c.txt"]
+    assert complete("storage", "write_file", "work", "../") == []

@@ -83,6 +83,7 @@ class OperationInfo:
     params_cls: type[Params]
     needs_tenant: bool
     dry_run: bool  # params_cls takes `dry_run`
+    hidden: bool = False  # module-only operation
 
 
 def operation_info(h: type[Handler]) -> OperationInfo:
@@ -94,6 +95,7 @@ def operation_info(h: type[Handler]) -> OperationInfo:
         h.params_cls,
         h.needs_tenant,
         any(f.name == "dry_run" for f in dataclasses.fields(h.params_cls)),
+        h.hidden,
     )
 
 

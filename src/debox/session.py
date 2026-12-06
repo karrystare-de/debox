@@ -23,12 +23,34 @@ from debox.runtime import Dispatcher, NullRunStore, OperationInfo, operation_inf
 log = logging.getLogger("debox.session")
 
 # Hooks later modules fill in (artifacts, runs): "@last" / "@last-run" -> fn(session, field's
-# `complete` type) -> the name or id; and `complete` type -> fn() -> names for completion.
+# `complete` type) -> the name or id; and `complete` type -> fn(values, prefix) -> names for
+# completion, where `values` are the params typed so far and `prefix` the word being typed.
 SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
-NAMES: dict[str, Callable[[], list[str]]] = {
-    "tenants": lambda: sorted(tenant_statuses(debox_home())),
-    "active-tenants": lambda: sorted(
+
+
+def _report(operation: str, **params: Any) -> Mapping[str, Any]:
+    """Run an operation quietly in the default tenant (completion): {} if it fails."""
+    try:
+        with session() as s:
+            res = s.dispatch(operation, **params)
+    except DeboxError:
+        return {}
+    return res.report if res.ok else {}
+
+
+def _scope_paths(values: Mapping[str, str], prefix: str) -> list[str]:
+    scope = values.get("scope")
+    return list(_report("storage.complete_path", scope=scope, prefix=prefix).get("names", []))
+
+
+NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
+    "tenants": lambda values, prefix: sorted(tenant_statuses(debox_home())),
+    "active-tenants": lambda values, prefix: sorted(
         n for n, st in tenant_statuses(debox_home()).items() if st == "active"
+    ),
+    "scope": lambda values, prefix: [r["name"] for r in _report("storage.list").get("scopes", [])],
+    "scope_path": lambda values, prefix: (
+        _scope_paths(values, prefix) if values.get("scope") else []
     ),
 }
 
@@ -36,7 +58,7 @@ NAMES: dict[str, Callable[[], list[str]]] = {
 def operations() -> list[OperationInfo]:
     """Every registered operation, without opening a session (CLI parser, completion)."""
     return sorted(
-        (operation_info(h) for spec in modules.MODULES for h in spec.handlers),
+        (operation_info(h) for spec in modules.MODULES for h in spec.handlers if not h.hidden),
         key=lambda o: o.name,
     )
 
@@ -89,7 +111,7 @@ class Session:
     # -- running ----------------------------------------------------------------------
 
     def operations(self) -> list[OperationInfo]:
-        return list(self._ops.values())
+        return [o for o in self._ops.values() if not o.hidden]
 
     def dispatch(
         self, operation: str, /, value: Any = None, *, from_cli: bool = False, **params: Any

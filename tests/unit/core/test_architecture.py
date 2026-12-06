@@ -93,3 +93,22 @@ def test_architecture_output_has_fix_hints(tmp_path):
 
 def test_architecture_clean_tree():
     assert arch.check(ROOT / "src" / "debox") == []
+
+
+def test_architecture_flags_files_root_outside_storage(tmp_path):
+    _write(tmp_path, "a/x.py", "def f(t):\n    return t.files_root\n")
+    _write(tmp_path, "storage/x.py", "def f(t):\n    return t.files_root\n")
+    _write(tmp_path, "core/x.py", "def f(t):\n    return t.files_root\n")
+    (v,) = arch.check(tmp_path)
+    assert "a/x.py" in v and "files_root" in v and "storage.path" in v
+
+
+def test_architecture_flags_dispatch_bypass(tmp_path):
+    body = (
+        "def f(c):\n    c.dispatcher.dispatch('x')\n    c.dispatcher._child('a', 'b', None, {})\n"
+    )
+    _write(tmp_path, "a/x.py", body)
+    _write(tmp_path, "runtime/x.py", body)
+    _write(tmp_path, "session.py", "def f(s):\n    s.dispatcher.dispatch('x')\n")
+    vs = arch.check(tmp_path)
+    assert len(vs) == 2 and all("a/x.py" in v and "context.dispatch" in v for v in vs)

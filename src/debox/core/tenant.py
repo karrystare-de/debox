@@ -134,10 +134,15 @@ def _same(a: Path, b: Path) -> bool:
         return False
 
 
+def case_insensitive(folder: Path) -> bool:
+    """Whether the volume holding `folder` (existing, with letters in its name) ignores case."""
+    swapped = folder.parent / folder.name.swapcase()
+    return swapped.exists() and _same(swapped, folder)
+
+
 def path_in_other_tenant(home: Path, ctx: TenantContext, path: Path) -> bool:
     tenants = home / "tenants"
-    swapped = tenants.parent / "tenants".swapcase()
-    insensitive = swapped.exists() and _same(swapped, tenants)
+    insensitive = case_insensitive(tenants)
     resolved = Path(path).resolve()
     # Walk up to the existing ancestor, remembering the missing tail (outermost first).
     tail: list[str] = []

@@ -14,7 +14,7 @@ from typing import Any
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import is_reserved
-from debox.core.tenant import TenantContext, path_in_other_tenant
+from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfig, lake_toml
 
@@ -212,9 +212,8 @@ def _prefixes(name: str) -> list[str]:
 
 
 def owned_by(cat: Cat, name: str) -> dict[str, Any] | None:
-    """The owned scope `name` lies in (itself or an ancestor), or None. Scope names are
-    lower case, so a path spelled in upper case still finds its lake on macOS and Windows."""
-    for prefix in _prefixes(name.lower()):
+    """The owned scope `name` lies in (itself or an ancestor), or None."""
+    for prefix in _prefixes(name):
         row = cat.one(
             "SELECT name, kind, owner FROM scopes WHERE name = ? AND owner IS NOT NULL", (prefix,)
         )
@@ -302,8 +301,9 @@ def _outside(rel: str) -> DeboxError:
 
 
 def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:
-    """`rel` inside the scope's folder: its path, and its name under files/ (`scope/a/b`)
-    for owner lookups. Links are followed, so a link out of the scope is refused."""
+    """`rel` inside the scope's folder: its path, and the name of its real location under
+    files/ (`a/b/c`) for owner and scope lookups. Links are followed, so a scope folder
+    linked to a module scope, a lake or outside files/ cannot hide where a write lands."""
     if Path(rel).is_absolute() or PureWindowsPath(rel).anchor:
         raise _outside(rel)
     base = folder(files, scope)
@@ -315,32 +315,50 @@ def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[P
             f"{rel!r} is in another tenant's folder",
             f"Open a session for that tenant; this one is {tenant.name!r}.",
         )
-    real_base = os.path.realpath(base)
-    real = os.path.realpath(target)
+    real_base, real = os.path.realpath(base), os.path.realpath(target)
     root, got = os.path.normcase(real_base), os.path.normcase(real)
     if got != root and not got.startswith(root + os.sep):
         raise _outside(rel)
+    name = Path(os.path.relpath(real, os.path.realpath(files))).as_posix()
+    if name == ".." or name.startswith("../"):
+        raise _outside(rel)
+    # Scope names are lower case: on a case-insensitive volume SALES/ is the lake sales/.
+    name = name.lower() if case_insensitive(files) else name
     inner = os.path.relpath(real, real_base)
-    if inner == ".":
-        return base, scope
-    return base / inner, f"{scope}/{Path(inner).as_posix()}"
+    return (base if inner == "." else base / inner), name
 
 
 def gate(
     cat: Cat, tenant: TenantContext, files: Path, scope: str, rel: str, caller: str | None,
-    *, owner_may: bool,
-) -> Path:  # fmt: skip
-    """The path for `rel` in `scope`, refused inside an owned scope or lake unless
-    `owner_may` and the caller is its owner."""
+    *, write_path: bool = False,
+) -> tuple[Path, str]:  # fmt: skip
+    """The path for `rel` in `scope` and its real name, refused inside an owned scope or
+    lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
+    caller) a user scope; modules write into user scopes through write_file/write_parquet."""
     get(cat, scope)
     path, name = resolve(tenant, files, scope, rel)
     row = owned_by(cat, name)
-    if row and not (owner_may and row["owner"] == caller):
+    if row and not (write_path and row["owner"] == caller):
         hint = _owner_hint(row["owner"])
-        if not owner_may:
+        if not write_path:
             hint += "; the owning module writes there itself after storage.path(write=True)"
         raise owned_error(row, hint + ".")
-    return path
+    if write_path and row is None and caller is not None:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "SCOPE_NOT_OWNED",
+            f"{scope} is a user scope; the {caller} module gets write paths only in its own",
+            "Write into user scopes with storage.write_file / storage.write_parquet.",
+        )
+    return path, name
+
+
+def deepest_scope(cat: Cat, name: str) -> str:
+    """The deepest scope `name` lies in (itself or an ancestor)."""
+    for prefix in reversed(_prefixes(name)):
+        if cat.one("SELECT 1 FROM scopes WHERE name = ?", (prefix,)):
+            return prefix
+    return name
 
 
 def scope_level(cat: Cat, scope: str) -> str:
@@ -353,9 +371,11 @@ def scope_level(cat: Cat, scope: str) -> str:
 
 
 def check_classification(
-    cat: Cat, scope: str, value: str, allow: str | None
+    cat: Cat, name: str, value: str, allow: str | None
 ) -> dict[str, str] | None:
-    """None when the value fits the scope, the recorded override when `allow` covers it."""
+    """None when the value fits the deepest scope holding `name`, the recorded override when
+    `allow` covers it."""
+    scope = deepest_scope(cat, name)
     level = scope_level(cat, scope)
     if LEVELS.index(value) <= LEVELS.index(level):
         return None
@@ -370,6 +390,21 @@ def check_classification(
     )
 
 
+def list_entries(tenant: TenantContext, files: Path, scope: str, prefix: str) -> list[str]:
+    """Completion: entries under `prefix`'s folder in the scope (folders end in `/`)."""
+    head = prefix.rpartition("/")[0]
+    try:
+        where, _ = resolve(tenant, files, scope, head)
+        entries = sorted(where.iterdir())
+    except (DeboxError, OSError):
+        return []
+    return [
+        f"{head}/{p.name}".lstrip("/") + ("/" if p.is_dir() else "")
+        for p in entries
+        if not p.name.startswith(".")
+    ]
+
+
 def mkdir(files: Path, path: Path) -> dict[str, Any]:
     if path.exists() and not path.is_dir():
         raise _err(
@@ -381,8 +416,9 @@ def mkdir(files: Path, path: Path) -> dict[str, Any]:
     return {"path": str(path), "created": bool(_mkdirs(files, path))}
 
 
-def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path], None]) -> None:
-    """Stage `write` in a temp file next to `path`, then os.replace it into place."""
+def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path], None]) -> bool:
+    """Stage `write` in a temp file next to `path`, then os.replace it into place.
+    Returns whether a file was replaced."""
     if path.is_dir() or (path.exists() and not overwrite):
         stem, suffix = path.stem, path.suffix
         free = _free(stem, lambda n: path.with_name(n + suffix).exists())
@@ -396,6 +432,7 @@ def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path
         )
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
     # for no-overwrite writes if two writers ever share a scope.
+    overwrote = path.exists()
     made = _mkdirs(files, path.parent)
     tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
     try:
@@ -412,6 +449,7 @@ def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path
                 "Close it (Excel, an editor, a notebook), then retry.",
             ) from exc
         raise
+    return overwrote
 
 
 # -- lakes ----------------------------------------------------------------------------

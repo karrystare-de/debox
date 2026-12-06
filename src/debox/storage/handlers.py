@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +17,11 @@ from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 
 _SCOPE = {"help": "Scope name, e.g. work/2026-q3.", "positional": True, "complete": "scope"}
-_PATH = {"help": "Path inside the scope, e.g. raw/a.csv.", "positional": True}
+_PATH = {
+    "help": "Path inside the scope, e.g. raw/a.csv.",
+    "positional": True,
+    "complete": "scope_path",
+}
 Kind = Literal["folder", "lake", "project"]
 Status = Literal["open", "done", "archived"]
 
@@ -93,8 +98,22 @@ class EnsureParams(Params):
 @dataclass(frozen=True, kw_only=True)
 class PathParams(Params):
     scope: str = field(metadata=_SCOPE)
-    relative: str = field(default="", metadata={"help": "Path inside the scope."})
-    write: bool = field(default=False, metadata={"help": "A path to write to (owners only)."})
+    relative: str = field(
+        default="", metadata={"help": "Path inside the scope.", "complete": "scope_path"}
+    )
+    write: bool = field(
+        default=False,
+        metadata={
+            "help": "A path to write to: the owner in its scope, you in your scopes "
+            "(modules write user scopes with write_file / write_parquet)."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CompleteParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    prefix: str = field(default="", metadata={"help": "What is typed so far."})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -267,6 +286,7 @@ class EnsureModuleScope(_Storage):
 
     name = "storage.ensure_module_scope"
     params_cls = EnsureParams
+    hidden = True
 
     def run(self, cat, files, p, r):
         if r.caller != p.module:
@@ -282,19 +302,33 @@ class EnsureModuleScope(_Storage):
 
 
 class ResolvePath(_Storage):
-    """A path inside a scope; write=True gives an owned scope's path to its owner only."""
+    """A path inside a scope; write=True: owners in their scope, users in user scopes."""
 
     name = "storage.path"
     params_cls = PathParams
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
+        t = self.context.tenant
         if p.write:
-            t = self.context.tenant
-            return {"path": str(scopes.gate(cat, t, files, p.scope, p.relative, r.caller,
-                                            owner_may=True))}  # fmt: skip
+            path, _ = scopes.gate(cat, t, files, p.scope, p.relative, r.caller, write_path=True)
+        else:
+            scopes.get(cat, p.scope)
+            path, _ = scopes.resolve(t, files, p.scope, p.relative)
+        return {"path": str(path)}
+
+
+class CompletePath(_Storage):
+    """Entries under a path in a scope, for shell completion."""
+
+    name = "storage.complete_path"
+    params_cls = CompleteParams
+    safety_tier = "S0"
+    hidden = True
+
+    def run(self, cat, files, p, r):
         scopes.get(cat, p.scope)
-        return {"path": str(scopes.resolve(self.context.tenant, files, p.scope, p.relative)[0])}
+        return {"names": scopes.list_entries(self.context.tenant, files, p.scope, p.prefix)}
 
 
 class Mkdir(_Storage):
@@ -304,20 +338,23 @@ class Mkdir(_Storage):
     params_cls = MkdirParams
 
     def run(self, cat, files, p, r):
-        path = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller,
-                           owner_may=False)  # fmt: skip
+        path, _ = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
         return scopes.mkdir(files, path)
 
 
 class _Write(_Storage):
     def run(self, cat, files, p, r):
         writer, report = self.prepare(p, r)
-        path = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller,
-                           owner_may=False)  # fmt: skip
+        path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
+        if path == scopes.folder(files, p.scope):
+            raise _invalid(
+                f"{p.path!r} is the scope folder itself",
+                "Give a file name inside the scope, e.g. raw/data.parquet.",
+            )
         level = p.classification or "internal"  # a user's own value counts as internal
-        override = scopes.check_classification(cat, p.scope, level, p.allow_classification)
-        scopes.write_atomic(files, path, p.overwrite, writer)
-        report.update(path=str(path), bytes=path.stat().st_size)
+        override = scopes.check_classification(cat, name, level, p.allow_classification)
+        overwrote = scopes.write_atomic(files, path, p.overwrite, writer)
+        report.update(path=str(path), bytes=path.stat().st_size, overwrote=overwrote)
         if override:
             report["classification_override"] = override
         return report
@@ -351,7 +388,7 @@ class WriteFile(_Write):
                     f"no file {p.from_file}",
                     "Check the --from-file path.",
                 )
-            data = src.read_bytes()
+            return (lambda tmp: shutil.copyfile(src, tmp)), {}
         if isinstance(data, str):
             raise _invalid("the value is text, not bytes", "Pass value=text.encode('utf-8').")
         if not isinstance(data, bytes | bytearray | memoryview):
@@ -386,12 +423,31 @@ class WriteParquet(_Write):
                 "on the CLI write a file instead: debox storage write_file SCOPE PATH "
                 "--from-file FILE",
             )
-        reader = pa.RecordBatchReader.from_stream(r.value)
+        value = r.value
+        if isinstance(value, pa.Table):
+            reader = value.to_reader()
+        elif isinstance(value, pa.RecordBatchReader):
+            reader = value  # as is: a producer's own error type survives
+        else:  # polars and other Arrow streams
+            reader = pa.RecordBatchReader.from_stream(value)
         report = {"rows": 0}
 
         def write(tmp: Path) -> None:
             with pq.ParquetWriter(tmp, reader.schema) as w:
-                for batch in reader:
+                batches = iter(reader)
+                while True:
+                    try:
+                        batch = next(batches)
+                    except StopIteration:
+                        break
+                    except Exception as exc:  # the producer's error; its text may hold data
+                        raise DeboxError(
+                            ErrorCategory.INVALID_INPUT,
+                            "VALUE_STREAM_FAILED",
+                            f"reading the value failed ({type(exc).__name__})",
+                            "The value's data source failed while reading; fix or re-run "
+                            "what produced it, then retry.",
+                        ) from None
                     w.write_batch(batch)
                     report["rows"] += batch.num_rows
 
@@ -410,6 +466,7 @@ HANDLERS = (
     Rename,
     Move,
     EnsureModuleScope,
+    CompletePath,
     ResolvePath,
     Mkdir,
     WriteFile,
