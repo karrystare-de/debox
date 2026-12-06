@@ -127,8 +127,9 @@ class Orders(FetchHandler):
 MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends FetchConfig
 ```
 
-- **`batches(params, context)`** yields `pyarrow.RecordBatch`es. With no rows it yields one
-  empty batch with the schema, so every verb keeps the columns. Release what it opens in a
+- **`batches(params, context)`** yields `pyarrow.RecordBatch`es, all with the first one's
+  schema (a change fails the call with `SCHEMA_CHANGED`). With no rows it yields one empty
+  batch with the schema, so every verb keeps the columns. Release what it opens in a
   `finally`: a verb closes the generator to cancel the source (`fetch_one` after its row,
   `fetch_all` at `max_rows`, a cursor when it is closed).
 - **`verbs()`** makes the three operations, `runs_in="runtime"`, tier S0. Their params are
@@ -136,7 +137,8 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   `to`, `mode` and `keys`; all three add `allow_classification`. A source param with one of
   those names is refused (`FETCH_PARAM_CLASH`). `plan()` on the subclass plans the source;
   the verbs call it.
-- **The config** extends `FetchConfig` (`max_rows=1_000_000`, `fetch_size=10_000`).
+- **The config** extends `FetchConfig` (`max_rows=1_000_000`, `fetch_size=10_000`); with
+  any other config the verbs fail with `NOT_A_FETCH_CONFIG`.
 - **`source_report()`** (optional) adds keys about the source to the call's report, once the
   source is closed. Name the ones run history may keep in `history_keys`.
 - **What a caller gets:** a `pyarrow.Table` from `fetch_one` and `fetch_all` (PARTIAL with

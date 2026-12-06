@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from debox.contracts import Issue, RuntimeResult, Status, Ticket
+from debox.contracts import BatchMessage, BatchRequest, Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.runtime.apply import apply_result
@@ -67,23 +67,10 @@ class InlineExecutor:
         return _with(outcome, _discard(temp))
 
     def next_batch(self, cursor_id: str, size: int | None) -> Outcome:
-        cursor = self._cursors.get(cursor_id)
-        if cursor is None:
-            raise cursor_not_found(cursor_id)
-        try:
-            message = cursor.run.batch(size)
-        except BaseException:  # Ctrl-C or a bug: the cursor is abandoned, its effects too
-            self._abandon(cursor_id)
-            raise
-        table = cursor.run.value
-        if not message.done:
-            return Outcome(value=table, cursor=cursor_id)
-        return dataclasses.replace(self._close(cursor_id), value=table)
+        return self._serve(cursor_id, BatchRequest(size=size))
 
     def close_cursor(self, cursor_id: str) -> Outcome:
-        if cursor_id not in self._cursors:
-            raise cursor_not_found(cursor_id)
-        return self._close(cursor_id)
+        return self._serve(cursor_id, BatchRequest(close=True))
 
     def close(self) -> None:
         """Abandon the cursors still open: close their sources and remove their temp folders,
@@ -128,9 +115,27 @@ class InlineExecutor:
 
     # -- cursors -----------------------------------------------------------------------
 
+    def _serve(self, cursor_id: str, request: BatchRequest) -> Outcome:
+        """One request to an open cursor, read as a worker reads it from its stdin."""
+        cursor = self._cursors.get(cursor_id)
+        if cursor is None:
+            raise cursor_not_found(cursor_id)
+        request = _request(request)
+        if request.close:
+            return self._close(cursor_id)
+        try:
+            message = _message(cursor.run.batch(request.size))
+        except BaseException:  # Ctrl-C or a bug: the cursor is abandoned, its effects too
+            self._abandon(cursor_id)
+            raise
+        table = cursor.run.value
+        if not message.done:
+            return Outcome(value=table, cursor=cursor_id)
+        return dataclasses.replace(self._close(cursor_id), value=table)
+
     def _open(self, cursor_id: str, ticket: Ticket, run: TicketRun, temp: Path) -> Outcome:
         """Run a cursor's call up to its first batch; keep it open unless that was all."""
-        message = run.batch()
+        message = _message(run.batch())
         table = run.value
         if message.done:
             return dataclasses.replace(self._finish(ticket, run), value=table)
@@ -138,7 +143,9 @@ class InlineExecutor:
         return Outcome(value=table, cursor=cursor_id)
 
     def _close(self, cursor_id: str) -> Outcome:
-        cursor = self._cursors.pop(cursor_id)
+        cursor = self._cursors.pop(cursor_id, None)
+        if cursor is None:  # closed meanwhile (it ran out, or another close took it)
+            raise cursor_not_found(cursor_id)
         try:
             outcome = self._finish(cursor.ticket, cursor.run)
         finally:
@@ -201,6 +208,16 @@ def _discard(temp: Path) -> Issue | None:
             f"Close what still holds files in {temp}, then delete the folder.",
         )
     return None
+
+
+def _request(request: BatchRequest) -> BatchRequest:
+    """A batch request as a worker would read it (through its wire format)."""
+    return BatchRequest.from_bytes(_wire("batch request", request.to_bytes))
+
+
+def _message(message: BatchMessage) -> BatchMessage:
+    """A batch message as main would read it (through its wire format)."""
+    return BatchMessage.from_bytes(_wire("batch message", message.to_bytes))
 
 
 def _with(outcome: Outcome, problem: Issue | None) -> Outcome:

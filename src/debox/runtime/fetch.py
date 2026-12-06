@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import logging
 from abc import abstractmethod
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from debox.runtime.planner import Planner
+
+log = logging.getLogger("debox.fetch")
 
 WriteMode = Literal["append", "overwrite", "merge"]
 
@@ -108,6 +111,14 @@ class BatchReader:
             return None
         if not self._seen:
             self.schema, self._seen = batch.schema, True
+        elif not batch.schema.equals(self.schema):
+            raise DeboxError(
+                ErrorCategory.INTERNAL,
+                "SCHEMA_CHANGED",
+                "the source's batches do not share one schema",
+                "A module's batches() must yield every batch with the first batch's columns "
+                "and types; report it to the plugin's author with the run id.",
+            )
         return batch
 
     def close(self) -> Issue | None:
@@ -221,7 +232,25 @@ class _Verb(FetchHandler):
         return config
 
     def _open(self, params: Params) -> BatchReader:
+        self._config()  # every verb refuses a module without a FetchConfig, alike
         return BatchReader(self.batches(params, self.context))
+
+    def _failed(self, exc: DeboxError, reader: BatchReader) -> Outcome:
+        """The source failed while it was read: close it, and keep both problems."""
+        problem = reader.close()
+        return Outcome(
+            Status.FAILED,
+            dict(self.source_report()),
+            warnings=(problem,) if problem else (),
+            errors=(Issue.from_error(exc),),
+        )
+
+    def _abort(self, reader: BatchReader) -> None:
+        """A bug or Ctrl-C while reading: close the source on the way out. The exception
+        goes on; a failure to close is logged (its code and type only), not dropped."""
+        problem = reader.close()
+        if problem is not None:
+            log.warning("%s in %s: %s", problem.code, self.name, problem.message)
 
     def _outcome(
         self, table: pa.Table, warnings: list[Issue], status: Status = Status.SUCCESS
@@ -255,8 +284,12 @@ class FetchOne(_Verb):
         reader = self._open(request.params)
         try:
             table = reader.take(1)
-        finally:
-            problem = reader.close()
+        except DeboxError as exc:
+            return self._failed(exc, reader)
+        except BaseException:
+            self._abort(reader)
+            raise
+        problem = reader.close()
         return self._outcome(table, [problem] if problem else [])
 
 
@@ -281,8 +314,10 @@ class FetchMany(_Verb):
         reader = self._open(request.params)
         try:
             first = reader.take(size)
+        except DeboxError as exc:
+            return self._failed(exc, reader)
         except BaseException:
-            reader.close()
+            self._abort(reader)
             raise
         return Outcome(value=SourceCursor(self, reader, size, first))
 
@@ -308,6 +343,13 @@ class FetchAll(_Verb):
     @classmethod
     def plan(cls, params: Any, planner: Planner) -> None:
         _at_least_one("max_rows", params.max_rows)
+        if params.to is None and (params.mode != "append" or params.keys):
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                "`mode` and `keys` say how `to` is written, and no `to` is given",
+                "Leave out mode and keys to get the table, or pass to=<lake table>.",
+            )
         if params.to is not None:
             raise DeboxError(
                 ErrorCategory.UNSUPPORTED,
@@ -324,8 +366,12 @@ class FetchAll(_Verb):
         try:
             table = reader.take(cap)
             more = not reader.done and reader.take(1).num_rows > 0
-        finally:
-            problem = reader.close()
+        except DeboxError as exc:
+            return self._failed(exc, reader)
+        except BaseException:
+            self._abort(reader)
+            raise
+        problem = reader.close()
         warnings = [problem] if problem else []
         if not more:
             return self._outcome(table, warnings)

@@ -227,7 +227,7 @@ class Session:
         if info is None or not info.returns_value:
             return wrap(result)
         if info.opens_cursor:
-            return Cursor(self.dispatcher, result)
+            return Cursor(self.dispatcher, result, owner=self)  # it keeps the session alive
         return result.value
 
     def _shortcuts(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:

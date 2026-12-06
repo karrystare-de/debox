@@ -438,8 +438,8 @@ fake `vault` and a fake `storage` module).
     value (an Arrow table, or a `Cursor`) instead of `Rows` or `Item`.
   - **`Dispatcher.next_batch(cursor_id: str, size: int | None = None) -> DispatchResult`** and
     **`Dispatcher.close_cursor(cursor_id) -> DispatchResult`** go to the executor and are not
-    recorded as runs. This is the spec's `db.fetch_many(cursor=<id>)`. An unknown id gives
-    `CURSOR_NOT_FOUND`.
+    recorded as runs (see the runtimes spec, "Cursors": `next_batch` and `close_cursor`).
+    An unknown id gives `CURSOR_NOT_FOUND`.
   - **The cursor's run** is recorded when it opens and finished when it closes, with metrics
     `rows` and `batches`.
   - **`Cursor`:** `fetch_many(size=None)`, `fetch_one()`, `fetch_all()` (each returns a

@@ -485,13 +485,15 @@ cursor must keep its place between calls, and it does so in the worker *(call)*:
   applies it then.
 - **Closing.** The cursor closes when:
   - the source runs out;
-  - `close()` is called, or the cursor object is garbage-collected;
+  - `close()` is called, or the cursor object is garbage-collected (closed at the
+    session's next call, or when it ends);
   - no request comes for `RuntimesConfig.cursor_idle_s` (600 seconds);
   - the session ends.
 
   Then the worker sends the final envelope and exits, and storage discards the temp scope.
   Closing twice, or after the cursor ran out, does nothing. If the source fails in a batch,
-  the cursor closes as FAILED, and the effects deferred until then are still applied.
+  the cursor closes as FAILED, and the effects deferred until then are still applied. An
+  open cursor object keeps its session alive.
 - **Run history.** A cursor is one run. It is recorded when it opens and finished when it
   closes, with rows and batches in its metrics. Next-batch requests are not separate runs.
   Ctrl-C during a batch records the run as cancelled and drops its effects.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from dataclasses import dataclass
 
 import pyarrow as pa
 import pytest
@@ -10,8 +11,10 @@ import pytest
 import debox_echo
 from debox.api import Cursor, OperationError
 from debox.contracts import Status
-from debox.core.errors import DeboxError
-from debox.runtime import FetchConfig
+from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import Params
+from debox.runtime import FetchConfig, FetchHandler, ModuleSpec
 from debox.testing import inline_session
 
 
@@ -165,3 +168,52 @@ def test_fetch_verbs_have_real_signatures(s):
     with pytest.raises(OperationError) as e:
         s.echo.fetch_one(n=3, size=2)  # fetch_one takes no size
     assert e.value.code == "INVALID_PARAMS"
+
+
+def test_fetch_all_mode_and_keys_need_to(s):
+    for params in ({"mode": "merge"}, {"keys": ("id",)}):
+        res = s.dispatch("echo.fetch_all", n=3, **params)
+        assert res.status is Status.FAILED, params
+        (e,) = res.errors
+        assert e.code == "INVALID_PARAMS" and "`to`" in e.message and "to=" in e.hint
+
+
+@dataclass(frozen=True, kw_only=True)
+class SizedParams(Params):
+    size: int = 1  # clashes with fetch_many's own `size`
+
+
+@dataclass(frozen=True, kw_only=True)
+class CountParams(Params):
+    n: int
+
+
+class Count(FetchHandler):
+    """Count to n."""
+
+    module = "plain"
+    source_cls = CountParams
+
+    def batches(self, params, context):
+        yield pa.record_batch({"i": pa.array(range(params.n))})
+
+
+def test_fetch_param_clash_refused():
+    class Sized(Count):
+        source_cls = SizedParams
+
+    with pytest.raises(DeboxError) as e:
+        Sized.verbs()
+    assert e.value.code == "FETCH_PARAM_CLASH" and e.value.category is ErrorCategory.INTERNAL
+    assert "size" in e.value.message and e.value.hint
+
+
+def test_fetch_verbs_need_a_fetch_config():
+    plain = ModuleSpec("plain", ModuleConfig, Count.verbs())
+    with inline_session(modules=(plain,)) as s:
+        for op in ("plain.fetch_one", "plain.fetch_many", "plain.fetch_all"):
+            res = s.dispatch(op, n=3)
+            assert res.status is Status.FAILED, op
+            (e,) = res.errors
+            assert e.code == "NOT_A_FETCH_CONFIG" and e.category is ErrorCategory.INTERNAL
+            assert "FetchConfig" in e.hint

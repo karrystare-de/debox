@@ -1,15 +1,16 @@
 """`Cursor`: what `<module>.fetch_many` returns in a notebook or script, DB-API style.
 
 The cursor itself lives where the call runs (a runtime); this object holds only its id and
-the batch it fetched last. Closing is idempotent, and dropping the object closes it: a
-`weakref.finalize` (as `Session` uses), so it never raises, also not at interpreter exit,
-and it does not need the session to be alive.
+the batch it fetched last, and keeps its session alive. Closing is idempotent. Dropping the
+object releases it: a `weakref.finalize` only tells the Dispatcher, which closes the cursor
+at the session's next call or when the session ends. A finalizer can run in the middle of
+anything (the cyclic GC), so it runs no effects, run history or plugin code there.
 """
 
 from __future__ import annotations
 
 import html
-import logging
+import warnings
 import weakref
 from typing import TYPE_CHECKING, Any
 
@@ -23,27 +24,10 @@ if TYPE_CHECKING:
 
     from debox.runtime import Dispatcher
 
-log = logging.getLogger("debox.cursor")
-
 
 def _gone(result: DispatchResult) -> bool:
     """The cursor was closed already where it runs (by its session)."""
     return not result.ok and result.errors[0].code == "CURSOR_NOT_FOUND"
-
-
-def _release(dispatcher: Dispatcher, cursor_id: str) -> None:
-    """Close a cursor nobody closed (the object was collected, or the interpreter exits).
-    Never raises; problems are logged, by code, and kept in its run."""
-    try:
-        result = dispatcher.close_cursor(cursor_id)
-    except Exception as exc:  # a boundary: a finalizer must not raise; the type is logged
-        log.warning("cursor %s: %s while closing", cursor_id, type(exc).__name__)
-        return
-    if not _gone(result) and (result.errors or result.warnings):
-        codes = ", ".join(i.code for i in (*result.errors, *result.warnings))
-        log.warning(
-            "cursor %s closed with %s; see: debox runs show %s", cursor_id, codes, cursor_id
-        )
 
 
 class Cursor:
@@ -54,23 +38,30 @@ class Cursor:
         cur.fetch_many()  # the next 1,000
         cur.fetch_one()   # the next row
         cur.fetch_all()   # everything left
-        cur.close()       # or `with s.db.fetch_many(...) as cur:`; dropping it closes it too
+        cur.close()       # or `with s.db.fetch_many(...) as cur:`
 
     Every fetch returns a `pyarrow.Table`. Once the source has no more rows, fetches return
-    an empty table with the columns; after `close()` they raise CURSOR_CLOSED."""
+    an empty table with the columns; after `close()` they raise CURSOR_CLOSED. A cursor
+    dropped without `close()` is closed at its session's next call, or when it ends.
 
-    def __init__(self, dispatcher: Dispatcher, result: DispatchResult) -> None:
+    Use a cursor from one thread only: its steps are not ordered between threads."""
+
+    def __init__(
+        self, dispatcher: Dispatcher, result: DispatchResult, owner: object = None
+    ) -> None:
         self.result = result  # the latest step's result (the opening call's first)
         self.run_id = result.run_id  # the cursor is one run: debox runs show <run_id>
         self.operation = result.operation
         self._id = str(result.report["cursor"])
         self._dispatcher = dispatcher
+        self._owner = owner  # its session: kept alive while the cursor is
         self._batch: pa.Table = result.value
         self._rows = self._batch.num_rows
         self._batches = 1
         self._done = bool(result.report["done"])  # no more rows; nothing open any more
         self._closed = False
-        self._finalizer = weakref.finalize(self, _release, dispatcher, self._id)
+        # the finalizer holds the dispatcher only, never this object or its session
+        self._finalizer = weakref.finalize(self, dispatcher.release_cursor, self._id)
         if self._done:
             self._finalizer.detach()
 
@@ -85,7 +76,8 @@ class Cursor:
         """The next `size` rows (default: the size the cursor was opened with)."""
         self._check_open()
         if self._done:
-            return self._batch.schema.empty_table()
+            self._batch = self._batch.schema.empty_table()
+            return self._batch
         result = self._dispatcher.next_batch(self._id, size)
         if result.report.get("done") is True:  # the cursor closed where it runs
             self._done = True
@@ -135,8 +127,14 @@ class Cursor:
     def __enter__(self) -> Cursor:
         return self
 
-    def __exit__(self, *exc_info: object) -> None:
-        self.close()
+    def __exit__(self, exc_type: type[BaseException] | None, *exc_info: object) -> None:
+        if exc_type is None:
+            self.close()
+            return
+        try:  # the block's own exception is the one to see: a failed close is a warning
+            self.close()
+        except OperationError as exc:
+            warnings.warn(f"{exc.code} while closing the cursor: {exc.message}", stacklevel=2)
 
     # -- notebook niceties --------------------------------------------------------------
 

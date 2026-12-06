@@ -20,7 +20,7 @@ from debox.contracts import (
     Status,
     Ticket,
 )
-from debox.core.errors import DeboxError
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext
 from debox.runs.catalog import RunCatalog
@@ -218,3 +218,28 @@ def test_ticket_runs_once_and_needs_a_temp(tmp_path):
     with pytest.raises(DeboxError) as e2:
         TicketRun(no_temp, WORKER_MODULES).result()
     assert e2.value.code == "TICKET_WITHOUT_TEMP" and e2.value.hint
+
+
+def test_ticket_run_serves_cursors_and_calls_apart(tmp_path):
+    def run(operation: str, params: dict) -> TicketRun:
+        return TicketRun(make_ticket(operation, params, tmp_path), WORKER_MODULES)
+
+    # a cursor's ticket is served with batch() and close(), any other with result()
+    out = run("echo.fetch_many", {"n": 5, "size": 2}).result().outcome
+    assert [e["code"] for e in out["errors"]] == ["WRONG_TICKET_MODE"]
+    say = run("echo.say", {"text": "hi"})
+    assert say.batch().done
+    assert [e["code"] for e in say.close().outcome["errors"]] == ["WRONG_TICKET_MODE"]
+
+    with pytest.raises(DeboxError) as unopened:
+        run("echo.fetch_many", {"n": 5}).close()
+    assert unopened.value.code == "CURSOR_NOT_OPEN" and unopened.value.hint
+
+    cursor = run("echo.fetch_many", {"n": 5, "size": 2})
+    assert cursor.batch().rows == 2
+    final = cursor.close()
+    assert cursor.close() is final  # a second close returns the same envelope
+    with pytest.raises(DeboxError) as closed:
+        cursor.batch()
+    assert closed.value.code == "BATCH_AFTER_CLOSE" and closed.value.hint
+    assert closed.value.category is ErrorCategory.INTERNAL

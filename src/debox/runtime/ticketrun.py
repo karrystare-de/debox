@@ -282,7 +282,7 @@ class TicketRun:
 def _closed(ticket: Ticket) -> DeboxError:
     return DeboxError(
         ErrorCategory.INTERNAL,
-        "CURSOR_CLOSED",
+        "BATCH_AFTER_CLOSE",
         f"the cursor of ticket {ticket.ticket_id} is closed",
         "A closed cursor serves no more batches; open a new one with <module>.fetch_many.",
     )
