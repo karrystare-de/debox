@@ -578,7 +578,47 @@ def test_run_store_failure_is_noted_on_the_result():
     res = make(Store(fail=True)).dispatch("a.echo", name="x")
     assert res.status is Status.SUCCESS
     (note,) = res.warnings
-    assert note.code == "RUN_NOT_RECORDED" and "OSError" in note.message and note.hint
+    assert note.code == "RUN_NOT_RECORDED" and "OSError" in note.message
+    assert "debox doctor" in note.hint and "another debox process" not in note.hint.lower()
+
+
+def test_finish_is_retried_once():
+    class Flaky(Store):
+        def finished(self, result):
+            if not self.events or self.events[-1][0] != "retry":
+                self.events.append(("retry",))
+                raise OSError("blip")
+            super().finished(result)
+
+    store = Flaky()
+    res = make(store).dispatch("a.echo", name="x")
+    assert not res.warnings and store.events[-1][0] == "finished"
+
+
+def test_history_gets_scalar_history_keys_only():
+    class Report(Handler):
+        """Reports things."""
+
+        name = "c.report"
+        module = "c"
+        safety_tier = "S0"
+        history_keys = ("count", "label", "long", "lines", "missing")
+
+        def on_handle(self, request):
+            report = {"count": 2, "label": "ok", "long": "x" * 201, "lines": ["pw=1"], "x": 1}
+            return Outcome(report=report)
+
+    seen = []
+
+    class Keep(Store):
+        def finished(self, result):
+            seen.append(result)
+
+    d = make(Keep())
+    d.register(ModuleSpec("c", ModuleConfig, (Report,)))
+    res = d.dispatch("c.report")
+    assert len(res.report) == 5  # the caller gets everything
+    assert dict(seen[0].report) == {"count": 2, "label": "ok"}
 
 
 def test_unrecorded_operations_skip_the_store():

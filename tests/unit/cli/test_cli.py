@@ -304,9 +304,17 @@ def test_doctor_summarizes_checks(dummy, acme, capsys):
     assert "hint: Run: echo fix" in out
 
 
-def test_doctor_without_checks(capsys):
+def test_doctor_without_checks(capsys, monkeypatch):
+    from debox import modules
+
+    monkeypatch.setattr(modules, "MODULES", (modules.TENANTS,))
     code, out, _ = run(capsys, "doctor")
     assert code == 0 and "no checks yet" in out
+
+
+def test_doctor_without_tenant_says_how_to_make_one(capsys):
+    code, out, _ = run(capsys, "doctor")  # runs.doctor needs a tenant
+    assert code == 2 and "runs.doctor" in out and "debox tenant create" in out
 
 
 def test_cli_builds_one_session(dummy, acme, monkeypatch, capsys):

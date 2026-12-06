@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -13,7 +16,7 @@ from debox.core import catalog as core_catalog
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runs.catalog import RunCatalog, pid_alive
+from debox.runs.catalog import RunCatalog, iso, pid_alive
 from debox.runtime import Handler, ModuleSpec, Outcome, Request
 
 MARKER = "SECRET-MARKER-7Q"
@@ -36,9 +39,11 @@ class Ok(_Probe):
 
     name = "probe.ok"
     params_cls = OkParams
+    history_keys = ("text",)
 
     def on_handle(self, request: Request) -> Outcome:
-        return Outcome(report={"text": request.params.text}, artifacts=("A1",))
+        p = request.params
+        return Outcome(report={"text": p.text, "lines": [MARKER]}, artifacts=("A1",))
 
 
 class Fail(_Probe):
@@ -75,9 +80,10 @@ class Big(_Probe):
     """A huge report."""
 
     name = "probe.big"
+    history_keys = ("blob", "n", "nested", "flag")
 
     def on_handle(self, request: Request) -> Outcome:
-        return Outcome(report={"blob": "x" * 200_000})
+        return Outcome(report={"blob": "x" * 200_000, "n": 3, "nested": {"a": 1}, "flag": True})
 
 
 PROBE = ModuleSpec("probe", ModuleConfig, (Ok, Fail, Parent, Nest, Big))
@@ -122,7 +128,8 @@ def test_every_dispatch_recorded(s):
     assert not any(r["operation"].startswith("runs.") for r in runs(s))
     one = show(s, a.run_id)
     assert one["module"] == "probe" and one["caller"] is None and one["finished_at"]
-    assert one["artifacts"] == ["A1"] and one["result"]["report"] == {"text": "one"}
+    # only the handler's scalar history_keys are kept, never the rest of the report
+    assert one["artifacts"] == ["A1"] and one["result"]["summary"] == {"text": "one"}
     assert one["params"]["text"] == "one"
 
 
@@ -131,6 +138,9 @@ def test_child_runs_linked(s):
     assert top.ok
     report = show(s, top.run_id)
     kids = report["children"]
+    (row,) = runs(s)  # top-level runs only, with a count of direct children
+    assert row["run_id"] == top.run_id and row["children"] == 2
+    assert len(runs(s, all=True)) == 4  # parent, ok, nest, nested ok
     assert [k["operation"] for k in kids] == ["probe.ok", "probe.nest", "  probe.ok"]
     child = show(s, kids[0]["run_id"])
     assert child["parent_run_id"] == top.run_id and child["caller"] == "probe"
@@ -182,6 +192,7 @@ def test_list_filters(s):
     s.dispatch("storage.list")
     assert {r["operation"] for r in runs(s, operation="probe")} == {"probe.ok", "probe.fail"}
     assert [r["operation"] for r in runs(s, status="failed")] == ["probe.fail"]
+    assert [r["operation"] for r in runs(s, failed=True)] == ["probe.fail"]
     assert len(runs(s, since="1h")) == 3 and runs(s, since="2999-01-01") == []
     assert len(runs(s, limit=2)) == 2
     bad = s.dispatch("runs.list", since="yesterday")
@@ -204,8 +215,6 @@ def test_crashed_run_shows_interrupted(s):
 
 
 def test_pid_alive_is_portable():
-    import os
-
     assert pid_alive(os.getpid())
     done = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
                           capture_output=True, text=True, check=True)  # fmt: skip
@@ -222,29 +231,79 @@ def test_busy_catalog_still_runs_with_note(s, monkeypatch):
     finally:
         hold.close()
     assert res.ok and res.report["text"] == "still"
-    assert [w.code for w in res.warnings] == ["RUN_NOT_RECORDED"] and res.warnings[0].hint
+    assert [w.code for w in res.warnings] == ["RUN_NOT_RECORDED"]
+    assert "another debox process" in res.warnings[0].hint.lower()
 
 
-def test_huge_report_is_capped(s):
+def test_only_scalar_history_keys_are_kept(s):
     res = s.dispatch("probe.big")
     assert res.ok and len(res.report["blob"]) == 200_000  # the caller still gets it all
     result = show(s, res.run_id)["result"]
-    assert result["report"]["truncated"] is True and result["status"] == "success"
+    assert result["summary"] == {"n": 3, "flag": True} and result["status"] == "success"
     s.close()
     assert len(catalog_bytes(s)) < 200_000
 
 
-def test_gc_removes_old_runs(s):
-    a = s.dispatch("probe.ok")
+def test_search_results_stay_out_of_history(s):
+    secret = "hunter2-SEARCH-SECRET"
+    folder = s.dispatch("storage.create", scope="work").report["path"]
+    (Path(folder) / ".env").write_text(f"PASSWORD={secret}\n", encoding="utf-8")
+    res = s.dispatch("storage.search", text="password")
+    assert res.ok and secret in str(res.report["matches"])
+    s.close()
+    assert secret.encode() not in catalog_bytes(s)
+
+
+def test_gc_removes_old_runs_with_their_children(s):
+    a = s.dispatch("probe.parent")
     s.dispatch("probe.ok")
     with RunCatalog.for_tenant(s.context) as cat:
-        cat.execute("UPDATE runs SET started_at = '2000-01-01T00:00:00.000+00:00' WHERE id = ?",
-                    (a.run_id,))  # fmt: skip
+        cat.execute(
+            "UPDATE runs SET started_at = '2000-01-01T00:00:00.000+00:00' WHERE id = ?", (a.run_id,)
+        )  # fmt: skip (its children keep their newer start)
     dry = s.dispatch("runs.gc", older_than="30d", dry_run=True)
-    assert dry.ok and dry.report["would_remove"] == 1 and len(runs(s)) == 3
+    assert dry.ok and dry.report["would_remove"] == 4 and len(runs(s, all=True)) == 6
+    assert dry.report["oldest"].startswith("2000-01-01") and a.run_id in dry.report["ids"]
     done = s.dispatch("runs.gc", older_than="30d")
-    assert done.report["removed"] == 1
-    assert a.run_id not in {r["run_id"] for r in runs(s)}
+    assert done.report["removed"] == 4
+    left = runs(s, all=True)
+    # probe.ok and both gc runs (gc is recorded) are left
+    assert len(left) == 3 and a.run_id not in {r["run_id"] for r in left}
+
+
+def test_stale_running_row_is_interrupted_and_collected(s):
+    res = s.dispatch("probe.ok")
+    with RunCatalog.for_tenant(s.context) as cat:  # our own pid: alive, but 2 days old
+        cat.execute(
+            "UPDATE runs SET status = 'running', finished_at = NULL, pid = ?, "
+            "started_at = ? WHERE id = ?",
+            (os.getpid(), iso(datetime.now(UTC) - timedelta(days=2)), res.run_id),
+        )
+    assert runs(s)[0]["status"] == "interrupted"
+    assert s.dispatch("runs.gc", older_than="1d").report["removed"] == 1
+
+
+def test_doctor_reports_interrupted_runs(s, capsys):
+    res = s.dispatch("probe.ok")
+    with RunCatalog.for_tenant(s.context) as cat:
+        cat.execute("UPDATE runs SET status = 'running', pid = 0 WHERE id = ?", (res.run_id,))
+    doc = s.dispatch("runs.doctor")
+    assert doc.ok and doc.report["interrupted"] == 1 and doc.report["bytes"] > 0
+    (w,) = doc.warnings
+    assert w.code == "RUNS_INTERRUPTED" and "debox runs gc" in w.hint
+    main(["doctor"])
+    assert "runs.doctor" in capsys.readouterr().out
+
+
+def test_show_failed_run_says_details_are_not_kept(s):
+    res = s.dispatch("probe.fail")
+    assert "re-run" in show(s, res.run_id)["note"]
+    assert "note" not in show(s, s.dispatch("probe.ok").run_id)
+
+
+def test_empty_run_id_refused(s):
+    bad = s.dispatch("runs.show", run_id="  ")
+    assert bad.errors[0].code == "INVALID_PARAMS" and bad.errors[0].hint
 
 
 def test_cli_list_is_a_table(s, capsys):

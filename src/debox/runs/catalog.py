@@ -3,7 +3,8 @@
 A row is written as `running` when the run starts and updated when it ends. A process that
 dies mid-run leaves `running` behind; readers show such a row as `interrupted` once its
 process (`pid`) is gone. Failed runs keep error codes and categories only: messages and
-hints can quote values. Params arrive sanitized from the Dispatcher."""
+hints can quote values, and only the handler's scalar `history_keys` of a report arrive
+(as `summary`). Params arrive sanitized from the Dispatcher."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from debox.contracts import DispatchResult, Issue
@@ -41,7 +42,8 @@ MIGRATIONS = (
     CREATE INDEX runs_parent ON runs (parent_run_id)
     """,
 )
-MAX_JSON_BYTES = 64 * 1024  # a stored report or params larger than this keeps a marker only
+MAX_JSON_BYTES = 64 * 1024  # stored params larger than this keep a marker only
+STALE = timedelta(hours=24)  # a `running` row this old counts as interrupted
 
 
 class RunCatalog(Catalog):
@@ -111,7 +113,7 @@ class RunHistory:
     def finished(self, result: DispatchResult) -> None:
         body = {
             "status": result.status.value,
-            "report": _fit(dict(result.report)),
+            "summary": dict(result.report),  # the Dispatcher kept short scalars only
             "warnings": _codes(result.warnings),
             "errors": _codes(result.errors),
             "metrics": dict(result.metrics),
@@ -137,13 +139,12 @@ class RunHistory:
 
 
 def status_of(row: Mapping[str, Any]) -> str:
-    """The stored status, or `interrupted` for a `running` row whose process is gone.
-
-    shortcut: a reused pid makes a dead run look `running`; record the process start time
-    too if that shows up in practice."""
-    if row["status"] == "running" and not pid_alive(row["pid"] or 0):
-        return "interrupted"
-    return row["status"]
+    """The stored status, or `interrupted` for a `running` row whose process is gone or
+    that started over 24h ago (a reused pid, or a finish that could not be written)."""
+    if row["status"] != "running":
+        return row["status"]
+    old = datetime.fromisoformat(row["started_at"]) < datetime.now(UTC) - STALE
+    return "interrupted" if old or not pid_alive(row["pid"] or 0) else "running"
 
 
 def pid_alive(pid: int) -> bool:
@@ -152,13 +153,20 @@ def pid_alive(pid: int) -> bool:
         return False
     if sys.platform == "win32":
         import ctypes
+        from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             return ctypes.get_last_error() == 5  # access denied: it exists
         try:
-            code = ctypes.c_ulong()
+            code = wintypes.DWORD()
             ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
             return bool(ok) and code.value == 259  # STILL_ACTIVE
         finally:

@@ -27,12 +27,15 @@ required values are asked for (choices numbered, secrets hidden); a secret flag 
 name arguments will accept `@last` once artifacts exist.
 
 **Run history:** every operation run in a tenant is recorded in its `catalogs/runs.sqlite`
-(params with secrets and bind values redacted; failures keep error codes only, never
-messages). A run whose process died shows as `interrupted`.
+(params with secrets, bind values and task arguments redacted). Results are not kept:
+only the status, error codes, artifacts and a few counts the operation chooses; never
+messages, file lines or paths. A run whose process died, or that has run for over 24h,
+shows as `interrupted`; `debox doctor` counts them.
 
 ```sh
-uv run debox runs list                       # newest first: status, start, duration
-uv run debox runs list storage --status failed --since 2d   # operation prefix, filters
+uv run debox runs list                       # top-level runs, newest first, with child counts
+uv run debox runs list --all                 # child runs too
+uv run debox runs list storage --failed --since 2d   # operation prefix, filters
 uv run debox runs show @last-run             # params, result codes and child runs as a tree
 uv run debox runs gc --older-than 90d --dry-run
 ```

@@ -274,6 +274,7 @@ class Create(_Storage):
     """Create a scope (folder, lake or project); returns its folder path."""
 
     name = "storage.create"
+    history_keys = ("kind", "scaffold_commit", "adopted")
     params_cls = CreateParams
 
     def run(self, cat, files, p, r):
@@ -574,6 +575,7 @@ class Trash(_Storage):
     """Move a file, folder or whole scope to the trash; prints the restore command."""
 
     name = "storage.trash"
+    history_keys = ("trash_id", "kind", "bytes", "dry_run")
     params_cls = TrashParams
 
     def run(self, cat, files, p, r):
@@ -594,6 +596,7 @@ class Restore(_Storage):
     """Put a trashed item back where it was (or under --as NAME)."""
 
     name = "storage.restore"
+    history_keys = ("trash_id", "kind")
     params_cls = RestoreParams
 
     def run(self, cat, files, p, r):
@@ -625,6 +628,7 @@ class Gc(_Storage):
     """Empty trash items older than --older-than (default: trash_days from the config)."""
 
     name = "storage.gc"
+    history_keys = ("total_bytes", "dry_run")
     params_cls = GcParams
 
     def run(self, cat, files, p, r):
@@ -637,6 +641,7 @@ class Search(_Storage):
     show their lines."""
 
     name = "storage.search"
+    history_keys = ("truncated",)
     params_cls = SearchParams
     safety_tier = "S0"
 
@@ -660,6 +665,7 @@ class CopyIn(_Storage):
     """Copy a file or folder from another scope or from outside into a scope."""
 
     name = "storage.copy_in"
+    history_keys = ("files", "bytes", "classification")
     params_cls = CopyInParams
 
     def run(self, cat, files, p, r):
@@ -698,7 +704,8 @@ class RunParams(Params):
     )
     args: list[str] = field(
         default_factory=list,
-        metadata={"help": 'Extra arguments for the task, e.g. ["--day", "1"].'},
+        # secret: arguments can carry passwords; run history stores them redacted
+        metadata={"help": 'Extra arguments for the task, e.g. ["--day", "1"].', "secret": True},
     )
 
 
@@ -814,6 +821,7 @@ class Run(_Project):
     """Run a project task in the project's uv environment with a clean environment."""
 
     name = "storage.run"
+    history_keys = ("task", "exit_code")
     params_cls = RunParams
 
     def run(self, cat, files, p, r):

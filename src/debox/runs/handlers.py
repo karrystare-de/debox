@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
+from debox.contracts import Issue
 from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
@@ -15,7 +16,8 @@ from debox.runs.catalog import RunCatalog, iso, status_of
 from debox.runtime import Handler, Outcome, Request
 
 RunStatus = Literal["running", "interrupted", "success", "partial", "failed", "cancelled"]
-LIVE = ("running", "interrupted")  # both stored as `running`; told apart by the pid
+LIVE = ("running", "interrupted")  # both stored as `running`; told apart by pid and age
+LARGE_BYTES = 256 * 1024 * 1024  # doctor suggests gc above this history size
 
 
 def _limit(default: int) -> Any:
@@ -29,9 +31,11 @@ class ListParams(Params):
         metadata={"help": "Operation or prefix, e.g. storage.trash.", "positional": True},
     )
     status: RunStatus | None = field(default=None, metadata={"help": "Only this status."})
+    failed: bool = field(default=False, metadata={"help": "Only failed runs (--status failed)."})
     since: str | None = field(
         default=None, metadata={"help": "Started within an age (1h, 2d) or after an ISO time."}
     )
+    all: bool = field(default=False, metadata={"help": "Also list child runs."})
     limit: int = _limit(50)
 
 
@@ -107,13 +111,14 @@ def _line(row: dict[str, Any]) -> dict[str, Any]:
         "status": status,
         "started": _local(row["started_at"]),
         "duration": _duration(row, status),
-        "parent": row["parent_run_id"],
     }
 
 
 def find(cat: RunCatalog, run_id: str) -> dict[str, Any]:
     """A run by its id or a unique first part of it (ids are upper case)."""
     key = run_id.strip().upper()
+    if not key:
+        raise _invalid("run_id is empty", "Pass a run id (debox runs list) or @last-run.")
     if row := cat.one("SELECT * FROM runs WHERE id = ?", (key,)):
         return row
     rows = cat.rows(
@@ -158,24 +163,35 @@ class ListRuns(_Runs):
 
     def run(self, cat, p):
         _check_limit(p.limit)
+        if p.failed and p.status not in (None, "failed"):
+            raise _invalid(f"--failed and --status {p.status} disagree", "Pass one of them.")
+        status = "failed" if p.failed else p.status
         where, args = [], []
+        if not p.all:
+            where.append("parent_run_id IS NULL")
         if p.operation:
             where.append("substr(operation, 1, ?) = ?")
             args += [len(p.operation), p.operation]
-        if p.status:
+        if status:
             where.append("status = ?")
-            args.append("running" if p.status in LIVE else p.status)
+            args.append("running" if status in LIVE else status)
         if p.since:
             where.append("started_at >= ?")
             args.append(_since(p.since))
-        sql = "SELECT * FROM runs" + (" WHERE " + " AND ".join(where) if where else "")
+        sql = (
+            "SELECT *, (SELECT count(*) FROM runs c WHERE c.parent_run_id = runs.id) AS children"
+            " FROM runs" + (" WHERE " + " AND ".join(where) if where else "")
+        )
         sql += " ORDER BY id DESC"  # ids are time-ordered
-        if p.status not in LIVE:  # live rows are filtered by pid below, so fetch them all
+        if status not in LIVE:  # live rows are told apart below, so fetch them all
             sql += " LIMIT ?"
             args.append(p.limit)
-        lines = [_line(r) for r in cat.rows(sql, args)]
-        if p.status:
-            lines = [x for x in lines if x["status"] == p.status]
+        lines = [
+            {**_line(r), "children": r["children"], "parent": r["parent_run_id"]}
+            for r in cat.rows(sql, args)
+        ]
+        if status:
+            lines = [x for x in lines if x["status"] == status]
         return {"runs": lines[: p.limit]}
 
 
@@ -199,10 +215,9 @@ class Show(_Runs):
         children = []
         for k in kids:
             line = _line(k)
-            del line["parent"]
             line["operation"] = "  " * (k["depth"] - 1) + line["operation"]  # the tree
             children.append(line)
-        return {
+        report = {
             "run_id": row["id"],
             "operation": row["operation"],
             "status": status,
@@ -218,6 +233,9 @@ class Show(_Runs):
             "artifacts": json.loads(row["artifacts_json"]),
             "children": children,
         }
+        if status == "failed":
+            report["note"] = "details aren't kept in history; re-run to see the message"
+        return report
 
 
 class Recent(_Runs):
@@ -253,16 +271,70 @@ class Gc(_Runs):
     safety_tier = "S1"
     recorded = True
 
+    history_keys = ("removed", "would_remove", "older_than")
+
     def run(self, cat, p):
         cutoff = iso(datetime.now(UTC) - parse_age(p.older_than, "older_than"))
-        rows = cat.rows("SELECT id, status, pid FROM runs WHERE started_at < ?", (cutoff,))
-        ids = [r["id"] for r in rows if status_of(r) != "running"]
+        roots = cat.rows(  # top-level runs (or ones whose parent is gone) past the cutoff
+            "SELECT * FROM runs r WHERE started_at < ? AND (parent_run_id IS NULL OR NOT "
+            "EXISTS (SELECT 1 FROM runs q WHERE q.id = r.parent_run_id)) ORDER BY id",
+            (cutoff,),
+        )
+        roots = [r for r in roots if status_of(r) != "running"]
+        ids: list[str] = []
+        for r in roots:  # each with its whole subtree, so no child is left orphaned
+            ids += [x["id"] for x in cat.rows(SUBTREE, (r["id"],))]
+        report: dict[str, Any] = {"older_than": p.older_than}
         if p.dry_run:
-            return {"would_remove": len(ids), "older_than": p.older_than}
+            report["would_remove"] = len(ids)
+            if roots:
+                report["oldest"] = roots[0]["started_at"]
+                report["newest"] = roots[-1]["started_at"]
+                report["ids"] = [r["id"] for r in roots[:5]] + ["..."] * (len(roots) > 5)
+            return report
         with cat.transaction():
             for run_id in ids:
                 cat.execute("DELETE FROM runs WHERE id = ?", (run_id,))
-        return {"removed": len(ids), "older_than": p.older_than}
+        return {**report, "removed": len(ids)}
 
 
-HANDLERS = (ListRuns, Show, Recent, Gc)
+SUBTREE = (
+    "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL"
+    " SELECT r.id FROM runs r JOIN t ON r.parent_run_id = t.id) SELECT id FROM t"
+)
+
+
+class Doctor(_Runs):
+    """Check the run history: interrupted runs and its size."""
+
+    name = "runs.doctor"
+
+    def on_handle(self, request: Request) -> Outcome:
+        with RunCatalog.for_tenant(self.context.tenant) as cat:
+            total = cat.one("SELECT count(*) AS n FROM runs")["n"]
+            live = cat.rows("SELECT status, pid, started_at FROM runs WHERE status = 'running'")
+            stuck = sum(status_of(r) == "interrupted" for r in live)
+            size = sum(f.stat().st_size for f in cat.path.parent.glob(cat.path.name + "*"))
+        warnings = []
+        if stuck:
+            warnings.append(
+                Issue(
+                    "RUNS_INTERRUPTED",
+                    f"{stuck} run(s) never finished (their process ended)",
+                    "See them: debox runs list --status interrupted --all; old ones go with: "
+                    "debox runs gc",
+                )
+            )
+        if size > LARGE_BYTES:
+            warnings.append(
+                Issue(
+                    "RUNS_HISTORY_LARGE",
+                    f"the run history takes {size // (1024 * 1024)} MiB",
+                    "Remove old runs: debox runs gc --older-than 30d (try --dry-run first)",
+                )
+            )
+        report = {"total_runs": total, "interrupted": stuck, "bytes": size}
+        return Outcome(report=report, warnings=tuple(warnings))
+
+
+HANDLERS = (ListRuns, Show, Recent, Gc, Doctor)

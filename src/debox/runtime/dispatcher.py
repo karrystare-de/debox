@@ -245,7 +245,11 @@ class Dispatcher:
                 )
             result = _result(run_id, operation, outcome)
             if record:
-                note = self._record("finished", result) or note
+                kept = _for_history(result, cls.history_keys)
+                failed = self._record("finished", kept)
+                if failed:  # once more: a short lock should not leave the row `running`
+                    failed = self._record("finished", kept)
+                note = failed or note
             if note:
                 result = dataclasses.replace(result, warnings=(*result.warnings, note))
             return result
@@ -364,11 +368,17 @@ class Dispatcher:
         except Exception as exc:  # history must never break the run itself
             why = exc.code if isinstance(exc, DeboxError) else type(exc).__name__
             log.warning("run history: %s failed (%s)", event, why)
+            hint = (
+                "Another debox process is writing the run history; later runs are recorded "
+                "once it is free (see them with: debox runs list)."
+                if why == "CATALOG_BUSY"
+                else "Check free disk space and permissions of the tenant's catalogs folder; "
+                "debox doctor checks the run history."
+            )
             return Issue(
                 "RUN_NOT_RECORDED",
                 f"the operation ran, but its run history was not saved ({why})",
-                "Another debox process may be writing the run history; later runs are "
-                "recorded once it is free (see them with: debox runs list).",
+                hint,
             )
 
     # -- shutdown ---------------------------------------------------------------------
@@ -418,6 +428,19 @@ def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
         f"  {f.filename}:{f.lineno} in {f.name}" for f in traceback.extract_tb(exc.__traceback__)
     ]
     print("\n".join(lines), file=sys.stderr)
+
+
+def _for_history(result: DispatchResult, keys: tuple[str, ...]) -> DispatchResult:
+    """The result as run history may keep it: only the handler's `history_keys` of the
+    report, and only short scalars (reports can quote file lines, paths and values)."""
+
+    def short(v: Any) -> bool:
+        return (
+            v is None or isinstance(v, bool | int | float) or (isinstance(v, str) and len(v) <= 200)
+        )
+
+    report = {k: result.report[k] for k in keys if k in result.report and short(result.report[k])}
+    return dataclasses.replace(result, report=report)
 
 
 def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:

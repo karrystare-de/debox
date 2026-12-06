@@ -611,3 +611,11 @@ def test_show_project_empties_keep_types_and_print_none(d, capsys):
     out = capsys.readouterr().out
     for key in ("tasks", "secrets_requested", "secrets_approved"):
         assert f"{key}: none" in out
+
+
+def test_run_args_are_redacted_in_history():
+    from debox.core.params import parse, sanitize
+    from debox.storage.handlers import RunParams
+
+    p = parse(RunParams, {"scope": "p", "task": "t", "args": ["--password", "hunter2"]})
+    assert p.args == ["--password", "hunter2"] and sanitize(p)["args"] == "<redacted>"
