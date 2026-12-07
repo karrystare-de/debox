@@ -21,33 +21,54 @@ of processor.
 (stdlib), pyarrow (Arrow IPC), DuckDB, deltalake ≥1.7, keyring, oracledb, psycopg, paramiko,
 exchangelib, defusedxml, openpyxl, requests, cryptography, pytest, ruff.
 
-**Spec:**
-- `docs/superpowers/specs/2026-12-06-runtimes-design.md`: runtimes, tickets, the worker,
-  storage kinds, the `runtimes` module and cursors.
-- `docs/superpowers/specs/2026-12-06-plugins-design.md`: processors, data flows, verbs,
-  FileSource and FileTarget, each plugin, and kits.
-- `docs/superpowers/specs/2026-12-07-projects-design.md`: projects as a Makefile.
-- `docs/superpowers/specs/2026-12-06-foundation-design.md`: still holds for everything the
-  three above don't change.
-- Phase 9 also uses `docs/superpowers/specs/2026-12-06-pipeline-design.md` and
-  `docs/superpowers/plans/2026-12-06-pipeline.md`.
+**Spec:** `docs/superpowers/specs/2026-12-08-debox-design.md`, the one design. It merged the
+foundation, pipeline, runtimes, plugins and projects designs on 2026-12-08; below, "the
+design" means it.
 
-This plan replaces Tasks 14–37 of `docs/superpowers/plans/2026-12-06-foundation.md`. Phases
-1–3 of that plan are done. Task numbers here are this plan's own. When a task says "the old
-Task N", read that task in the foundation plan, which keeps it for reference.
+Phases 1–3 were built from an earlier plan, now removed:
+`git show c2b9c7d:docs/superpowers/plans/2026-12-06-foundation.md` (the pipeline plan
+likewise). Task numbers here are this plan's own.
 
 ## Global Constraints
 
-Everything in the foundation plan's Global Constraints still holds. That covers:
-- reference behaviour from `git show dc3289409f21:<path>`;
-- the layout, the name rules, params and configs;
-- secrets, classification, platforms;
-- testing, lint, commits (`git -c user.name=Claude -c user.email=noreply@anthropic.com commit`,
-  messages ending `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`) and QoL.
-
-Additions:
+- **Reference behaviour:** the old code is the reference for behaviour the design names but
+  doesn't restate (`git show dc3289409f21:src/debox/...`, the last commit before the rewrite merged;
+  tasks write it `main:src/debox/...`). Port it to the new shape; don't reinvent it.
 - **Branches:** each PR below gets its own branch from `main` and merges back through a PR.
   Each merge needs the owner's OK.
+- **Layout:** `DEBOX_HOME/tenants.sqlite`, plus
+  `DEBOX_HOME/tenants/<t>/{catalogs/<module>.sqlite, files/, temp/}`. Folders are created at
+  mode 0700 and catalog files at 0600.
+- **Name rule:** tenant, lake, table and environment names match `^[a-z0-9][a-z0-9_-]{0,99}$`.
+  Scope segments match `^[a-z0-9][a-z0-9_.-]{0,99}$`, at most 8 deep, with Windows reserved
+  names refused.
+- **Params and configs:** every operation takes keyword-only `Params`, refused with
+  `INVALID_PARAMS` on unknown, missing or mistyped keys. Every module and engine has a frozen
+  `kw_only` `Config`. There is no settings file.
+- **Secrets:** no credentials, connection strings or bound values in results, messages, run
+  history or logs.
+- **Classification:** levels are `public < internal < confidential < restricted`. Writes
+  refuse stricter data with `CLASSIFICATION_BLOCKED`, unless that call passes
+  `allow_classification`.
+- **Platforms:** Linux, macOS and Windows. Use `pathlib`, explicit `encoding="utf-8"`, atomic
+  writes (stage, then `os.replace`), and close DuckDB and SQLite handles before deleting files.
+- **Testing:**
+  - TDD: write the failing test first.
+  - Tests live in `tests/unit/<module>/`, and a plugin's in `plugins/<name>/tests/`.
+  - Locally, run only the affected tests: `uv run pytest -m "not integration and not e2e"
+    $(uv run python scripts/affected_tests.py)`, and `uv run pytest -m e2e` on its own. CI
+    runs the full suite.
+  - Never loosen a test.
+- **Lint:** `uv run ruff check . && uv run ruff format --check .`, which also covers README
+  code blocks.
+- **Commits:** `git -c user.name=Claude -c user.email=noreply@anthropic.com commit`, with
+  messages ending in `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Stage named
+  files only, and never commit `docs/proposal/python-connector-query-workflow.md` or
+  `.superpowers/`.
+- **Docs:** the README, the help text and the plan checkbox change in the same PR as the
+  behaviour.
+- **QoL is a requirement** (owner: personal use, as many QoL features as possible). Every task
+  meets the QoL baseline below, and every review reports missing QoL as a finding.
 - **Plugins:**
   - layout `plugins/<name>/` with package `debox-<name>` and import name `debox_<name>`;
   - base dependency: debox only;
@@ -66,10 +87,13 @@ Additions:
   - Extras that can't be installed together are declared in `[tool.uv] conflicts`.
   - CI installs them in groups instead of `--all-extras`.
 - **Import boundary:**
-  - A plugin imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`.
+  - A module or plugin imports only itself, `debox.core.*`, `debox.runtime` and
+    `debox.contracts`. It reaches another module through child dispatch, never by import.
   - Drivers (`oracledb psycopg paramiko exchangelib keyring deltalake duckdb`) are imported
-    only under `debox_<name>/types/<engine>/`, and lazily.
-  - The main package imports `keyring` only in `vault/types/keyring/`.
+    only under `<module>/types/<engine>/` (in a plugin, `debox_<name>/types/<engine>/`), and
+    lazily.
+  - The main package imports `keyring` only in `vault/types/keyring/`. `deltalake` and
+    `duckdb` are imported only in `dataset` and `pipeline`.
   - `debox.cli`, `debox.api`, `debox.session`, `debox.modules`, `debox.worker` and
     `debox.testing` may import a plugin's `MODULE`, `cli` and `facade`.
 - **One gate:**
@@ -80,20 +104,27 @@ Additions:
 - **Storage manages files and folders only.** Processors (plugins and kits) never pick where a
   file lives. Every write goes through storage.
 - **Pipelines are a catalog of DAGs run by hand (owner).** No scheduler.
-- **Error codes:** use the ones the specs name, upper case, each with a `hint`.
+- **Error codes:** use the ones the design names, upper case, each with a `hint`.
 
 ## QoL baseline (every operation; reviews flag gaps)
-1. Every error says how to fix it (`hint`, close-name suggestions).
-2. Defaults for everything optional.
-3. Missing required params are prompted for in a terminal; a non-terminal caller gets
-   `INVALID_PARAMS` with the hint.
-4. `--json` everywhere. Plain output is a short table or `key: value` lines.
-5. Shell completion, with name completion through each field's `complete` artifact type.
-6. `@last` and `@last-run`.
-7. Notebook niceties: `_repr_html_`, `to_arrow()` and `to_pandas()`, and real facade
-   signatures and docstrings.
-8. `dry_run=True` on every S1+ operation that changes or deletes several things.
-9. `debox doctor` includes the module's `doctor`.
+1. Every error says how to fix it. `HandlerError` has a `hint`, which the CLI prints (for
+   example "Run: debox tenant create NAME"). Close names get "Did you mean `orders`?" from
+   `difflib.get_close_matches` over the valid names.
+2. Defaults for everything optional. The current tenant comes from `DEBOX_TENANT` or the only
+   tenant, and the CLI never requires a flag that has a sensible default.
+3. Missing required params are prompted for in a terminal, with choices listed when the field
+   is a `Literal` or a known name; a non-terminal caller gets `INVALID_PARAMS` with the hint.
+4. `--json` everywhere, printing the result contract. Plain output is a short table or
+   `key: value` lines, never a raw dict.
+5. Shell completion (`debox completion bash|zsh|powershell`, through the hidden
+   `debox _complete`), with name completion through each field's `complete` artifact type.
+6. `@last` (the last artifact of that type this tenant touched) and `@last-run`.
+7. Notebook niceties: `_repr_html_`, `to_arrow()` and `to_pandas()` (pandas only if
+   installed), and real facade signatures and docstrings, so `?` and tab completion work in
+   Jupyter.
+8. `dry_run=True` on every S1+ operation that changes or deletes several things; it reports
+   what it would do.
+9. `debox doctor` includes the module's `doctor` and prints one summary with fixes.
 
 ## Review Focus
 1. **Two sessions make their first runtime call at the same moment.** `default` must be built
@@ -137,7 +168,7 @@ Additions:
   (validate it in `register`).
 - Create:
   - `plugins/README.md`: the authoring guide (layout, light part, features, `runs_in`,
-    `plan()`, the verbs, tests), from the plugins spec's "Rules every plugin follows";
+    `plan()`, the verbs, tests), from the design's "Rules every plugin follows";
   - `plugins/echo/`: `pyproject.toml` (`debox-echo`, empty `run` extra,
     `[tool.debox] internal = true`), `src/debox_echo/{__init__,params,handlers}.py`,
     `tests/test_echo.py`.
@@ -438,7 +469,7 @@ fake `vault` and a fake `storage` module).
     value (an Arrow table, or a `Cursor`) instead of `Rows` or `Item`.
   - **`Dispatcher.next_batch(cursor_id: str, size: int | None = None) -> DispatchResult`** and
     **`Dispatcher.close_cursor(cursor_id) -> DispatchResult`** go to the executor and are not
-    recorded as runs (see the runtimes spec, "Cursors": `next_batch` and `close_cursor`).
+    recorded as runs (see the design, "Cursors (`fetch_many`)": `next_batch` and `close_cursor`).
     An unknown id gives `CURSOR_NOT_FOUND`.
   - **The cursor's run** is recorded when it opens and finished when it closes, with metrics
     `rows` and `batches`.
@@ -963,7 +994,7 @@ returning the runtime held by a use lock (`Ready.lock`, released once); `runtime
 --expires-after DAYS` (`env_add` now takes `0` to clear the expiry); and `debox.core.locks`
 (`try_lock`, moved out of storage). It has the first 12 tests above and
 `test_expiry_set_after_a_failed_create` (`test_select.py`), plus `test_locks.py` (threads and
-processes). Its decisions are in the spec, "Settled when it was built (Task 15a)".
+processes). Its decisions are in the design, "Settled when it was built (Task 15a)".
 
 *15b landed* (commit `Run calls in runtimes through the worker`, after its carries):
 `executor.py` (`RuntimeExecutor(context)`, wired as the runtimes module's `executor=`) runs a
@@ -983,7 +1014,7 @@ reaches the real Python behind a venv launcher; the channel bounds every wait
 (`WORKER_NOT_EXITED`) and kills a worker whose channel fails; the worker loop is
 `serve(channel_in, channel_out)`, its stderr is copied to main's, and `DEBOX_DEBUG` reaches it
 as `--debug`; tickets name main's plugin versions; and `ensure_runtime` checks drift before
-the change lock. The decisions are in the spec, "Settled when it was built (Task 15b)".
+the change lock. The decisions are in the design, "Settled when it was built (Task 15b)".
 
 *15c landed* (commit `Keep a fetch_many cursor open in its runtime's worker`, after its
 carries): a cursor in a runtime keeps its worker, its `Ready.lock` and its temp scope until it
@@ -1001,7 +1032,7 @@ closes wait for its answer. Its tests are `test_cursors.py` (with
 `test_idle_cursor_closed_and_effects_applied` and `test_abandoned_cursor_frees_runtime`, and
 one real `python -m debox.worker` cursor). The carries landed with it: a report's shape comes
 from the handler's own keys (`DispatchResult.executor_keys`), the echo source plans its
-`register` as a deferred effect, and `CURSOR_NOT_READY` is gone. The decisions are in the spec,
+`register` as a deferred effect, and `CURSOR_NOT_READY` is gone. The decisions are in the design,
 "Settled when it was built (Task 15c)". For Task 16: `reset` and `remove` change a runtime
 through `RuntimeChanges.change`, which takes its change lock, and `remove` also deletes its
 lock folder, `temp/runtimes/NAME/`.
@@ -1035,7 +1066,7 @@ lock folder, `temp/runtimes/NAME/`.
   - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
   - **Rule for the first plugin that starts processes** (none does: Task 16b searched
     `plugins/` and found none): on POSIX a process the worker leaves running after a normal
-    exit survives the call (the spec, "What a call started, by OS"). That plugin's own task
+    exit survives the call (the design, "What a call started, by OS"). That plugin's own task
     owns the change: `doctor` or `explain` says so for its operations, or the executor ends the
     worker's group after a normal exit too, in a way macOS supports (no `os.waitid`).
   - **The end-to-end test:**
@@ -1071,7 +1102,7 @@ Its tests are `test_reset_restarts_expiry`, `test_default_cannot_be_removed`,
 `test_runtime_names_complete`, `test_list_shows_each_runtime_size_from_storage` and
 `test_show_lists_recent_runs_of_that_runtime_only` (`test_maintenance.py`, with one test per
 remove carry, a busy runtime, a remove that fails part-way, gc skipping a busy runtime and the
-store-wheel gc). The decisions are in the spec, "Settled when it was built (Task 16a)".
+store-wheel gc). The decisions are in the design, "Settled when it was built (Task 16a)".
 Its review's fix round 1 added: the row marked `broken` (`REMOVING`) before the trash, a store
 wheel's grace period (`fetched_at` in `store.toml`, `keep_days` from `keep_unused_days`), gc's
 re-check before it drains, `check`/`test` reading the row under their lock, `--where
@@ -1091,7 +1122,7 @@ no longer accepts exit 5, `test_affected_core_change_runs_all` passes `exists=`,
 check lines run `-m "not integration and not e2e"`, with `pytest -m e2e` on its own. Its tests
 are `test_explain.py` (with `test_explain_shows_names_never_values`), `test_doctor.py` (with
 `test_doctor_reports_with_fixes`), the planner's and storage's new cases, and the e2e test.
-The decisions are in the spec, "Settled when it was built (Task 16b)".
+The decisions are in the design, "Settled when it was built (Task 16b)".
 
 ---
 
@@ -1100,32 +1131,48 @@ The decisions are in the spec, "Settled when it was built (Task 16b)".
 ### Task 17: Vault per tenant, connector configs, environments and planner answers
 
 **Files:** Create `src/debox/vault/{__init__,catalog,profiles,portable,handlers}.py` and
-`src/debox/vault/types/keyring/store.py`, ported from `main:src/debox/vault/`; Modify
-`src/debox/modules.py` and the planner tests; Test: `tests/unit/vault/test_profiles.py`,
-`test_environments.py`, `test_portable.py`, `test_planner_vault.py`. Use an in-memory fake
-keyring.
+`src/debox/vault/types/keyring/store.py` (the only file that imports `keyring`), ported from
+`main:src/debox/vault/`; Modify `src/debox/modules.py` and the planner tests; Test:
+`tests/unit/vault/test_profiles.py`, `test_environments.py`, `test_portable.py`,
+`test_planner_vault.py`. Use an in-memory fake keyring, never the real keychain.
 
 **Interfaces:**
-- **As in the foundation plan's old Task 14:** `VaultConfig`, add, edit, show, list,
-  archive, the environment rule, `secret_env`, export and import.
-- **Changed:**
-  - **Connector values:** `vault.add` and `vault.edit` check them through
-    `<module>.connector_schema(platform)`. The module is found from `connector_configs` in
-    `dispatcher.modules()`.
-  - **`vault.test(name)`** child-dispatches `<module>.probe(profile=name)`, which runs in a
+- **`VaultConfig(ModuleConfig)`:**
+  `classification_by_environment={"prod":"confidential","uat":"internal","dev":"internal"}`.
+- **Profiles:**
+  - `vault.add(name, platform, settings={}, secret=None, environment=None, connector={},
+    classification=None)`; a missing `secret` is prompted for in a terminal;
+  - `vault.edit`, `vault.show` (never secrets), `vault.list(environment=None)` and
+    `vault.archive`;
+  - `vault.test(name)` child-dispatches `<module>.probe(profile=name)`, which runs in a
     runtime.
-  - **The answer contract the planner relies on:**
-    - `vault.resolve(name) -> {platform, settings, connector, classification, environment}`;
-    - `vault.secret(name) -> {secret}`;
-    - both are child-only (`CHILD_ONLY` at the top level).
-  - **The environment rule applies at plan time:** a wrong environment fails the call with
-    `PROFILE_WRONG_ENVIRONMENT` before any worker starts.
+- **Connector configs:** each engine module registers its `ConnectorConfig` classes in its
+  `ModuleSpec.connector_configs: Mapping[platform, type[ConnectorConfig]]`. `vault.add` and
+  `vault.edit` check `connector` values through `<module>.connector_schema(platform)` (S0),
+  never by importing the module. The module is found from `connector_configs` in
+  `dispatcher.modules()`.
+- **The answer contract the planner relies on:**
+  - `vault.resolve(name) -> {platform, settings, connector, classification, environment}`;
+  - `vault.secret(name) -> {secret}`: engines get secrets only through it, and secrets never go
+    in reports;
+  - both are child-only (`CHILD_ONLY` at the top level).
+- **The environment rule:**
+  - a session environment E allows profiles tagged E or untagged;
+  - with no environment, only untagged profiles resolve;
+  - otherwise the call fails with `PROFILE_WRONG_ENVIRONMENT`, with the hint
+    `--environment <tag>`;
+  - it applies at plan time: a wrong environment fails the call before any worker starts.
+- **`vault.secret_env(names: Mapping[str, str])`:** child-only, for `storage.run`.
+- **Portable:** `vault.export(path, passphrase)` and `vault.import_(path, passphrase)`. Port
+  the encryption format from `main`.
 
 - [ ] Step 1: Write the tests.
-  - From the old Task 14:
+  - Profiles, environments and portability:
     - `test_profile_secret_never_in_output_or_runs`;
-    - `test_connector_values_validated_via_schema_op`;
-    - `test_environment_resolution_matrix`;
+    - `test_connector_values_validated_via_schema_op` (a fake engine module);
+    - `test_environment_resolution_matrix`: tagged and untagged profiles against E and no
+      environment. An environment-less session asking for a `prod`-tagged profile is refused
+      with `PROFILE_WRONG_ENVIRONMENT`, and the hint names the `--environment` flag;
     - `test_resolve_child_only`;
     - `test_keyring_namespace_per_tenant`;
     - `test_export_import_round_trip`;
@@ -1163,7 +1210,9 @@ Each new plugin from here on is:
     `dataset`.
   - **Runs in a runtime:**
     - `dataset.write(table, value, mode="append"|"overwrite"|"merge", keys=(),
-      dry_run=False, allow_classification=None)`. Its plan:
+      dry_run=False, allow_classification=None)`. `table` is `alias.name`, and the value is
+      a Table or a RecordBatchReader. Overwrite uses `schema_mode="overwrite"`. A schema
+      mismatch gives `SCHEMA_MISMATCH`, with the hint to use overwrite. Its plan:
       - `ask storage.show` (the lake's classification);
       - `ask storage.path(lake, name, write=True)`, except in dry run;
       - `ask dataset.contract_rules(table)`;
@@ -1177,10 +1226,11 @@ Each new plugin from here on is:
     latest version).
 
 - [ ] Step 1: Write the tests.
-  - From the old Task 15: `test_write_append_overwrite_versions`, `test_write_batches`,
+  - Ported cases: `test_write_append_overwrite_versions`, `test_write_batches`,
     `test_schema_mismatch_hint`, `test_classification_blocked`,
-    `test_drop_and_restore_via_storage`, `test_non_owner_cannot_write_lake_folder`,
-    `test_windows_busy_drop`.
+    `test_drop_and_restore_via_storage`, `test_non_owner_cannot_write_lake_folder`.
+  - `test_windows_busy_drop`: dropping a table while a Delta handle is open gives a typed
+    `RESOURCE_BUSY`, not a crash, and the drop succeeds once the handle closes.
   - `test_write_plans_path_contract_and_register`: `runtimes.explain` lists them.
   - `test_dry_run_write_has_no_write_answer`.
   - `test_new_table_artifact_registered_via_effect`.
@@ -1202,8 +1252,9 @@ Each new plugin from here on is:
   - DuckDB spills into the ticket's temp scope.
 - **QoL:** an unknown table gets a "did you mean" hint.
 
-- [ ] Step 1: Write the tests (from the old Task 16).
-  - `test_single_select_enforced`, including the multi-statement exploit from #104.
+- [ ] Step 1: Write the tests.
+  - `test_single_select_enforced` (the statement type is checked), including the
+    multi-statement exploit from #104.
   - `test_result_classification_strictest`.
   - `test_read_text_refused_by_sandbox`.
   - `test_spill_in_temp_scope`.
@@ -1213,8 +1264,10 @@ Each new plugin from here on is:
 
 ### Task 20: Rules, profile, check, reconcile
 
-**Files:** `plugins/dataset/src/debox_dataset/{rules,reconcile}.py` (port as the old Task 17
-says, with the stash fixes); Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`.
+**Files:** `plugins/dataset/src/debox_dataset/{rules,reconcile}.py`, ported from
+`main:src/debox/lake/rules.py` and `reconcile.py` as merged in #104, with the fixes from the
+stashed `lake.reconcile` branch (view names, temp names, finite tolerance, `TABLES_DIFFER`);
+Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`.
 
 **Interfaces:**
 - **Run in a runtime:**
@@ -1226,8 +1279,9 @@ says, with the stash fixes); Test: `plugins/dataset/tests/test_rules.py`, `test_
   They return reports, not data.
 - **Rules from a file:** `dataset.read_rules(scope, path)` is hidden, child-only and runs in
   main. `check`'s plan asks it for the rules file's parsed rules.
-- **The rule types:** the ten, each with a `level`. Duplicate keys count as a difference for
-  `TABLES_DIFFER`.
+- **The rule types:** the ten (`not_null unique accepted_values range relationship freshness
+  sql row_count columns expect`), each with a `level`. Duplicate keys count as a difference
+  for `TABLES_DIFFER`.
 
 - [ ] Step 1: Write the tests. Port them from `main` and the stash, then add:
   - `test_duplicate_keys_differ`;
@@ -1243,20 +1297,26 @@ says, with the stash fixes); Test: `plugins/dataset/tests/test_rules.py`, `test_
 - **Run in main:**
   - `dataset.annotate(table, note)` and
     `dataset.contract(table, rules=None, rules_file=None, clear=False)`, kept in
-    `DatasetCatalog`;
+    `DatasetCatalog` (tables `notes(table PK, note, updated_at)` and
+    `contracts(table PK, rules_json, updated_at)`);
   - `dataset.contract_rules(table)`: S0, hidden, child-only;
   - `dataset.doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN`. It
     child-dispatches `dataset.inspect_tables(lake)`, a hidden runtime operation that runs the
-    Delta checks.
+    Delta checks (stray entries, bad tables, `lake.toml` drift).
 - **`dataset.show(table)`** now also plans the note and the contract (`ask`), and shows them.
 - **The contract is checked in the runtime** on every write, against the table as it would be
   after the write:
-  - a failed error-level rule gives `CONTRACT_FAILED`, and nothing is written;
-  - a failed warn-level rule gives `CONTRACT_WARNING`.
+  - append: existing plus new; overwrite: new; merge: the merged result;
+  - a failed error-level rule gives `CONTRACT_FAILED` ("<n> contract rule(s) failed on
+    <table>: <types>"), with the verdicts in the report, and nothing is written;
+  - a failed warn-level rule gives `CONTRACT_WARNING`;
+  - `dataset.write(dry_run=True)` evaluates the contract only.
 
 - [ ] Step 1: Write the tests.
-  - From the old Task 18:
-    - `test_append_duplicate_in_existing_refused_version_unchanged`;
+  - Contract cases:
+    - `test_append_duplicate_in_existing_refused_version_unchanged`: a `unique` contract,
+      and the duplicate sits in the existing rows, not the new batch. The write is refused
+      with `CONTRACT_FAILED`, and the Delta version is unchanged;
     - `test_warn_rule_writes_with_warning`;
     - `test_overwrite_checks_new_only`;
     - `test_drop_removes_note_and_contract`;
@@ -1720,14 +1780,19 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
 
 ## Phase 9: pipeline (PRs 9a, 9b, 9c, 9d)
 
-### Tasks 36–48: The pipeline
+PRs: 9a covers Tasks 36–39, 9b Tasks 40–42, 9c Tasks 44–48, and 9d Task 49. Task 43 is
+dropped.
 
-**Source:** pipeline plan Tasks 7–19 (`docs/superpowers/plans/2026-12-06-pipeline.md`), in
-that order, with these substitutions applied to every one of them.
+A pipeline helps with data. It chains processors (module operations and kits) in a saved,
+reviewable JSON document, and shapes the data between them. Every step is also a direct
+function on an Arrow table. It replaces main's `mapping.*`.
+
+**Rules for every task in this phase:**
 - **Package:** the plugin is `plugins/pipeline/` (`debox-pipeline`, `debox_pipeline`).
   - Its `run` extra holds pyarrow, duckdb and defusedxml.
   - Its catalog is `PipelineCatalog`.
-  - Documents are files in the `pipeline` scope.
+  - Documents are files in the `pipeline` scope, and so are the run folders,
+    `runs/<run_id>/`.
 - **A catalog of DAGs, run by hand (owner).**
   - The list, chain and handle forms all save one DAG.
   - Saved pipelines run only when the owner runs them (`debox pipeline run NAME`, `p.run()`).
@@ -1735,12 +1800,13 @@ that order, with these substitutions applied to every one of them.
 - **Runs in main:**
   - `save`, `load`, `list`, `show` (the step graph as text) and `diff`;
   - `record_run`: hidden, the deferred bookkeeping target;
-  - the direct functions (`pipeline.trim(table)` and the like).
+  - the direct functions (`pipeline.trim(table)` and the like), through `pipeline.step`.
 
   The direct functions' DuckDB code lives in `debox_pipeline/types/duckdb/` and is imported
   lazily, so the light part stays driver-free.
 - **`pipeline.run(name, rev=None, vars={}, dry_run=False)` runs in a runtime.** Its `plan()`
-  walks the saved document, as the plugins spec's table says:
+  walks the saved document, as the design's table under "Running a pipeline: `pipeline.run`" says. Task 41 builds the plan, and
+  the step tasks add their rows (lake read and `write`: Task 39; `source` and `api`: Task 42):
 
   | Step | Plans |
   |---|---|
@@ -1752,11 +1818,27 @@ that order, with these substitutions applied to every one of them.
   | lookups in expressions | `ask lookups.get` |
   | bookkeeping | `defer pipeline.record_run`, `defer artifacts.link(type=produced_by)` |
 
-  Pipeline plan Part D (sources) is built here, inside Task 47's step catalogue.
+  The sources are built in Task 42, with the core steps.
 - **The gates:**
+  - every operation is a handler reached through the Dispatcher, the direct functions
+    included; the CLI holds no logic;
+  - lakes change only through `dataset.write`, `dataset.drop`, `dataset.contract` and
+    `dataset.annotate`, and contracts can't be bypassed;
   - rules are checked by child calls to dataset, never imported;
   - the expression DSL is ported into `debox_pipeline/dsl.py`;
-  - pipeline plan Task 14 (retire mapping) is dropped.
+  - a pipeline is strictly local. Only `source` and `api` steps reach external systems, and
+    files are read through the files plugin. Slices and variables never reach a source query,
+    and source binds are saved constants or `p.run` scalar overrides.
+- **Nothing is held in memory between steps.** Each step's output is
+  `runs/<run_id>/<step-id>.parquet`, and memory holds
+  `StepRef(path, schema, rows, classification)`.
+- **DuckDB runs sandboxed:** `enable_external_access=false`, autoload and autoinstall off,
+  `allowed_directories` = the run folder only, and `temp_directory` inside it. DuckDB handles
+  are released before a run folder is deleted (Windows).
+- **Classification:** the strictest input classification travels to every step output. A
+  saved document never stores `allow_classification`.
+- **No secrets:** no credentials, connection strings or bound values in reports, errors, run
+  history, logs or saved pipeline documents.
 - **Config, artifacts and QoL:**
   - `PipelineConfig(dry_run_rows=1000, keep_failed_days=7)`;
   - pipelines are artifacts, and runs link `produced_by`;
@@ -1764,10 +1846,462 @@ that order, with these substitutions applied to every one of them.
   - `p.dry_run()` renders a per-step table in Jupyter;
   - `debox pipeline run @last`.
 
-- [ ] Each task follows its pipeline-plan steps with the substitutions.
-  - PR 9a: DSL, document, catalog, runner.
-  - PR 9b: builder, handlers, core steps, sources.
-  - PR 9c: merge, shape, slices, JSON, XML.
+**Review focus (pipeline):**
+1. **A run that fails mid-way on Windows.** The run folder must be kept and its DuckDB
+   connection closed, and a later prune must remove old folders without `PermissionError`
+   (Tasks 39 and 41).
+2. **A join of a `confidential` lake table with an `internal` one, written to an `internal`
+   lake.** It must raise `CLASSIFICATION_BLOCKED` (Task 42).
+3. **An expression using a function outside the allow-list** (`read_csv('x')`, `getvariable`,
+   a subquery, attribute access). It must raise `ExpressionError` when saved and when loaded
+   (Tasks 36 and 38).
+4. **Loading a hand-edited saved document whose sha no longer matches its file name, or that
+   has a cycle.** It must give `PIPELINE_CORRUPT` / `INVALID_PIPELINE`, not run (Task 38).
+
+### Task 36: The pipeline plugin and its expression DSL
+
+**Files:**
+- Create `plugins/pipeline/`:
+  - `pyproject.toml`: `debox-pipeline`; `run` = pyarrow, duckdb, defusedxml;
+  - `src/debox_pipeline/{__init__,configs}.py`: `MODULE` with `PipelineConfig`, no operations
+    yet;
+  - `src/debox_pipeline/dsl.py`, ported from `main:src/debox/mapping/dsl.py` and widened.
+- Modify the root `dependencies` and `src/debox/modules.py`, and generate the plugin's README,
+  as for every new plugin (Phase 6).
+- Test: `plugins/pipeline/tests/test_dsl.py`.
+
+**Interfaces:**
+- **`to_sql(expr: str, columns: Collection[str], *, variables: Mapping[str, VarKind] = {})
+  -> tuple[str, list[str]]`** returns the SQL and the names of the scalar parameters it uses,
+  in order. `VarKind = Literal["scalar", "list"]`.
+- **Variables:** `:name` becomes `$name` for a scalar. For a list it becomes
+  `(SELECT v FROM read_parquet($__list_name))`, and the runner binds that path. `x in :ids`
+  and `x in (1, 2)` are allowed.
+- **Allowed functions:** the 10 that main's mapping DSL allows, plus:
+  - strings: `lpad rpad replace regexp_extract regexp_replace split length starts_with
+    ends_with contains`, and `slice(x, start, end)` (strings and lists, 1-based inclusive like
+    DuckDB `array_slice`);
+  - numbers: `floor ceil abs power sqrt ln log10 exp safe_divide`
+    (→ `CASE WHEN b = 0 THEN NULL ELSE a / b END`);
+  - dates: `strftime date_trunc date_add date_diff extract`;
+  - conditions: `case(when, then, ..., else)`, `between`, `is_null`;
+  - hashing: `md5 sha256`;
+  - JSON: `json_get(x, path)` (→ `json_extract_string`), `to_json`, `parse_json`;
+  - lists: `list_contains list_distinct len`.
+- **Anything else** raises `ExpressionError`.
+- **Not ported:** `to_python`, which only mapping used. No other module or plugin imports the
+  DSL (the import boundary), and there is no mapping module to keep in step.
+
+- [ ] Step 1: Write the tests.
+  - `test_each_allowed_function_runs_in_duckdb`: parametrized over the allow-list, executed on
+    a one-row view.
+  - `test_scalar_variable_is_parameter`: the SQL contains `$since` and no value.
+  - `test_list_variable_is_parquet_subquery`.
+  - `test_disallowed[read_csv('x')|getvariable('a')|x.attr|lambda|(select 1)|__import__]`.
+  - `test_unknown_variable`.
+- [ ] Steps 2–5: Run `uv run pytest plugins/pipeline -q` (FAIL), implement, run again (PASS)
+  and ruff, then commit `Add the pipeline plugin and its expression DSL`.
+
+### Task 37: Document model and op registry
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/{document,ops}.py`; Test:
+`plugins/pipeline/tests/test_document.py`.
+
+**Interfaces:**
+- **`@dataclass(frozen=True) Step(id: str, op: str, inputs: tuple[str, ...], args: dict)`.**
+- **`@dataclass Document(name: str, steps: list[Step], vars: dict = {},
+  description: str | None = None, schema_version: int = 1)`,** with methods:
+  - `to_json() -> str`: canonical
+    `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)`;
+  - `sha256() -> str`;
+  - `from_json(text) -> Document`;
+  - `validate() -> None`: acyclic, inputs exist, ids unique and matching
+    `[a-z][a-z0-9_]{0,40}`, every op known, args valid per op, expressions compile against
+    the input columns known at build time (otherwise when run). It raises
+    `HandlerError(INVALID_INPUT, "INVALID_PIPELINE", ...)`;
+  - `order() -> list[Step]` (topological, stable).
+- **`ops.py`:**
+  - `@dataclass(frozen=True) Op(name, kind, arity: int | None,
+    args: dict[str, tuple[type, bool]], compile: Callable | None, run: Callable | None)`,
+    with `kind: Literal["source","sql","python","check","write","slice"]`;
+  - `OPS: dict[str, Op]`;
+  - `register(op)`.
+- **Forbidden keys** in any args: `allow_classification`, `password`, `dsn`, `connection` →
+  `INVALID_PIPELINE`.
+
+- [ ] Step 1: Write the tests.
+  - `test_round_trip_and_sha_stable`.
+  - `test_cycle_refused`.
+  - `test_unknown_input_refused`.
+  - `test_unknown_op_refused`.
+  - `test_forbidden_arg_refused` (`allow_classification`).
+  - `test_order_is_topological`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add the pipeline document model and op registry`.
+
+### Task 38: The catalog: save, load, list, show, diff
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/{catalog,store}.py`; Modify the
+plugin's `MODULE` (`owns_scope=True`, `artifact_types=("pipeline",)`; `on_init` makes the
+scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test_store.py`.
+
+**Interfaces:**
+- **`PipelineCatalog`** (`catalogs/pipeline.sqlite`) holds:
+  - `pipelines(name PK, latest_rev, created_at, updated_at, description)`;
+  - `pipeline_revisions(name, rev, sha256, path, created_at, PK(name, rev))`;
+  - the run index, which `record_run` writes (Task 41).
+- **`PipelineStore(catalog, folder)`,** where `folder` is the `pipeline` scope's path from
+  `storage.path(pipeline, write=True)`, asked as its owner:
+  - `save(doc: Document) -> dict`: writes `<name>.<sha[:12]>.json` into the scope with
+    exclusive create, then returns `{"name", "rev", "sha256", "path"}`. Saving identical
+    content returns the existing revision. A new pipeline registers a `pipeline` artifact
+    (`artifacts.register`, as owner).
+  - `load(name, rev: int | None = None) -> Document`: re-hashes the file and raises
+    `PIPELINE_CORRUPT` on a mismatch, then validates.
+  - `list() -> list[dict]` and `show(name) -> dict`, which lists revisions with step
+    summaries (op and inputs).
+  - `diff(name, a, b) -> dict`: what changed between two revisions, step by step.
+- **Names** follow the query name rule (ported from `main:src/debox/queries/`).
+
+- [ ] Step 1: Write the tests.
+  - `test_save_then_load_same_document`.
+  - `test_identical_save_reuses_revision`.
+  - `test_edited_file_is_corrupt`.
+  - `test_saved_file_holds_no_profile_secrets`: save a source step with a profile name, and
+    assert the file has no keys beyond the document's.
+  - `test_save_registers_pipeline_artifact`.
+  - `test_diff_lists_changed_steps`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add the pipeline catalog`.
+
+### Task 39: The runner: run folders, Parquet refs, classification, dry run
+
+**Files:**
+- Create `plugins/pipeline/src/debox_pipeline/types/duckdb/runner.py` (DuckDB is imported
+  only under `types/duckdb/`, lazily).
+- Modify `plugins/dataset/src/debox_dataset/handlers.py`:
+  - `dataset.write` accepts a `parquet` param (a path inside a pipeline run folder, checked)
+    instead of a value. It streams it with `pyarrow.dataset.dataset(path).scanner()
+    .to_reader()` into `write_deltalake`, and the contract view reads it with `read_parquet`;
+  - classification comes from the internal `classification` param, which only a child
+    dispatch (the pipeline's) sets. A user param of that name is refused.
+- Test: `plugins/pipeline/tests/test_runner.py`.
+
+**Interfaces:**
+- **`@dataclass(frozen=True) StepRef(path: Path, columns: dict[str, str], rows: int,
+  classification: str | None)`.**
+- **`Runner(folder, context, run_id, *, dry_run: bool, sample_rows: int = 1000)`:**
+  - `folder` is the run folder the plan granted, and `context` makes the planned child calls
+    (a runtime never sees `DEBOX_HOME`). `sample_rows` comes from
+    `PipelineConfig.dry_run_rows`;
+  - `run(doc: Document, overrides: Mapping[str, Any]) -> dict`;
+  - the report is `{"run_id", "dry_run", "steps": [{"id","op","rows","columns","seconds",
+    "findings"?,"sample"? (dry run: 5 rows)}], "variables": {...},
+    "writes": [{"table","version"}], "kept"?: path}`.
+- **Behaviour:**
+  - **The run folder** is `runs/<run_id>/` in the `pipeline` scope, from the plan's
+    `ask storage.path(pipeline, runs/<run_id>, write=not dry_run)`. A dry run gets no write
+    path, so its step files go in the call's temp scope. Each run has its own sandboxed
+    DuckDB with `allowed_directories=[that folder]`.
+  - **DuckDB ops:**
+    `COPY (<compiled select over read_parquet(input paths)>) TO '<step>.parquet' (FORMAT parquet)`.
+  - **Python ops:** batches.
+  - **Write ops:** a child `dataset.write` with the `parquet` param, planned
+    `child dataset.write`. In a dry run the child is `dataset.write(dry_run=True)`, which
+    evaluates the contract only, so nothing is written.
+  - **Classification** is the strictest of the inputs.
+  - **Clean-up:** close DuckDB, then delete the folder on success or a dry run. On failure
+    keep it and name it in the report. The runtime is granted only its own run folder, so
+    pruning old folders is `record_run`'s job (Task 41).
+  - Run history records `dry_run: true` for dry runs.
+- **Ops in this task** (to prove the runner): `lake(table, version=None)` (a child
+  `dataset.fetch_all`, written to Parquet; classification = the lake's), `filter(expr)`, and
+  `write(table, mode="append"|"overwrite")`.
+
+- [ ] Step 1: Write the tests.
+  - `test_run_lake_filter_write`: the target gets rows, the report names the version, and the
+    run folder is gone.
+  - `test_no_arrow_table_held_between_steps`: patch `pyarrow.Table.from_batches`/`read_table`
+    to raise inside the runner, and the run still succeeds.
+  - `test_dry_run_writes_nothing_and_cleans_up`: the Delta version is unchanged, and run
+    history says `dry_run`.
+  - `test_dry_run_reports_contract_failure`.
+  - `test_failed_run_keeps_folder_and_closes_duckdb`: a later `shutil.rmtree` succeeds.
+  - `test_classification_param_not_user_settable`.
+  - `test_parquet_param_outside_runs_refused`.
+  - `test_confidential_join_into_internal_lake_blocked` needs `join`, so Task 42 adds it.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline plugins/dataset -q`,
+  then commit `Run pipeline documents over Parquet step files`.
+- [ ] Step 6: Open **PR 9a**.
+
+### Task 40: Builder API (list, chain, handles) and direct functions
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/{builder,facade}.py` (the session's
+`pipeline` facade: `Pipeline`, `load`, `list`, `show`, and one direct function per registered
+op, generated from `OPS`); Test: `plugins/pipeline/tests/test_builder.py`.
+
+**Interfaces:**
+- **`Pipeline(name: str, steps: list[StepSpec] | None = None, *, session=None)`,** where
+  `StepSpec` is what `pipeline.<op>(**args)` returns when called without a table.
+- **For every op `x`, `p.x(*inputs: Handle, **args) -> Handle`:**
+  - with no handles given it takes the last step's output;
+  - a `Handle` exposes every op as a method (`handle.x(...)` means `p.x(handle, ...)`), so
+    `Pipeline(...).lake(...).filter(...).write(...)` chains, and `o = p.lake(...)` keeps a
+    handle for branches;
+  - `Handle.pipeline` returns the owner, so `.dry_run()`/`.save()` work at the end of a
+    chain;
+  - the list, chain and handle forms all save one DAG.
+- **`p.dry_run() -> Item`, `p.run(**vars) -> Item`, `p.save() -> Item`,
+  `p.document -> Document`:**
+  - `run` and `dry_run` dispatch `pipeline.run` on the saved revision (`dry_run=True` for a
+    dry run, which reads `PipelineConfig.dry_run_rows` rows). A pipeline not saved yet gives
+    `PIPELINE_NOT_FOUND` with the hint `p.save()`;
+  - `p.dry_run()` renders a per-step table in Jupyter.
+- **Direct call:** `pipeline.filter(table: pa.Table, expr)` (on a session's `pipeline`
+  facade) dispatches `pipeline.step` with the Arrow value and returns an Arrow table.
+  `pipeline.step` runs in main: the single op in a throwaway run folder (a temp scope from
+  `storage.temp_create`), then it reads the result back.
+
+- [ ] Step 1: Write the tests.
+  - `test_three_forms_give_same_document`: list, chain and handles give equal `to_json()`.
+  - `test_direct_function_on_arrow`: `pipeline.filter(t, "a > 1")` returns an Arrow table
+    with 1 row.
+  - `test_handles_allow_fan_in`: a union of two handles.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add the pipeline builder and direct functions`.
+
+### Task 41: Handlers, the run plan, CLI and README
+
+**Files:**
+- Create `plugins/pipeline/src/debox_pipeline/{handlers,cli}.py`.
+- Modify the plugin's `MODULE` (its handlers) and `plugins/pipeline/README.md` (below the
+  notes markers: the three forms and the dry run).
+- Test: `plugins/pipeline/tests/test_handlers.py`.
+
+**Interfaces:**
+- **Run in main:**
+  - `pipeline.save` (S1, `document`): validates the document and its expressions, then saves
+    it (Task 38);
+  - `pipeline.load(name, rev=None)`, `pipeline.list`, `pipeline.show(name)` and
+    `pipeline.diff(name, a, b)` (S0); `show` renders the step graph as text;
+  - `pipeline.step` (value in, value out): the direct functions;
+  - `pipeline.record_run` (hidden, child-only), the deferred target: it writes the run index,
+    then prunes failed run folders older than `keep_failed_days` (as owner, through
+    `storage.path(write=True)`), skipping any whose lock file is held.
+- **Runs in a runtime:** `pipeline.run(name, rev=None, vars={}, dry_run=False)` (S1). There
+  is no separate dry-run operation. Its `plan()` walks the saved document by the table in this
+  phase's rules: the run folder, each step's row, the lookups its expressions name
+  (`ask lookups.get`), and the bookkeeping (`defer pipeline.record_run`,
+  `defer artifacts.link(type=produced_by)`).
+- **CLI:** `debox pipeline list|show NAME|diff NAME A B|run NAME [--var k=v] [--rev N]
+  [--dry-run]`, and `debox pipeline run @last`. `--var k=v` values are parsed as JSON when
+  valid, otherwise as strings. Lists are allowed only for variables declared as lists.
+
+- [ ] Step 1: Write the tests.
+  - `test_saved_pipeline_reruns_from_fresh_session`: save in one session, close it, then
+    `pipeline.load(name).run()` in a new one.
+  - `test_cli_run_and_dry_run`.
+  - `test_run_history_has_no_bound_values`: run with `--var since=SECRET123` and assert it's
+    absent from the stored run.
+  - `test_unknown_pipeline` (`PIPELINE_NOT_FOUND`).
+  - `test_old_run_folders_pruned`: `record_run` prunes failed folders older than
+    `keep_failed_days` and keeps one whose lock file is held.
+  - `test_run_plan_names_folder_steps_and_bookkeeping`: `runtimes.explain` lists them.
+  - `test_show_renders_step_graph_as_text`.
+  - `test_run_at_last`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q` and
+  `ruff format --check .`, then commit `Add pipeline handlers, the run plan and the CLI`.
+
+### Task 42: Core step catalogue and sources
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/steps/{columns,cleaning,rows,combine,
+checks,io,sources}.py` (each registers into `OPS`); Test:
+`plugins/pipeline/tests/test_steps_core.py`, `test_sources.py`.
+
+**Ops (args):**
+- **columns:** `select(columns)`, `drop(columns)`, `rename(mapping)`, `map(mapping)` /
+  `add(mapping)` (expressions; `map` keeps only the mapped columns plus `keep=[...]`, `add`
+  keeps all), `cast(mapping)`, `reorder(columns)`.
+- **cleaning:**
+  - `trim(columns=None)`, `blank_to_null(columns=None)`, `fill_null(mapping)`,
+    `standardize_case(columns, case="upper"|"lower"|"title")`;
+  - `dedupe(keys, keep="first"|"last", order_by=None)`: `QUALIFY row_number()`, refusing
+    `keep` without `order_by` unless `keep="first"` with input order kept through a `__row`
+    column;
+  - `drop_empty_rows()`.
+- **rows:** `filter(expr)`, `sort(by, descending=False)`, `limit(n)`,
+  `top_n(n, by, per=None)`, `sample(n | fraction, seed)`.
+- **combine:**
+  - `join(on, how=inner|left|full|anti|semi, suffix="_right")`, two inputs;
+  - `union(by_name=True)`, any number of inputs;
+  - `lookup(column, mapping | table, to, on_missing="error"|"null")`, where `error` uses
+    DuckDB `error()` with `debox pipeline: a lookup has no entry for a source key`.
+- **checks:** `check(rules)`, where error-level failures stop the run with `CHECK_FAILED` and
+  the verdicts. The rules run through a planned child call to dataset, never by importing its
+  rules code. The output is the input, unchanged; the step reuses the file.
+- **io:**
+  - `file(scope, path, format="csv"|"parquet"|"json")`: planned as `child files.fetch_all`
+    (Task 23), with `path` split into `dir` and `name`, so the files plugin refuses paths
+    that leave the scope;
+  - `sql(query)`: one `SELECT` (the statement type checked as in `dataset.fetch_*(sql=...)`,
+    Task 19), with inputs visible as views named by step id.
+- **sources:**
+  - `source(profile, query | saved_query, binds)`: plans the profile and
+    `child db.fetch_all`. A saved query's SQL comes from `ask query.text(name, rev)` and goes
+    into the child's params;
+  - `api(profile, ...)`: plans the profile and `child httpapi.fetch_all`;
+  - `SOURCE_TRUNCATED` unless `max_rows` is set;
+  - binds are only constants or scalar `p.run` overrides.
+
+- [ ] Step 1: Write the tests. Each step test is parametrized, runs the op directly on a small
+  Arrow table, and compares exact output rows. Include:
+  - `test_lookup_missing_key_errors`;
+  - `test_sql_step_refuses_non_select`;
+  - `test_file_source_outside_scope_refused`;
+  - `test_check_step_stops_run`;
+  - `test_confidential_join_into_internal_lake_blocked` (deferred from Task 39): a join of a
+    `confidential` lake table with an `internal` one, written to an `internal` lake, raises
+    `CLASSIFICATION_BLOCKED`;
+  - `test_source_plans_profile_and_db_fetch_all`;
+  - `test_saved_query_sql_asked_from_query_text`;
+  - `test_source_truncated_unless_max_rows`;
+  - `test_api_plans_httpapi_fetch_all`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add the core pipeline steps and sources`.
+- [ ] Step 6: Open **PR 9b**.
+
+### Task 43: Retire `mapping.*` (dropped)
+
+Dropped: the rewrite has no mapping module, so there is nothing to retire.
+
+### Task 44: `merge` writes
+
+**Files:** Modify `plugins/dataset/src/debox_dataset/handlers.py` and `types/delta/` (the
+`merge` mode that `dataset.write` declares in Task 18), the pipeline `write` op and both
+plugins' READMEs; Test: `plugins/dataset/tests/test_merge.py`.
+
+**Interfaces:**
+- **`dataset.write(mode="merge")`** needs `keys`. It runs `DeltaTable.merge(source, predicate
+  on keys).when_matched_update_all().when_not_matched_insert_all().execute()`.
+- **The contract view** is the merged result, computed in DuckDB as existing anti-joined on
+  keys `UNION ALL BY NAME` new.
+- **Duplicate source keys** are refused with `MERGE_DUPLICATE_KEYS`.
+- **The pipeline `write` op** takes `mode="merge"` and `keys`.
+
+- [ ] Step 1: Write the tests.
+  - `test_merge_updates_and_inserts`.
+  - `test_merge_needs_keys`.
+  - `test_merge_duplicate_source_keys_refused` (`MERGE_DUPLICATE_KEYS`).
+  - `test_merge_checks_contract_on_result`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/dataset plugins/pipeline -q`,
+  then commit `Add merge writes`.
+
+### Task 45: Shape and analytics
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/steps/{shape,analytics}.py`; Test:
+`plugins/pipeline/tests/test_steps_shape.py`.
+
+**Ops:**
+- `group_by(keys, agg: {out: "sum(x)" | "count(*)" | "geomean(x)" | ...}, rollup=False,
+  cube=False, grouping_sets=None)`, which adds a `level` column from `GROUPING(...)` when a
+  roll-up option is used;
+- `pivot(on, values, agg)` and `unpivot(columns, name="name", value="value")`;
+- `explode(column)` (`UNNEST`);
+- `window(order_by, per=None, outputs={out: "row_number()" | "rank()" | "dense_rank()" |
+  "lag(x, 1)" | "lead(x)" | "first(x)" | "last(x)" | "cumsum(x)" | "cumcount()" |
+  "cummin(x)" | "cummax(x)" | "cumprod(x)" | "moving_avg(x, n)"})`;
+- `ratio_to_total(column, per=None, out)`, `pct_change(column, order_by, per=None, out)`, and
+  `cagr(start, end, periods, out)`.
+
+**Aggregates** go in the DSL allow-list only inside `agg`/`outputs`: `sum avg min max count
+count_distinct median geomean product`. `geomean` is `exp(avg(ln(x)))`, with non-positive
+values giving NULL and the docs saying so. `cumprod` is `exp(sum(ln(x)))` over the window,
+with the same rule.
+
+- [ ] Step 1: Write exact-output tests per op.
+  - `test_rollup_adds_subtotals_and_level`.
+  - `test_cumsum_per_group`.
+  - `test_geomean_ignores_nonpositive`.
+  - `test_pct_change_first_row_null`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add pipeline shape and analytics steps`.
+
+### Task 46: Slices and variables
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/steps/slices.py`; Modify
+`types/duckdb/runner.py` (variables resolved in topological order and bound at compile time);
+Test: `plugins/pipeline/tests/test_slices.py`.
+
+**Ops:**
+- `slice(name, from_=step | "alias.table", where=None, columns=None, offset=None,
+  length=None, distinct=True)`; a lake table is planned as a lake read
+  (`child dataset.fetch_all`):
+  - one column gives a list variable, a Parquet file with column `v`;
+  - a one-column, one-row result with `scalar=True` gives a scalar;
+  - several columns give a temporary table, `name` usable as a view in later
+    `sql`/`join`/`lookup` steps.
+- `var(name, value)`: a constant (a JSON scalar or list; a list is written to Parquet when the
+  run starts).
+
+**Rules:**
+- `p.run(name=value)` overrides a variable, but its kind must match.
+- The dry run shows the first 20 values and a count.
+- Slice outputs are not inputs to the chain: the `Handle` returned is the slice's input, so
+  chaining continues.
+
+- [ ] Step 1: Write the tests.
+  - `test_list_slice_filters_later_step`.
+  - `test_slice_table_usable_in_sql_step`.
+  - `test_override_kind_mismatch` (`INVALID_VARIABLE`).
+  - `test_variable_never_in_source_binds`: a `source` step arg that references `:x` is
+    refused (`INVALID_PIPELINE`).
+  - `test_dry_run_shows_truncated_list`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add pipeline slices and variables`.
+
+### Task 47: JSON steps
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/steps/json.py`; Test:
+`plugins/pipeline/tests/test_json.py`.
+
+**Ops:**
+- `json_flatten(column, prefix=None, depth=1)`: infer keys from the data (`json_keys` over the
+  input), then one column per key, read with `json_extract_string`;
+- `json_explode(column, path)`: `UNNEST(json_extract(col, path)::JSON[])`.
+
+- [ ] Step 1: Write the tests.
+  - `test_flatten_nested_object`.
+  - `test_explode_array`.
+  - `test_invalid_json_row_is_null_not_crash`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add pipeline JSON steps`.
+
+### Task 48: XML steps
+
+**Files:** Create `plugins/pipeline/src/debox_pipeline/steps/xml.py` (defusedxml is in the
+plugin's `run` extra and in main's `main` extra); Modify the plugin's README; Test:
+`plugins/pipeline/tests/test_xml.py`.
+
+**Ops** (Python, in batches of 10,000 rows):
+- `xml_get(column, path, out)`;
+- `xml_explode(column, path, fields: {out: relative path})`.
+
+**Rules:**
+- The path subset is `/a/b`, `//b`, `@attr`, `text()`, compiled by a small parser into
+  `ElementTree.iterfind` paths. Anything else gives `INVALID_PIPELINE`.
+- Parsing uses `defusedxml.ElementTree.fromstring`, imported lazily (`DRIVER_MISSING` if
+  absent).
+- A malformed document gives NULL for that row plus a count in the step findings.
+
+- [ ] Step 1: Write the tests.
+  - `test_xml_get_attribute_and_text`.
+  - `test_xml_explode_lines`.
+  - `test_entity_expansion_refused`: a billion-laughs document gives a NULL row and a
+    finding, without hanging.
+  - `test_unsupported_xpath_refused`.
+- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
+  `Add pipeline XML steps`.
+- [ ] Step 6: Open **PR 9c**.
 
 ### Task 49: Each pipeline's own runtime
 
@@ -1830,8 +2364,8 @@ that order, with these substitutions applied to every one of them.
   4. save a pipeline and run it by hand.
 
   Regenerate every plugin README.
-- [ ] Measure start-up time. Record the numbers under "Left to the builder" in the runtimes
-  spec, with the warm-pool recommendation:
+- [ ] Measure start-up time. Record the numbers under "Left to the builder" in the
+  design, with the warm-pool recommendation:
   - a cold `db.fetch_all` with pyarrow and the driver imported;
   - a `files.fetch_all` of a small CSV.
 - [ ] Run the QoL sweep: check every operation against baseline items 1–9, then list and fix
@@ -1841,4 +2375,4 @@ that order, with these substitutions applied to every one of them.
   - single gate, tickets single-use, no secrets, runtimes and projects apart;
   - Windows;
   - missing QoL.
-- [ ] Update the foundation design's status, then open the final PR. It needs the owner's OK.
+- [ ] Update the design's status, then open the final PR. It needs the owner's OK.
