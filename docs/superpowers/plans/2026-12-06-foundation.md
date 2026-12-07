@@ -1,5 +1,12 @@
 # debox Foundation Implementation Plan
 
+> **Status, 2026-12-07:** Phases 1–3 (Tasks 1–13) are done and merged (#116). Phases 4–9
+> below are replaced by `docs/superpowers/plans/2026-12-07-runtimes-and-plugins.md`, which
+> adds runtimes, builds every remaining module as a plugin, and gives toolkit kits an
+> importable interface (specs: `2026-12-06-runtimes-design.md`,
+> `2026-12-06-plugins-design.md`, `2026-12-07-projects-design.md`). They are kept below for
+> reference only.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Rebuild debox greenfield. Every module sits on two foundations (storage scopes and per-module SQLite catalogs) and is reached through one gate (its operations via the Dispatcher). Tenants are physically separate, and configs and params are typed.
@@ -82,18 +89,18 @@
     - An empty selection prints nothing.
 - **Produces `test_architecture.py`:** it walks `src/debox/**/*.py`. The module is the first package under `debox` (core, runtime and contracts are core). It asserts the boundary rules from Global Constraints, with the driver list `oracledb psycopg paramiko exchangelib keyring deltalake duckdb`.
 
-- [ ] Step 1: `git checkout -b rewrite/foundation main`.
-- [ ] Step 2: Write the tests.
+- [x] Step 1: `git checkout -b rewrite/foundation main`.
+- [x] Step 2: Write the tests.
   - `test_affected_module_change`: `["src/debox/storage/x.py"] -> ["tests/unit/storage"]`.
   - `test_affected_core_change_runs_all`: `["src/debox/core/catalog.py"] -> ["tests/unit"]`.
   - `test_affected_docs_only_runs_none`.
   - `test_architecture_flags_cross_import`: run the checker over a tmp tree where `a/x.py` imports `debox.b.y`, and expect one violation naming both.
   - `test_architecture_flags_driver_outside_types`.
   - `test_architecture_clean_tree`: the real `src/debox` gives zero violations.
-- [ ] Step 3: Run `uv run pytest tests/unit/core -q`. Expected: FAIL (import errors).
-- [ ] Step 4: Delete the old trees, then implement the script and the checker (`check(root: Path) -> list[str]`, used by the test).
-- [ ] Step 5: Run `uv run pytest tests/unit -q` and ruff. Expected: PASS.
-- [ ] Step 6: Commit `Start rewrite: clean slate, architecture test, affected tests, AGENTS rules`.
+- [x] Step 3: Run `uv run pytest tests/unit/core -q`. Expected: FAIL (import errors).
+- [x] Step 4: Delete the old trees, then implement the script and the checker (`check(root: Path) -> list[str]`, used by the test).
+- [x] Step 5: Run `uv run pytest tests/unit -q` and ruff. Expected: PASS.
+- [x] Step 6: Commit `Start rewrite: clean slate, architecture test, affected tests, AGENTS rules`.
 
 ### Task 2: `core.ids` and `core.config`
 
@@ -107,13 +114,13 @@
 - **`ConnectorConfig(Config)`** is the base for engine configs.
 - **`check_type(value, annotation) -> bool`** supports `str int float bool None Literal Sequence Mapping` and nested `Config`. A `bool` is not an `int`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_ids_sorted_and_unique`: 1000 ids, sorted equals creation order, all distinct, `len == 26`.
   - `test_config_rejects_wrong_type`, with a hint naming the field.
   - `test_config_bool_is_not_int`.
   - `test_nested_config_checked`.
   - `test_replace_revalidates`.
-- [ ] Steps 2–5: Fail, implement, pass the affected tests, and commit.
+- [x] Steps 2–5: Fail, implement, pass the affected tests, and commit.
 
 ### Task 3: `core.params`
 
@@ -127,7 +134,7 @@
 - **`describe(cls) -> list[FieldInfo]`,** with `FieldInfo(name, type, required, default, help, choices, secret, complete)`. It is used by the CLI, facade and completion generators.
 - **`sanitize(params: Params) -> dict`** drops `secret` fields and any field named `binds`/`values`, and replaces them with `"<redacted>"`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_unknown_key_hint`: `{"tabel": 1}` gives a message containing "did you mean `table`".
   - `test_missing_required`.
   - `test_cli_coercion`.
@@ -135,7 +142,7 @@
   - `test_literal_choices_in_describe`.
   - `test_sanitize_drops_secret_and_binds`.
   - `test_internal_field_refused_at_top_level_allowed_for_child`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
 
 ### Task 4: `core.catalog`
 
@@ -148,12 +155,12 @@
 - **Methods:** `transaction()` (a context manager), `rows(sql, args=()) -> list[dict]`, `one(sql, args=()) -> dict | None`, `execute(sql, args=())`, `close()`.
 - **Subclasses** set the class attributes `NAME: str` and `MIGRATIONS: tuple[str, ...]`, and are built with `Subclass.for_tenant(ctx: TenantContext)` (Task 5).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_migrations_apply_once_concurrently`: two processes via `multiprocessing` give `user_version == len`.
   - `test_newer_file_refused`.
   - `test_file_mode_0600` (skipped on Windows, which has no POSIX mode).
   - `test_transaction_rolls_back`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
 
 ### Task 5: Tenants (`core.tenant` and module `tenants`)
 
@@ -173,7 +180,7 @@
   - `tenant.list`, `tenant.show(name)`, `tenant.archive(name)`, `tenant.unarchive(name)`.
 - **`path_in_other_tenant(home, ctx, path) -> bool`** is used by storage and dataset (`OTHER_TENANT_PATH`).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_create_makes_layout_and_modes`.
   - `test_single_tenant_default`.
   - `test_two_tenants_require_choice_hint_lists_names`.
@@ -181,7 +188,7 @@
   - `test_archived_flag_in_context`.
   - `test_path_in_other_tenant`.
   - `test_bad_name_refused`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
 
 ### Task 6: Runtime: handlers, typed params, child dispatch
 
@@ -206,7 +213,7 @@
 - **`ModuleSpec(name, config_cls, handlers: tuple[type[Handler], ...], owns_scope: bool = False, artifact_types: tuple[str, ...] = ())`.**
 - **`RunStore` protocol:** `started`, `finished`, `cancelled`. `NullRunStore` is for tests.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_params_parsed_before_handle`.
   - `test_unknown_param_refused_with_hint`.
   - `test_child_dispatch_sets_caller_and_parent`.
@@ -214,7 +221,7 @@
   - `test_archived_tenant_refuses_s1_allows_s0`.
   - `test_unexpected_exception_type_only`.
   - `test_shutdown_after_failed_init`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
 
 ### Task 7: Sessions, CLI, facades, completion, error rendering
 
@@ -239,7 +246,7 @@
   - exit codes: 0 ok, 2 invalid input, 3 not found, 4 permission, 5 quality or partial, 1 other.
 - **`debox completion SHELL`** prints a script, and the hidden `debox _complete WORDS...` returns candidates from `describe()` and each field's `complete` artifact type.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_cli_generated_from_params` (a dummy module).
   - `test_cli_prompts_for_missing_in_tty` (monkeypatched isatty and input).
   - `test_cli_non_tty_missing_gives_hint`.
@@ -248,8 +255,8 @@
   - `test_facade_signature_and_doc`.
   - `test_rows_repr_html_escapes`.
   - `test_session_bound_to_tenant`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
-- [ ] Step 6: Open **PR 1** into `rewrite/foundation`. It needs the owner's OK to merge.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Step 6: Open **PR 1** into `rewrite/foundation`. It needs the owner's OK to merge.
 
 ---
 
@@ -278,8 +285,8 @@
   - `list` shows kind, status, classification and the last change;
   - `rename` suggests free names on a conflict.
 
-- [ ] Step 1: Write the tests: create each kind; kind fixed (`KIND_FIXED`); nesting refused under project and lake; reserved and Windows names refused; lake alias default and uniqueness; `lake.toml` content and rewrite on alias change; rename carries children; list filters.
-- [ ] Steps 2–5: Fail, implement, pass `tests/unit/storage`, and commit.
+- [x] Step 1: Write the tests: create each kind; kind fixed (`KIND_FIXED`); nesting refused under project and lake; reserved and Windows names refused; lake alias default and uniqueness; `lake.toml` content and rewrite on alias change; rename carries children; list filters.
+- [x] Steps 2–5: Fail, implement, pass `tests/unit/storage`, and commit.
 
 ### Task 9: Module scopes, owner writes, file and Parquet writes, classification
 
@@ -297,7 +304,7 @@
 - **`storage.mkdir(scope, path)`.**
 - **Every path param is refused** when it falls under another tenant's folder (`OTHER_TENANT_PATH`).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_owner_gets_write_path`.
   - `test_non_owner_write_refused_with_hint`.
   - `test_user_cannot_rename_or_trash_module_scope`.
@@ -305,7 +312,7 @@
   - `test_write_parquet_classification_blocked_and_override_recorded`.
   - `test_other_tenant_path_refused`.
   - `test_overwrite_needs_flag`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
 
 ### Task 10: Trash, restore, gc, search, copy_in
 
@@ -325,8 +332,8 @@
   - `gc --dry-run` lists sizes;
   - `search` shows matched lines with line numbers.
 
-- [ ] Step 1: Write the tests: trash and restore round trip; lake table trash by owner only; restore into a missing lake refused; gc age filter and dry run; search text with a size cap; copy_in into a project; copy_in from another tenant refused; Windows busy file mapped (simulate `PermissionError` with winerror 32 via monkeypatch).
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Step 1: Write the tests: trash and restore round trip; lake table trash by owner only; restore into a missing lake refused; gc age filter and dry run; search text with a size cap; copy_in into a project; copy_in from another tenant refused; Windows busy file mapped (simulate `PermissionError` with winerror 32 via monkeypatch).
+- [x] Steps 2–5: Fail, implement, pass, and commit.
 
 ### Task 11: Projects and both workspaces
 
@@ -344,7 +351,7 @@
 - **`notebook.start(port=None, wait=False)`** (main workspace) starts Jupyter in the `notebook` module scope with `DEBOX_HOME`, `DEBOX_TENANT`, the environment and TEMP set. `notebook.stop`, `notebook.list`.
 - **Delete guard:** trashing a project with unsaved work (any ref, HEAD or worktree not at the scaffold commit) needs `force=True`, and the hint names the commits.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_scaffold_layout_and_commit`.
   - `test_failed_create_leaves_nothing`.
   - `test_secret_names_and_prefixes_refused` (ported cases: trailing newline, `DEBOX`/`UV`/`LC` prefixes, case-insensitive overlap).
@@ -352,8 +359,8 @@
   - `test_approve_needs_confirm_non_tty`.
   - `test_delete_guard_detached_tag_worktree`.
   - `test_main_notebook_env_has_tenant`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
-- [ ] Step 6: Open **PR 2**.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Step 6: Open **PR 2**.
 
 ---
 
@@ -371,13 +378,13 @@
   - `runs.recent(limit=10)`.
 - `@last-run` resolves here.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_every_dispatch_recorded`.
   - `test_child_runs_linked`.
   - `test_params_sanitized_no_bind_values` (with a secret marker string).
   - `test_failed_run_records_error_code_only`.
   - `test_at_last_run`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
 
 ### Task 13: Artifacts, and storage registration
 
@@ -402,7 +409,7 @@
 - **Storage after create:** it child-dispatches `artifacts.register`. If that fails, it undoes the scope (row and folder) and re-raises. If the undo itself fails, it warns `ARTIFACT_MISSING`, and `artifacts.doctor(repair=True)` re-registers from storage through `storage.list`.
 - **`@last`:** the CLI resolves `@last` via `artifacts.recent(type=<field.complete>)`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_owner_only_register_refused_for_others`.
   - `test_link_and_related_both_ways`.
   - `test_remove_breaks_incoming_and_doctor_lists`.
@@ -410,10 +417,13 @@
   - `test_registration_failure_undoes_scope` (Review Focus 3).
   - `test_doctor_repairs_missing`.
   - `test_at_last_resolves`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit.
-- [ ] Step 6: Open **PR 3**.
+- [x] Steps 2–5: Fail, implement, pass, and commit.
+- [x] Step 6: Open **PR 3**.
 
 ---
+
+> **Replaced.** Everything from here to the end is superseded by
+> `docs/superpowers/plans/2026-12-07-runtimes-and-plugins.md`. Do not build from it.
 
 ## Phase 4: vault (PR 4)
 

@@ -85,17 +85,19 @@ Requires [uv](https://docs.astral.sh/uv/). Python is pinned to 3.12 (`.python-ve
 and dependencies are locked in `uv.lock`.
 
 ```sh
-uv sync            # create .venv with the pinned interpreter and dev tools
+uv sync --all-packages --all-extras   # .venv with the pinned interpreter, main and every plugin
 uv run debox --version
 uv run pytest      # unit tests
 uv run ruff check . && uv run ruff format --check .
 ```
 
-Database drivers are optional extras (`uv sync --extra oracle`) and disposable test
-databases run in Docker; tests that need them are marked `integration` and are skipped
+Main's base dependencies are `pyarrow` (and `tzdata` on Windows). The `main` extra adds what
+main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and `notebook` adds
+JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
+(for example `debox-db[oracle]`), installed in a runtime. Disposable test databases run in Docker; tests that need them are marked `integration` and are skipped
 unless selected. See [`connections/oracle/`](connections/oracle/README.md) for the Oracle tools.
 
-PostgreSQL works the same way with `--platform postgres` (`uv sync --extra postgres`): start
+PostgreSQL works the same way with `--platform postgres` (a plugin extra, a later phase): start
 the disposable database with `docker compose -f connections/postgres/docker-compose.yml up -d
 --wait` (port 5433), then connect with `--dsn localhost:5433/debox` (or `--host`, `--port`,
 `--database`) and `--user`, or set `DEBOX_POSTGRES_DSN` and `DEBOX_POSTGRES_USER`; the
@@ -116,7 +118,7 @@ with `--param password_env=VAR`. Every `db` command then takes `--profile dev`, 
 options override the stored values. `debox vault list|show|search|edit|rename|clone|archive`
 manage profiles; a rename keeps the old name working as an alias.
 
-`uv sync --extra vault` adds the OS keyring. `debox vault bind dev` prompts for the
+The `main` extra adds the OS keyring. `debox vault bind dev` prompts for the
 password (or reads it with `--stdin`) and stores it in the keyring; the vault keeps only a
 reference, and `db` commands use it. `debox vault rotate dev` saves a new password only after
 it passes a connection test, and `debox vault test --tag team --jobs 4` tests a group of
@@ -281,7 +283,7 @@ It sets `DEBOX_HOME` to that folder and `DEBOX_TENANT`, points `TEMP`, `TMP` and
 `notebooks` scope (`files/notebooks/`, owned by the notebook module) until you press Ctrl-C.
 
 `debox notebook start [--port N]` starts it in the background instead (needs `uv sync
---extra notebook`, else `NOT_INSTALLED`): it prints the login URL with its token to the
+--extra main --extra notebook`, else `NOT_INSTALLED`): it prints the login URL with its token to the
 terminal only, while the result shows the URL without it; a second `start` reuses the running
 server (and says so if you asked for another port). `debox notebook list` shows the running servers (pid, port, URL) and `debox notebook
 stop` stops them. The server runs in debox's own environment with `DEBOX_HOME`,
@@ -421,15 +423,17 @@ headless. `debox nb reproduce PATH` re-runs a notebook in a fresh kernel.
 storage, mail, LDAP, Exchange, HTTP and gRPC APIs, message brokers, caches, ZooKeeper, Spark
 and Flink. Each one is a folder with `.env`, a script, `pyproject.toml` and a README, runnable
 with `uv run`. Fetch one as a ready-to-copy zip with the standalone CLI,
-`uv run --project toolkit kit fetch <tool>`, or through debox with `uv sync --extra toolkit`
-and `debox toolkit fetch <tool>`. Both write `./dist/<tool>-slim.zip`. Box and package modes
+`uv run --project toolkit kit fetch <tool>`. `kit fetch` writes `./dist/<tool>-slim.zip`; the `toolkit` plugin
+(`plugins/toolkit/`, a later phase) will write the same file through debox. Box and package modes
 add uv, Python and the wheels for offline machines. See [toolkit/README.md](toolkit/README.md).
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/debox/` | Package source |
+| `src/debox/` | Package source: core, runtime, contracts, cli, api and the managing modules |
+| `plugins/<name>/` | One plugin per folder (`debox-<name>`), a uv workspace member; see [plugins/README.md](plugins/README.md) |
+| `plugins/echo/` | Test fixture plugin that proves runtime routing; never installed for users |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
 | `src/debox/runtime/` | Handler base class (lifecycle and state) and the Dispatcher |
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |

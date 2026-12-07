@@ -123,11 +123,9 @@ class Rows(Sequence[dict[str, Any]]):
         return _html_table(cols, body, len(self._rows) - len(shown))
 
     def to_arrow(self):
-        """The rows as a `pyarrow.Table` (needs the `data` extra)."""
-        try:
-            import pyarrow as pa
-        except ImportError:
-            raise _missing("pyarrow", "uv sync --extra data") from None
+        """The rows as a `pyarrow.Table`."""
+        import pyarrow as pa
+
         return pa.Table.from_pylist(self._rows)
 
     def to_pandas(self):

@@ -1,0 +1,26 @@
+[project]
+name = "debox-echo"
+version = "0.1.0"
+description = "Test fixture plugin: echoes text back from a runtime."
+requires-python = ">=3.12,<3.13"
+dependencies = ["debox"]
+
+[project.optional-dependencies]
+run = []
+
+[tool.uv.sources]
+debox = { workspace = true }
+
+[tool.debox]
+internal = true
+title = "Echo"
+summary = "Test fixture that proves runtime routing."
+module = "echo"
+tags = ["test"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/debox_echo"]

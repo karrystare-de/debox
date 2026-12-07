@@ -6,8 +6,11 @@ request in the conversation conflicts with it, ask, then do what the person says
 
 ## Read first
 
-- Design: `docs/superpowers/specs/2026-12-06-foundation-design.md` (and the pipeline spec it links).
-- Plan: `docs/superpowers/plans/2026-12-06-foundation.md`.
+- Design: `docs/superpowers/specs/2026-12-06-foundation-design.md` (and the pipeline spec it
+  links), changed from Phase 4 on by `2026-12-06-runtimes-design.md`,
+  `2026-12-06-plugins-design.md` and `2026-12-07-projects-design.md`.
+- Plan: `docs/superpowers/plans/2026-12-07-runtimes-and-plugins.md` (Phase 4 on). Phases 1–3
+  were built from `docs/superpowers/plans/2026-12-06-foundation.md`.
 - Setup and layout: `README.md`. Toolkit: `toolkit/README.md`, `toolkit/tools/README.md`,
   `toolkit/template/README.md`.
 - Read the code you will touch and its tests before you change it. Copy the closest existing
@@ -21,7 +24,9 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 - **Every call goes through a handler and the Dispatcher** (CLI, notebooks, scripts, sessions).
   Only unit tests may drive a handler or internals directly.
 - **Handlers have a lifecycle.** Subclass `debox.runtime.Handler`, give it a stable
-  `<module>.<operation>` name, a `params_cls`, a `safety_tier` and a `module`. Implement
+  `<module>.<operation>` name, a `params_cls`, a `safety_tier`, a `module` and `runs_in`
+  (`"main"` by default; `"runtime"` for anything that touches a driver, a Delta table or a
+  remote system; `register` refuses other values with `INVALID_RUNS_IN`). Implement
   `on_init`, `on_handle` and `on_shutdown` (it must tolerate a partial init). Never call the
   hooks yourself. Raise `HandlerError` for expected failures; give it a `hint` that says how to fix it.
 - **Params and configs are typed.** Every operation takes keyword-only `Params`
@@ -37,7 +42,17 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 ## Core packages and modules
 
 - Core packages: `debox.core` (catalog, config, params, tenant, ids), `debox.runtime`
-  (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a module may import.
+  (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a
+  module or plugin may import.
+- The repository is a uv workspace (`[tool.uv.workspace] members = ["plugins/*"]`). The managing
+  modules (tenants, storage, notebook, runs, artifacts, vault, runtimes) live in `src/debox/`;
+  every other feature is a **plugin**, `plugins/<name>/` (package `debox-<name>`, import name
+  `debox_<name>`). Read `plugins/README.md` before you add or change one. Plugins that exist
+  only for tests carry `[tool.debox] internal = true` (`plugins/echo/`).
+- **Main's environment is light.** Base dependencies are `pyarrow` and `tzdata` (Windows only).
+  The `main` extra adds what main itself uses (duckdb, keyring, requests, cryptography,
+  defusedxml) and `notebook` adds JupyterLab. Runtimes install `debox` with no extras plus the
+  plugin features a call needs. Drivers live in plugin extras, never in main's.
 - A module lives in `src/debox/<module>/` and exports `MODULE` (a `ModuleSpec`: name,
   `config_cls`, `handlers`, `owns_scope`, `artifact_types`, `connector_configs`). Engines live in
   `<module>/types/<engine>/`.
@@ -45,12 +60,16 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 
 ## Import boundary (enforced by `tests/unit/core/test_architecture.py`)
 
-- A module imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`. Another
-  module is reached through child dispatch (`context.dispatch`), never by import.
+- A module or plugin imports only itself, `debox.core.*`, `debox.runtime` and
+  `debox.contracts`. Another module is reached through child dispatch (`context.dispatch`),
+  never by import. A plugin's light part (everything outside `types/`) imports with only
+  `debox` installed.
 - Drivers (`oracledb psycopg paramiko exchangelib keyring deltalake duckdb`) are imported only in
-  `<module>/types/<engine>/`. `keyring` only in `vault`; `deltalake` and `duckdb` only in
+  `<module>/types/<engine>/` (in a plugin: `plugins/<name>/src/debox_<name>/types/<engine>/`).
+  `keyring` only in `vault`; `deltalake` and `duckdb` only in
   `dataset` and `pipeline`. Import drivers lazily.
-- `debox.cli` and `debox.api` import only each module's `cli` and `facade` submodules and `MODULE`.
+- `debox.cli` and `debox.api` import only each module's `cli` and `facade` submodules and `MODULE`
+  (a plugin's too, through `debox.modules`).
 - The checker is `scripts/architecture.py`; run it with `uv run python scripts/architecture.py`.
 
 ## Quality of life is a requirement
@@ -100,9 +119,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
   `tests/integration/` marked `integration` plus the engine marker (`oracle`, `postgres`,
   `sftp`). A toolkit tool's or utility's tests live in its own `tests/` folder
   (`toolkit/utils/<name>/tests/test_<name>.py`); the kit's own tests and the shared harness
-  (`tool_harness.py`) live in `toolkit/tests/`.
+  (`tool_harness.py`) live in `toolkit/tests/`. A plugin's tests live in `plugins/<name>/tests/`.
 - Unit tests need no network, no database and no driver: inject fake adapters or fake
-  drivers. Use `tmp_path` and a temporary `DEBOX_HOME`.
+  drivers. Use `tmp_path`; the root `conftest.py` gives every test a temporary `DEBOX_HOME`.
 - Test behaviour through the Dispatcher when you test an operation end to end; drive a
   handler directly only for lifecycle and edge cases.
 - Cover the failure paths: invalid input, refused permission, partial init, and that no
@@ -113,7 +132,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
   (`tests/unit/<module>/` for `src/debox/<module>/`), and a module depends only on itself and
   the core packages (`core`, `runtime`, `contracts`), so:
   - a change inside one module runs that module's tests (`uv run pytest tests/unit/<module>`);
-  - a change to a core package runs every unit test, because everything depends on it;
+  - a change inside a plugin runs that plugin's tests (`plugins/<name>/tests`);
+  - a change to a core package runs every unit test and every plugin's tests, because
+    everything depends on it;
   - a change to tests only runs the tests you changed.
 
   `uv run python scripts/affected_tests.py` prints this selection from `git diff` against the
@@ -194,8 +215,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
 ## Checks
 
 ```sh
-uv sync
+uv sync --all-packages --all-extras                                            # main plus every plugin
 uv run ruff check . && uv run ruff format --check .
+uv run python scripts/architecture.py && uv run python scripts/gen_plugin_readmes.py --check
 sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration" $sel   # local: affected tests only
 uv run pytest -m "not integration"                                             # full suite: CI, or before the final PR
 # toolkit changes, from toolkit/ (all tests, or only the items you changed):

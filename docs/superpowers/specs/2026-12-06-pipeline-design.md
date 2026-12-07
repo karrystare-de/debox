@@ -49,7 +49,9 @@ CLI equivalents:
 ## Non-goals
 - **Mapping's review workflow:** revisions with submit, approve and reject, the spreadsheet round trip, and suggestions. The owner doesn't need it.
 - **Arbitrary Python inside saved pipelines** (pickles, lambdas). The escape hatch is the `sql` step.
-- **Scheduling.** Something outside debox runs `debox pipeline run`.
+- **Scheduling *(owner)*.** A pipeline is a DAG of steps, kept in a catalog and run by hand
+  (`debox pipeline run NAME`, or `p.run()` in a notebook). debox has no scheduler, and nothing
+  is designed around one.
 - **Distributed execution.** Everything runs in-process, as the rest of debox does.
 
 ## Anti-goals

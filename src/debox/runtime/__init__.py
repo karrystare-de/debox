@@ -16,6 +16,7 @@ from debox.runtime.handler import (
     HandlerStateError,
     Outcome,
     Request,
+    RunsIn,
     SafetyTier,
 )
 from debox.runtime.module import ModuleSpec
@@ -34,6 +35,7 @@ __all__ = [
     "Outcome",
     "Request",
     "RunStore",
+    "RunsIn",
     "SafetyTier",
     "operation_info",
 ]

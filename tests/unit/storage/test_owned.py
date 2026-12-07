@@ -266,14 +266,6 @@ def test_write_parquet_table_and_batches(d):
     err(d.dispatch("storage.write_parquet", b"x", scope="work", path="x"), "INVALID_PARAMS")
 
 
-def test_write_parquet_not_installed(d, monkeypatch):
-    ok(d.dispatch("storage.create", scope="work"))
-    monkeypatch.setitem(sys.modules, "pyarrow", None)
-    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)
-    e = err(d.dispatch("storage.write_parquet", object(), scope="work", path="x"), "NOT_INSTALLED")
-    assert "--extra data" in e.hint
-
-
 # -- classification -------------------------------------------------------------------
 
 

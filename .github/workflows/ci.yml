@@ -50,12 +50,74 @@ jobs:
         with:
           enable-cache: true
       - name: Install pinned environment
-        run: uv sync --locked --all-extras
+        # Main plus every plugin under plugins/. Split into groups when the first
+        # [tool.uv] conflicts entry lands.
+        run: uv sync --locked --all-packages --all-extras
       - name: Lint
         run: |
           uv run ruff check .
           uv run ruff format --check .
+      - name: Import boundary and plugin READMEs
+        run: |
+          uv run python scripts/architecture.py
+          uv run python scripts/gen_plugin_readmes.py --check
       - name: Unit tests
-        run: uv run pytest -m "not integration"
+        run: uv run pytest -m "not integration and not e2e"
       - name: CLI smoke test
         run: uv run debox --version
+
+  # Main alone, with no plugin extra and no driver, must still import and build its CLI.
+  light-main:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The repository uses the SHA-256 object format, which actions/checkout
+      # cannot fetch (it initializes a SHA-1 repository). Check out with git directly.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='Checked out %H'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install main only
+        run: uv sync --locked --all-packages --extra main
+      - name: Light main test
+        run: uv run --no-sync pytest tests/unit/core/test_light_main.py
+
+  e2e:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The repository uses the SHA-256 object format, which actions/checkout
+      # cannot fetch (it initializes a SHA-1 repository). Check out with git directly.
+      - name: Checkout (SHA-256 repository)
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch -q --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='Checked out %H'
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install pinned environment
+        run: uv sync --locked --all-packages --all-extras
+      # pytest exits 5 when nothing is collected; the first e2e test lands in a later task.
+      - name: End-to-end tests
+        run: uv run pytest -m e2e || [ $? -eq 5 ]
