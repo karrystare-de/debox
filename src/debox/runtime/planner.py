@@ -351,16 +351,15 @@ class Planner:
         params: FileTarget,
         *,
         classification: Classification,
-        now: datetime | None = None,
     ) -> str:
         """Plan where a download writes: a folder grant for the filled `to_dir`, which is
         returned, for files of the source's `classification` (storage checks it against
         the scope's in main). `{date}` and `{time}` take the plan's time (`planned_at`),
         which the ticket carries: in the runtime, `files.planned_dir` fills the same folder.
-        `now` (tests of the folder alone) fills them with another time instead; the runtime
-        still fills with the plan's time, so never pass it in a real plan."""
-        when = now or self.planned_at
-        return plan_download_targets(self, params, classification=classification, now=when)
+        (A test sets the plan's clock by patching `planner._local_now`.)"""
+        return plan_download_targets(
+            self, params, classification=classification, now=self.planned_at
+        )
 
     def stage(self, path: str) -> str:
         """Copy an outside file into the call's temp scope; returns its path there."""

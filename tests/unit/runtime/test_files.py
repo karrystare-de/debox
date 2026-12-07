@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ from debox.runtime.files import (
     fill_name_template,
     planned_dir,
     planned_name,
+    planned_path,
     safe_name,
 )
 from debox.runtime.planner import Plan, Planner, call_of
@@ -294,14 +296,22 @@ def planner(*specs: ModuleSpec, **kw) -> Planner:
     return Planner(ctx, run_id="R1", temp_scope=kw.pop("temp_scope", None), **kw)
 
 
+@pytest.fixture
+def plan_clock(monkeypatch):
+    """Main's clock when a plan starts: every plan made in the test is planned at NOW."""
+    from debox.runtime import planner as planner_module
+
+    monkeypatch.setattr(planner_module, "_local_now", lambda: NOW)
+
+
 def folder_grants(plan: Plan):
     return [(g.path_under, g.call.params) for g in plan.deferred]
 
 
-def test_download_targets_grant_folder_and_classification():
+def test_download_targets_grant_folder_and_classification(plan_clock):
     p = planner()
     target = FileTarget(to_scope="raw", to_dir="orders/{date}/{run_id}", if_exists="overwrite")
-    to_dir = p.download_targets(target, classification="internal", now=NOW)
+    to_dir = p.download_targets(target, classification="internal")
     assert to_dir == "orders/2026-12-07/R1"
     plan = p.finish()
     assert ("storage.show", "fake", {"scope": "raw"}) in SEEN
@@ -561,31 +571,35 @@ def test_safe_name_limit_counts_utf8_bytes():
 def test_download_targets_checks_each_folder_name(bad):
     p = planner()
     with pytest.raises(DeboxError) as e:
-        p.download_targets(
-            FileTarget(to_scope="raw", to_dir=bad), classification="internal", now=NOW
-        )
+        p.download_targets(FileTarget(to_scope="raw", to_dir=bad), classification="internal")
     assert e.value.code == "INVALID_NAME" and e.value.hint
     assert p.finish().deferred == ()
+
+
+def test_download_targets_takes_no_clock_of_its_own():
+    # the runtime fills from planned_at, so any other time gives a folder no grant matches
+    with pytest.raises(TypeError):
+        planner().download_targets(FileTarget(to_scope="raw"), classification="internal", now=NOW)  # type: ignore[call-arg]
 
 
 def test_download_targets_checks_to_name_placeholders_in_main():
     p = planner()
     with pytest.raises(DeboxError) as e:
         p.download_targets(
-            FileTarget(to_scope="raw", to_name="{stm}.csv"), classification="internal", now=NOW
+            FileTarget(to_scope="raw", to_name="{stm}.csv"), classification="internal"
         )
     assert e.value.code == "INVALID_PARAMS" and "{stm}" in e.value.message
     p = planner()
     p.download_targets(
-        FileTarget(to_scope="raw", to_name="{stem}_{date}{ext}"), classification="internal", now=NOW
+        FileTarget(to_scope="raw", to_name="{stem}_{date}{ext}"), classification="internal"
     )
     assert len(p.finish().deferred) == 1
 
 
-def test_download_targets_uses_the_given_clock():
+def test_download_targets_fills_with_the_plan_clock(plan_clock):
     p = planner()
     assert p.download_targets(
-        FileTarget(to_scope="raw", to_dir="o/{date}"), classification="internal", now=NOW
+        FileTarget(to_scope="raw", to_dir="o/{date}"), classification="internal"
     ) == ("o/2026-12-07")
 
 
@@ -624,13 +638,17 @@ class Get(Handler):
         )
         written = []
         for name in p.names:
-            staged = self.context.tenant.temp / name
+            staged = self.context.tenant.temp / planned_name(p, request, name)
             staged.write_bytes(name.encode())
             res = self.context.dispatch(
                 "storage.write_file",
                 check=False,
                 scope=p.to_scope,
-                path=f"{folder}/{planned_name(p, request, name)}",
+                path=(
+                    f"{folder}/{planned_name(p, request, name)}"
+                    if p.runtime_clock
+                    else planned_path(p, request, name)
+                ),
                 from_file=str(staged),
                 overwrite=p.if_exists == "overwrite",
                 allow_classification=p.allow_classification,
@@ -722,6 +740,43 @@ def test_a_date_folder_planned_before_midnight_is_granted_after_it(s, monkeypatc
     # filled with the runtime's own clock, the folder is another one, which nothing granted
     res = s.dispatch("dlx.download", level="internal", runtime_clock=True, **target)
     assert res.report["written"] == [["NOT_GRANTED"]]
+
+
+def test_download_into_the_scope_root_is_granted(s):
+    folder = Path(s.dispatch("storage.path", scope="pub").report["path"])
+    res = s.dispatch("dlx.download", to_scope="pub", level="internal")  # the default to_dir ""
+    assert res.status is Status.SUCCESS, res.errors
+    assert res.report["written"] == [True]  # not NOT_GRANTED for an absolute "/a.csv"
+    assert (folder / "a.csv").read_bytes() == b"a.csv"
+
+
+@pytest.mark.parametrize("hostile", ["../../escape.csv", "/etc/escape.csv", r"..\..\escape.csv"])
+def test_a_hostile_source_name_stays_in_temp_and_lands_under_its_safe_name(s, hostile):
+    folder = Path(s.dispatch("storage.path", scope="pub").report["path"])
+    res = s.dispatch(
+        "dlx.download", to_scope="pub", to_dir="in", level="internal", names=(hostile,)
+    )
+    assert res.status is Status.SUCCESS, res.errors
+    assert res.report["written"] == [True]
+    assert (folder / "in" / "escape.csv").read_bytes() == hostile.encode()
+    home = Path(os.environ["DEBOX_HOME"])  # nothing was staged outside the call's temp folder
+    assert [p for p in home.rglob("escape.csv")] == [folder / "in" / "escape.csv"]
+
+
+def test_planned_path_joins_the_folder_and_the_name_with_one_slash():
+    from debox.runtime.handler import Planned
+
+    at = datetime(2020, 1, 1, 9, 5, 3, tzinfo=UTC)
+
+    def path(to_dir: str, source: str = "a.csv", **more) -> str:
+        params = GetParams(to_scope="pub", to_dir=to_dir, **more)
+        request = Request("c", "dlx.download", params, planned=Planned("R0", at))
+        return planned_path(params, request, source)
+
+    assert path("") == "a.csv"  # no folder: a relative path, never "/a.csv"
+    assert path("in/{date}") == "in/2020-01-01/a.csv"
+    assert path("in", "../../x.csv") == "in/x.csv"
+    assert path("", to_name="{stem}_{run_id}{ext}") == "a_R0.csv"
 
 
 def test_planned_dir_needs_a_planned_call():

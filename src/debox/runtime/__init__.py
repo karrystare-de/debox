@@ -24,6 +24,7 @@ from debox.runtime.files import (
     fill_name_template,
     planned_dir,
     planned_name,
+    planned_path,
     safe_name,
 )
 from debox.runtime.grants import BufferedRunStore, Grants, not_granted
@@ -90,5 +91,6 @@ __all__ = [
     "operation_info",
     "planned_dir",
     "planned_name",
+    "planned_path",
     "safe_name",
 ]

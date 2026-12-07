@@ -11,8 +11,9 @@ and reached through the Planner; `download_report` builds the `files` list main 
 call's report when it applies `storage.write_file` effects (`apply_result`). Storage-relative
 paths are `PurePosixPath`s: storage uses `/` on every system.
 
-In the runtime, `planned_dir` and `planned_name` fill `to_dir` and `to_name` exactly as main
-planned them: with the plan's run id and time (`Request.planned`), never the runtime's clock.
+In the runtime, `planned_dir`, `planned_name` and `planned_path` fill `to_dir` and `to_name`
+exactly as main planned them: with the plan's run id and time (`Request.planned`), never the
+runtime's clock.
 """
 
 from __future__ import annotations
@@ -388,6 +389,16 @@ def planned_name(params: FileTarget, request: Request, source_name: str) -> str:
     return safe_name(filled)
 
 
+def planned_path(params: FileTarget, request: Request, source_name: str) -> str:
+    """The `storage.write_file` path for the file `source_name`: `planned_dir` and
+    `planned_name` joined with `/`, and just the name when the folder is empty (the scope's
+    root; a leading `/` would be refused as absolute). Stage the file under `planned_name` too:
+    a name from outside is untrusted."""
+    folder = planned_dir(params, request)
+    name = planned_name(params, request, source_name)
+    return f"{folder}/{name}" if folder else name
+
+
 def _planned(request: Request) -> Planned:
     if request.planned is None:
         raise DeboxError(
@@ -586,5 +597,6 @@ __all__ = [
     "fill_name_template",
     "planned_dir",
     "planned_name",
+    "planned_path",
     "safe_name",
 ]

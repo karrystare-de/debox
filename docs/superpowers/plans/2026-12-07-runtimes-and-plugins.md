@@ -503,7 +503,7 @@ fake `vault` and a fake `storage` module).
   - **Planner helpers:**
     - `fetch_targets(params)`: when `to` is set, `child("dataset.write", table=to, mode=mode,
       keys=keys)`.
-    - `download_targets(params: FileTarget, *, classification, now=None) -> str`:
+    - `download_targets(params: FileTarget, *, classification) -> str`:
       - `ask("storage.show", scope=to_scope)`; a missing scope gives `SCOPE_NOT_FOUND` with
         the hint `debox storage create`;
       - unless dry run, `defer("storage.write_file", scope=to_scope, path_under=<filled
@@ -577,7 +577,7 @@ fake `vault` and a fake `storage` module).
     plan's time, not the runtime's clock. The planner fixes one time per plan
     (`Planner.planned_at`, main's local time with its UTC offset); `Ticket.planned_at` carries
     it (schema 1, optional); every request in the runtime gets `Request.planned` (the plan's
-    run id and time); `files.planned_dir` and `planned_name` fill the target as planned.
+    run id and time); `files.planned_dir`, `planned_name` and `planned_path` fill the target as planned.
 
 - [x] Step 1: Write the tests.
   - `test_worker_runs_echo_and_returns_envelope`.

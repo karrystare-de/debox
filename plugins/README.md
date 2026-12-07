@@ -117,7 +117,7 @@ An operation that reads a file takes `FileSource` params; one that writes files 
 ```python
 from dataclasses import dataclass
 
-from debox.runtime import FileSource, FileTarget, Handler, planned_dir, planned_name
+from debox.runtime import FileSource, FileTarget, Handler, planned_name, planned_path
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -157,13 +157,13 @@ class Get(Handler):
 
     def on_handle(self, request):
         p = request.params
-        folder = planned_dir(p, request)  # the folder the plan granted, filled the same way
-        for remote_name in ...:
-            staged = self.context.tenant.temp / remote_name  # downloaded here first
+        for remote_name in ...:  # names from outside are untrusted: stage under the safe name
+            staged = self.context.tenant.temp / planned_name(p, request, remote_name)
+            ...  # download into `staged`
             self.context.dispatch(
                 "storage.write_file",
                 scope=p.to_scope,
-                path=f"{folder}/{planned_name(p, request, remote_name)}",
+                path=planned_path(p, request, remote_name),  # the folder the plan granted
                 from_file=str(staged),
                 overwrite=p.if_exists == "overwrite",
                 classification="internal",
@@ -183,6 +183,8 @@ class Get(Handler):
 - **In the runtime, `planned_dir(params, request)` fills `to_dir` exactly as the plan did**
   (the plan's run id and time, from `request.planned`), and `planned_name(params, request,
   source_name)` fills `to_name` the same way (default: the source's own name, made safe).
+  `planned_path(params, request, source_name)` joins the two into the `path` to write (just
+  the name when `to_dir` is empty: a leading `/` is refused as absolute).
   Never fill them with `datetime.now()`: a call planned at 23:59:59 that runs after
   midnight would name another folder, which the grant does not match (`NOT_GRANTED`). Both
   raise `NOT_PLANNED` outside a planned call; run the handler through the Dispatcher
