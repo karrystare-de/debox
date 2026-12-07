@@ -17,12 +17,14 @@ from debox.artifacts import MODULE as ARTIFACTS
 from debox.contracts import Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.runs import MODULE as RUNS
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import handlers as runtimes_handlers
 from debox.runtimes import locks
 from debox.storage import handlers as real
 from debox.storage.configs import StorageConfig
+from debox.storage.scopes import STORE_NAME
 from debox.tenants import service
 
 BUILT_AT = "2026-12-07T10:00:00+00:00"
@@ -53,6 +55,10 @@ class FakeStorage:
     pinned: set[str] = field(default_factory=lambda: {"pyarrow"})
     # what env_status reports as stale, by scope (envdef.drift); env_sync and env_reset clear it
     stale: dict[str, dict[str, dict[str, str | None]]] = field(default_factory=dict)
+    sizes: dict[str, int] = field(default_factory=dict)  # storage.show --size, by scope
+    trashed: list[str] = field(default_factory=list)  # scopes storage.trash moved away
+    # the store's wheels env_gc_store finds unused (wheel -> bytes), by the runtimes using them
+    wheels: dict[str, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
 
     def ops(self) -> list[str]:
         return [op for op, _, _ in self.calls]
@@ -102,15 +108,14 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
 
     class Show(_Fake):
         name = "storage.show"
-        params_cls = real.ScopeParams
+        params_cls = real.ShowParams
         safety_tier = "S0"
 
         def run(self, p):
             if p.scope not in state.scopes:
-                raise DeboxError(
-                    ErrorCategory.NOT_FOUND, "SCOPE_NOT_FOUND", f"no scope {p.scope!r}", "fix"
-                )
-            return {"name": p.scope, "kind": state.scopes[p.scope]}
+                raise _no_scope(p.scope)
+            size = {"bytes": state.sizes.get(p.scope, 0)} if p.size else {}
+            return {"name": p.scope, "kind": state.scopes[p.scope], **size}
 
     class Create(_Fake):
         name = "storage.create"
@@ -222,8 +227,108 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 "not_pinned": [s for s in d.packages if _name(s) not in state.pinned],
             }
 
+    class EnvCheck(_Fake):
+        name = "storage.env_check"
+        params_cls = real.EnvScopeParams
+        safety_tier = "S0"
+
+        def run(self, p):
+            d = state.runtime(p.scope)
+            stale = dict(state.stale.get(p.scope, {}))
+            return {
+                "scope": p.scope,
+                "ok": not stale,
+                "python": "3.12",
+                "debox": "0.1.0",
+                "packages": {_name(s): "1.0" for s in d.packages},
+                "failed": {},
+                "stale": stale,
+            }
+
+    class EnvTest(_Fake):
+        name = "storage.env_test"
+        params_cls = real.EnvTestParams
+
+        def run(self, p):
+            state.runtime(p.scope)
+            return {"scope": p.scope, "plugin": p.plugin, "exit_code": 0, "passed": True}
+
+    class EnvFetch(_Fake):
+        name = "storage.env_fetch"
+        params_cls = real.EnvFetchParams
+
+        def run(self, p):
+            if p.store not in state.scopes:
+                raise _no_scope(p.store)
+            wanted = [*p.features, *p.packages]
+            return {
+                "store": p.store,
+                "runtime": p.runtime,
+                "refresh": p.refresh,
+                "features": list(p.features),
+                "packages": list(p.packages),
+                "wheels": len(wanted) + 1,  # and debox's own
+                "present": 1,
+                "downloaded": [f"{w}.whl" for w in wanted],
+                "fetched": len(wanted),
+                "build_wheels": [],
+                "pins": [],
+            }
+
+    class Trash(_Fake):
+        name = "storage.trash"
+        params_cls = real.TrashParams
+
+        def run(self, p):
+            if p.scope not in state.scopes:
+                raise _no_scope(p.scope)
+            report = {
+                "scope": p.scope,
+                "kind": "scope",
+                "path": None,
+                "scopes": [{"name": p.scope, "kind": state.scopes[p.scope]}],
+                "bytes": state.sizes.get(p.scope, 0),
+                "store_wheels": 2,
+                "test_logs": [f"test-{p.scope.rsplit('/', 1)[-1]}-echo.log"],
+            }
+            if p.dry_run:
+                return {**report, "dry_run": True}
+            del state.scopes[p.scope]
+            state.defs.pop(p.scope, None)
+            state.trashed.append(p.scope)
+            tid = f"T{len(state.trashed)}"
+            return {"trash_id": tid, **report, "restore": f"debox storage restore {tid}"}
+
+    class EnvGcStore(_Fake):
+        name = "storage.env_gc_store"
+        params_cls = real.EnvGcStoreParams
+
+        def run(self, p):
+            if STORE_NAME not in state.scopes:
+                raise DeboxError(
+                    ErrorCategory.NOT_FOUND, "STORE_NOT_FOUND", "no store", "debox runtimes create"
+                )
+            live = {s for s, kind in state.scopes.items() if kind == "runtime"} - set(p.gone)
+            unused = [
+                {"wheel": w, "bytes": size, "reason": "no runtime uses it"}
+                for w, (size, users) in sorted(state.wheels.items())
+                if not live & set(users)
+            ]
+            report = {"store": STORE_NAME, "dry_run": p.dry_run, "wheels": unused}
+            report["bytes"] = sum(i["bytes"] for i in unused)
+            if p.dry_run:
+                return report
+            for item in unused:
+                del state.wheels[item["wheel"]]
+            return {**report, "removed": len(unused)}
+
     handlers = (Ensure, Show, Create, EnvAdd, EnvRemove, EnvSync, EnvReset, EnvStatus)
+    handlers += (EnvCheck, EnvTest, EnvFetch, Trash, EnvGcStore)
     return ModuleSpec("storage", StorageConfig, handlers)
+
+
+def _no_scope(scope: str) -> DeboxError:
+    return DeboxError(ErrorCategory.NOT_FOUND, "SCOPE_NOT_FOUND", f"no scope {scope!r}", "fix")
 
 
 # -- a checkout with plugins and kits ----------------------------------------------------------
@@ -341,14 +446,14 @@ def checkout_fixture(tmp_path, monkeypatch) -> Path:
 @pytest.fixture(name="make_d")
 def make_d_fixture(storage, checkout):
     """make_d(**configs): a dispatcher for tenant acme with the runtimes module, the fake
-    storage and the real artifacts registry."""
+    storage, the real artifacts registry and the runs module (recording nothing)."""
     made = []
 
     def make(**configs):
         if not (debox_home() / "tenants" / "acme").exists():
             service.create(debox_home(), "acme")
         disp = Dispatcher(resolve_tenant(debox_home(), "acme"), configs, NullRunStore())
-        for spec in (fake_storage(storage), RUNTIMES, ARTIFACTS):
+        for spec in (fake_storage(storage), RUNTIMES, ARTIFACTS, RUNS):
             disp.register(spec)
         made.append(disp)
         return disp

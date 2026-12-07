@@ -227,6 +227,7 @@ def test_all_changes_go_through_storage(d, storage, checkout, monkeypatch):
         "storage.env_status",
         "storage.env_remove",
         "storage.env_status",
+        "storage.show",  # list: the runtime's size
         "storage.env_status",  # show
     ]
     assert {caller for _, caller, _ in storage.calls} == {"runtimes"}
@@ -243,6 +244,7 @@ def test_all_changes_go_through_storage(d, storage, checkout, monkeypatch):
     }
     catalogs, lock_folder = "tenants/acme/catalogs/", "tenants/acme/temp/runtimes/"
     own = (catalogs + "runtimes.sqlite", catalogs + "artifacts.sqlite", lock_folder)
+    own += (catalogs + "runs.sqlite",)  # made by show's read of its recent runs
     assert changed and all(k.startswith(own) for k in changed), sorted(changed)
     locks = sorted(k for k in changed if k.startswith(lock_folder))
     assert locks == [lock_folder + "dev/change.lock"]  # empty, and no use lock is left

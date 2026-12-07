@@ -61,6 +61,15 @@ def folder(tenant: TenantContext, name: str) -> LockFolder:
     return LockFolder(tenant.temp, name)
 
 
+def folders(tenant: TenantContext) -> list[LockFolder]:
+    """The runtime lock folders there are, for runtimes gc to delete those of runtimes that
+    are gone. A folder no runtime could be named after is never one."""
+    root = tenant.temp / FOLDER
+    names = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    named = [n for n in names if SEGMENT.fullmatch(n) and not is_reserved(n)]
+    return [LockFolder(tenant.temp, n) for n in named]
+
+
 class UseLock:
     """One call's or one open cursor's hold on a runtime: no change runs while it is held.
     Release it once, with `release()` or at the end of a `with` block; a second release does

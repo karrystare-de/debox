@@ -85,6 +85,11 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         for x in (r["name"], r["id"])
     ],
     "artifact_type": lambda values, prefix: _artifact_types(),
+    # from the artifacts, not runtimes.list, which measures every runtime's folder
+    "runtime": lambda values, prefix: sorted(
+        r["name"]
+        for r in _report("artifacts.find", values, type="runtime", limit=500).get("artifacts", [])
+    ),
     "trash": lambda values, prefix: [
         r["trash_id"]
         for r in _report("storage.trash_list", values).get("trash", [])

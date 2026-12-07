@@ -68,6 +68,17 @@ def _expiry(built_at: str | None, days: int | None) -> str | None:
     return (datetime.fromisoformat(built_at) + timedelta(days=days)).isoformat()
 
 
+UNITS = ("B", "KiB", "MiB", "GiB", "TiB")
+
+
+def human_size(count: int) -> str:
+    """Bytes as people read them: 512 B, 3.0 MiB, 1.2 GiB."""
+    size, unit = float(count), 0
+    while size >= 1024 and unit < len(UNITS) - 1:
+        size, unit = size / 1024, unit + 1
+    return f"{count} B" if unit == 0 else f"{size:.1f} {UNITS[unit]}"
+
+
 def failure_code(exc: BaseException) -> str:
     """The code a runtime's row records for a change that failed with `exc`: the error's own
     code, the one its run records for a bug (UNEXPECTED_ERROR), or INTERRUPTED (Ctrl-C)."""
@@ -217,8 +228,7 @@ class RuntimeChanges:
         if lock is None:
             with self.change_lock(row.name) as taken:
                 return self.change(cat, row, op, lock=taken, artifact_id=artifact_id, **params)
-        lock.drain()
-        row = self.row(cat, row.name)  # as it is now: another process may have changed it
+        row = self.drained(cat, row.name, lock)
         cat.update(row.name, status="building")
         try:
             done = dict(self.context.dispatch(op, scope=row.scope, **params).report)
@@ -240,6 +250,13 @@ class RuntimeChanges:
             artifact_id, more = self.artifact(row.name)
             warnings += more
         return Changed(self.row(cat, row.name), done, warnings, artifact_id)
+
+    def drained(self, cat: RuntimeCatalog, name: str, lock: locks.ChangeLock) -> RuntimeRow:
+        """Runtime `name`'s row once no call or cursor uses it (RUNTIME_BUSY after
+        `busy_wait_s`; `lock` is its change lock, which the caller holds), read again under
+        the lock: another process may have changed it, or removed it, meanwhile."""
+        lock.drain()
+        return self.row(cat, name)
 
     def read_back(self, cat: RuntimeCatalog, row: RuntimeRow) -> tuple[Issue, ...]:
         try:
@@ -606,32 +623,53 @@ class Uninstall(_Runtimes):
 
 
 class ListRuntimes(_Runtimes):
-    """List runtimes: features, packages, status, when built and last used."""
+    """List runtimes: status, features, packages, size on disk, when built and last used."""
 
     name = "runtimes.list"
     safety_tier = "S0"
 
     def run(self, cat, p):
-        return {
-            "runtimes": [
+        rows, warnings = [], []
+        for r in cat.all():
+            size, issue = self.size(r)
+            warnings += [issue] if issue else []
+            rows.append(
                 {
                     "name": r.name,
                     "status": r.status,
                     "features": ", ".join(r.features),
                     "packages": ", ".join(r.packages),
+                    "size": None if size is None else human_size(size),
+                    "bytes": size,
                     "made_by": r.made_by,
                     "built_at": r.built_at,
                     "expires_at": r.expires_at,
                     "last_used_at": r.last_used_at,
                     "last_error_code": r.last_error_code,
                 }
-                for r in cat.all()
-            ]
-        }
+            )
+        return Outcome(report={"runtimes": rows}, warnings=tuple(warnings))
+
+    def size(self, row: RuntimeRow) -> tuple[int | None, Issue | None]:
+        """The runtime's bytes on disk, as storage measures its scope (one walk of the
+        folder per runtime, its venv included); None, with why, when storage can't say."""
+        seen = self.context.dispatch("storage.show", check=False, scope=row.scope, size=True)
+        if seen.ok:
+            return int(seen.report["bytes"]), None
+        why = seen.errors[0]
+        return None, Issue(
+            "SIZE_UNKNOWN",
+            f"runtime {row.name}'s size is unknown: {why.code}: {why.message}",
+            why.hint or f"See what is wrong: debox runtimes check {row.name}",
+        )
+
+
+RECENT_RUNS = 10  # the runs `runtimes show` lists
 
 
 class Show(_Runtimes):
-    """Show a runtime: its definition, installed versions and unpinned packages."""
+    """Show a runtime: its definition, installed versions, unpinned packages and the last
+    runs that ran in it."""
 
     name = "runtimes.show"
     params_cls = NameParams
@@ -641,10 +679,12 @@ class Show(_Runtimes):
     def run(self, cat, p):
         row = self.row(cat, p.name)
         report = row.to_dict()
+        report["recent_runs"], warnings = self.recent_runs(row.name)
         try:
             now = self.context.dispatch("storage.env_status", scope=row.scope).report
         except DeboxError as exc:  # the row still says what the module knows
-            return Outcome(Status.PARTIAL, report=report, warnings=(Issue.from_error(exc),))
+            warnings += (Issue.from_error(exc),)
+            return Outcome(Status.PARTIAL, report=report, warnings=warnings)
         loose = set(now["not_pinned"])
         report.update(
             built=now["built"],
@@ -659,10 +699,9 @@ class Show(_Runtimes):
             source=now["source"],
             stale=now["stale"],
         )
-        warnings = ()
         if now["stale"]:
             said = ", ".join(sorted(now["stale"]))
-            warnings = (
+            warnings += (
                 Issue(
                     "RUNTIME_STALE",
                     f"runtime {row.name} does not match the checkout: {said}",
@@ -670,6 +709,17 @@ class Show(_Runtimes):
                 ),
             )
         return Outcome(report=report, warnings=warnings)
+
+    def recent_runs(self, name: str) -> tuple[list[dict[str, Any]], tuple[Issue, ...]]:
+        """The last RECENT_RUNS runs that ran in runtime `name` (their history records
+        `runtime`, as the executor's do), newest first, from the runs module."""
+        got = self.context.dispatch(
+            "runs.list", check=False, where=f"runtime={name}", all=True, limit=RECENT_RUNS
+        )
+        if not got.ok:
+            return [], tuple(got.errors)
+        keep = ("run_id", "operation", "status", "started")
+        return [{k: r[k] for k in keep} for r in got.report["runs"]], ()
 
 
 HANDLERS = (Plugins, Create, Install, Uninstall, ListRuntimes, Show)

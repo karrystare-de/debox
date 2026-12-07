@@ -93,6 +93,10 @@ class RuntimeCatalog(Catalog):
             (name, expires_at),
         )
 
+    def delete(self, name: str) -> None:
+        """Forget runtime `name` (runtimes remove, once its scope and artifact are gone)."""
+        self.execute("DELETE FROM runtimes WHERE name = ?", (name,))
+
     def update(self, name: str, **changes: Any) -> None:
         """Set `changes` (column -> value) on runtime `name`."""
         known = {f.name for f in fields(RuntimeRow)} - {"name"}

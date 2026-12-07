@@ -5,11 +5,12 @@ from debox.runtime import ModuleSpec
 from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.executor import RuntimeExecutor
 from debox.runtimes.handlers import HANDLERS
+from debox.runtimes.maintenance import HANDLERS as MAINTENANCE
 
 MODULE = ModuleSpec(
     "runtimes",
     RuntimesConfig,
-    HANDLERS,
+    HANDLERS + MAINTENANCE,
     owns_scope=True,
     artifact_types=("runtime",),
     executor=RuntimeExecutor,
