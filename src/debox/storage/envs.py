@@ -13,7 +13,7 @@ import errno
 import json
 import re
 import subprocess
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -42,6 +42,7 @@ from debox.storage.envdef import (
     invalid,
     merge_packages,
     package_name,
+    pinned,
     plugin_hashes,
     pyproject_text,
     pytest_pin,
@@ -58,6 +59,9 @@ from debox.storage.uv import Uv, UvResult, UvRunner
 
 UV_LOCK = "uv.lock"
 CHECK_TIMEOUT = 300  # seconds the worker's self-test may take
+# The runtime's Python runs isolated: no current folder, script folder, PYTHON* variable or
+# user site on its path, so a module dropped in a temp scope can't shadow the venv's.
+ISOLATED = "-I"
 
 
 def _now() -> str:
@@ -133,21 +137,30 @@ class EnvOps:
         env = {**projects.base_env(scratch), "UV_CACHE_DIR": str(store / ".uv-cache")}
         return Uv(self.runner(), store / "wheels", env)
 
-    def fetch_child(self, scope: str | None, d: RuntimeDef) -> dict[str, Any]:
-        """env_fetch for `d`, as a child run of this one."""
+    def fetch_child(
+        self, scope: str | None, d: RuntimeDef, *, refresh: bool = False
+    ) -> dict[str, Any]:
+        """env_fetch for `d`, as a child run of this one (storage may call it for its own
+        operations; nobody else but the runtimes module may)."""
         got = self.dispatch(
             "storage.env_fetch",
             store=STORE_NAME,
             features=list(d.features),
             packages=list(d.packages),
             runtime=scope,
+            refresh=refresh,
         )
         return dict(got.report)
 
     # -- env_fetch ------------------------------------------------------------------------
 
     def fetch(
-        self, store_name: str, features: Sequence[str], packages: Sequence[str], runtime: str | None
+        self,
+        store_name: str,
+        features: Sequence[str],
+        packages: Sequence[str],
+        runtime: str | None,
+        refresh: bool = False,
     ) -> dict[str, Any]:
         store = self.store(store_name)
         if runtime is not None:
@@ -167,16 +180,23 @@ class EnvOps:
             scratch = store / ".staging" / new_id()
             scratch.mkdir()
             try:
-                got = wheels.Fetch(uv, ck, store, dists, texts, pkgs, scratch).run(runtime)
+                fetch = wheels.Fetch(uv, ck, store, dists, texts, pkgs, scratch)
+                got = fetch.run(runtime, refresh=refresh)
             finally:
                 remove_tree(scratch)
-        return {"store": store_name, "runtime": runtime, **got}
+        return {"store": store_name, "runtime": runtime, "refresh": refresh, **got}
 
     # -- env_add / env_remove -------------------------------------------------------------
 
     def add(
         self, scope: str, features: Sequence[str], packages: Sequence[str], expires: int | None
     ) -> dict[str, Any]:
+        if expires is not None and expires < 1:
+            raise invalid(
+                f"expires_after_days must be a whole number of days, 1 or more (not {expires})",
+                "Give 1 or more: the runtime expires that many days after its last build. "
+                "Leave it out to keep the runtime's expiry (none by default).",
+            )
         root, store, ck = self.runtime(scope), self.store(), checkout()
         old = read_runtime_toml(root / RUNTIME_TOML)
         have = features_of(ck, old.features)
@@ -202,10 +222,11 @@ class EnvOps:
                 write_runtime_toml(root / RUNTIME_TOML, d)
             return {**report, "note": "nothing to add: the runtime has these already"}
         if not report["added"]:  # never built: build it as it is
-            report["fetched"] = self.rebuild(scope, root, store, d, reset=False)
+            report["fetched"] = self.rebuild(scope, root, store, d)
             return report
         uv = self.uv(store)
-        fetched = self.fetch_child(scope, d)
+        # a new package without an exact version may have a newer release than the store's
+        fetched = self.fetch_child(scope, d, refresh=not all(map(pinned, new_pkgs)))
         with restoring(root / PYPROJECT):
             text = pyproject_text(
                 scope, ck, requirements(have, old.packages), feats.values(), fetched["pins"]
@@ -214,7 +235,7 @@ class EnvOps:
             res = uv.install(["add", "--raw", *(f.requirement for f in changed), *new_pkgs], root)
             if res.code != 0:
                 raise _failed(res, "add", d, scope, uv)
-        self.built(scope, root, store, d, feats, reset=False)
+        self.built(scope, root, store, d, feats, reset=False, build=fetched["build_wheels"])
         return {**report, "fetched": fetched.get("fetched", 0)}
 
     def remove(
@@ -251,14 +272,15 @@ class EnvOps:
             packages=tuple(s for s in old.packages if package_name(s) not in names),
         )
         if any(p in kept and kept[p] != set(x) for p, x in have.items()):
-            self.rebuild(scope, root, store, d, reset=False)  # fewer extras: write and sync
+            self.rebuild(scope, root, store, d)  # fewer extras: write and sync
         else:
             uv = self.uv(store)
             with restoring(root / PYPROJECT):
                 res = uv.install(["remove", *whole, *names], root)
                 if res.code != 0:
                     raise _failed(res, "remove", d, scope, uv)
-            self.built(scope, root, store, d, features_of(checkout(), d.features), reset=False)
+            feats = features_of(checkout(), d.features)
+            self.built(scope, root, store, d, feats, reset=False, build=None)
         return {
             "scope": scope,
             "features": list(d.features),
@@ -271,7 +293,7 @@ class EnvOps:
     def sync(self, scope: str) -> dict[str, Any]:
         root, store = self.runtime(scope), self.store()
         d = read_runtime_toml(root / RUNTIME_TOML)
-        fetched = self.rebuild(scope, root, store, d, reset=False)
+        fetched = self.rebuild(scope, root, store, d)
         return {"scope": scope, "features": list(d.features), "fetched": fetched}
 
     def reset(self, scope: str, dry_run: bool) -> dict[str, Any]:
@@ -281,19 +303,37 @@ class EnvOps:
         report = {"scope": scope, "features": list(d.features), "packages": list(d.packages)}
         if dry_run:
             return {**report, "dry_run": True, "would_delete": doomed}
-        features_of(checkout(), d.features)  # a broken definition fails before the delete
-        self.uv(store)  # and so does a missing uv
+        # a broken definition, a missing uv or a failed fetch stops it before the delete
+        features_of(checkout(), d.features)
+        check_packages(d.packages)
+        self.uv(store)
+        fetched = self.fetch_child(scope, d, refresh=True)  # a rebuild takes newer releases
         for name in doomed:
             _delete(root / name, scope)
-        fetched = self.rebuild(scope, root, store, d, reset=True)
-        return {**report, "dry_run": False, "deleted": doomed, "fetched": fetched}
+        self.sync_project(scope, root, store, d, fetched, reset=True)
+        return {**report, "dry_run": False, "deleted": doomed, "fetched": fetched["fetched"]}
 
-    def rebuild(self, scope: str, root: Path, store: Path, d: RuntimeDef, *, reset: bool) -> int:
-        """Write the project from `d` and sync it offline. Returns the wheels fetched."""
+    def rebuild(self, scope: str, root: Path, store: Path, d: RuntimeDef) -> int:
+        """Fetch what `d` needs, then write the project and sync it. Returns the wheels
+        fetched."""
+        fetched = self.fetch_child(scope, d)
+        self.sync_project(scope, root, store, d, fetched, reset=False)
+        return int(fetched["fetched"])
+
+    def sync_project(
+        self,
+        scope: str,
+        root: Path,
+        store: Path,
+        d: RuntimeDef,
+        fetched: Mapping[str, Any],
+        *,
+        reset: bool,
+    ) -> None:
+        """Write the project from `d` with the fetch's pins and sync it offline."""
         ck = checkout()
         feats = features_of(ck, d.features)
         uv = self.uv(store)
-        fetched = self.fetch_child(scope, d)
         with restoring(root / PYPROJECT):
             text = pyproject_text(
                 scope, ck, requirements(feats, d.packages), feats.values(), fetched["pins"]
@@ -302,8 +342,7 @@ class EnvOps:
             res = uv.install(["sync"], root)
             if res.code != 0:
                 raise _failed(res, "sync", d, scope, uv)
-        self.built(scope, root, store, d, feats, reset=reset)
-        return int(fetched.get("fetched", 0))
+        self.built(scope, root, store, d, feats, reset=reset, build=fetched["build_wheels"])
 
     def built(
         self,
@@ -314,8 +353,10 @@ class EnvOps:
         feats: Mapping[str, Feature],
         *,
         reset: bool,
+        build: Collection[str] | None,
     ) -> None:
-        """After a successful install: the definition, then the store's users."""
+        """After a successful install: the definition, then the store's users. `build`
+        is the build backend's wheels the fetch for it needed (None: there was none)."""
         write_runtime_toml(
             root / RUNTIME_TOML,
             replace(
@@ -326,11 +367,14 @@ class EnvOps:
                 plugin_hashes=plugin_hashes(feats),
             ),
         )
-        self.refresh_users(store, scope, root / UV_LOCK)
+        self.refresh_users(store, scope, root / UV_LOCK, build)
 
-    def refresh_users(self, store: Path, scope: str, lock: Path) -> None:
+    def refresh_users(
+        self, store: Path, scope: str, lock: Path, build: Collection[str] | None
+    ) -> None:
         """store.toml's users from the runtime's lock: it uses the wheels its lock installs,
-        and the build backend's (an editable install builds with them)."""
+        and the build backend's wheels its last fetch needed (an editable install builds
+        with them). Without a fetch (`build` None) it keeps the build wheels it had."""
         names = wheels.lock_wheels(lock)
         if names is None:
             self.warnings.append(
@@ -344,8 +388,12 @@ class EnvOps:
         path = store / wheels.STORE_TOML
         with wheels.store_lock(store):
             records = wheels.read_store(path)
+
+            def builds(n: str, w: wheels.StoreWheel) -> bool:
+                return n in build if build is not None else w.build and scope in w.users
+
             updated = {
-                n: replace(w, users=_users(w.users, scope, n in names or w.build))
+                n: replace(w, users=_users(w.users, scope, n in names or builds(n, w)))
                 for n, w in records.items()
             }
             if updated != records:
@@ -362,7 +410,7 @@ class EnvOps:
         env = projects.base_env(scratch)
         try:
             done = subprocess.run(
-                [str(py), "-m", "debox.worker", "--self-test"],
+                [str(py), ISOLATED, "-m", "debox.worker", "--self-test"],
                 cwd=root,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -435,23 +483,40 @@ class EnvOps:
         if res.code != 0 and re.search(r"(?m)^error:", res.stderr_tail):
             raise uvmod.failure(res, what="run", features=[plugin], runtime=scope, env=uv.env)
         if res.code != 0:
-            raise DeboxError(
-                ErrorCategory.EXTERNAL,
-                "TESTS_FAILED",
-                f"the {plugin} plugin's tests failed in runtime {short(scope)} "
-                f"(pytest exit {res.code})",
-                "Their output is above. Compare with main's environment: uv run pytest -m "
-                f'"not integration" plugins/{plugin}/tests',
-            )
+            raise self.tests_failed(scope, plugin, res, uv.env)
         return {"scope": scope, "plugin": plugin, "exit_code": 0, "passed": True}
+
+    def tests_failed(
+        self, scope: str, plugin: str, res: UvResult, env: Mapping[str, str]
+    ) -> DeboxError:
+        """TESTS_FAILED, saying where pytest's output is: above, when a terminal showed
+        it; else its end (redacted) is kept in the tenant's temp folder."""
+        message = f"the {plugin} plugin's tests failed in runtime {short(scope)} "
+        message += f"(pytest exit {res.code})"
+        compare = (
+            f'Compare with main\'s environment: uv run pytest -m "not integration" '
+            f"plugins/{plugin}/tests"
+        )
+        if res.stdout_tail is None:
+            where = "Their output is above."
+        else:
+            text = uvmod.redact(res.stdout_tail, env)
+            log = self.tenant.temp / "envs" / f"test-{short(scope)}-{plugin}.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            replace_file(log, text.encode("utf-8"))
+            summary = [ln.strip() for ln in text.splitlines() if ln.strip()][-1:]
+            message += "".join(f": {s[: uvmod.REASON]}" for s in summary)  # pytest's last line
+            where = f"The end of their output is in {log}."
+        return DeboxError(ErrorCategory.EXTERNAL, "TESTS_FAILED", message, f"{where} {compare}")
 
     # -- env_spawn ------------------------------------------------------------------------
 
     def spawn(
         self, scope: str, argv: Sequence[str], temp_scope: str, session: str
     ) -> tuple[dict[str, Any], subprocess.Popen]:
-        """Start the runtime's Python with `argv`, stdin and stdout as pipes, in the call's
-        temp scope (TEMP, TMP and TMPDIR point at it) with a clean environment."""
+        """Start the runtime's Python, isolated (`-I`: no module from the temp folder or
+        the user's site shadows the venv's), with `argv`, stdin and stdout as pipes, in the
+        call's temp scope (TEMP, TMP and TMPDIR point at it) with a clean environment."""
         root = self.runtime(scope)
         row = scopes.get(self.cat, temp_scope)
         temp.check_use(
@@ -464,26 +529,14 @@ class EnvOps:
         py = self.python(root, scope)
         try:
             proc = subprocess.Popen(
-                [str(py), *argv],
+                [str(py), ISOLATED, *argv],
                 cwd=folder,
                 env=projects.base_env(folder),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
             )
         except OSError as exc:
-            if getattr(exc, "winerror", None) == 206 or exc.errno == errno.ENAMETOOLONG:
-                raise DeboxError(
-                    ErrorCategory.RESOURCE,
-                    "PATH_TOO_LONG",
-                    f"runtime {short(scope)}'s Python can't start: its path is too long",
-                    uvmod.LONG_HINT,
-                ) from None
-            raise DeboxError(
-                ErrorCategory.RESOURCE,
-                "SPAWN_FAILED",
-                f"runtime {short(scope)}'s Python can't start ({type(exc).__name__})",
-                f"Rebuild the runtime: debox runtimes reset {short(scope)}",
-            ) from None
+            raise _not_started(scope, row["name"], folder, exc) from None
         return {"scope": scope, "temp": row["name"], "pid": proc.pid}, proc
 
     def python(self, root: Path, scope: str) -> Path:
@@ -514,6 +567,34 @@ def _delete(path: Path, scope: str) -> None:
             "Close what uses the runtime (a session, a notebook kernel), then run: debox "
             f"runtimes reset {short(scope)}",
         ) from None
+
+
+def _not_started(scope: str, temp_name: str, folder: Path, exc: OSError) -> DeboxError:
+    """Why the runtime's Python did not start: a path too long, the call's temp folder gone
+    (run the call again), or the runtime itself (rebuild it)."""
+    name = short(scope)
+    if getattr(exc, "winerror", None) == 206 or exc.errno == errno.ENAMETOOLONG:
+        return DeboxError(
+            ErrorCategory.RESOURCE,
+            "PATH_TOO_LONG",
+            f"runtime {name}'s Python can't start: its path is too long",
+            uvmod.LONG_HINT,
+        )
+    if not folder.is_dir():
+        return DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "TEMP_SCOPE_GONE",
+            f"the folder of temp scope {temp_name} is gone, so runtime {name}'s Python can't "
+            "start in it",
+            "Something deleted it while the call ran (a cleanup, or by hand); the runtime is "
+            "fine. Run the call again: it gets a new temp scope.",
+        )
+    return DeboxError(
+        ErrorCategory.RESOURCE,
+        "SPAWN_FAILED",
+        f"runtime {name}'s Python can't start ({type(exc).__name__})",
+        f"Rebuild the runtime: debox runtimes reset {name}",
+    )
 
 
 def _failed(res: UvResult, what: str, d: RuntimeDef, scope: str, uv: Uv) -> DeboxError:

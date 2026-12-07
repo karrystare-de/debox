@@ -54,10 +54,13 @@ LONG_HINT = (
 
 @dataclass(frozen=True)
 class UvResult:
-    """How a uv run ended: its exit code and the end of what it wrote to stderr."""
+    """How a uv run ended: its exit code and the end of what it wrote to stderr. What the
+    program it ran printed (pytest's report) went to a terminal, or, when none shows this
+    process's stderr (a notebook, a pipe), its end is kept in `stdout_tail`."""
 
     code: int
     stderr_tail: str = ""
+    stdout_tail: str | None = None  # None: a terminal showed it
 
 
 @runtime_checkable
@@ -68,28 +71,30 @@ class UvRunner(Protocol):
 
 
 class SubprocessUv:
-    """The real uv. Its stderr is kept (the tail), and what the program it runs prints on
-    stdout (pytest's report) goes to this process's stderr, never to the result on stdout."""
+    """The real uv. Its stderr is kept (the tail). What the program it runs prints on
+    stdout (pytest's report) goes to this process's stderr when a terminal shows it, never
+    to the result on stdout; otherwise its tail is kept in the result."""
 
     def __init__(self, exe: str) -> None:
         self.exe = exe
 
     def run(self, args: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> UvResult:
+        shown = _terminal()
         try:
             done = subprocess.run(
                 [self.exe, *args],
                 cwd=cwd,
                 env=dict(env),
                 stdin=subprocess.DEVNULL,
-                stdout=_stdout_target(),
+                stdout=subprocess.PIPE if shown is None else shown,
                 stderr=subprocess.PIPE,
                 check=False,
             )
         except OSError as exc:  # uv did not start (a path too long, a missing executable)
             number = getattr(exc, "winerror", None) or exc.errno
             return UvResult(-1, f"error: {exc.strerror or type(exc).__name__} (os error {number})")
-        tail = (done.stderr or b"").decode("utf-8", errors="replace")[-TAIL:]
-        return UvResult(done.returncode, tail)
+        out = None if shown is not None else _tail(done.stdout)
+        return UvResult(done.returncode, _tail(done.stderr), out)
 
 
 class Uv:
@@ -132,11 +137,17 @@ class Uv:
         return {**env, "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_INPUT": "1"}
 
 
-def _stdout_target() -> int:
+def _terminal() -> int | None:
+    """This process's stderr when it is a terminal, where a person sees what is printed.
+    A notebook's stderr is not (its descriptor, if any, goes to the kernel's log)."""
     try:
-        return sys.stderr.fileno()
+        return sys.stderr.fileno() if sys.stderr.isatty() else None
     except (AttributeError, OSError, ValueError):  # a captured stderr has no descriptor
-        return subprocess.DEVNULL
+        return None
+
+
+def _tail(data: bytes | None) -> str:
+    return (data or b"").decode("utf-8", errors="replace")[-TAIL:]
 
 
 # -- redaction ------------------------------------------------------------------------------

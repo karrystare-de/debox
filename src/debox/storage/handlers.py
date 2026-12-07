@@ -1280,6 +1280,13 @@ class EnvFetchParams(Params):
             "complete": "scope",
         },
     )
+    refresh: bool = field(
+        default=False,
+        metadata={
+            "help": "Resolve from the index first (newer releases of packages without an "
+            "exact version), not from the store."
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1288,7 +1295,8 @@ class EnvAddParams(Params):
     features: list[str] = field(default_factory=list, metadata=_FEATURES)
     packages: list[str] = field(default_factory=list, metadata=_PACKAGES)
     expires_after_days: int | None = field(
-        default=None, metadata={"help": "Set the runtime's expiry, counted from its last build."}
+        default=None,
+        metadata={"help": "Set the runtime's expiry in days (1 or more), from its last build."},
     )
 
 
@@ -1354,11 +1362,13 @@ class EnvFetch(_Env):
 
     name = "storage.env_fetch"
     params_cls = EnvFetchParams
-    callers = (scopes.ENV_OWNER, "storage")  # storage: env_add / env_sync, as a child run
-    history_keys = ("store", "runtime", "wheels", "present", "fetched")
+    # storage itself, too: its env_add, env_remove, env_sync, env_reset and env_test fetch
+    # what they need as a child run
+    callers = (scopes.ENV_OWNER, "storage")
+    history_keys = ("store", "runtime", "refresh", "wheels", "present", "fetched")
 
     def env(self, ops, p):
-        return ops.fetch(p.store, p.features, p.packages, p.runtime)
+        return ops.fetch(p.store, p.features, p.packages, p.runtime, p.refresh)
 
 
 class EnvAdd(_Env):

@@ -6,8 +6,11 @@ from __future__ import annotations
 import dataclasses
 import errno
 import hashlib
+import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -22,7 +25,7 @@ from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
-from debox.storage import MODULE, envdef, envs, projects
+from debox.storage import MODULE, envdef, envs, projects, scopes, wheels
 from debox.storage import uv as uvmod
 from debox.storage.configs import StorageConfig
 from debox.storage.envdef import RuntimeDef, read_runtime_toml, write_runtime_toml
@@ -501,11 +504,12 @@ def test_runtime_toml_round_trip(tmp_path):
 # -- what the rulings add -----------------------------------------------------------------
 
 
-def test_proxy_credentials_never_reach_errors_reports_or_runs(d, uv, runs, monkeypatch):
+@pytest.mark.parametrize("cmd", ["pip compile", "pip download"])
+def test_proxy_credentials_never_reach_errors_reports_or_runs(d, uv, runs, monkeypatch, cmd):
     monkeypatch.setenv("HTTPS_PROXY", "http://alice:s3cret@proxy.example:8080")
     monkeypatch.setenv("UV_INDEX_URL", "https://bob:t0ken@mirror.example/simple")
     make_envs(d)
-    uv.fail["pip compile"] = UvResult(2, NETWORK)
+    uv.fail[cmd] = UvResult(2, NETWORK)
     res = rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"])
     e = err(res, "PACKAGES_UNAVAILABLE")
     seen = repr(res.to_dict()) + e.message + e.hint + "".join(runs.seen)
@@ -722,3 +726,253 @@ def test_checkout_outside_a_checkout_is_hinted(tmp_path):
         envdef.checkout(fake)
     assert caught.value.code == "NOT_A_CHECKOUT" and "checkout" in caught.value.hint
     assert envdef.checkout() == CHECKOUT
+
+
+# -- the review of 66ea0bd --------------------------------------------------------------------
+
+
+def compiles(uv: FakeUv) -> list[Call]:
+    return [c for c in uv.calls if c.cmd == "pip compile"]
+
+
+def test_sync_and_test_resolve_from_the_store_first(d, uv):
+    """A store that holds everything needs no network, even for a package without a pin."""
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    ok(rt(d, "env_test", scope=DEV, plugin="echo"))  # puts the lock's pytest in the store
+    uv.calls.clear()
+    ok(rt(d, "env_sync", scope=DEV))
+    ok(rt(d, "env_test", scope=DEV, plugin="echo"))  # pytest==X is an exact pin
+    assert {"export", "pip compile", "sync", "run"} <= set(uv.cmds())
+    assert all("--offline" in c.args for c in uv.calls)
+
+
+def test_reset_and_new_unpinned_packages_ask_the_index_first(d, uv, runs):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    uv.calls.clear()
+    ok(rt(d, "env_reset", scope=DEV))  # a rebuild picks up newer releases
+    assert "--offline" not in compiles(uv)[0].args
+    uv.calls.clear()
+    ok(rt(d, "env_add", scope=DEV, packages=["requests==2.32.3"]))  # an exact pin: the store
+    assert "--offline" in compiles(uv)[0].args
+    uv.calls.clear()
+    ok(rt(d, "env_add", scope=DEV, packages=["requests>=2"]))  # may have a newer release
+    assert "--offline" not in compiles(uv)[0].args
+    fetches = [r for r in runs.started_runs if r["operation"] == "storage.env_fetch"]
+    assert [r["params"]["refresh"] for r in fetches[-3:]] == [True, False, True]
+    uv.calls.clear()
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))  # nothing new: no fetch at all
+    assert uv.calls == []
+
+
+def test_env_spawn_ignores_modules_in_the_temp_folder(d, monkeypatch):
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+    temp = ok(as_(d, "runtimes", "storage.temp_create", purpose="t", session=d.session_id))
+    Path(temp["path"], "json.py").write_text("raise SystemExit('shadowed')\n", encoding="utf-8")
+    show = "import json, sys; sys.stdout.write(json.__file__)"
+    proc = rt(d, "env_spawn", scope=DEV, argv=["-c", show], temp=temp["scope"]).value
+    out, _ = proc.communicate(timeout=60)
+    assert proc.returncode == 0
+    assert Path(out.decode()).parent != Path(temp["path"])
+
+
+@pytest.mark.parametrize("days", [0, -3])
+def test_env_add_refuses_expiry_below_one_day(d, uv, days):
+    make_envs(d)
+    res = rt(d, "env_add", scope=DEV, features=["echo"], expires_after_days=days)
+    e = err(res, "INVALID_PARAMS")
+    assert "expires_after_days" in e.message and "1 or more" in e.hint
+    assert uv.calls == [] and not (root() / "runtime.toml").exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "foo-1.0-1/../../../x-py3-none-any.whl",
+        "foo-1.0-1\\..\\..\\x-py3-none-any.whl",
+        "foo-1.0-1:x-py3-none-any.whl",
+        "foo-1.0-py3-none-any:x.whl",
+    ],
+)
+def test_wheel_names_never_hold_a_path(tmp_path, name):
+    assert wheels.wheel_key(name) is None
+    path = tmp_path / "store.toml"
+    record = wheels.StoreWheel("ab" * 32, 1)
+    path.write_text(wheels.store_text({name: record, PYARROW: record}), encoding="utf-8")
+    assert list(wheels.read_store(path)) == [PYARROW]
+
+
+def test_real_wheel_names_still_parse():
+    for name, key in [
+        ("pyarrow-26.0.1-cp312-cp312-win_amd64.whl", ("pyarrow", "26.0.1")),
+        ("foo_bar-1.0-1-py2.py3-none-any.whl", ("foo-bar", "1.0")),
+        (
+            "numpy-2.0.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+            ("numpy", "2.0.0"),
+        ),
+    ]:
+        assert wheels.wheel_key(name) == key
+
+
+def test_build_wheels_are_used_by_the_runtimes_that_needed_them(d, uv):
+    """A newer build backend in the store does not make every runtime a user of the old
+    one: each runtime uses the build wheels its own fetch needed."""
+    uv.locked = [PYARROW]  # uv.lock never names the build backend
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    uv.index["hatchling"] = "1.28.0"
+    newer = wheel_file("hatchling", "1.28.0")
+    ok(as_(d, "runtimes", "storage.create", scope="runtimes/other", kind="runtime"))
+    ok(rt(d, "env_add", scope="runtimes/other", features=["echo"]))
+    both = sorted([DEV, "runtimes/other"])
+    assert users() == {PYARROW: both, HATCHLING: [DEV], newer: ["runtimes/other"], EDITABLES: both}
+    # a change without a fetch keeps the build wheels the runtime had
+    ok(rt(d, "env_remove", scope="runtimes/other", features=["echo"]))
+    assert users()[newer] == ["runtimes/other"] and users()[HATCHLING] == [DEV]
+
+
+def test_store_wheel_with_another_recorded_hash_is_fetched_again(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_fetch", store=STORE, features=["echo"]))
+    path = store_root() / "store.toml"
+    good = digest("pyarrow", "26.0.1")
+    path.write_text(path.read_text(encoding="utf-8").replace(good, "0" * 64), encoding="utf-8")
+    again = ok(rt(d, "env_fetch", store=STORE, features=["echo"]))
+    assert again["downloaded"] == [PYARROW] and again["present"] == 2
+    assert wheels.read_store(path)[PYARROW].sha256 == good
+
+
+def test_env_reset_deletes_nothing_until_the_fetch_is_done(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    kept = sorted(p.name for p in root().iterdir())
+    assert kept == [".venv", "pyproject.toml", "runtime.toml", "uv.lock"]
+    uv.fail["export"] = UvResult(2, NETWORK)
+    err(rt(d, "env_reset", scope=DEV), "PACKAGES_UNAVAILABLE")
+    assert sorted(p.name for p in root().iterdir()) == kept
+    del uv.fail["export"]
+    # a package runtime.toml should not hold is refused before anything runs
+    old = read_runtime_toml(root() / "runtime.toml")
+    write_runtime_toml(root() / "runtime.toml", dataclasses.replace(old, packages=("-e ../x",)))
+    uv.calls.clear()
+    err(rt(d, "env_reset", scope=DEV), "INVALID_PARAMS")
+    assert sorted(p.name for p in root().iterdir()) == kept and uv.calls == []
+
+
+def test_env_reset_that_cannot_delete_is_hinted(d, uv, monkeypatch):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    real = envs.remove_tree
+
+    def stuck(path: Path, *, strict: bool = False) -> bool:
+        if path.name == ".venv":
+            raise OSError(errno.EIO, "Input/output error")
+        return real(path, strict=strict)
+
+    monkeypatch.setattr(envs, "remove_tree", stuck)
+    e = err(rt(d, "env_reset", scope=DEV), "RESET_FAILED")
+    assert ".venv" in e.message and "debox runtimes reset dev" in e.hint
+
+
+def test_env_spawn_failures_say_which_fix(d, monkeypatch, tmp_path):
+    make_envs(d)
+    temp = ok(as_(d, "runtimes", "storage.temp_create", purpose="t", session=d.session_id))
+    args = {"scope": DEV, "argv": ["-c", "pass"], "temp": temp["scope"]}
+    # a Python that can't start: rebuild the runtime
+    broken = tmp_path / ("python.exe" if os.name == "nt" else "python")
+    broken.write_text("not a program", encoding="utf-8")
+    monkeypatch.setattr(envs, "venv_python", lambda root: broken)
+    e = err(rt(d, "env_spawn", **args), "SPAWN_FAILED")
+    assert "debox runtimes reset dev" in e.hint
+
+    def too_long(*a, **k):
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(envs.subprocess, "Popen", too_long)
+        e = err(rt(d, "env_spawn", **args), "PATH_TOO_LONG")
+    assert "DEBOX_HOME" in e.hint
+    # the temp scope's folder went away: run the call again, the runtime is fine
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    shutil.rmtree(temp["path"])
+    e = err(rt(d, "env_spawn", **args), "TEMP_SCOPE_GONE")
+    assert temp["scope"] in e.message and "again" in e.hint and "reset" not in e.hint
+
+
+def test_a_busy_store_is_hinted(d, uv, monkeypatch):
+    make_envs(d)
+    monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
+    held = scopes.try_lock(store_root() / ".store.lock")
+    assert held is not None
+    try:
+        e = err(rt(d, "env_fetch", store=STORE, features=["echo"]), "STORE_BUSY")
+    finally:
+        scopes.unlock(held)
+    assert "again" in e.hint and uv.calls == []
+
+
+def test_a_broken_store_toml_is_hinted(d, uv):
+    make_envs(d)
+    (store_root() / "store.toml").write_text("[wheels\n", encoding="utf-8")
+    e = err(rt(d, "env_fetch", store=STORE, features=["echo"]), "BAD_STORE_TOML")
+    assert "delete it" in e.hint and "debox runtimes fetch" in e.hint
+    assert not list((store_root() / "wheels").iterdir())
+
+
+def test_self_test_failure_is_redacted(d, runs, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:s3cret@proxy.example:8080")
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+    said = b"Traceback\nProxyError: can't reach http://alice:s3cret@proxy.example:8080 now\n"
+
+    def crash(args, **kw):
+        return subprocess.CompletedProcess(args, 1, b"", said)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(envs.subprocess, "run", crash)
+        res = rt(d, "env_check", scope=DEV)
+    e = err(res, "SELF_TEST_FAILED")
+    assert "ProxyError" in e.message
+    seen = repr(res.to_dict()) + e.message + e.hint + "".join(runs.seen)
+    assert "s3cret" not in seen and "alice:" not in seen
+
+
+def test_env_check_ignores_modules_in_the_runtime_folder(d, monkeypatch):
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+    write_runtime_toml(root() / "runtime.toml", RuntimeDef(source=str(CHECKOUT)))
+    (root() / "json.py").write_text("raise SystemExit('shadowed')\n", encoding="utf-8")
+    assert ok(rt(d, "env_check", scope=DEV))["ok"] is True
+
+
+def test_subprocess_uv_keeps_the_output_no_terminal_shows(tmp_path):
+    prog = "import sys; print('collected 3 items'); print('1 failed, 2 passed'); sys.exit(1)"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sys, "stderr", io.StringIO())  # a notebook's stderr: nobody sees a pipe
+        got = uvmod.SubprocessUv(sys.executable).run(
+            ["-c", prog], cwd=tmp_path, env=dict(os.environ)
+        )
+    assert got.code == 1 and got.stdout_tail is not None
+    assert "1 failed, 2 passed" in got.stdout_tail
+
+
+def test_failed_plugin_tests_say_where_their_output_is(d, uv, runs, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:s3cret@proxy.example:8080")
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    uv.fail["run"] = UvResult(1, "")  # shown: uv's runner sent it to a terminal
+    e = err(rt(d, "env_test", scope=DEV, plugin="echo"), "TESTS_FAILED")
+    assert "above" in e.hint and "plugins/echo/tests" in e.hint
+    out = "F...\nFAILED test_x.py::test_y - http://alice:s3cret@proxy.example:8080\n1 failed\n"
+    uv.fail["run"] = UvResult(1, "", stdout_tail=out)  # kept: no terminal showed it
+    res = rt(d, "env_test", scope=DEV, plugin="echo")
+    e = err(res, "TESTS_FAILED")
+    log = d.tenant.temp / "envs" / "test-dev-echo.log"
+    assert e.message.endswith(": 1 failed") and "above" not in e.hint
+    assert str(log) in e.hint
+    kept = log.read_text(encoding="utf-8")
+    assert "FAILED test_x.py::test_y" in kept
+    seen = kept + repr(res.to_dict()) + e.message + e.hint + "".join(runs.seen)
+    assert "s3cret" not in seen and "alice:" not in seen

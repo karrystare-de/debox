@@ -262,6 +262,14 @@ def package_name(spec: str) -> str:
     return wheels.normal(m[0] if m else spec)
 
 
+def pinned(spec: str) -> bool:
+    """Whether `spec` names one exact version (`requests==2.32.3`): the store can't hold an
+    older release of it than the index, so it is resolved from the store first."""
+    req = spec.split(";", 1)[0]
+    m = wheels.PIN.search(req)
+    return m is not None and "*" not in m[1] and "," not in req
+
+
 def merge_packages(old: Sequence[str], new: Sequence[str]) -> tuple[str, ...]:
     """`old` with `new` added; a package named again takes its new requirement."""
     merged = {package_name(s): s for s in old}

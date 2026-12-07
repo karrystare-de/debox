@@ -39,10 +39,11 @@ STORE_WAIT = 300.0  # seconds a fetch waits while another one fills the same sto
 # get_requires_for_build_editable). Only the backend can tell, and an offline install can't
 # fetch what it learns that way, so it is named here for the backends debox's packages use.
 EDITABLE_REQUIRES = {"hatchling": ("editables~=0.3",)}
-# `{name}-{version}(-{build})?-{python}-{abi}-{platform}.whl`, one file name, never a path
+# `{name}-{version}(-{build})?-{python}-{abi}-{platform}.whl`: one file name, never a path
+# (no separator, no drive or stream colon), so `folder / name` stays in the folder
 WHEEL = re.compile(
-    r"^(?P<name>[A-Za-z0-9_.]+)-(?P<version>[A-Za-z0-9_.!+]+)(?:-\d[^-]*)?"
-    r"-[^-/\\]+-[^-/\\]+-[^-/\\]+\.whl$"
+    r"^(?P<name>[A-Za-z0-9_.]+)-(?P<version>[A-Za-z0-9_.!+]+)(?:-\d[A-Za-z0-9_.]*)?"
+    r"-[A-Za-z0-9_.]+-[A-Za-z0-9_.]+-[A-Za-z0-9_.]+\.whl$"
 )
 PIN = re.compile(r"(?<![<>!~=])==\s*([^\s;,]+)")
 HASH = re.compile(r"--hash=sha256:([0-9a-fA-F]{64})")
@@ -177,10 +178,12 @@ def lock_wheels(lock: Path) -> set[str] | None:
 def match_store(
     req: Requirement, records: Mapping[str, StoreWheel], folder: Path
 ) -> tuple[str, StoreWheel] | None:
-    """The store's wheel for `req`: a recorded one whose file is still there, else a file
-    nobody recorded (a fetch stopped before it wrote store.toml) whose hash matches."""
+    """The store's wheel for `req`: a recorded one whose file is still there and whose
+    recorded hash is one `req` allows, else a file nobody recorded (a fetch stopped before
+    it wrote store.toml) whose hash matches."""
     for name, w in records.items():
-        if wheel_key(name) == req.key and _same_size(folder / name, w.size):
+        allowed = not req.hashes or w.sha256 in req.hashes
+        if wheel_key(name) == req.key and allowed and _same_size(folder / name, w.size):
             return name, w
     for path in sorted(folder.glob("*.whl")) if folder.is_dir() else []:
         if path.name not in records and wheel_key(path.name) == req.key:
@@ -374,28 +377,33 @@ class Fetch:
             res, what=what, features=self.features, packages=self.packages, env=env or self.uv.env
         )
 
-    def run(self, runtime: str | None) -> dict[str, Any]:
+    def run(self, runtime: str | None, *, refresh: bool = False) -> dict[str, Any]:
         """Fetch what's missing; store.toml then lists every wheel needed, with `runtime`
-        (if given) among its users."""
+        (if given) among its users. Resolution asks the store first; `refresh` asks the
+        index first, for newer releases of packages without an exact version."""
         pins = self.export()
         locked = {p.key: p for p in pins}
         lines = [p.spec for p in pins] + self.packages
         needed: dict[Key, tuple[Requirement, bool]] = {}  # -> (requirement, build backend)
-        for r in self.compile("runtime", lines, online_first=bool(self.packages)):
+        for r in self.compile("runtime", lines, online_first=refresh):
             needed[r.key] = (_allowed(r, locked), False)
         for r in self.compile("build", self.build_requires(), online_first=False):
             needed[r.key] = (_allowed(r, locked), True)
         records = read_store(self.store / STORE_TOML)
         found: dict[str, StoreWheel] = {}
+        builds: set[str] = set()  # the build backend's wheels this fetch needed
         missing: list[Requirement] = []
         for req, build in needed.values():
             hit = match_store(req, records, self.store / "wheels")
             if hit is None:
                 missing.append(req)
-            else:
-                found[hit[0]] = replace(hit[1], build=hit[1].build or build)
+                continue
+            found[hit[0]] = replace(hit[1], build=hit[1].build or build)
+            if build:
+                builds.add(hit[0])
         present = len(found)
         downloaded = self.download(missing, needed, found) if missing else []
+        builds.update(n for n in downloaded if found[n].build)
         updated = dict(records)
         for name, w in found.items():
             users = set(records[name].users if name in records else w.users)
@@ -411,6 +419,7 @@ class Fetch:
             "present": present,
             "downloaded": downloaded,
             "fetched": len(downloaded),
+            "build_wheels": sorted(builds),
             "pins": sorted({p.spec for p in pins}),
         }
 
@@ -432,9 +441,9 @@ class Fetch:
         return list(pins.values())
 
     def compile(self, label: str, lines: Sequence[str], *, online_first: bool) -> list[Requirement]:
-        """The requirements resolved for this system, with hashes: from the store first
-        when everything is pinned (no network), from the index first when a plain package
-        may have a newer version. Only a conflict stops the other attempt."""
+        """The requirements resolved for this system, with hashes: from the store first (no
+        network when it holds them), or from the index first when asked for newer releases.
+        Only a conflict stops the other attempt."""
         if not lines:
             return []
         src, out = self.scratch / f"{label}.in", self.scratch / f"{label}.txt"
