@@ -26,6 +26,7 @@ from debox.cli.complete import (
     is_bool,
     values,
 )
+from debox.cli.doctor import doctor
 from debox.cli.render import EXIT, exit_code, flag, issue_lines, issues, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
@@ -268,50 +269,6 @@ def _resolve_tenant(argv: list[str]) -> int:
         return EXIT.get(exc.category, 1)
 
 
-def _doctor(args: argparse.Namespace, ops: list[OperationInfo]) -> int:
-    """Run every `<module>.doctor` operation and print one summary with the fixes."""
-    checks = [o for o in ops if o.name.endswith(".doctor")]
-    if not checks:
-        print(json.dumps({"doctors": []}) if args.json else "no checks yet")
-        return 0
-    try:
-        s = session(args.tenant, args.environment)
-    except DeboxError as exc:
-        return render(_failed("doctor", exc), as_json=args.json, fields=[])
-    with s:
-        results = [_skip_without_tenant(s.dispatch(o.name)) for o in checks]
-    if args.json:
-        print(json.dumps({"doctors": [r.to_dict() for r in results]}, indent=2, default=str))
-    else:
-        for r in results:
-            clean = r.status is Status.SUCCESS and not r.warnings
-            state = "skipped" if _skipped(r) else "ok" if clean else r.status.value
-            print(f"{r.operation}: {state}")
-            for kind, issues in (("error", r.errors), ("warning", r.warnings)):
-                for issue in issues:
-                    print("\n".join("  " + x for x in issue_lines(kind, issue, [])))
-        skipped = sum(map(_skipped, results))
-        found = sum(1 for r in results if r.status is not Status.SUCCESS or r.warnings) - skipped
-        print(
-            f"{len(results)} checks, {found} with findings"
-            + (f", {skipped} skipped" if skipped else "")
-        )
-    return max(exit_code(r) for r in results)
-
-
-def _skip_without_tenant(result: DispatchResult) -> DispatchResult:
-    """A check that needs a tenant, on a fresh install: skipped, not failed."""
-    if result.ok or result.errors[0].code != "TENANT_REQUIRED":
-        return result
-    why = result.errors[0]
-    note = Issue("SKIPPED_NO_TENANT", "skipped: no tenant chosen", why.hint)
-    return dataclasses.replace(result, status=Status.SUCCESS, errors=(), warnings=(note,))
-
-
-def _skipped(result: DispatchResult) -> bool:
-    return any(w.code == "SKIPPED_NO_TENANT" for w in result.warnings)
-
-
 def _raise_on_sigterm(signum: int, frame: object) -> None:
     raise SystemExit(128 + signum)
 
@@ -356,7 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(SCRIPTS[args.shell], end="")
             return 0
         if args.command == "doctor":
-            return _doctor(args, ops)
+            return doctor(args, ops)
         info: OperationInfo | None = getattr(args, "info", None)
         if info is None:
             hint = f"Run: debox {args.command} --help"

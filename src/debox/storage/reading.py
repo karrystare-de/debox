@@ -30,6 +30,7 @@ from debox.storage.scopes import (
     gate,
     get,
     resolve,
+    root_of,
     scope_level,
     try_lock,
     write_atomic,
@@ -387,8 +388,9 @@ def copy_in(
 ) -> dict[str, Any]:
     src, level, area = _source(cat, tenant, files, source)
     rel = path or src.name
-    dest, name = gate(cat, tenant, files, scope, rel, caller)
-    if dest == folder(files, scope):
+    dest, name = gate(cat, tenant, files, scope, rel, caller, temp_ok=True)
+    root = root_of(tenant, files, get(cat, scope))  # a temp scope's folder is under temp/
+    if dest == folder(root, scope):
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
@@ -425,9 +427,9 @@ def copy_in(
                 fo.write(chunk)
 
     if not src.is_dir():
-        write_atomic(files, dest, overwrite, lambda tmp: copy(src, tmp))
+        write_atomic(root, dest, overwrite, lambda tmp: copy(src, tmp))
     else:
-        made = _mkdirs(files, dest.parent)
+        made = _mkdirs(root, dest.parent)
         work = _work_dir(tenant, dest.parent)
         staged, backup = work / "s", work / "b"
         lock = try_lock(work / "lock")  # held while the copy runs: gc leaves the folder
@@ -435,7 +437,7 @@ def copy_in(
         try:
             staged.mkdir(mode=0o700)
             _stage(pairs, staged, copy, lambda: max_bytes - budget[0])
-            _merge_or_rename(files, staged, dest, [r for _, r in pairs], backup, exists)
+            _merge_or_rename(root, staged, dest, [r for _, r in pairs], backup, exists)
         except DeboxError as exc:
             keep = exc.code == "COPY_ROLLBACK_INCOMPLETE"  # the backup holds originals
             raise
@@ -450,7 +452,7 @@ def copy_in(
     report: dict[str, Any] = {
         "from": source,
         "to": str(dest),
-        "path": dest.relative_to(folder(files, scope)).as_posix(),
+        "path": dest.relative_to(folder(root, scope)).as_posix(),
         "files": len(pairs),
         "bytes": max_bytes - budget[0],
         "classification": level,

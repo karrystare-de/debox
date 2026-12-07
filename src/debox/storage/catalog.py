@@ -80,6 +80,11 @@ MIGRATIONS = (
     ALTER TABLE scopes_new RENAME TO scopes;
     ALTER TABLE project_state_new RENAME TO project_state
     """,
+    # When a temp scope's folder last failed to go (a file still open on Windows): the row
+    # stays for the next sweep, and storage.doctor lists it.
+    """
+    ALTER TABLE scopes ADD COLUMN discard_failed TEXT
+    """,
 )
 
 

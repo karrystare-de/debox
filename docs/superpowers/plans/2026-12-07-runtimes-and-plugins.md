@@ -679,7 +679,7 @@ fake `vault` and a fake `storage` module).
   - **`debox doctor`:** runs every registered `<module>.doctor` operation, prints one summary
     with fixes, and exits 5 when anything is found.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_temp_create_layout_and_row`.
   - `test_temp_create_refused_top_level`.
   - `test_discard_on_value_release`: the inline executor's value is dropped, then
@@ -691,7 +691,7 @@ fake `vault` and a fake `storage` module).
   - `test_session_sweeps_on_open_and_close`.
   - `test_doctor_lists_failed_discards`.
   - `test_debox_doctor_aggregates`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage tests/unit/cli
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage tests/unit/cli
   tests/unit/runtime -q`, then commit `Add temp scopes, the session sweep and debox doctor`.
 
 ### Task 12: `storage.write_file` takes staged files, plus `if_exists`

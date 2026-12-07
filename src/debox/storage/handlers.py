@@ -6,6 +6,7 @@ import difflib
 import hashlib
 import json
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
 from debox.runtime import Handler, Outcome, Request
-from debox.storage import projects, reading, scopes, trash
+from debox.storage import projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 
@@ -253,6 +254,20 @@ class CopyInParams(Params):
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class TempCreateParams(Params):
+    purpose: str = field(metadata={"help": "What the call is, e.g. `echo.say run <run id>`."})
+    session: str = field(metadata={"help": "The calling session's id (Dispatcher.session_id)."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class TempSweepParams(Params):
+    session: str = field(metadata={"help": "The sweeping session's id (Dispatcher.session_id)."})
+    closing: bool = field(
+        default=False, metadata={"help": "The session is closing: its own temp scopes go too."}
+    )
+
+
 class _Storage(Handler):
     module = "storage"
     params_cls = ScopeParams
@@ -408,7 +423,8 @@ class Show(_Storage):
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
-        report = scopes.show(cat, files, p.scope)
+        root = scopes.root_of(self.context.tenant, files, scopes.get(cat, p.scope))
+        report = scopes.show(cat, root, p.scope)
         if report["kind"] == "project":
             report.update(projects.show(cat, scopes.folder(files, p.scope), p.scope))
         return report
@@ -562,8 +578,8 @@ class ResolvePath(_Storage):
         if p.write:
             path, _ = scopes.gate(cat, t, files, p.scope, p.relative, r.caller, write_path=True)
         else:
-            scopes.get(cat, p.scope)
-            path, _ = scopes.resolve(t, files, p.scope, p.relative)
+            root = scopes.root_of(t, files, scopes.get(cat, p.scope))
+            path, _ = scopes.resolve(t, root, p.scope, p.relative)
         return {"path": str(path)}
 
 
@@ -859,6 +875,111 @@ class CopyIn(_Storage):
         )
 
 
+class _Temp(_Storage):
+    """Temp scopes, for the executor and the session only (the runtimes spec, "Temp
+    scopes"). Each handler holds the lock of every session it served until it shuts down
+    with that session, so a sweep elsewhere sees the session is open."""
+
+    hidden = True
+    child_only = True
+    safety_tier = "S0"  # a call's scratch: fetches still run on an archived tenant
+    recorded = False  # bookkeeping of the call that needs it, not a run of its own
+
+    def on_init(self, context):
+        self._sessions: dict[str, Path] = {}
+        self._holding = threading.Lock()
+
+    def hold(self, session: str) -> None:
+        with self._holding:
+            if session not in self._sessions:
+                self._sessions[session] = temp.hold(self.context.tenant, session)
+
+    def on_shutdown(self):
+        for path in getattr(self, "_sessions", {}).values():  # a partial init holds none
+            temp.release(path)
+        self._sessions = {}
+
+
+class TempCreate(_Temp):
+    """Make a temp scope for one runtime call (the executor)."""
+
+    name = "storage.temp_create"
+    params_cls = TempCreateParams
+
+    def run(self, cat, files, p, r):
+        self.hold(temp.check_session(p.session))
+        return temp.create(cat, self.context.tenant, p.purpose, p.session, r.caller)
+
+
+class TempDiscard(_Temp):
+    """Remove a temp scope, folder and row (the module it was made for)."""
+
+    name = "storage.temp_discard"
+
+    def run(self, cat, files, p, r):
+        row = cat.one("SELECT * FROM scopes WHERE name = ?", (p.scope,))
+        if row is None:
+            return {"scope": p.scope, "discarded": False, "note": "it was gone already"}
+        if row["kind"] != "temp":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "NOT_A_TEMP_SCOPE",
+                f"{p.scope} is a {row['kind']}, not a temp scope",
+                f"temp_discard removes temp scopes only; trash a scope with: debox storage "
+                f"trash {p.scope}",
+            )
+        if row["made_for"] != r.caller:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "SCOPE_OWNED",
+                f"temp scope {p.scope} was made for the {row['made_for']} module",
+                "Only the module a temp scope was made for discards it; the session's sweep "
+                "removes the rest.",
+            )
+        problem = temp.discard(cat, self.context.tenant, row)
+        report: dict[str, Any] = {"scope": p.scope, "discarded": problem is None}
+        if problem is not None:
+            report[WARNINGS] = [problem]
+        return report
+
+
+class TempSweep(_Temp):
+    """Discard the temp scopes of sessions that are gone, and the session's own when it
+    closes (the session, when it opens and closes)."""
+
+    name = "storage.temp_sweep"
+    params_cls = TempSweepParams
+
+    def run(self, cat, files, p, r):
+        self.hold(temp.check_session(p.session))
+        report, problems = temp.sweep(cat, self.context.tenant, p.session, p.closing)
+        if problems:
+            report[WARNINGS] = problems
+        return report
+
+
+class Doctor(_Storage):
+    """Check storage: temp scopes that could not be removed, with the fix."""
+
+    name = "storage.doctor"
+    params_cls = Params
+    safety_tier = "S0"
+
+    def run(self, cat, files, p, r):
+        rows = temp.failed(cat, self.context.tenant)
+        report: dict[str, Any] = {"temp_discard_failed": rows}
+        if rows:
+            names = ", ".join(x["scope"] for x in rows)
+            report[WARNINGS] = [
+                Issue(
+                    "TEMP_DISCARD_FAILED",
+                    f"{len(rows)} temp scope(s) could not be removed: {names}",
+                    temp.FIX,
+                )
+            ]
+        return report
+
+
 @dataclass(frozen=True, kw_only=True)
 class ApproveParams(Params):
     scope: str = field(metadata=_SCOPE)
@@ -1136,6 +1257,10 @@ HANDLERS = (
     Gc,
     Search,
     CopyIn,
+    TempCreate,
+    TempDiscard,
+    TempSweep,
+    Doctor,
     ApproveSecrets,
     Run,
     ProjectNotebook,

@@ -350,15 +350,20 @@ away after it.
   already needs that), so storage moves a staged file into a user scope with `os.replace`. It
   is a row in `scopes` with kind `temp`, the module it was made for, and the session that made
   it *(call)*.
-- **Who.** Only storage creates or deletes one, through hidden operations:
-  - `storage.temp_create(purpose)`: dispatched by the executor (as `runtimes`) for each
-    ticket;
-  - `storage.temp_discard(scope)`;
-  - `storage.temp_sweep()`: dispatched by the session.
+- **Who.** Only storage creates or deletes one, through hidden, child-only operations (a
+  top-level call gets `CHILD_ONLY`). They are S0 (a fetch still runs on an archived tenant) and
+  not recorded in run history (they are part of the call that needs them):
+  - `storage.temp_create(purpose, session)`: dispatched by the executor (as `runtimes`) for
+    each ticket, with its Dispatcher's `session_id`. The scope is named by its id;
+  - `storage.temp_discard(scope)`: only by the module it was made for (`SCOPE_OWNED`
+    otherwise); a scope that is gone already is no error;
+  - `storage.temp_sweep(session, closing=False)`: dispatched by the session for itself
+    (`Dispatcher.session_call`, caller `session`).
 
   A top-level `storage.create --kind temp` is refused with `KIND_RESERVED`. The worker writes
-  inside its own temp scope only. The owner can `list` and `show` temp scopes, to look while a
-  call runs, and nothing more.
+  inside its own temp scope only; in main, `storage.copy_in` into it is allowed for the module
+  it was made for (`planner.stage`). The owner can `list` and `show` temp scopes, to look while
+  a call runs, and nothing more (`TEMP_MANAGED`).
 - **When it goes *(owner)*.**
   - Storage discards it when the fetch is done: the value is released, the cursor is closed,
     or the call failed.
@@ -366,10 +371,17 @@ away after it.
     closes. It discards its own leftovers, and those of sessions that are gone.
   - A session counts as gone when it no longer holds its lock file
     (`temp/sessions/<id>.lock`). So a second notebook that is still open keeps its temp scopes
-    *(call)*.
-- **Windows.** A value file that is still memory-mapped can't be deleted. A failed discard is
-  left for the next sweep, and `debox doctor` reports it with the fix (close the session that
-  holds it).
+    *(call)*. The first temp operation of a session takes its lock, and storage holds it until
+    it shuts down with the session; the OS drops it when the process dies.
+  - A value released while a call runs (the GC can free it anywhere) is discarded at the
+    executor's next step, never in the middle of a call. A session dropped without `close()`
+    leaves its temp scopes to the next session's sweep.
+- **Windows.** A value file that is still memory-mapped can't be deleted. A failed discard
+  keeps the folder and the row (marked `discard_failed`) for the next sweep: `temp_discard`
+  warns `TEMP_BUSY` (`TEMP_DISCARD_FAILED` for any other error), the call gets a
+  `TEMP_NOT_REMOVED` warning, and `debox doctor` (`storage.doctor`, which exits 5 when it finds
+  anything) reports it with the fix (close the session that holds it; the next debox command
+  sweeps it).
 - **What it is not.** Never an artifact, never backed up, never a project. Its contents take
   the classification of the call that made it, so a shortcut's `files.fetch_*` keeps the
   source's classification.

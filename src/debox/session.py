@@ -199,6 +199,7 @@ class Session:
                 )
             self._facades.update(facades)
         self._ops: dict[str, OperationInfo] = {o.name: o for o in self.dispatcher.operations()}
+        self._sweep(closing=False)
 
     # -- running ----------------------------------------------------------------------
 
@@ -272,7 +273,29 @@ class Session:
         return f"<debox session: {where}; groups: {', '.join(sorted(self._facades))}>"
 
     def close(self) -> None:
-        self._finalizer()
+        """Close open cursors (their effects are applied), discard this session's temp
+        scopes, then close the Dispatcher. A session dropped without close() only closes its
+        Dispatcher; the next session's sweep takes its temp scopes."""
+        if not self._finalizer.alive:
+            return
+        try:
+            for issue in self.dispatcher.close_cursors():
+                log.warning("%s: %s", issue.code, issue.message)
+            self._sweep(closing=True)
+        finally:
+            self._finalizer()
+
+    def _sweep(self, closing: bool) -> None:
+        """Discard the temp scopes of sessions that are gone, and this session's own when
+        it closes (the runtimes spec, "Temp scopes"). Its first sweep takes the session's
+        lock, which storage holds until it shuts down with this session."""
+        if self.context is None or "storage.temp_sweep" not in self._ops:
+            return
+        res = self.dispatcher.session_call(
+            "storage.temp_sweep", session=self.dispatcher.session_id, closing=closing
+        )
+        for issue in (*res.errors, *res.warnings):  # storage.doctor lists what stays
+            log.warning("%s: %s", issue.code, issue.message)
 
     def __enter__(self) -> Session:
         return self

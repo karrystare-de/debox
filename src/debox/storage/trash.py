@@ -49,6 +49,7 @@ from debox.storage.scopes import (
     check_env_managed,
     check_kind_allowed,
     check_not_owned,
+    check_not_temp,
     check_reserved,
     check_scope,
     deepest_scope,
@@ -58,6 +59,7 @@ from debox.storage.scopes import (
     owned_error,
     resolve,
     scope_level,
+    temp_managed,
     try_lock,
 )
 
@@ -236,7 +238,7 @@ def trash(
     force: bool = False,
     caller: str | None = None,
 ) -> dict[str, Any]:
-    get(cat, scope)
+    check_not_temp(get(cat, scope), "trashing")
     snapshot = None
     if rel is None:
         if lake_table:
@@ -524,7 +526,7 @@ def _moved_back(dst: Path, data: Path, made: list[Path]) -> None:
 def _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved) -> dict[str, Any]:
     old = item["scope"]
     if to is not None:
-        get(cat, to)
+        check_not_temp(get(cat, to), "restoring into it")
     parent = old.rpartition("/")[0] if to is None else to
     new = f"{parent}/{as_ or old.rpartition('/')[2]}".lstrip("/")
     check_scope(new)
@@ -616,6 +618,8 @@ def _restore_path(cat, tenant, files, item, data, as_, to, allow, caller) -> dic
             raise _gone(cat, tid, scope, "LAKE_NOT_FOUND", "lake", "lake")
     if row is None:
         raise _gone(cat, tid, scope, "SCOPE_NOT_FOUND", "scope", None)
+    if row["kind"] == "temp":
+        raise temp_managed(scope, "restoring into it")
     if not _there(data):
         raise _no_data(tid)
     if as_:

@@ -19,7 +19,7 @@ Other commands in this README are from the old code and come back phase by phase
 uv run debox tenant create acme      # then: tenant list | show | archive | unarchive
 uv run debox tenant list --json      # --json prints the result contract on any command
 uv run debox --tenant acme <group> <operation> --help
-uv run debox doctor                  # every module's checks with fixes ("no checks yet" for now)
+uv run debox doctor                  # every module's checks with fixes; exits 5 if any found
 ```
 
 Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
@@ -152,6 +152,15 @@ runtimes' environments and package store, under `runtimes/`; you can `list` and 
 only the runtimes operations change them, `ENV_MANAGED`) and `temp` (one runtime call's scratch
 files). `storage run`, `notebook` and `approve_secrets` work only on projects (`NOT_A_PROJECT`). In
 code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the scope.
+
+A temp scope lives in `tenants/<t>/temp/scopes/<id>/`, named by its id. Storage makes one for each
+runtime call and removes it when the call's value is released, its cursor closes or the call
+ends; you can only `list --kind temp` and `show` them (`TEMP_MANAGED`). Every session holds a lock
+file, `temp/sessions/<session>.lock`, while it is open, and sweeps when it opens and closes: it
+removes its own temp scopes when it closes, and those of sessions that are gone (no one holds
+their lock), so a crashed notebook's leftovers go with the next debox command. On Windows a file
+still open in a temp scope can keep it from going: it stays for the next sweep, and `debox
+doctor` (`storage.doctor`) lists it with the fix: close the session that holds it.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 

@@ -298,6 +298,15 @@ class TicketRun:
         return dispatcher.dispatch(t.operation, self._value_in, **params)
 
 
+def fail_result(result: RuntimeResult, issue: Issue) -> RuntimeResult:
+    """The envelope with its call failed by `issue` (its value could not be sent back); its
+    effects and child runs still go back, so main applies and records them."""
+    outcome = dict(result.outcome)
+    outcome["status"] = Status.FAILED.value
+    outcome["errors"] = [*outcome["errors"], issue.to_dict()]
+    return dataclasses.replace(result, outcome=outcome)
+
+
 def _closed(ticket: Ticket) -> DeboxError:
     return DeboxError(
         ErrorCategory.INTERNAL,

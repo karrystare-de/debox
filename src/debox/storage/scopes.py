@@ -3,6 +3,7 @@ main's storage/scope.py). Every function takes the open catalog and the `files/`
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import os
 import re
@@ -209,6 +210,31 @@ def _undo_dirs(made: list[Path]) -> None:
 
 def describe(files: Path, row: Mapping[str, Any]) -> dict[str, Any]:
     return {**row, "path": str(folder(files, row["name"]))}
+
+
+def temp_root(tenant: TenantContext) -> Path:
+    """Where temp scopes live: `temp/scopes/<id>/`, beside files/ (never inside it)."""
+    return tenant.temp / "scopes"
+
+
+def root_of(tenant: TenantContext, files: Path, row: Mapping[str, Any]) -> Path:
+    """The folder a scope's folder is in: files/, or the temp root for a temp scope."""
+    return temp_root(tenant) if row["kind"] == "temp" else files
+
+
+def temp_managed(name: str, action: str) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "TEMP_MANAGED",
+        f"{name} is a temp scope; {action} is not allowed in it",
+        "debox makes a temp scope for each runtime call and removes it afterwards; you can "
+        f"only look at them: debox storage list --kind temp, debox storage show {name}",
+    )
+
+
+def check_not_temp(row: Mapping[str, Any], action: str) -> None:
+    if row["kind"] == "temp":
+        raise temp_managed(row["name"], action)
 
 
 # -- owners and reserved names --------------------------------------------------------
@@ -418,14 +444,17 @@ def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[P
 
 def gate(
     cat: Cat, tenant: TenantContext, files: Path, scope: str, rel: str, caller: str | None,
-    *, write_path: bool = False, env_write: bool = False,
+    *, write_path: bool = False, env_write: bool = False, temp_ok: bool = False,
 ) -> tuple[Path, str]:  # fmt: skip
     """The path for `rel` in `scope` and its real name, refused inside an owned scope or
     lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
     caller) a user scope; modules write into user scopes through write_file/write_parquet.
     A runtime or the package store takes writes only with `env_write` (storage's
-    environment operations), from anyone."""
-    get(cat, scope)
+    environment operations), from anyone. A temp scope takes writes only with `temp_ok`
+    (copy_in, for `planner.stage`), from the module it was made for."""
+    row = get(cat, scope)
+    if row["kind"] == "temp":
+        return _temp_gate(tenant, row, rel, caller, temp_ok and not write_path)
     path, name = resolve(tenant, files, scope, rel)
     link = _link_on(files, folder(files, scope) / rel)
     if deepest_scope(cat, name) is None:  # e.g. a scope folder linked to files/ itself
@@ -447,6 +476,17 @@ def gate(
             "Write into user scopes with storage.write_file / storage.write_parquet.",
         )
     return path, name
+
+
+def _temp_gate(
+    tenant: TenantContext, row: Mapping[str, Any], rel: str, caller: str | None, allowed: bool
+) -> tuple[Path, str]:
+    """`rel` in a temp scope, for the module it was made for; its name is the scope's own
+    (a temp scope is one flat folder: no child scopes, owners or levels inside it)."""
+    if not allowed or caller is None or caller != row["made_for"]:
+        raise temp_managed(row["name"], "writing")
+    path, _ = resolve(tenant, temp_root(tenant), row["name"], rel)
+    return path, row["name"]
 
 
 def deepest_scope(cat: Cat, name: str) -> str | None:
@@ -761,6 +801,7 @@ def mark(
     _check_text(changes.get("purpose"), "purpose")
     with cat.transaction():
         row = get(cat, name)
+        check_not_temp(row, "marking")
         check_not_owned(cat, name, caller, whole_lake_ok=True)
         if "alias" in changes:
             if row["kind"] != "lake":
@@ -795,6 +836,9 @@ def relocate(
 ) -> dict[str, Any]:
     """Move a scope and its children to `new`: rows and folder together, or neither.
     `under` is set for `move` (hints and the did-you-mean note), None for `rename`."""
+    found = cat.one("SELECT name, kind FROM scopes WHERE name = ?", (name,))
+    if found:  # first: a temp scope's moved name (work/<ID>) would only be INVALID_NAME
+        check_not_temp(found, "renaming or moving")
     check_scope(new)
     row = get(cat, name)
     if new == name or new.startswith(name + "/"):
@@ -912,3 +956,17 @@ def try_lock(path: Path) -> Any:
         fh.close()
         return None
     return fh
+
+
+def unlock(fh: Any) -> None:
+    """Release a lock `try_lock` took, now, and close its handle. Windows frees a lock only
+    some time after its handle closes, so the byte is unlocked first."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            with contextlib.suppress(OSError):  # not locked (any more): closing is enough
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        fh.close()  # POSIX: closing the descriptor releases the flock at once

@@ -103,8 +103,9 @@ def test_inline_echo_round_trip_records_run():
         shown = s.dispatch("runs.show", run_id=res.run_id).raise_for_error().report
         assert (shown["operation"], shown["status"]) == ("echo.say", "success")
         assert shown["params"] == {"text": "hi", "shout": False}
-        inline = s.context.temp / "inline"
-        assert inline.is_dir() and not any(inline.iterdir())  # the call's temp folder is gone
+        scopes = s.context.temp / "scopes"
+        assert scopes.is_dir() and not any(scopes.iterdir())  # the call's temp scope is gone
+        assert s.dispatch("storage.list", kind="temp").report["scopes"] == []
 
 
 def test_inline_session_registers_a_stand_in_runtimes_module():
@@ -132,11 +133,11 @@ def test_executor_close_failure_is_reported(tmp_path):
 
 
 def test_inline_temp_left_behind_is_a_warning(monkeypatch):
-    def refuse(path):
+    def refuse(path, **kw):
         raise PermissionError("in use")
 
     with inline_session(modules=(debox_echo.MODULE,)) as s:
-        monkeypatch.setattr("debox.runtime.inline.shutil.rmtree", refuse)
+        monkeypatch.setattr("debox.storage.temp.remove_tree", refuse)
         res = s.dispatch("echo.say", text="hi")
         monkeypatch.undo()
     assert res.status is Status.SUCCESS
@@ -144,11 +145,11 @@ def test_inline_temp_left_behind_is_a_warning(monkeypatch):
 
 
 def test_inline_temp_left_behind_after_a_failure_is_a_warning(monkeypatch):
-    def refuse(path):
+    def refuse(path, **kw):
         raise PermissionError("in use")
 
     with inline_session(modules=(debox_echo.MODULE,)) as s:
-        monkeypatch.setattr("debox.runtime.inline.shutil.rmtree", refuse)
+        monkeypatch.setattr("debox.storage.temp.remove_tree", refuse)
         res = s.dispatch("echo.secret", profile="prod")  # planning fails: no vault module here
         monkeypatch.undo()
     assert res.status is Status.FAILED

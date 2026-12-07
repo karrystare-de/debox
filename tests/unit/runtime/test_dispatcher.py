@@ -713,3 +713,67 @@ def test_register_refuses_a_param_named_like_a_global_flag(params_cls):
 
 def test_register_takes_an_option_block_or_internal_field_with_a_global_name():
     make().register(_module_taking(FineParams))
+
+
+def test_child_only_runs_as_a_child_or_for_the_session():
+    seen: list = []
+
+    class Inner(Handler):
+        """Runs only for another module (or the session)."""
+
+        name = "c.inner"
+        module = "c"
+        safety_tier = "S0"
+        hidden = True
+        child_only = True
+
+        def on_handle(self, request):
+            seen.append(request.caller)
+            return Outcome()
+
+    class Outer(Handler):
+        """Calls it."""
+
+        name = "c.outer"
+        module = "c"
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            return Outcome(report=dict(self.context.dispatch("c.inner").report))
+
+    store = Store()
+    d = make(store)
+    d.register(ModuleSpec("c", ModuleConfig, (Inner, Outer)))
+    e = err(d.dispatch("c.inner"))
+    assert e.code == "CHILD_ONLY" and "c.inner" in e.message and "debox c --help" in e.hint
+    assert e.category is ErrorCategory.PERMISSION
+    assert store.events == [] and seen == []  # refused before anything ran: not recorded
+    assert d.dispatch("c.outer").ok and seen == ["c"]
+    assert d.session_call("c.inner").ok and seen == ["c", "session"]
+    assert err(d.session_call("a.echo", name="x")).code == "NOT_CHILD_ONLY"  # dispatch() it
+    assert err(d.session_call("c.nope")).code == "UNKNOWN_OPERATION"
+    assert seen == ["c", "session"]
+
+
+def test_in_call_only_while_a_call_runs():
+    from debox.runtime.dispatcher import in_call
+
+    seen: list = []
+
+    class Probe(Handler):
+        """Looks."""
+
+        name = "c.probe"
+        module = "c"
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            seen.append(in_call())
+            return Outcome()
+
+    d = make()
+    d.register(ModuleSpec("c", ModuleConfig, (Probe,)))
+    assert not in_call()
+    assert d.dispatch("c.probe").ok and seen == [True]
+    assert not in_call()  # reset after the call, also when it fails
+    assert d.dispatch("a.boom").status is Status.FAILED and not in_call()

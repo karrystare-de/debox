@@ -57,8 +57,9 @@ Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
 
 - `main`: needs nothing beyond main's own dependencies (catalog operations).
 - `runtime`: touches a driver, a Delta table or a remote system. In a runtime:
-  - **a call's value** must be a `pyarrow.Table` or `RecordBatch` (anything else is refused with
-    `VALUE_NOT_ARROW`); put other data in the report;
+  - **a call's value,** the one it is given and the one it returns, must be a `pyarrow.Table`
+    or `RecordBatch` (anything else is refused with `VALUE_NOT_ARROW`); put other data in the
+    report;
   - **stdout goes to stderr and stdin reads EOF:** the channel to main uses the real ones, so
     a `print()` is safe but never reaches main's output, and `input()` cannot be used;
   - **a report is at most 64 MiB,** with its effects and child runs (`MAX_FRAME`); a larger one
@@ -279,8 +280,9 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
 - The root `conftest.py` gives every test, plugin tests included, a temporary `DEBOX_HOME` and
   no `DEBOX_TENANT`.
 - Run runtime operations through `debox.testing.inline_session(modules=(MODULE,))`. It takes
-  the same path as a real runtime (plan, ticket, stand-ins, effects, run history) in this
-  process, so a child call missing from `plan()` fails with `NOT_GRANTED` in the test too:
+  the same path as a real runtime (plan, ticket, stand-ins, effects, run history, and values as
+  Arrow files in the call's temp scope) in this process, so a child call missing from `plan()`
+  fails with `NOT_GRANTED` and a value that is not Arrow with `VALUE_NOT_ARROW` in the test too:
 
   ```python
   import debox_echo
