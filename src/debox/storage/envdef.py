@@ -20,15 +20,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from debox.core.checkout import PYPROJECT, split_feature
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.storage import scopes, wheels
 from debox.storage.configs import toml_str
 from debox.storage.fsutil import replace_file
 
 RUNTIME_TOML = "runtime.toml"
-PYPROJECT = "pyproject.toml"
 PYTHON = "3.12"
-FEATURE = re.compile(r"^([a-z][a-z0-9_-]*)(?:\[([a-z0-9][a-z0-9_,-]*)\])?$")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 INSTALL_HINT = "debox runtimes install NAME FEATURE"
 
@@ -128,27 +127,6 @@ def _bad_runtime_toml(path: Path, why: str) -> DeboxError:
 # -- the checkout and its plugins -----------------------------------------------------------
 
 
-def checkout(start: Path | None = None) -> Path:
-    """The source checkout main runs from (`src/debox/storage/envdef.py` lies in it):
-    runtimes install debox and its plugins from it, as editable path installs."""
-    here = (start or Path(__file__)).resolve()
-    root = here.parents[3] if len(here.parents) > 3 else here.parent
-    try:
-        name = tomllib.loads((root / PYPROJECT).read_text(encoding="utf-8"))["project"]["name"]
-    except (OSError, ValueError, KeyError, TypeError):
-        name = None
-    if name != "debox" or not (root / "uv.lock").is_file() or not (root / "src").is_dir():
-        raise DeboxError(
-            ErrorCategory.UNSUPPORTED,
-            "NOT_A_CHECKOUT",
-            f"debox runs from {here.parents[1]}, which is not in a source checkout",
-            "Runtimes install debox and its plugins from the checkout main runs from: clone "
-            "the repository, run uv sync in it, and start debox from that checkout "
-            "(run.sh / run.bat).",
-        )
-    return root
-
-
 def venv_python(root: Path) -> Path:
     return root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
@@ -181,22 +159,6 @@ class Feature:
     def requirement(self) -> str:
         extras = self.lock_extras
         return self.dist + (f"[{','.join(extras)}]" if extras else "")
-
-
-def split_feature(text: str) -> tuple[str, frozenset[str]]:
-    """`db[oracle,mssql]` -> ("db", {"oracle", "mssql"}); `run` is implied."""
-    m = FEATURE.fullmatch(text.strip().lower())
-    if m is None:
-        raise invalid(
-            f"{text!r} is not a feature",
-            "A feature is a plugin's name, with its extras in brackets: echo, db[oracle].",
-        )
-    return m[1], frozenset(x for x in (m[2] or "").split(",") if x and x != "run")
-
-
-def feature_text(plugin: str, extras: Iterable[str]) -> str:
-    extras = sorted(extras)
-    return plugin + (f"[{','.join(extras)}]" if extras else "")
 
 
 def features_of(ck: Path, texts: Iterable[str]) -> dict[str, Feature]:

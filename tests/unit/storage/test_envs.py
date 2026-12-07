@@ -728,12 +728,14 @@ def test_env_test_runs_plugin_tests_offline_in_an_overlay(d, uv):
 
 
 def test_checkout_outside_a_checkout_is_hinted(tmp_path):
+    """The helper lives in debox.core.checkout (tests/unit/core/test_checkout.py); storage
+    builds from the checkout it finds."""
     fake = tmp_path / "site-packages" / "debox" / "storage" / "envdef.py"
     fake.parent.mkdir(parents=True)
     with pytest.raises(DeboxError) as caught:
-        envdef.checkout(fake)
+        envs.checkout(fake)
     assert caught.value.code == "NOT_A_CHECKOUT" and "checkout" in caught.value.hint
-    assert envdef.checkout() == CHECKOUT
+    assert envs.checkout() == CHECKOUT
 
 
 # -- the review of 66ea0bd --------------------------------------------------------------------

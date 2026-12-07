@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from debox.contracts import Issue
+from debox.core.checkout import checkout, feature_text, split_feature
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext
@@ -36,9 +37,7 @@ from debox.storage.envdef import (
     Feature,
     RuntimeDef,
     check_packages,
-    checkout,
     drift,
-    feature_text,
     features_of,
     invalid,
     merge_packages,
@@ -50,7 +49,6 @@ from debox.storage.envdef import (
     read_runtime_toml,
     requirements,
     short,
-    split_feature,
     venv_python,
     write_runtime_toml,
 )
