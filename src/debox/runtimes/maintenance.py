@@ -393,13 +393,14 @@ class Gc(_Removing):
 
     def run(self, cat, p):
         now = datetime.now(UTC)
-        doomed = [(r, why) for r in cat.all() if (why := self.why(r, now)) is not None]
+        doomed, unknown = self.doomed(cat, now)
         if p.dry_run:
             items = [_item("runtime", r.name, why, self.preview(r)["bytes"]) for r, why in doomed]
             wheels, warnings = self.wheels(dry_run=True, gone=[r.scope for r, _ in doomed])
             report = {"dry_run": True, "items": items + wheels}
+            warnings = (*unknown, *warnings)
             return self.done(report, warnings, partial=bool(warnings))
-        items, warnings, skipped = [], [], False
+        items, warnings, skipped = [], list(unknown), bool(unknown)
         for r, why in doomed:
             try:  # looked at again under its lock: one used or rebuilt meanwhile stays
                 got, more = self.remove(
@@ -430,8 +431,26 @@ class Gc(_Removing):
         status = Status.PARTIAL if partial else Status.SUCCESS
         return Outcome(status, report=report, warnings=tuple(warnings))
 
+    def doomed(
+        self, cat: RuntimeCatalog, now: datetime
+    ) -> tuple[list[tuple[RuntimeRow, str]], list[Issue]]:
+        """The runtimes gc removes, each with why, and a warning for each it can't judge (its
+        pipeline could not be looked up): those stay."""
+        found, unknown = [], []
+        for r in cat.all():
+            try:
+                why = self.why(r, now)
+            except DeboxError as exc:
+                message = f"runtime {r.name} is kept: whether its {_made_for(r)} is gone is "
+                unknown.append(Issue(exc.code, message + f"unknown ({exc.message})", exc.hint))
+                continue
+            if why is not None:
+                found.append((r, why))
+        return found, unknown
+
     def why(self, row: RuntimeRow, now: datetime) -> str | None:
-        """Why gc removes runtime `row`, or None: it stays."""
+        """Why gc removes runtime `row`, or None: it stays. Raises when a pipeline's runtime
+        can't be judged (`orphaned`)."""
         if row.name == self.config.default:
             return None  # rebuilt when it expires, never removed
         if row.made_by == "pipeline":
@@ -448,13 +467,17 @@ class Gc(_Removing):
 
     def orphaned(self, row: RuntimeRow) -> str | None:
         """Why a pipeline's runtime goes: its pipeline (`made_for`, `pipeline:<name>`) is no
-        artifact any more. One whose pipeline can't be named stays."""
+        artifact any more. One whose pipeline can't be named stays, and so does one whose
+        pipeline is archived (it can be restored). A lookup that fails otherwise raises: gc
+        can't tell, so the caller keeps it with a warning."""
         kind, sep, name = (row.made_for or "").partition(":")
         if not sep or not kind or not name:
             return None
         got = self.context.dispatch("artifacts.get", check=False, type=kind, name=name)
-        if got.ok or got.errors[0].code != "ARTIFACT_NOT_FOUND":
+        if got.ok:
             return None
+        if got.errors[0].code != "ARTIFACT_NOT_FOUND":
+            got.raise_for_error()
         return f"its {kind} {name} is gone"
 
     def wheels(self, *, dry_run: bool, gone: list[str]) -> tuple[list[dict], tuple[Issue, ...]]:
@@ -474,6 +497,11 @@ class Gc(_Removing):
         for where in locks.folders(cast(TenantContext, self.context.tenant)):
             if cat.get(where.name) is None:
                 self.drop_lock_folder(where)
+
+
+def _made_for(row: RuntimeRow) -> str:
+    """`pipeline:sales` as people say it: pipeline sales."""
+    return (row.made_for or "").replace(":", " ", 1)
 
 
 def _item(kind: str, name: str, reason: str, size: int) -> dict[str, Any]:

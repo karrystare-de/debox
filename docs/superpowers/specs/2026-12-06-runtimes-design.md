@@ -1057,7 +1057,10 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
 - **gc.** It removes, each with its reason: expired runtimes (not `default` or pipeline ones,
   which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
   creation) is `keep_unused_days` or more ago, pipeline runtimes whose `made_for`
-  (`pipeline:<name>`) `artifacts.get` no longer finds, then the wheels no runtime uses. Each
+  (`pipeline:<name>`) `artifacts.get` no longer finds, then the wheels no runtime uses. An
+  archived pipeline keeps its runtime: it can be restored, and gc must not break the restore
+  (`artifacts.get` still finds it). A lookup that fails any other way keeps the runtime, with
+  a warning carrying the lookup's code and hint, and the result is PARTIAL. Each
   runtime goes through `remove`'s code and is looked at again as soon as gc holds its change
   lock, before it waits for the calls using it, so one a call took (or a reset rebuilt) since
   gc listed it stays at once, with no wait; it is looked at once more after the wait. One that

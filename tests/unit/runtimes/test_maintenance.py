@@ -699,6 +699,38 @@ def test_gc_counts_a_runtime_removed_meanwhile_as_done(d, storage):
     assert not lock_folder("auto-b").path.exists()
 
 
+def test_gc_keeps_the_runtime_of_an_archived_pipeline(d, storage):
+    """An archived pipeline can be restored, so its runtime stays: gc removes a pipeline's
+    runtime only when artifacts.get finds no pipeline of that name at all."""
+    d.register(dataclasses.replace(fake_module("pipeline"), artifact_types=("pipeline",)))
+    aid = ok(as_(d, "pipeline", "artifacts.register", type="pipeline", name="old"))["id"]
+    ok(as_(d, "pipeline", "artifacts.set_status", id=aid, status="archived"))
+    ok(d.dispatch("runtimes.create", name="pipeline-old"))
+    set_row("pipeline-old", made_by="pipeline", made_for="pipeline:old")
+    assert ok(d.dispatch("runtimes.gc", dry_run=True))["items"] == []
+    assert ok(d.dispatch("runtimes.gc"))["items"] == [] and row("pipeline-old") is not None
+
+
+def test_gc_keeps_a_runtime_whose_pipeline_it_cannot_look_up_and_warns(d, storage, monkeypatch):
+    ok(d.dispatch("runtimes.create", name="pipeline-sales"))
+    set_row("pipeline-sales", made_by="pipeline", made_for="pipeline:sales")
+    real_run = artifacts_handlers.Get.run
+
+    def busy(self, cat, p, r):
+        if p.type == "pipeline":
+            raise DeboxError(ErrorCategory.RESOURCE, "CATALOG_BUSY", "busy", "try again")
+        return real_run(self, cat, p, r)
+
+    monkeypatch.setattr(artifacts_handlers.Get, "run", busy)
+    for dry in (True, False):
+        res = d.dispatch("runtimes.gc", dry_run=dry)
+        assert res.status is Status.PARTIAL and res.report["items"] == []
+        (w,) = res.warnings
+        assert w.code == "CATALOG_BUSY" and "pipeline-sales" in w.message
+        assert "pipeline sales" in w.message and w.hint == "try again"
+    assert row("pipeline-sales") is not None and storage.trashed == []
+
+
 def test_gc_removes_store_wheels_no_runtime_uses(d, storage):
     assert ok(d.dispatch("runtimes.gc")) == {
         "dry_run": False,
