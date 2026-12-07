@@ -13,7 +13,6 @@ a row (rows come first, so nothing will claim it) and the old `temp/inline/` fol
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
 import threading
@@ -24,6 +23,7 @@ from typing import Any
 from debox.contracts import Issue
 from debox.core.errors import ErrorCategory
 from debox.core.ids import new_id
+from debox.core.locks import drop, try_lock, unlock
 from debox.core.tenant import TenantContext
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
@@ -34,8 +34,6 @@ from debox.storage.scopes import (
     _now,
     not_this_session,
     temp_root,
-    try_lock,
-    unlock,
 )
 
 SESSION = re.compile(r"^[0-9A-Za-z]{1,64}$")  # a session id is a name, never a path
@@ -138,7 +136,7 @@ def release(path: Path) -> None:
         if held[1] > 0:
             return
         del _held[path]
-    _drop(held[0], path)
+    drop(held[0], path)
 
 
 def _take(path: Path, session: str) -> Any:
@@ -189,19 +187,6 @@ def _ensure_dir(path: Path) -> None:
     if not path.is_dir():
         path.mkdir(mode=0o700, exist_ok=True)
         path.chmod(0o700)  # mkdir's mode is masked by umask
-
-
-def _drop(fh: Any, path: Path) -> None:
-    """Release a lock and remove its file. POSIX removes it while still holding the lock,
-    so no one locks a file that is about to go; Windows cannot remove an open file, so it
-    unlocks first (a file someone opened meanwhile stays, and the next sweep removes it)."""
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            path.unlink()
-    unlock(fh)
-    if os.name == "nt":
-        with contextlib.suppress(OSError):
-            path.unlink()
 
 
 def _held_here(path: Path) -> bool:
@@ -332,7 +317,7 @@ def sweep(
         try:
             drop_all(rows)
         finally:
-            _drop(fh, path)
+            drop(fh, path)
     _remove_stale_locks(tenant, {*groups, session})
     problems += _remove_leftovers(cat, tenant)
     report = {"discarded": discarded, "left": left, "sessions_gone": gone}
@@ -373,7 +358,7 @@ def _remove_stale_locks(tenant: TenantContext, known: set[str]) -> None:
             continue
         fh = _lock(path)
         if fh is not None:
-            _drop(fh, path)
+            drop(fh, path)
 
 
 def failed(cat: Cat, tenant: TenantContext) -> list[dict[str, Any]]:

@@ -3,7 +3,6 @@ main's storage/scope.py). Every function takes the open catalog and the `files/`
 
 from __future__ import annotations
 
-import contextlib
 import difflib
 import errno
 import hashlib
@@ -1050,38 +1049,3 @@ def relocate(
         _undo_dirs(made)
         raise
     return {**report, "path": str(dst)}
-
-
-def try_lock(path: Path) -> Any:
-    """An exclusive OS lock on `path` (created if missing): the open handle, or None when
-    someone else holds it. The OS drops the lock when the handle closes or its process
-    dies, so it never goes stale (no pid or heartbeat to judge). Close it to release."""
-    fh = open(path, "a+b")  # noqa: SIM115 (the caller keeps it open)
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)  # flock: also excludes this process
-    except OSError:
-        fh.close()
-        return None
-    return fh
-
-
-def unlock(fh: Any) -> None:
-    """Release a lock `try_lock` took, now, and close its handle. Windows frees a lock only
-    some time after its handle closes, so the byte is unlocked first."""
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            with contextlib.suppress(OSError):  # not locked (any more): closing is enough
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-    finally:
-        fh.close()  # POSIX: closing the descriptor releases the flock at once

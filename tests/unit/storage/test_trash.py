@@ -560,7 +560,7 @@ def test_gc_cleans_staging_whose_owner_is_gone(d):
 
 
 def test_gc_keeps_staging_that_is_locked(d):
-    from debox.storage.scopes import try_lock
+    from debox.core.locks import try_lock
 
     work = debox_home() / "tenants/acme/temp/copy"
     (work / "live/s").mkdir(parents=True)

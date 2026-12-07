@@ -1,0 +1,42 @@
+"""OS file locks (`debox.core.locks`), shared by storage and the runtimes module."""
+
+from __future__ import annotations
+
+import threading
+
+from debox.core import locks
+
+
+def test_a_second_handle_in_this_process_is_refused(tmp_path):
+    """Two handles conflict even in one process, on one thread or two: Windows locks per
+    handle, and POSIX `flock` per open file description (an fcntl lock would not)."""
+    path = tmp_path / "a.lock"
+    first = locks.try_lock(path)
+    assert first is not None
+    assert locks.try_lock(path) is None
+    seen = []
+    other = threading.Thread(target=lambda: seen.append(locks.try_lock(path)))
+    other.start()
+    other.join()
+    assert seen == [None]
+    locks.unlock(first)
+    again = locks.try_lock(path)  # free at once once unlocked
+    assert again is not None
+    locks.unlock(again)
+
+
+def test_drop_releases_the_lock_and_removes_its_file(tmp_path):
+    path = tmp_path / "a.lock"
+    fh = locks.try_lock(path)
+    locks.drop(fh, path)
+    assert not path.exists()
+    fh = locks.try_lock(path)  # a new file, free
+    assert fh is not None
+    locks.drop(fh, path)
+
+
+def test_storage_uses_the_core_locks():
+    from debox.storage import temp, wheels
+
+    assert temp.try_lock is locks.try_lock and temp.drop is locks.drop
+    assert wheels.locks is locks

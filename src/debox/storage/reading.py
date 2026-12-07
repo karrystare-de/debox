@@ -13,6 +13,7 @@ from typing import Any
 from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
+from debox.core.locks import try_lock
 from debox.core.paths import locate
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.fsutil import remove_tree
@@ -33,7 +34,6 @@ from debox.storage.scopes import (
     resolve,
     root_of,
     scope_level,
-    try_lock,
     write_atomic,
 )
 

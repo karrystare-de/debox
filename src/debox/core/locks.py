@@ -1,0 +1,61 @@
+"""OS file locks: an exclusive lock on a file that the OS drops when its handle closes or its
+process dies, so it never goes stale (no pid or heartbeat to judge). Storage (session, store
+and work-folder locks) and the runtimes module (runtime locks) both use them, and a module
+may not import another one.
+
+Two handles conflict even inside one process, on one thread or two: Windows (`msvcrt`) locks
+per handle, and POSIX `flock` per open file description (an `fcntl` record lock would not)."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+from pathlib import Path
+from typing import Any
+
+
+def try_lock(path: Path) -> Any:
+    """An exclusive OS lock on `path` (created if missing): the open handle, or None when
+    someone else holds it. Release it with `unlock` (or `drop`)."""
+    fh = open(path, "a+b")  # noqa: SIM115 (the caller keeps it open)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)  # flock: also excludes this process
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def unlock(fh: Any) -> None:
+    """Release a lock `try_lock` took, now, and close its handle. Windows frees a lock only
+    some time after its handle closes, so the byte is unlocked first."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            with contextlib.suppress(OSError):  # not locked (any more): closing is enough
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        fh.close()  # POSIX: closing the descriptor releases the flock at once
+
+
+def drop(fh: Any, path: Path) -> None:
+    """Release a lock and remove its file. POSIX removes it while still holding the lock,
+    so no one locks a file that is about to go; Windows cannot remove an open file, so it
+    unlocks first (a file someone opened meanwhile stays, for its next taker to remove)."""
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            path.unlink()
+    unlock(fh)
+    if os.name == "nt":
+        with contextlib.suppress(OSError):
+            path.unlink()

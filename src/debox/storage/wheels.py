@@ -24,8 +24,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.storage import scopes
 from debox.storage import uv as uvmod
 from debox.storage.configs import toml_str
 from debox.storage.fsutil import remove_tree, replace_file
@@ -374,7 +374,7 @@ def move_in(checked: Iterable[str], dest: Path, folder: Path) -> None:
 def store_lock(store: Path) -> Iterator[None]:
     """The package store's lock: one fetch or store.toml update at a time."""
     deadline = time.monotonic() + STORE_WAIT
-    while (fh := scopes.try_lock(store / STORE_LOCK)) is None:
+    while (fh := locks.try_lock(store / STORE_LOCK)) is None:
         if time.monotonic() > deadline:
             raise DeboxError(
                 ErrorCategory.RESOURCE,
@@ -386,7 +386,7 @@ def store_lock(store: Path) -> Iterator[None]:
     try:
         yield
     finally:
-        scopes.unlock(fh)
+        locks.unlock(fh)
 
 
 @dataclass(frozen=True)

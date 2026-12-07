@@ -21,6 +21,7 @@ from debox.core import jupyter
 from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
+from debox.core.locks import try_lock
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage import projects
 from debox.storage.fsutil import remove_tree
@@ -60,7 +61,6 @@ from debox.storage.scopes import (
     resolve,
     scope_level,
     temp_managed,
-    try_lock,
 )
 
 SCOPE_COLS = "id, name, kind, status, alias, classification, purpose, owner, created_at, updated_at"

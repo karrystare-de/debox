@@ -30,13 +30,13 @@ from debox import modules
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.ids import new_id
+from debox.core.locks import try_lock
 from debox.core.params import Params
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.session import NAMES, Session, _report, operations
 from debox.storage import temp
 from debox.storage.catalog import StorageCatalog
-from debox.storage.scopes import try_lock
 from debox.testing import inline_session
 
 
@@ -294,7 +294,7 @@ def test_doctor_lists_failed_discards(d, monkeypatch):
 HOLDER = """
 import os, sys
 from pathlib import Path
-from debox.storage.scopes import try_lock, unlock
+from debox.core.locks import try_lock, unlock
 fh = try_lock(Path(sys.argv[1]))
 Path(sys.argv[2]).write_text("locked" if fh else "busy", encoding="utf-8")
 sys.stdin.read()

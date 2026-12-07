@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 from tests.unit.storage.storage_helpers import CallParams, err, files, ok
 
+from debox.core import locks
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
@@ -916,12 +917,12 @@ def test_env_spawn_failures_say_which_fix(d, monkeypatch, tmp_path):
 def test_a_busy_store_is_hinted(d, uv, monkeypatch):
     make_envs(d)
     monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
-    held = scopes.try_lock(store_root() / ".store.lock")
+    held = locks.try_lock(store_root() / ".store.lock")
     assert held is not None
     try:
         e = err(rt(d, "env_fetch", store=STORE, features=["echo"]), "STORE_BUSY")
     finally:
-        scopes.unlock(held)
+        locks.unlock(held)
     assert "again" in e.hint and uv.calls == []
 
 
@@ -1268,12 +1269,12 @@ def test_a_busy_store_after_the_install_only_warns(d, uv, monkeypatch):
     make_envs(d)
     monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
     held: list = []
-    uv.hooks["add"] = lambda c: held.append(scopes.try_lock(store_root() / ".store.lock"))
+    uv.hooks["add"] = lambda c: held.append(locks.try_lock(store_root() / ".store.lock"))
     try:
         res = rt(d, "env_add", scope=DEV, features=["echo"])
     finally:
         for fh in held:
-            scopes.unlock(fh)
+            locks.unlock(fh)
     ok(res)
     assert held[0] is not None and [w.code for w in res.warnings] == ["STORE_USERS_STALE"]
     warning = res.warnings[0]
