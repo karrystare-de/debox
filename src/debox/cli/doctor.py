@@ -33,7 +33,7 @@ def doctor(args: argparse.Namespace, ops: list[OperationInfo]) -> int:
     else:
         for r in results:
             clean = r.status is Status.SUCCESS and not r.warnings
-            state = "skipped" if _skipped(r) else "ok" if clean else r.status.value
+            state = "skipped" if _skipped(r) else "ok" if clean else _state(r)
             print(f"{r.operation}: {state}")
             for kind, issues in (("error", r.errors), ("warning", r.warnings)):
                 for issue in issues:
@@ -45,6 +45,12 @@ def doctor(args: argparse.Namespace, ops: list[OperationInfo]) -> int:
             + (f", {skipped} skipped" if skipped else "")
         )
     return EXIT_PARTIAL if any(map(_found, results)) else 0
+
+
+def _state(result: DispatchResult) -> str:
+    """A check that ran and found something: "found" when it succeeded with warnings (a
+    check that "succeeded" beside a warning reads as a contradiction), else its status."""
+    return "found" if result.status is Status.SUCCESS else result.status.value
 
 
 def _found(result: DispatchResult) -> bool:

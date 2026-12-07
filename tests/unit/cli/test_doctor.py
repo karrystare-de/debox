@@ -84,7 +84,8 @@ def test_debox_doctor_aggregates(acme, capsys, monkeypatch):
             gc.collect()
         code, out, _ = run(capsys, "doctor")  # its own sweep finds it busy too
         assert code == 5, out
-        assert "storage.doctor: success" in out and "TEMP_DISCARD_FAILED" in out
+        assert "storage.doctor: found" in out and "TEMP_DISCARD_FAILED" in out
+        assert "doctor: success" not in out
         assert "hint: Close the session that holds it; the next debox command sweeps it." in out
         assert "artifacts.doctor: ok" in out and "3 checks, 1 with findings" in out
         code, out, _ = run(capsys, "--json", "doctor")
