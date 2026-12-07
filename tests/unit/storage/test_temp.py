@@ -33,7 +33,7 @@ from debox.core.ids import new_id
 from debox.core.params import Params
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
-from debox.session import Session, operations
+from debox.session import Session, _report, operations
 from debox.storage import temp
 from debox.storage.catalog import StorageCatalog
 from debox.storage.scopes import try_lock
@@ -801,3 +801,16 @@ def test_show_has_temp_fields_for_temp_scopes_only(d):
     made = make(d)
     shown = ok(d.dispatch("storage.show", scope=made["scope"]))
     assert temp_only <= set(shown)
+
+
+def test_completion_does_not_sweep(make_d):
+    old = make_d()  # a session that ended left a temp scope behind
+    old.register(maker("runtimes"))
+    left = make(old)
+    old.close()
+    listed = _report("storage.list", {}, kind="temp")  # what a Tab runs
+    assert [r["name"] for r in listed["scopes"]] == [left["scope"]]
+    assert Path(left["path"]).is_dir()
+    with session_with_probe() as real:  # the next real command sweeps it
+        assert not Path(left["path"]).exists()
+        assert temp_rows(real) == []

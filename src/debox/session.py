@@ -32,9 +32,10 @@ SHORTCUTS: dict[str, Callable[[Session, str | None], str]] = {}
 
 def _report(operation: str, values: Mapping[str, str], **params: Any) -> Mapping[str, Any]:
     """Run an operation quietly for completion, in the `--tenant` typed or the default
-    tenant, without recording it: {} if it fails."""
+    tenant, without recording it or sweeping temp scopes (a Tab press is not the time for
+    that; the next real command sweeps): {} if it fails."""
     try:
-        with Session(resolve_tenant(debox_home(), values.get("--tenant")), record=False) as s:
+        with Session(resolve_tenant(debox_home(), values.get("--tenant")), record=False, sweep=False) as s:
             res = s.dispatch(operation, **params)
     except DeboxError:
         return {}
@@ -154,7 +155,8 @@ def _close(dispatcher: Dispatcher) -> None:
 class Session:
     """Runs operations for one tenant (or none: then only tenant commands work).
 
-    Module facades are attributes: `session.tenant.create(name="acme")`."""
+    Module facades are attributes: `session.tenant.create(name="acme")`. `sweep=False` skips
+    the temp-scope sweep on open and close (shell completion); the next session sweeps."""
 
     def __init__(
         self,
@@ -162,6 +164,7 @@ class Session:
         configs: Mapping[str, ModuleConfig] | None = None,
         *,
         record: bool = True,
+        sweep: bool = True,
         _modules: Sequence[ModuleSpec] | None = None,
     ) -> None:
         # `_modules`: registered instead of debox.modules (debox.testing.inline_session)
@@ -199,6 +202,7 @@ class Session:
                 )
             self._facades.update(facades)
         self._ops: dict[str, OperationInfo] = {o.name: o for o in self.dispatcher.operations()}
+        self._sweeps = sweep  # completion opens sessions that leave the sweep to the next one
         self._sweep(closing=False)
 
     # -- running ----------------------------------------------------------------------
@@ -289,7 +293,7 @@ class Session:
         """Discard the temp scopes of sessions that are gone, and this session's own when
         it closes (the runtimes spec, "Temp scopes"). Its first sweep takes the session's
         lock, which storage holds until it shuts down with this session."""
-        if self.context is None or "storage.temp_sweep" not in self._ops:
+        if not self._sweeps or self.context is None or "storage.temp_sweep" not in self._ops:
             return
         res = self.dispatcher.session_call(
             "storage.temp_sweep", session=self.dispatcher.session_id, closing=closing
