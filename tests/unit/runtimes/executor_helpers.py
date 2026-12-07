@@ -196,10 +196,20 @@ class FakeProcess:
 
     def _cursor_bad_batch(self) -> int:
         """A first batch whose file name (`arg`) is not a plain name in the temp scope; it
-        answers the close that follows with its result."""
+        answers the close that follows with its result and the effects its ticket allows."""
         ticket = self._first_batch(self.arg)
         read_frame(self._in)
-        write_frame(self._out, "result", _result(ticket).to_bytes())
+        write_frame(self._out, "result", _with_effects(_result(ticket), ticket).to_bytes())
+        return 0
+
+    def _cursor_bad_second_batch(self) -> int:
+        """A good first batch, then one whose file name (`arg`) is not a plain name in the
+        temp scope; the close that follows is answered as `_cursor_bad_batch` does."""
+        ticket = self._first_batch()
+        read_frame(self._in)
+        write_frame(self._out, "batch", BatchMessage(2, self.arg, False).to_bytes())
+        read_frame(self._in)
+        write_frame(self._out, "result", _with_effects(_result(ticket), ticket).to_bytes())
         return 0
 
     def _cursor_hang(self) -> int:

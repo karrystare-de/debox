@@ -165,19 +165,39 @@ def test_a_source_that_fails_mid_cursor_closes_it_failed_with_its_effects(d, spa
 # -- what main refuses, and what stops a cursor --------------------------------------------------
 
 
-@pytest.mark.parametrize(
+# batch file names that are not a plain name inside the temp scope
+outside_the_scope = pytest.mark.parametrize(
     "name",
     ["../value-x.arrow", os.path.abspath("value-x.arrow"), "value-\0x.arrow"],
     ids=["dot-dot", "absolute", "nul"],
 )
+
+
+@outside_the_scope
 def test_a_batch_outside_the_temp_scope_is_refused_and_closes_the_cursor(d, spawns, name):
     spawns.mode, spawns.arg = "cursor-bad-batch", name
-    res = d.dispatch("echo.fetch_many", n=9, size=2)
+    res = d.dispatch("echo.fetch_many", n=9, size=2, register="early")
     err(res, "VALUE_NOT_IN_TEMP")
     assert res.report["done"] is True and res.value is None
     assert shown(d, res.run_id)["status"] == "failed"
+    assert found(d) == ["early"]  # what it deferred until then is still applied
     (proc,) = spawns.started
     assert proc.gone and proc.poll() == 0  # asked to close, it answered and exited
+    after(d)
+
+
+@outside_the_scope
+def test_a_later_batch_outside_the_temp_scope_closes_the_cursor_failed(d, spawns, name):
+    spawns.mode, spawns.arg = "cursor-bad-second-batch", name
+    cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2, register="early"))["cursor"]
+    step = d.next_batch(cursor)
+    err(step, "VALUE_NOT_IN_TEMP")
+    assert step.report["done"] is True and step.value is None
+    assert shown(d, cursor)["status"] == "failed"
+    assert found(d) == ["early"]  # its effects still apply
+    (proc,) = spawns.started
+    assert proc.gone and proc.poll() == 0  # asked to close, it answered and exited
+    assert d.next_batch(cursor).errors[0].code == "CURSOR_NOT_FOUND"
     after(d)
 
 
@@ -350,6 +370,7 @@ def test_the_executor_abandons_a_cursor_still_open_when_it_closes(d, spawns):
     assert len(temps(d)) == 1  # the session's closing sweep takes it
     d._executor.close()  # twice does nothing
     assert d.next_batch(cursor).status is Status.FAILED
+    assert found(d) == []  # its effects were dropped
 
 
 def test_closing_the_executor_raises_nothing_when_a_worker_will_not_stop(
