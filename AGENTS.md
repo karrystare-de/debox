@@ -218,8 +218,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
 uv sync --all-packages --all-extras                                            # main plus every plugin
 uv run ruff check . && uv run ruff format --check .
 uv run python scripts/architecture.py && uv run python scripts/gen_plugin_readmes.py --check
-sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration" $sel   # local: affected tests only
-uv run pytest -m "not integration"                                             # full suite: CI, or before the final PR
+sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration and not e2e" $sel   # local: affected tests only
+uv run pytest -m "not integration and not e2e"                                 # full suite: CI, or before the final PR
+uv run pytest -m e2e                       # end to end, on its own: needs the network once and builds a runtime's venv
 # toolkit changes, from toolkit/ (all tests, or only the items you changed):
 uv run pytest -m "not integration"
 uv run pytest -m "not integration" tests utils/<name>/tests

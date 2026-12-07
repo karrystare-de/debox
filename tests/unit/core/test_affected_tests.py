@@ -23,7 +23,8 @@ def test_affected_module_tests_change():
 
 
 def test_affected_core_change_runs_all():
-    none = {"plugin_tests": list}
+    # without tests/e2e, whether the checkout has it or not (its own tests cover it)
+    none = {"plugin_tests": list, "exists": {"tests/unit"}.__contains__}
     assert mod.affected(["src/debox/core/catalog.py", "src/debox/storage/x.py"], **none) == [
         "tests/unit"
     ]
