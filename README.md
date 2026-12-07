@@ -324,8 +324,21 @@ none of them: there is no runtime, and a plugin's tests compare its reports whol
   but what was applied stays in its report: the effects, and the files written.
 - With `DEBOX_DEBUG=1`, main starts the worker with `--debug` (its clean environment has no
   `DEBOX_*` variable), so a bug in the runtime prints where it happened, file and line only.
-- `fetch_many` does not run in a runtime yet (`CURSOR_NOT_READY`): use `fetch_all` or
-  `fetch_one`.
+- `fetch_many` keeps its cursor open in the worker: each `cur.fetch_many()` is one request to
+  that worker, and the run stays `running` until the cursor closes (it runs out, you call
+  `cur.close()`, you drop the cursor object, or its session ends). What the cursor writes is
+  applied when it closes. While it is open it holds the worker (and the secrets its call
+  needed), the runtime (a change waits for it: `RUNTIME_BUSY` says to close the cursor) and
+  the call's temp folder. A batch's file is removed once you let go of the batch.
+- A cursor that gets no request for `cursor_idle_s` (600 s) is closed: its worker stops at
+  once and the runtime is free, and your next debox call applies what it wrote and finishes
+  its run, with a `CURSOR_IDLE_CLOSED` warning. The next `cur.fetch_many()` says so
+  (`CURSOR_NOT_FOUND`, "it got no request for 600 s"). To keep cursors open longer, raise
+  `cursor_idle_s` in the runtimes config.
+- Ctrl-C during a batch kills the worker and drops the cursor without its writes (the run is
+  `cancelled`). A worker that dies mid-cursor fails it (`RUNTIME_CRASHED`). One that does not
+  answer a close within 30 s is killed (`CURSOR_NOT_CLOSED`): the rows you fetched are
+  complete, but what it would have written is not done.
 
 A runtime never changes while a call runs in it. Each call, and each cursor it leaves open,
 holds a use lock on its runtime; a change (`create`, `install`, `uninstall`, and the builds

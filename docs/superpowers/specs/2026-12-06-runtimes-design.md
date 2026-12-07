@@ -838,11 +838,11 @@ Settled when it was built (Task 15b: running a call in a worker; cursors are 15c
   and `ticket_id`, failed calls too once the runtime was chosen (`EXECUTOR_HISTORY_KEYS`).
   The Dispatcher adds them to the report only under keys the handler's report does not use,
   and keeps the executor's values in run history on top of the handler's own keys. `wrap`
-  and `plain` leave them out when they choose a report's shape, so a listing stays `Rows`
-  and a table. The inline executor sets none: there is no runtime to name, and plugin tests
+  and `plain` leave out the keys the executor added when they choose a report's shape
+  (`DispatchResult.executor_keys`, since 15c), so a listing stays `Rows` and a table. The inline executor sets none: there is no runtime to name, and plugin tests
   compare reports whole. A value main cannot read back (outside the temp scope, not Arrow)
   fails the call on top of what was applied, whose effects and files stay in the report. A
-  call that opens a cursor fails with `CURSOR_NOT_READY` before anything is made, until 15c.
+  call that opened a cursor was refused (`CURSOR_NOT_READY`) until 15c built cursors.
 - **Shared with the inline executor** (`debox.runtime.calls`): the plan and ticket, the
   NOT_JSON check, and `TempScopes`, which holds a call's temp scope for the call and for the
   value read from it (a holds count, a finalizer on the value, a queue for values released
@@ -910,6 +910,73 @@ Settled when it was built (Task 15b: running a call in a worker; cursors are 15c
   on the lock just to look. A look that finds drift, or a row that changed meanwhile, is
   looked at again under the lock. Chosen over a cache per runtime, which would have to notice
   changes to the checkout's `pyproject.toml` files that the look reads anyway.
+
+Settled when it was built (Task 15c: cursors in a runtime):
+- **An open cursor holds its worker, its runtime and its temp scope** until it closes. A cursor
+  call runs as any call does up to the worker's first message, and a cursor ticket's first
+  message may be its result: the worker refused the ticket (`RUNTIME_STALE`, say), or the
+  source failed or was empty before its first batch. That result is applied and no cursor
+  stays open. A first batch that says `done` closes the cursor at once. `next_batch` is one
+  request and one answer on the same channel; an answer that is the result (the batch could
+  not be sent) closes the cursor. Every close receives the final result (asked for with a
+  close, unless the last batch came), stops the worker, releases `Ready.lock`, applies the
+  result in main and lets go of the temp scope. A runtime with an open cursor is busy:
+  `RUNTIME_BUSY`'s hint says to close its open cursors, and the change goes through after.
+- **Bounds.** A batch has none: a slow query is not a fault, and Ctrl-C works at once. A close
+  has the exit wait (`EXIT_WAIT_S`, 30 s): a worker that does not answer it in time is
+  killed, and the cursor fails with `CURSOR_NOT_CLOSED`, its effects dropped (the rows
+  already fetched are complete). An answer that arrived while it was being killed still
+  counts: only its exit was slow.
+- **Failures.** A batch file name main can't take (`value_path`: `..`, an absolute path, a NUL)
+  closes the cursor FAILED with `VALUE_NOT_IN_TEMP`; main still asks for the result, so its
+  effects apply. A worker that dies is `RUNTIME_CRASHED`, whose hint says where its stderr
+  went; the cursor closes FAILED with its lock and scope freed and nothing applied. Ctrl-C
+  during a step kills the worker, frees the runtime, discards the scope and drops the cursor
+  without its effects; the run is `cancelled`. The executor's `close()` abandons what main's
+  Dispatcher left open (it closes its cursors first) and raises nothing: an abandon that
+  fails is logged by its type.
+- **Batch files are removed once released; batches do not hold the scope.** A batch's table
+  (`TempScopes.batch`) gets a finalizer that only queues its file, removed at the executor's
+  next step, so a long cursor keeps about two files on disk: the batch in use and the one
+  just released. The scope goes when the cursor closes, even under a batch table still
+  mapped. If the OS refuses that (Windows may, for a mapped file; the machine it was built on
+  did not), it is `TEMP_NOT_REMOVED`, left for the session's sweep, never an error. Chosen
+  over batches holding the scope as a call's value does: the scope would outlive the cursor
+  for as long as the user keeps its last batch, and a close could never say it was clean.
+- **The idle timer.** One `threading.Timer` per open cursor, restarted on every request; a
+  generation number makes a timer that fired after a restart do nothing. When it fires, its
+  thread does the worker side of the close: the close request, the final result within the
+  exit wait, the worker stopped and `Ready.lock` released, so the runtime is free and the
+  secrets are gone at once. It keeps the result on the cursor's record and puts the cursor's
+  id, with why it ended, on the Dispatcher's release queue (`release_cursor(cursor_id,
+  reason)`). The main side (apply the result, let go of the scope, finish the run with a
+  `CURSOR_IDLE_CLOSED` warning) happens at the next safe point through the normal
+  `close_cursor`, which takes the kept result instead of talking to the worker. Nothing on
+  the timer's thread touches a catalog, applies an effect or records a run. One lock per
+  cursor orders the two: a timer that fires during a step does nothing (it does not wait for
+  the lock; the step restarts the timer when it ends), and a step that finds the worker side
+  closed fails with the reason and leaves the close to the queue. It queues the cursor again,
+  which does no harm (closing a cursor no longer open does nothing), in case the timer's
+  entry was drained before the Dispatcher held the cursor.
+- **How the executor reaches the release queue.** It keeps one bound method,
+  `context.dispatcher.release_cursor`, taken when it is built: it already holds its module's
+  context, so nothing new is imported and the executor factory's signature stays as it is.
+  `release_cursor` only puts on a thread-safe queue. Rejected: a callback passed through the
+  factory (a signature change for one queue), and the timer calling `close_cursor` itself
+  (it would apply effects and record a run on its own thread, inside whatever call main is
+  in).
+- **An idled id says so.** The Dispatcher remembers the reason of each cursor it closed from
+  the queue (the newest 256) and answers a later step on that id with it: `CURSOR_NOT_FOUND`,
+  "cursor <id> was closed: it got no request for 600 s", with a hint that names
+  `cursor_idle_s` and `debox runs show <id>`. The code stays `CURSOR_NOT_FOUND`, so
+  `Cursor.close()` still treats the cursor as gone. The general `CURSOR_NOT_FOUND` hint names
+  the idle close too.
+- **A report's shape comes from the handler's own keys.** The Dispatcher records the report
+  keys the executor added (`DispatchResult.executor_keys`, in process only, never
+  serialized), and `wrap` and `plain` leave out exactly those. A handler whose own report has
+  a `runtime` key keeps one shape inline and in a runtime.
+- **The echo source plans its `register`** as a deferred effect, so a cursor's registration is
+  applied when the cursor closes, as a real source's deferred write would be.
 
 Operations:
 

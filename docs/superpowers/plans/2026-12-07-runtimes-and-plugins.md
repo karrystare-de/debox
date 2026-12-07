@@ -933,7 +933,7 @@ that runs `TicketRun` on a thread over OS pipes.
     (Task 14), so today nothing can set it afterwards. For example
     `runtimes install NAME --expires-after DAYS`, passed on to `env_add`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_select_prefers_default_then_fewest_then_recent`.
   - `test_select_skips_expired_stale_and_pipeline_runtimes`.
   - `test_missing_features_added_to_default`.
@@ -953,7 +953,7 @@ that runs `TicketRun` on a thread over OS pipes.
   - `test_abandoned_cursor_frees_runtime` (Review Focus 3).
   - `test_history_has_runtime_and_ticket_id_not_ticket`.
   - `test_expiry_set_after_a_failed_create`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
   -q`, then commit `Select, build and run in runtimes through storage`.
 
 **Built in three parts.** *15a landed* (commit `Select and build runtimes through storage`):
@@ -985,16 +985,24 @@ reaches the real Python behind a venv launcher; the channel bounds every wait
 as `--debug`; tickets name main's plugin versions; and `ensure_runtime` checks drift before
 the change lock. The decisions are in the spec, "Settled when it was built (Task 15b)".
 
-*15c owes* cursors in a runtime: a `fetch_many` call is refused with `CURSOR_NOT_READY` until
-then. The seam is `RuntimeExecutor.execute`'s `opens_cursor` branch (refused before anything
-is made) and its `next_batch` and `close_cursor`, which find no cursor open. 15c adds a cursor
-that keeps its worker, its `Ready.lock` and its temp scope until it closes (its `_Worker`
-stays open, requests and batches over the same channel, each batch read through
-`value_path`), batch files removed once their table is released, the idle timer
-(`cursor_idle_s`, closing through the Dispatcher's own release queue, `release_cursor`, which
-is drained at safe points, never from a timer thread inside a call), a note that a cursor ticket's first message may be its result,
-and the tests `test_idle_cursor_closed_and_effects_applied` and
-`test_abandoned_cursor_frees_runtime`. The boxes above are ticked when 15c lands. For Task 16:
+*15c landed* (commit `Keep a fetch_many cursor open in its runtime's worker`, after its
+carries): a cursor in a runtime keeps its worker, its `Ready.lock` and its temp scope until it
+closes. `next_batch` is one request and one batch over the same channel, and every close
+applies the final result in main, stops the worker, frees the runtime and lets go of the
+scope. A cursor ticket's first message may be its result (refused, or ended before its first
+batch). Batches are read through `value_path` and do not hold the scope: a released batch's
+file is removed at the next step (`TempScopes.batch`). A worker that dies closes the cursor
+FAILED; Ctrl-C drops it without its effects; the executor's `close()` abandons what is left.
+The idle timer (`cursor_idle_s`) closes the worker side on its own thread and hands the cursor,
+with why it ended, to the Dispatcher's release queue (`release_cursor(id, reason)`), whose next
+safe point applies the kept result; that id's next step says it idled. A worker that does not
+answer a close within the exit wait is killed (`CURSOR_NOT_CLOSED`). Its tests are
+`test_cursors.py` (with `test_idle_cursor_closed_and_effects_applied` and
+`test_abandoned_cursor_frees_runtime`, and one real `python -m debox.worker` cursor). The
+carries landed with it: a report's shape comes from the handler's own keys
+(`DispatchResult.executor_keys`), the echo source plans its `register` as a deferred effect,
+and `CURSOR_NOT_READY` is gone. The decisions are in the spec, "Settled when it was built
+(Task 15c)". For Task 16:
 `reset` and `remove` change a runtime through `RuntimeChanges.change`, which takes its change
 lock, and `remove` also deletes its lock folder, `temp/runtimes/NAME/`.
 

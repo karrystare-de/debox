@@ -11,9 +11,12 @@ A frame is an 8-byte header, then the payload:
   folder (`debox.runtime.values`).
 
 Main sends one ticket, then (for a cursor) requests; the worker answers with batches, then
-one final result and exits. `WorkerChannel` is main's end: it refuses a result for another
-ticket or a second one (TICKET_MISMATCH), and a worker that exits or dies before its result
-is RUNTIME_CRASHED. Frames are never logged: a ticket carries secrets.
+one final result and exits. A cursor ticket's first message may be its result: the worker
+refused the ticket, or the source failed or was empty before its first batch. After a batch
+that says `done` the result follows unasked (`request` is then CURSOR_DONE), and a close
+request is answered with the result. `WorkerChannel` is main's end: it refuses a result for
+another ticket or a second one (TICKET_MISMATCH), and a worker that exits or dies before its
+result is RUNTIME_CRASHED. Frames are never logged: a ticket carries secrets.
 
 Main never waits on a worker without a bound. After its result, the worker has `EXIT_WAIT_S`
 to end its output and exit; one that does not is killed, and its result still counts: it is
