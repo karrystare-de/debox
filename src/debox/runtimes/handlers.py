@@ -33,6 +33,7 @@ from debox.runtimes.common import (
     Names,
     failure_code,
     human_size,
+    not_being_removed,
     not_found,
     plugins,
     progress,
@@ -184,9 +185,10 @@ class RuntimeChanges:
         read-back fails, the runtime is `ready` with what `op` reported, and a RUNTIME_UNREAD
         warning says why the rest is not up to date."""
         if lock is None:
+            not_being_removed(row)  # before the lock, which a running remove holds
             with self.change_lock(row.name) as taken:
                 return self.change(cat, row, op, lock=taken, artifact_id=artifact_id, **params)
-        row = self.drained(cat, row.name, lock)
+        row = not_being_removed(self.drained(cat, row.name, lock))
         cat.update(row.name, status="building")
         try:
             done = dict(self.context.dispatch(op, scope=row.scope, **params).report)
@@ -431,8 +433,8 @@ class Create(Runtimes):
     def run(self, cat, p):
         check_name(p.name)
         days = self.expiry_days(p.expires_after)
-        if cat.get(p.name) is not None:
-            raise _exists(p.name)
+        if (old := cat.get(p.name)) is not None:
+            raise _exists(not_being_removed(old).name)
         found = plugins()
         feats = wanted(found, list(p.features), ())
         with self.change_lock(p.name) as lock:

@@ -1043,9 +1043,18 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
   ones stay, as history), and the catalog row last. Storage refusing the trash on purpose (a
   `DeboxError` that is not `INTERNAL`) puts the row back as it was (storage puts back what it
   moved). Anything else proves nothing: a bug's `UNEXPECTED_ERROR`, Ctrl-C, or any failure
-  once the scope is in the trash leaves the row `broken` with the code, and its hint says to
-  run the remove again, which finds the scope in the trash already (`SCOPE_NOT_FOUND` is no
-  error then) and finishes. Last, with the change lock released, the lock folder goes
+  once the scope is in the trash leaves the row as marked (`broken`, `REMOVING`; the
+  failure's code is the remove's error and its run's), and its hint says to run the remove
+  again, which finds the scope in the trash already (`SCOPE_NOT_FOUND` is no error then) and
+  finishes. A marked row is the remove's alone (fix round 2): rebuilding it would fail once
+  its folder is in the trash, and overwrite the mark, or bring back a runtime its owner asked
+  to remove. So `ensure` (the plan's runtime, a pipeline's own, an `auto-*` target after
+  `ENV_CONFLICT`: before the change lock and again under it), `check` and `test` (before the
+  use lock and again under it), every change (`RuntimeChanges.change`: `reset`, `install`,
+  `uninstall`) and `create` refuse it with `RUNTIME_BEING_REMOVED` ("runtime X was being
+  removed", hint "Finish it: debox runtimes remove X") and leave the row as it is. A runtime
+  `select` chose that was marked since gives way to `default`, as one that no longer fits
+  does. Last, with the change lock released, the lock folder goes
   (`locks.remove`: it takes the change lock again and deletes the files nobody holds); one
   another process holds stays, with the reason in the report's `note` and logged on
   `debox.runtimes.maintenance`, and `gc` deletes it later (it deletes every lock folder whose

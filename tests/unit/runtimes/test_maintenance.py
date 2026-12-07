@@ -26,6 +26,7 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
     storage_fixture,
 )
 from tests.unit.runtimes.test_manual import files_of
+from tests.unit.runtimes.test_select import ensure, refused
 from tests.unit.storage.storage_helpers import as_, fake_module
 
 from debox.artifacts import MODULE as ARTIFACTS
@@ -44,6 +45,7 @@ from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog
 from debox.runtimes.configs import RuntimesConfig
+from debox.runtimes.select import auto_name
 from debox.session import NAMES, Session, operations
 from debox.storage import MODULE as STORAGE
 from debox.storage import wheels
@@ -510,7 +512,7 @@ def test_a_remove_that_fails_part_way_can_be_run_again(d, storage, monkeypatch):
     assert "fix RESOURCE_BUSY" in e.hint
     assert row("dev").status == "ready" and artifact(d, "dev") is not None
     del storage.fail["storage.trash"]
-    # the scope went to the trash, then the artifact's removal failed: the row stays, broken
+    # the scope went to the trash, then the artifact's removal failed: the row stays marked
     real_run = artifacts_handlers.Remove.run
 
     def refuse(self, cat, p, r):
@@ -520,7 +522,7 @@ def test_a_remove_that_fails_part_way_can_be_run_again(d, storage, monkeypatch):
     e = err(d.dispatch("runtimes.remove", name="dev"), "CATALOG_BUSY")
     assert "debox runtimes remove dev" in e.hint
     assert storage.trashed == [DEV] and artifact(d, "dev") is not None
-    assert (row("dev").status, row("dev").last_error_code) == ("broken", "CATALOG_BUSY")
+    assert (row("dev").status, row("dev").last_error_code) == ("broken", "REMOVING")
     monkeypatch.setattr(artifacts_handlers.Remove, "run", real_run)
     # again: the scope is in the trash already, the rest goes
     got = ok(d.dispatch("runtimes.remove", name="dev"))
@@ -530,8 +532,8 @@ def test_a_remove_that_fails_part_way_can_be_run_again(d, storage, monkeypatch):
 
 def test_a_trash_that_failed_unexpectedly_leaves_a_runtime_remove_finishes(d, storage):
     """A bug's error from storage.trash (UNEXPECTED_ERROR: an OSError after the scope moved)
-    proves nothing was refused: the runtime is broken, so no call picks it, and the hint
-    says to run the remove again, which finishes it."""
+    proves nothing was refused: the runtime stays marked (broken, REMOVING), so no call picks
+    it, and the hint says to run the remove again, which finishes it."""
     ok(d.dispatch("runtimes.create", name="dev"))
 
     def moved_then_failed():
@@ -542,7 +544,7 @@ def test_a_trash_that_failed_unexpectedly_leaves_a_runtime_remove_finishes(d, st
     storage.hooks["storage.trash"] = moved_then_failed
     e = err(d.dispatch("runtimes.remove", name="dev"), "UNEXPECTED_ERROR")
     assert "debox runtimes remove dev" in e.hint
-    assert (row("dev").status, row("dev").last_error_code) == ("broken", "UNEXPECTED_ERROR")
+    assert (row("dev").status, row("dev").last_error_code) == ("broken", "REMOVING")
     assert artifact(d, "dev") is not None
     del storage.hooks["storage.trash"]
     got = ok(d.dispatch("runtimes.remove", name="dev"))
@@ -569,7 +571,7 @@ def test_a_runtime_is_marked_before_its_trash_so_a_remove_that_stops_is_finished
     err(d.dispatch("runtimes.remove", name="dev"), "UNEXPECTED_ERROR")  # a bug's own hint
     assert seen == [("broken", "REMOVING")]  # a process killed from here on leaves this
     assert storage.trashed == [DEV]
-    assert (row("dev").status, row("dev").last_error_code) == ("broken", "UNEXPECTED_ERROR")
+    assert (row("dev").status, row("dev").last_error_code) == ("broken", "REMOVING")
     monkeypatch.setattr(RuntimeCatalog, "delete", real_delete)
     del storage.hooks["storage.trash"]
     got = ok(d.dispatch("runtimes.remove", name="dev"))
@@ -594,10 +596,95 @@ def test_a_remove_interrupted_before_the_trash_marks_the_runtime_and_reraises(d,
     storage.hooks["storage.trash"] = ctrl_c
     with pytest.raises(KeyboardInterrupt):
         d.dispatch("runtimes.remove", name="dev")
-    assert (row("dev").status, row("dev").last_error_code) == ("broken", "INTERRUPTED")
+    assert (row("dev").status, row("dev").last_error_code) == ("broken", "REMOVING")
     del storage.hooks["storage.trash"]
     ok(d.dispatch("runtimes.remove", name="dev"))
     assert row("dev") is None
+
+
+def stop_a_remove(d, storage, name: str, *, trashed: bool) -> None:
+    """A remove of runtime `name` stopped by Ctrl-C, after its folder went to the trash or
+    before: it leaves the row a killed remove leaves, broken with REMOVING."""
+    scope = f"runtimes/{name}"
+
+    def stopped():
+        if trashed:
+            del storage.scopes[scope]
+            storage.defs.pop(scope, None)
+            storage.trashed.append(scope)
+        raise KeyboardInterrupt
+
+    storage.hooks["storage.trash"] = stopped
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            d.dispatch("runtimes.remove", name=name)
+    finally:
+        del storage.hooks["storage.trash"]
+    assert (row(name).status, row(name).last_error_code) == ("broken", "REMOVING")
+
+
+def being_removed(e, name: str) -> None:
+    assert (e.code, e.message) == ("RUNTIME_BEING_REMOVED", f"runtime {name} was being removed")
+    assert f"Finish it: debox runtimes remove {name}" in e.hint
+    assert (row(name).status, row(name).last_error_code) == ("broken", "REMOVING")
+
+
+@pytest.mark.parametrize("trashed", [True, False], ids=["after-the-trash", "before-the-trash"])
+def test_a_call_never_rebuilds_a_runtime_whose_remove_stopped(d, storage, trashed):
+    """Neither the plan's runtime nor a pipeline's own is rebuilt: one whose remove stopped
+    after the trash would fail (its folder is gone) and lose the marker, and one stopped
+    before would quietly come back. Only remove (or gc) finishes it."""
+    ok(d.dispatch("runtimes.create", name="dev", features=["db"]))
+    stop_a_remove(d, storage, "dev", trashed=trashed)
+    ensure(d, "db", runtime="pipe", made_for="pipeline:sales")
+    stop_a_remove(d, storage, "pipe", trashed=trashed)
+    calls = len(storage.calls)
+    being_removed(refused(lambda: ensure(d, "db", runtime="dev"), "RUNTIME_BEING_REMOVED"), "dev")
+    plan = {"runtime": "pipe", "made_for": "pipeline:sales"}
+    being_removed(refused(lambda: ensure(d, "db", **plan), "RUNTIME_BEING_REMOVED"), "pipe")
+    assert storage.calls[calls:] == []  # nothing was changed, nor looked at
+    for name in ("dev", "pipe"):
+        got = ok(d.dispatch("runtimes.remove", name=name))
+        assert row(name) is None and ("already" in got["note"]) is trashed
+
+
+def test_an_auto_runtime_whose_remove_stopped_is_refused_after_a_conflict(d, storage):
+    ensure(d, "db[oracle]")
+
+    def conflict():
+        params = storage.calls[-1][2]
+        if params["scope"] == "runtimes/default" and "db[postgres]" in params["features"]:
+            raise DeboxError(
+                ErrorCategory.CONFLICT, "ENV_CONFLICT", "db[postgres] clashes", "fix ENV_CONFLICT"
+            )
+
+    storage.hooks["storage.env_add"] = conflict
+    name = ensure(d, "db[postgres]", "dataset").row.name
+    assert name == auto_name({"db[postgres]", "dataset"})
+    stop_a_remove(d, storage, name, trashed=True)
+    e = refused(lambda: ensure(d, "db[postgres]", "dataset"), "RUNTIME_BEING_REMOVED")
+    being_removed(e, name)
+    assert storage.last("storage.env_add")["scope"] == "runtimes/default"  # tried first
+    assert row("default").status == "ready"
+
+
+def test_check_test_and_changes_by_hand_refuse_a_runtime_whose_remove_stopped(d, storage):
+    ok(d.dispatch("runtimes.create", name="dev", features=["db"]))
+    stop_a_remove(d, storage, "dev", trashed=False)
+    calls = len(storage.calls)
+    for op, params in [
+        ("runtimes.check", {}),
+        ("runtimes.test", {"plugin": "echo"}),
+        ("runtimes.reset", {}),
+        ("runtimes.reset", {"dry_run": True}),
+        ("runtimes.install", {"features": ["dataset"]}),
+        ("runtimes.uninstall", {"features": ["db"]}),
+        ("runtimes.create", {}),
+    ]:
+        being_removed(err(d.dispatch(op, name="dev", **params), "RUNTIME_BEING_REMOVED"), "dev")
+    assert storage.calls[calls:] == []  # storage was never asked
+    ok(d.dispatch("runtimes.remove", name="dev"))
+    assert row("dev") is None and storage.trashed == [DEV]
 
 
 def test_the_remove_report_says_how_to_have_the_runtime_again(d, storage):

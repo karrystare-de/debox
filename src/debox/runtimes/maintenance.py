@@ -27,12 +27,13 @@ from debox.runtimes.common import (
     ARTIFACT_TYPE,
     FEATURES_HELP,
     MODULE_NAME,
+    REMOVING,
     RUNTIME_ARG,
     STORE,
     NameParams,
     Names,
-    failure_code,
     human_size,
+    not_being_removed,
     not_found,
     plugins,
     progress,
@@ -47,9 +48,6 @@ log = logging.getLogger(__name__)
 Keep = Callable[[RuntimeRow], bool]  # a runtime that must stay, seen under its change lock
 
 GC_NOTE = "debox storage gc empties the tenant's trash and frees the disk"
-# The code a runtime's row records while it is removed: broken, so no call picks it, and a
-# remove that is killed part-way leaves it so, for the next remove to finish.
-REMOVING = "REMOVING"
 
 
 # -- params -----------------------------------------------------------------------------------
@@ -107,8 +105,8 @@ class _Maintenance(Runtimes):
         """Runtime `name`'s row, read again under a use lock, which it holds as a call does:
         no change runs meanwhile. Waits up to `busy_wait_s` for a change to end
         (RUNTIME_BUSY). One removed before the lock was taken is RUNTIME_NOT_FOUND, and the
-        lock folder the lock made again goes."""
-        self.row(cat, name)  # before the lock: a typo makes no lock folder
+        lock folder the lock made again goes; one being removed is RUNTIME_BEING_REMOVED."""
+        not_being_removed(self.row(cat, name))  # before the lock: a typo makes no lock folder
         where = locks.folder(cast(TenantContext, self.context.tenant), name)
         use = locks.for_use(
             where, wait_s=self.config.busy_wait_s, say=lambda what: progress(name, what)
@@ -116,7 +114,7 @@ class _Maintenance(Runtimes):
         with use:
             row = cat.get(name)
             if row is not None:
-                yield row
+                yield not_being_removed(row)
                 return
         locks.remove(where)  # its lock released first: remove takes the change lock
         raise not_found(cat, name)
@@ -133,7 +131,7 @@ class Reset(_Maintenance):
     history_keys = ("name", "status", "dry_run", "fetched")
 
     def run(self, cat, p):
-        row = self.row(cat, p.name)
+        row = not_being_removed(self.row(cat, p.name))
         if p.dry_run:
             seen = self.context.dispatch("storage.env_reset", scope=row.scope, dry_run=True)
             return {
@@ -348,12 +346,13 @@ def _stopped(cat: RuntimeCatalog, row: RuntimeRow, exc: BaseException, *, trashe
     """A remove of runtime `row` (its row before the remove) that failed. Storage refused the
     trash on purpose (it puts back what it moved): the runtime is put back as it was. Anything
     else proves nothing: a bug's error (UNEXPECTED_ERROR, an INTERNAL one) or Ctrl-C may come
-    after its folder moved, and so may any failure once it is in the trash. It stays broken,
-    so no call picks it, with the code, and the hint says to run the remove again."""
+    after its folder moved, and so may any failure once it is in the trash. It stays marked
+    (broken, REMOVING), as a killed remove leaves it: calls refuse it and only remove or gc
+    act on it. The failure's code is the remove's own (its error, its run); the hint says to
+    run the remove again."""
     if not trashed and _refused(exc):
         cat.update(row.name, status=row.status, last_error_code=row.last_error_code)
         return
-    cat.update(row.name, status="broken", last_error_code=failure_code(exc))
     if isinstance(exc, DeboxError):
         exc.hint = (
             f"{exc.hint or ''} Runtime {row.name} may be in the trash already; once that is "

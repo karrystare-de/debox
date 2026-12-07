@@ -394,7 +394,8 @@ uv run debox runtimes gc
   frees a file only once nothing else links it). `show`'s `recent_runs` are the runs whose history records
   `runtime=NAME`, newest first; `debox runs list --where runtime=NAME --all` lists more.
 - `check` and `test` hold the runtime as a call does, so no change runs meanwhile (one
-  removed just before is `RUNTIME_NOT_FOUND`, with close names). A `check` whose self-test did
+  removed just before is `RUNTIME_NOT_FOUND`, with close names; one being removed,
+  `RUNTIME_BEING_REMOVED`). A `check` whose self-test did
   not pass is partial (exit 5), with what to do; `test` runs the plugin's
   `pytest -m "not integration"` from the checkout, and its failure says where the output is.
   The pytest wheels it fetches stay in the store for `keep_unused_days` after that fetch, so a
@@ -413,8 +414,11 @@ uv run debox runtimes gc
   freed only by `debox storage gc` (trash older than `trash_days`; `--older-than 0m` empties
   it now). `default` can only be reset (`DEFAULT_RESET_ONLY`). When storage refuses the trash,
   the runtime is put back as it was; a remove that stopped any other way (an unexpected
-  error, Ctrl-C, a killed process) leaves it `broken`: run it again to finish. Its lock folder
-  goes too; one another process holds stays, the report's `note` says why, and the next gc
+  error, Ctrl-C, a killed process) leaves it marked (`broken`, `REMOVING`). Nothing else
+  touches a marked runtime: a call that needs it (the plan's runtime, a pipeline's own, an
+  `auto-*` one after `ENV_CONFLICT`), `check`, `test`, `reset`, `install`, `uninstall` and
+  `create` refuse it with `RUNTIME_BEING_REMOVED` and leave it as it is. Run `remove` again to
+  finish. Its lock folder goes too; one another process holds stays, the report's `note` says why, and the next gc
   deletes it.
 - A removed runtime is not restored: `debox storage restore` refuses its folder
   (`SCOPE_OWNED`: only the runtimes module writes there), and the trash only keeps the files

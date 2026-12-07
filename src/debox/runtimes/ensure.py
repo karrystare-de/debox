@@ -14,7 +14,8 @@ executor's step 3). `ensure_runtime` is what the executor calls before it runs a
      features `default` can't take, a pipeline's own for its pipeline);
    - one left `building` by a process that died, `broken` by a failed change, or past its
      expiry is rebuilt (`env_reset`), and so is one built from another checkout; one whose
-     first build storage refused before changing anything is built again (`env_add`);
+     first build storage refused before changing anything is built again (`env_add`); one a
+     remove left marked (`REMOVING`) is refused (RUNTIME_BEING_REMOVED), never rebuilt;
    - one built for another debox version, or whose plugins' `pyproject.toml` changed, is
      synced (`env_sync`);
    - what it lacks is installed (`env_add`). When uv can't install that next to what
@@ -41,7 +42,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime import HandlerContext
 from debox.runtime.planner import debox_version
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
-from debox.runtimes.common import not_found, progress, timestamp
+from debox.runtimes.common import not_being_removed, not_found, progress, timestamp
 from debox.runtimes.handlers import KEEPS, RuntimeChanges, check_name, install_command
 from debox.runtimes.locks import ChangeLock, UseLock
 from debox.runtimes.select import auto_name, expired, features_of, fits, lacking, select, units
@@ -143,9 +144,13 @@ class _Ensure(RuntimeChanges):
 
     def attempt(self, cat: RuntimeCatalog, target: _Target, now: datetime) -> Ready | _Target:
         """Make `target` ready under its change lock and hold it, or say which runtime to
-        try instead."""
-        if target.kind == "named" and cat.get(target.name) is None:
+        try instead. One a remove left marked (REMOVING) is refused: only remove finishes it;
+        a selected one that was marked since it was chosen gives way to `default`."""
+        before = cat.get(target.name)
+        if target.kind == "named" and before is None:
             raise not_found(cat, target.name)  # before its lock: a typo leaves no lock folder
+        if before is not None and target.kind != "selected":
+            not_being_removed(before)  # before its lock, which a running remove holds
         self.look(cat, target.name, now)
         gate = self.change_lock(target.name)
         try:
@@ -155,6 +160,8 @@ class _Ensure(RuntimeChanges):
             ):
                 gate.release()
                 return self.default()  # it changed since it was chosen
+            if row is not None:
+                not_being_removed(row)
             installed = self.prepare(cat, target, row, gate, now)
             use = gate.downgrade()
         except DeboxError as exc:

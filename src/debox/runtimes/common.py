@@ -23,6 +23,11 @@ ARTIFACT_TYPE = "runtime"
 # Several names: on the CLI one word each (FEATURES) or a repeated flag (--kit a --kit b).
 Names = tuple[str, ...] | list[str]
 
+# The code a runtime's row records while it is removed: broken, so no call picks it. A remove
+# that stops part-way (killed, or failed once its folder may have moved) leaves it so: calls
+# and changes refuse the runtime (`not_being_removed`), and only remove finishes it.
+REMOVING = "REMOVING"
+
 RUNTIME_ARG = {"help": "The runtime's name.", "positional": True, "complete": ARTIFACT_TYPE}
 FEATURES_HELP = "Features to install, e.g. db[oracle] dataset (see debox runtimes plugins)."
 
@@ -70,6 +75,20 @@ def not_found(cat: RuntimeCatalog, name: str) -> DeboxError:
         f"no runtime {name!r}",
         (f"Did you mean {near[0]}? " if near else "")
         + f"Make it: debox runtimes create {name}; see them all: debox runtimes list",
+    )
+
+
+def not_being_removed(row: RuntimeRow) -> RuntimeRow:
+    """`row`, unless a remove of it is running or stopped part-way (REMOVING):
+    RUNTIME_BEING_REMOVED. Rebuilding one would fail once its folder is in the trash (and
+    lose the mark), or bring back one its owner asked to remove; its row is left as it is."""
+    if row.last_error_code != REMOVING:
+        return row
+    raise DeboxError(
+        ErrorCategory.CONFLICT,
+        "RUNTIME_BEING_REMOVED",
+        f"runtime {row.name} was being removed",
+        f"Finish it: debox runtimes remove {row.name}",
     )
 
 
