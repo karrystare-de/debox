@@ -7,7 +7,15 @@ import os
 import sys
 
 import pytest
-from storage_helpers import as_, d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
+from tests.unit.storage.storage_helpers import (  # noqa: F401 (pytest fixtures)
+    as_,
+    d_fixture,
+    err,
+    files,
+    lake_table,
+    make_d_fixture,
+    ok,
+)
 
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.storage import trash as trash_mod

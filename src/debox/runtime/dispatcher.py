@@ -31,13 +31,21 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse, sanitize
 from debox.core.tenant import TenantContext, debox_home, tenant_required, tenant_statuses
-from debox.runtime.handler import Handler, HandlerContext, Outcome, Request, SafetyTier
+from debox.runtime.handler import (
+    Handler,
+    HandlerContext,
+    Outcome,
+    Request,
+    RunsIn,
+    SafetyTier,
+)
 from debox.runtime.module import ModuleSpec
 
 log = logging.getLogger("debox.dispatcher")
 
 MAX_DEPTH = 8  # child dispatch nesting; deeper means a cycle
 SAFETY_TIERS = ("S0", "S1", "S2")
+RUNS_IN = ("main", "runtime")
 
 
 class RunStore(Protocol):
@@ -85,6 +93,7 @@ class OperationInfo:
     needs_tenant: bool
     dry_run: bool  # params_cls takes `dry_run`
     hidden: bool = False  # module-only operation
+    runs_in: RunsIn = "main"
 
 
 def operation_info(h: type[Handler]) -> OperationInfo:
@@ -97,6 +106,7 @@ def operation_info(h: type[Handler]) -> OperationInfo:
         h.needs_tenant,
         any(f.name == "dry_run" for f in dataclasses.fields(h.params_cls)),
         h.hidden,
+        h.runs_in,
     )
 
 
@@ -157,6 +167,13 @@ class Dispatcher:
                         "INVALID_SAFETY_TIER",
                         f"handler {h.__name__} has safety_tier {getattr(h, 'safety_tier', None)!r}",
                         f"Set `safety_tier` to one of: {', '.join(SAFETY_TIERS)}.",
+                    )
+                if getattr(h, "runs_in", None) not in RUNS_IN:
+                    raise _err(
+                        ErrorCategory.INTERNAL,
+                        "INVALID_RUNS_IN",
+                        f"handler {h.__name__} has runs_in {getattr(h, 'runs_in', None)!r}",
+                        f"Set `runs_in` to one of: {', '.join(RUNS_IN)}.",
                     )
                 if h.name in self._ops or h.name in names:
                     raise _err(

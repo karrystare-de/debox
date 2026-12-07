@@ -65,7 +65,7 @@ class Start(_Notebook):
                 ErrorCategory.UNSUPPORTED,
                 "NOT_INSTALLED",
                 "JupyterLab is not installed",
-                "Run: uv sync --extra notebook",
+                "Run: uv sync --extra main --extra notebook",
             )
         t = self.context.tenant
         t.temp.mkdir(mode=0o700, parents=True, exist_ok=True)

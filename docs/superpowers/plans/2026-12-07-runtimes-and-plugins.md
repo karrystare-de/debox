@@ -153,7 +153,7 @@ Additions:
     it; tests register it. Later tasks add its operations; this task gives it
     `echo.say(text: str) -> {"text"}` with `runs_in="runtime"`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_root_dependencies_are_light`: parse `pyproject.toml`. The base dependency names
     are exactly `{pyarrow, tzdata}`. No dependency or extra names `oracledb`, `psycopg`,
     `paramiko`, `exchangelib` or `deltalake`. Every dependency has `>=` and `<`.
@@ -161,7 +161,7 @@ Additions:
   - `test_register_refuses_bad_runs_in`: code `INVALID_RUNS_IN`.
   - `test_echo_plugin_registers`: `Dispatcher.register(debox_echo.MODULE)`, and
     `echo.say` is listed with runs_in `runtime`.
-- [ ] Steps 2–5: Run `uv run pytest tests/unit/core/test_workspace.py
+- [x] Steps 2–5: Run `uv run pytest tests/unit/core/test_workspace.py
   tests/unit/runtime plugins/echo -q` (FAIL), implement, run again (PASS) and ruff, then
   commit `Make the repo a uv workspace: light main, runs_in, echo test plugin`.
 
@@ -196,7 +196,7 @@ Additions:
     then `pytest tests/unit/core/test_light_main.py`;
   - an `e2e` job: `pytest -m e2e` (Task 16 adds the test).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_architecture_flags_plugin_cross_import`: `debox_a` imports `debox_b`.
   - `test_architecture_flags_driver_outside_plugin_types`.
   - `test_architecture_flags_keyring_in_main_outside_vault_types`.
@@ -208,9 +208,9 @@ Additions:
   - `test_plugins_import_without_drivers`: a `sys.meta_path` finder refuses every driver
     name; every workspace plugin's `MODULE` imports; `debox --help` and
     `debox completion bash` build.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/core -q` and ruff, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/core -q` and ruff, then commit
   `Teach the checker, affected tests, README generator and CI about plugins`.
-- [ ] Step 6: Open **PR 4.1**.
+- [x] Step 6: Open **PR 4.1**.
 
 ### PR 4.2: core (planner, tickets, stand-ins, inline executor, fetch verbs, file params)
 

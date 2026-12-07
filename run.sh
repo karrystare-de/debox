@@ -15,4 +15,4 @@ TMP="$TMPDIR"
 TEMP="$TMPDIR"
 export DEBOX_TENANT TMPDIR TMP TEMP
 mkdir -p "$TMPDIR"
-exec uv run --project "$DEBOX_SRC" --extra data --extra notebook debox notebook start --wait
+exec uv run --project "$DEBOX_SRC" --extra main --extra notebook debox notebook start --wait

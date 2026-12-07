@@ -90,7 +90,7 @@ def test_main_notebook_env_has_tenant(d, started, monkeypatch):
 def test_notebook_without_jupyter(d, monkeypatch):
     monkeypatch.setattr(handlers, "installed", lambda: False)
     e = err(d.dispatch("notebook.start"), "NOT_INSTALLED")
-    assert "uv sync --extra notebook" in e.hint
+    assert "uv sync --extra main --extra notebook" in e.hint
 
 
 def test_wait_runs_in_the_foreground(d, monkeypatch):

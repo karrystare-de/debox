@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 HandlerError = DeboxError
 SafetyTier = Literal["S0", "S1", "S2"]
+RunsIn = Literal["main", "runtime"]
 
 
 class HandlerState(StrEnum):
@@ -104,6 +105,9 @@ class Handler(ABC):
     module: ClassVar[str]
     params_cls: ClassVar[type[Params]] = Params
     safety_tier: ClassVar[SafetyTier]
+    # "main": needs only main's own dependencies; "runtime": touches a driver or a remote
+    # system, so the Dispatcher hands it to an executor (routing arrives with the runtimes module)
+    runs_in: ClassVar[RunsIn] = "main"
     needs_tenant: ClassVar[bool] = True  # False only for tenant commands
     hidden: ClassVar[bool] = False  # module-only: left out of the CLI, completion and facades
     takes_value: ClassVar[bool] = False  # facades add `value=None` (in-process data)

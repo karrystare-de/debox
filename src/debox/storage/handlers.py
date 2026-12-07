@@ -650,16 +650,9 @@ class WriteParquet(_Write):
     params_cls = WriteParams
 
     def prepare(self, p, r):
-        try:
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-        except ImportError:
-            raise DeboxError(
-                ErrorCategory.UNSUPPORTED,
-                "NOT_INSTALLED",
-                "pyarrow is not installed",
-                "Run: uv sync --extra data",
-            ) from None
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
         if not hasattr(r.value, "__arrow_c_stream__"):
             raise _invalid(
                 "write_parquet needs an Arrow table or record batch reader",

@@ -35,7 +35,7 @@ def test_architecture_flags_driver_outside_types(tmp_path):
 
 
 def test_architecture_keyring_and_duckdb_modules(tmp_path):
-    _write(tmp_path, "vault/k.py", "import keyring\n")
+    _write(tmp_path, "vault/types/keyring/k.py", "import keyring\n")
     _write(tmp_path, "dataset/d.py", "import duckdb\n")
     _write(tmp_path, "files/k.py", "import keyring\nimport deltalake\n")
     assert len(arch.check(tmp_path)) == 2
@@ -92,7 +92,8 @@ def test_architecture_output_has_fix_hints(tmp_path):
 
 
 def test_architecture_clean_tree():
-    assert arch.check(ROOT / "src" / "debox") == []
+    # the test passes the real plugins/ explicitly, like scripts/architecture.py does
+    assert arch.check(ROOT / "src" / "debox", ROOT / "plugins") == []
 
 
 def test_architecture_flags_files_root_outside_storage(tmp_path):
@@ -121,3 +122,96 @@ def test_architecture_dispatcher_dispatch_only_in_session(tmp_path):
     vs = sorted(arch.check(tmp_path))
     assert len(vs) == 2
     assert vs[0].startswith("cli/main.py") and vs[1].startswith("session.py:3")
+
+
+def _plugin(tmp_path: Path, name: str, rel: str, text: str) -> None:
+    _write(tmp_path, f"plugins/{name}/src/debox_{name}/{rel}", text)
+
+
+def _check_plugins(tmp_path: Path) -> list[str]:
+    (tmp_path / "main").mkdir(exist_ok=True)
+    return arch.check(tmp_path / "main", plugins=tmp_path / "plugins")
+
+
+def test_architecture_flags_plugin_cross_import(tmp_path):
+    _plugin(tmp_path, "a", "x.py", "from debox_b import MODULE\n")
+    _plugin(tmp_path, "b", "__init__.py", "MODULE = 1\n")
+    (v,) = _check_plugins(tmp_path)
+    assert v.startswith("plugins/a/src/debox_a/x.py: imports debox_b")
+
+
+def test_architecture_allows_plugin_self_core_and_relative(tmp_path):
+    _plugin(
+        tmp_path,
+        "a",
+        "x.py",
+        "from debox_a.y import z\nfrom .y import z\nfrom debox.core import ids\n",
+    )
+    _plugin(tmp_path, "a", "y.py", "import debox.runtime\nimport debox.contracts\nz = 1\n")
+    assert _check_plugins(tmp_path) == []
+
+
+def test_architecture_flags_plugin_importing_other_main_module(tmp_path):
+    _plugin(tmp_path, "a", "x.py", "from debox.storage import x\n")
+    (v,) = _check_plugins(tmp_path)
+    assert "debox.storage" in v
+
+
+def test_architecture_flags_driver_outside_plugin_types(tmp_path):
+    _plugin(tmp_path, "a", "x.py", "import oracledb\n")
+    _plugin(tmp_path, "a", "types/oracle/c.py", "import oracledb\n")
+    (v,) = _check_plugins(tmp_path)
+    assert v.startswith("plugins/a/src/debox_a/x.py: imports oracledb")
+
+
+def test_architecture_flags_keyring_in_any_plugin(tmp_path):
+    _plugin(tmp_path, "a", "types/x/c.py", "import keyring\n")
+    _plugin(tmp_path, "vault", "types/keyring/c.py", "import keyring\n")
+    vs = _check_plugins(tmp_path)
+    assert len(vs) == 2
+    assert all(
+        v.startswith(f"plugins/{n}/src/debox_{n}/") and "imports keyring" in v
+        for v, n in zip(vs, ["a", "vault"], strict=True)
+    )
+    assert all("secrets" in v and "vault" in v and "only in" not in v for v in vs)
+
+
+def test_architecture_limits_duckdb_to_dataset_and_pipeline_plugins(tmp_path):
+    _plugin(tmp_path, "a", "types/duckdb/c.py", "import duckdb\nimport deltalake\n")
+    _plugin(tmp_path, "dataset", "types/duckdb/c.py", "import duckdb\nimport deltalake\n")
+    _plugin(tmp_path, "pipeline", "x.py", "import duckdb\n")
+    vs = _check_plugins(tmp_path)
+    assert len(vs) == 3
+    assert all(
+        v.startswith(("plugins/a/src/debox_a/types/", "plugins/pipeline/src/debox_pipeline/x.py"))
+        for v in vs
+    )
+
+
+def test_architecture_flags_keyring_in_main_outside_vault_types(tmp_path):
+    _write(tmp_path, "main/vault/k.py", "import keyring\n")
+    _write(tmp_path, "main/vault/types/keyring/k.py", "import keyring\n")
+    (v,) = arch.check(tmp_path / "main")
+    assert "vault/k.py" in v and "keyring" in v
+
+
+def test_architecture_allows_worker_import_of_plugin_module(tmp_path):
+    _plugin(tmp_path, "a", "__init__.py", "MODULE = 1\n")
+    _write(
+        tmp_path,
+        "main/worker/w.py",
+        "from debox_a import MODULE\nfrom debox_a.cli import app\nfrom debox_a.facade import F\n",
+    )
+    _write(tmp_path, "main/testing/t.py", "from debox_a import MODULE\n")
+    assert _check_plugins(tmp_path) == []
+
+
+def test_architecture_flags_root_reaching_into_plugin_internals(tmp_path):
+    _write(tmp_path, "main/worker/w.py", "from debox_a.handlers import H\nfrom debox_a import X\n")
+    assert len(_check_plugins(tmp_path)) == 2
+
+
+def test_architecture_flags_main_module_importing_plugin(tmp_path):
+    _write(tmp_path, "main/storage/s.py", "import debox_a\n")
+    (v,) = _check_plugins(tmp_path)
+    assert "storage/s.py" in v and "debox_a" in v

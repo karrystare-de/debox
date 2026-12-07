@@ -639,3 +639,27 @@ def test_unrecorded_operations_skip_the_store():
     d.register(ModuleSpec("c", ModuleConfig, (Peek,)))
     res = d.dispatch("c.peek")
     assert res.ok and not res.warnings and store.events == []
+
+
+def test_runs_in_defaults_to_main():
+    assert Handler.runs_in == "main"
+    assert Echo.runs_in == "main"
+    assert {o.runs_in for o in make().operations()} == {"main"}
+
+
+def test_register_refuses_bad_runs_in():
+    class Remote(Handler):
+        """x"""
+
+        name = "y.x"
+        module = "y"
+        safety_tier = "S0"
+        runs_in = "cloud"
+
+        def on_handle(self, request):
+            return Outcome()
+
+    with pytest.raises(HandlerError) as e:
+        make().register(ModuleSpec("y", ModuleConfig, (Remote,)))
+    assert e.value.code == "INVALID_RUNS_IN"
+    assert e.value.hint
