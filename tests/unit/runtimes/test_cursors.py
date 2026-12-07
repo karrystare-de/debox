@@ -444,6 +444,29 @@ def test_a_cursor_whose_idle_watch_cannot_start_leaves_nothing_running(d, spawns
     after(d)  # the runtime is free and the temp scope gone
 
 
+def test_ctrl_c_just_after_the_idle_watch_starts_ends_it(d, spawns, monkeypatch):
+    """Ctrl-C while a cursor opens, its idle watch already started: the open goes as at any
+    other Ctrl-C, and the watch ends at once instead of sleeping out cursor_idle_s."""
+    start = threading.Thread.start
+    watches = []
+
+    def interrupted(thread):
+        start(thread)
+        if thread.name == "debox-cursor-idle":
+            watches.append(thread)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Thread, "start", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        d.dispatch("echo.fetch_many", n=9, size=2)
+    (watch,) = watches
+    watch.join(5)
+    assert not watch.is_alive()
+    (proc,) = spawns.started
+    assert proc.gone
+    after(d)
+
+
 def test_idle_cursor_closed_and_effects_applied(make_exec_d, spawns, monkeypatch):
     d = make_exec_d(runtimes=RuntimesConfig(cursor_idle_s=0.2))
     released = releases(d, monkeypatch)

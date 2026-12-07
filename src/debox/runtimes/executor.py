@@ -248,6 +248,7 @@ class RuntimeExecutor:
         """Run a cursor's call up to its first message; keep the cursor open unless that
         message was its result or its last batch."""
         worker = self._spawn(ready, temp)
+        record: _OpenCursor | None = None
         try:
             got = worker.open(ticket)
             record = _OpenCursor(cursor_id, ticket.operation, ticket, worker, ready, temp)
@@ -265,6 +266,8 @@ class RuntimeExecutor:
             with _taken(record.lock):
                 self._watch_idle(record)  # a thread that cannot start fails the call as above
         except BaseException:  # Ctrl-C or a bug: nothing is left running
+            if record is not None:
+                record.ended.set()  # its idle watch, if it started, ends at once
             worker.stop()
             raise
         self._cursors[cursor_id] = record
