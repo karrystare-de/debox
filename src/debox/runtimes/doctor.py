@@ -13,6 +13,7 @@ from typing import Any
 from debox.contracts import Issue
 from debox.core.errors import DeboxError
 from debox.core.params import Params
+from debox.core.shell import quoted
 from debox.runtime import Outcome
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.common import REMOVING, STORE, human_size
@@ -146,10 +147,10 @@ def _unpinned(name: str, loose: list[str], status: dict[str, Any]) -> tuple[str,
     install = f"debox runtimes install {name}"
     pins = status["pin_now"]
     if unknown := [s for s in loose if s not in pins]:  # uv.lock unread, or it lacks them
-        fix = f"Pin each at one version: {install} --package 'NAME==VERSION' "
+        fix = f"Pin each at one version: {install} --package {quoted('NAME==VERSION')} "
         fix += f"(its uv.lock gives no installed version for {', '.join(unknown)})"
         return why, fix
-    said = " ".join(f"--package '{pins[s]}'" for s in loose)
+    said = " ".join(f"--package {quoted(pins[s])}" for s in loose)
     return why, f"Pin {it} at the version installed now: {install} {said}"
 
 

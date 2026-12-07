@@ -4,6 +4,7 @@ command that fixes it. It changes nothing. Storage is the fake one of `runtimes_
 from __future__ import annotations
 
 import re
+import shlex
 from datetime import UTC, datetime, timedelta
 
 from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixtures)
@@ -89,7 +90,7 @@ def test_doctor_reports_with_fixes(d, storage):
     assert "debox runtimes remove half" in half and "debox runtimes gc" in half
     # the exact pin of what is installed now; one exact version is pinned already
     loose = fix["RUNTIME_UNPINNED", "loose"]
-    assert "debox runtimes install loose --package 'requests==1.0'" in loose
+    assert 'debox runtimes install loose --package "requests==1.0"' in loose
     assert "idna" not in loose and "requests>=2.31" in found["RUNTIME_UNPINNED", "loose"]["why"]
     # the store's size, always; past the limit a finding with the commands that free it
     assert got["store_bytes"] == 3 * 1024**3 and got["store_size"] == "3.0 GiB"
@@ -141,6 +142,17 @@ def test_doctor_says_what_it_could_not_check(d, storage):
     assert "package store's size is unknown" in disk["why"]
     assert [w.code for w in res.warnings] == ["LOCK_UNREADABLE", "DISK_GONE"]
     assert res.warnings[0].message.startswith("runtime dev: could not be checked: ")
+
+
+def test_doctor_pin_fix_pastes_into_a_shell_with_a_marker_in_single_quotes(d):
+    spec = "requests>=2.31; python_version >= '3.12'"
+    ok(d.dispatch("runtimes.create", name="marked"))
+    ok(d.dispatch("runtimes.install", name="marked", package=[spec]))
+    (unpinned,) = ok(d.dispatch("runtimes.doctor"))["findings"]
+    command = unpinned["fix"].split(": ", 1)[1]
+    pin = "requests==1.0; python_version >= '3.12'"  # the marker kept, as storage's pin_at
+    assert shlex.split(command) == ["debox", "runtimes", "install", "marked", "--package", pin]
+    assert command.endswith(f'--package "{pin}"')  # double quotes: cmd.exe takes them too
 
 
 def test_doctor_passes_on_what_storage_could_not_read(d, storage):

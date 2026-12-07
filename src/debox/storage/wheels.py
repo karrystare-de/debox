@@ -26,6 +26,7 @@ from typing import Any
 
 from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.shell import quoted
 from debox.storage import uv as uvmod
 from debox.storage.configs import toml_str
 from debox.storage.fsutil import remove_tree, replace_file
@@ -333,7 +334,7 @@ def _build_one(
             "PACKAGES_UNAVAILABLE",
             f"{req.spec} has no wheel for this system, and it is not pure Python",
             "Pick a version that publishes a wheel for this system (debox runtimes install "
-            "NAME --package 'NAME==VERSION'), or leave the package out.",
+            f"NAME --package {quoted('NAME==VERSION')}), or leave the package out.",
         )
     dest.mkdir(parents=True, exist_ok=True)
     for w in wheels:

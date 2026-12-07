@@ -20,6 +20,7 @@ from typing import Any, cast
 from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
+from debox.core.shell import quoted
 from debox.core.tenant import TenantContext
 from debox.runtime import HandlerContext, Outcome
 from debox.runtimes import locks
@@ -379,7 +380,7 @@ def _again(row: RuntimeRow, now: datetime) -> str:
     said = " ".join(make)
     if row.packages:
         said += f"; then debox runtimes install {row.name} "
-        said += " ".join(f"--package '{p}'" for p in row.packages)
+        said += " ".join(f"--package {quoted(p)}" for p in row.packages)
     if expiry is not None:
         said += f" (--expires-after {expiry[0]}: {expiry[1]})"
     return said

@@ -427,7 +427,7 @@ uv run debox runtimes explain runtimes.list # what a call would do, without runn
   (`SCOPE_OWNED`: only the runtimes module writes there), and the trash only keeps the files
   until `storage gc`. Make it again instead; the report's `note` gives the commands, e.g.
   `debox runtimes create dev --features db --features dataset --expires-after 7`, then
-  `debox runtimes install dev --package 'requests>=2.31'` for its packages. `--expires-after`
+  `debox runtimes install dev --package "requests>=2.31"` for its packages. `--expires-after`
   comes only for a runtime that had an expiry: the days it was made with, or, when its record
   has no build time, the days it had left, rounded up (the note says which). The build installs
   from the package store (offline while its wheels are still there) and lists the runtime as
@@ -451,14 +451,18 @@ uv run debox runtimes explain runtimes.list # what a call would do, without runn
   next use rebuilds anyway; `gc` for the others), unused (`RUNTIME_UNUSED`: what `gc` would
   remove, with its reason), broken (`RUNTIME_BROKEN`: `reset NAME`), out of date
   (`RUNTIME_STALE`: `reset NAME`; its next use syncs or rebuilds it first anyway) and packages
-  no lock pins (`RUNTIME_UNPINNED`: `debox runtimes install NAME --package 'requests==2.32.3'`,
+  no lock pins (`RUNTIME_UNPINNED`: `debox runtimes install NAME --package "requests==2.32.3"`,
   the versions installed now; a package given one exact version counts as pinned, and `show`
   marks it so). A file storage can't read (`LOCK_UNREADABLE`: `reset NAME`) is a finding too.
   It also gives the package store's size, a finding (`STORE_LARGE`: `gc --dry-run`, then
   `gc`) past 2 GiB. `--json` lists every finding in `findings`. It changes nothing and takes
-  no lock. `debox doctor` runs
-  it with the other checks and exits 5 when it finds something. A temp folder a call could not
-  remove is `storage.doctor`'s.
+  no lock. `debox doctor` runs it with the other checks and exits 5 when it finds something.
+  A temp folder a call could not remove is `storage.doctor`'s.
+- The fix lines (doctor's and a remove's `note`) put each package in double quotes, so the
+  same line pastes into bash, zsh, cmd.exe and PowerShell. A package whose marker holds double
+  quotes (`python_version >= "3.12"`) gets single quotes instead, which bash and zsh take but
+  cmd.exe and PowerShell 5.1 do not: there, write the marker's quotes as single quotes and put
+  the package in double quotes (`--package "idna; python_version >= '3.12'"`).
 - `explain OPERATION --params JSON` plans a call as the executor would and works out the
   runtime it would use by the same rules, without taking a step: nothing is made, installed,
   rebuilt or locked, no secret is fetched and no write is granted. It names the features, the

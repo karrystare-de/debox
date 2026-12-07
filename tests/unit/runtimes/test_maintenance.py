@@ -8,6 +8,7 @@ import dataclasses
 import errno
 import json
 import logging
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -694,14 +695,17 @@ def test_the_remove_report_says_how_to_have_the_runtime_again(d, storage):
     writes there), so the report offers no restore command: it says how to make the runtime
     again, with its features, its expiry and its packages."""
     ok(d.dispatch("runtimes.create", name="dev", features=["db", "dataset"], expires_after=7))
-    ok(d.dispatch("runtimes.install", name="dev", package=["requests>=2.31"]))
+    marked = "idna; python_version >= '3.12'"
+    ok(d.dispatch("runtimes.install", name="dev", package=["requests>=2.31", marked]))
     got = ok(d.dispatch("runtimes.remove", name="dev"))
     assert "restore" not in got
+    install = f'debox runtimes install dev --package "{marked}" --package "requests>=2.31"'
     assert (
         "debox runtimes create dev --features dataset --features db --expires-after 7; then "
-        "debox runtimes install dev --package 'requests>=2.31' (--expires-after 7: the days it "
-        "was made with)"
+        f"{install} (--expires-after 7: the days it was made with)"
     ) in got["note"]
+    # each package one word in a shell: double quotes paste into cmd.exe and PowerShell too
+    assert shlex.split(install)[4:] == ["--package", marked, "--package", "requests>=2.31"]
     ok(d.dispatch("runtimes.create", name="bare"))
     note = ok(d.dispatch("runtimes.remove", name="bare"))["note"]
     assert "debox runtimes create bare" in note and "install" not in note

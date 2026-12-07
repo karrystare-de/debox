@@ -85,6 +85,12 @@ def _name(spec: str) -> str:
     return spec.split("=")[0].split(">")[0].split("<")[0].strip().lower()
 
 
+def _pin_at(spec: str, version: str) -> str:
+    """`spec` at one exact version, its marker kept (as storage's `pin_at`)."""
+    _, sep, marker = spec.partition(";")
+    return f"{_name(spec)}=={version}" + (f";{marker}" if sep else "")
+
+
 def fake_storage(state: FakeStorage) -> ModuleSpec:
     """A `storage` module with the operations the runtimes module calls, taking the real
     params classes, so a call that real storage would refuse is refused here too."""
@@ -239,7 +245,7 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 "installed": installed,
                 "not_pinned": loose,
                 "pins_read": read,
-                "pin_now": {s: f"{_name(s)}=={installed[_name(s)]}" for s in loose if installed},
+                "pin_now": {s: _pin_at(s, installed[_name(s)]) for s in loose if installed},
             }
             warnings = tuple(state.status_warnings.get(p.scope, ()))
             return Outcome(report=report, warnings=warnings)

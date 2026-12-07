@@ -1175,9 +1175,17 @@ test):
   read a runtime a step behind a change that runs; the next doctor sees it.
 - **Unpinned packages get a fix that clears them.** `storage.env_status` no longer counts a
   package given one exact version as not pinned (it cannot drift), and gives `pin_now`, so the
-  fix is `debox runtimes install NAME --package 'requests==2.32.3'` with the versions installed
+  fix is `debox runtimes install NAME --package "requests==2.32.3"` with the versions installed
   now (`runtimes show` marks such a package pinned). Before the change the fix could never
   clear the finding.
+- **Fix lines quote with one helper** (`debox.core.shell.quoted`, used by doctor, a remove's
+  `note` and storage's `PACKAGES_UNAVAILABLE` hint). Double quotes when nothing in the value
+  expands there (no `"`, `$`, `` ` ``, `\`, `%`, or `!` other than `!=`): that one form pastes
+  into bash, zsh, cmd.exe and PowerShell, and a marker's single quotes
+  (`requests==2.32.3; python_version >= '3.12'`) stay inside it. Otherwise single quotes
+  (POSIX shells and PowerShell; not cmd.exe, nor PowerShell 5.1 around a double quote), or
+  POSIX quoting when the value holds both. No form works in every shell for a value with a
+  double quote in it; the README says so next to the fix lines.
 - **What a worker leaves running (POSIX).** The search found no plugin that starts processes
   (see "What a call started, by OS"): nothing was added for it. The rule stays in the plan for
   the plugin that first does.
