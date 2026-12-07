@@ -22,7 +22,7 @@ from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
 from debox.runtime import SESSION_CALLER, Handler, Outcome, Request
 from debox.runtime.files import IfExists
-from debox.storage import envs, projects, reading, scopes, temp, trash
+from debox.storage import envgc, envs, projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 from debox.storage.fsutil import tree_size
@@ -837,7 +837,7 @@ class Trash(_Storage):
         runtimes = [s["name"] for s in report.get("scopes", ()) if s["kind"] == "runtime"]
         if runtimes:
             tenant = self.context.tenant
-            more, left = envs.forget(cat, tenant, files, runtimes, dry_run=p.dry_run)
+            more, left = envgc.forget(cat, tenant, files, runtimes, dry_run=p.dry_run)
             report.update(more)
             report[WARNINGS] = [*report.get(WARNINGS, ()), *left]
         return report

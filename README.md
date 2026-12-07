@@ -706,7 +706,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
 | `src/debox/runtimes/` | Runtimes (`runtimes.*`): the processor catalog (`plugins.py`: plugins and kits from the checkout), the runtimes catalog and runtimes made by hand, every change through storage's environment operations; choosing a runtime for a call (`select.py`), making it ready (`ensure.py`) and the runtime locks (`locks.py`) |
-| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`) |
+| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`, what a trashed runtime leaves and the store's gc in `envgc.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |
 | `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |
