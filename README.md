@@ -481,7 +481,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
-| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (`envs.py`, uv through `uv.py`, the package store's wheels in `wheels.py`) |
+| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |
 | `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |

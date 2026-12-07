@@ -22,14 +22,14 @@ from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
-from debox.storage import MODULE, envs, projects
+from debox.storage import MODULE, envdef, envs, projects
 from debox.storage import uv as uvmod
 from debox.storage.configs import StorageConfig
-from debox.storage.envs import RuntimeDef, read_runtime_toml, write_runtime_toml
+from debox.storage.envdef import RuntimeDef, read_runtime_toml, write_runtime_toml
 from debox.storage.uv import UvResult
 from debox.tenants import service
 
-CHECKOUT = Path(envs.__file__).resolve().parents[3]
+CHECKOUT = Path(envdef.__file__).resolve().parents[3]
 STORE = "runtimes/store"
 DEV = "runtimes/dev"
 
@@ -716,9 +716,9 @@ def test_env_test_runs_plugin_tests_offline_in_an_overlay(d, uv):
 
 
 def test_checkout_outside_a_checkout_is_hinted(tmp_path):
-    fake = tmp_path / "site-packages" / "debox" / "storage" / "envs.py"
+    fake = tmp_path / "site-packages" / "debox" / "storage" / "envdef.py"
     fake.parent.mkdir(parents=True)
     with pytest.raises(DeboxError) as caught:
-        envs.checkout(fake)
+        envdef.checkout(fake)
     assert caught.value.code == "NOT_A_CHECKOUT" and "checkout" in caught.value.hint
-    assert envs.checkout() == CHECKOUT
+    assert envdef.checkout() == CHECKOUT
