@@ -108,8 +108,9 @@ class _Maintenance(_Runtimes):
 
 
 class Reset(_Maintenance):
-    """Delete a runtime's environment and rebuild it from its runtime.toml; its expiry starts
-    again from the new build."""
+    """Delete a runtime's environment and rebuild it from its runtime.toml.
+
+    Its expiry starts again from the new build."""
 
     name = "runtimes.reset"
     params_cls = ResetParams
@@ -134,8 +135,7 @@ class Reset(_Maintenance):
 
 
 class Check(_Maintenance):
-    """Run a runtime's self-test: its features' drivers import, and its debox and plugin
-    versions match main's."""
+    """Run a runtime's self-test: its drivers import and its versions match main's."""
 
     name = "runtimes.check"
     params_cls = NameParams
@@ -180,8 +180,10 @@ class PluginTests(_Maintenance):
 
 
 class Fetch(_Maintenance):
-    """Fill the package store ahead of time (before going offline) with what features, kits
-    or packages need, so installing them later needs no network."""
+    """Fill the package store ahead of time, e.g. before going offline.
+
+    It fetches what features, kits or packages need, so installing them later needs no
+    network."""
 
     name = "runtimes.fetch"
     params_cls = FetchParams
@@ -296,8 +298,9 @@ class _Removing(_Maintenance):
 
 
 class Remove(_Removing):
-    """Remove a runtime: its files go to the tenant's trash (debox storage gc frees the
-    disk), its artifact and its record go. The default runtime can only be reset."""
+    """Remove a runtime into the tenant's trash; debox storage gc frees the disk.
+
+    Its artifact and its record go too. The default runtime can only be reset."""
 
     name = "runtimes.remove"
     params_cls = RemoveParams
@@ -343,9 +346,11 @@ def _default_only(name: str) -> DeboxError:
 
 
 class Gc(_Removing):
-    """Remove expired runtimes (not default or pipeline runtimes: they are rebuilt), auto-*
-    runtimes unused for keep_unused_days, the runtimes of pipelines that are gone, and the
-    store's wheels no runtime uses. A busy runtime is skipped, with a warning."""
+    """Remove expired, unused and orphaned runtimes, and the wheels no runtime uses.
+
+    Expired: not default or pipeline runtimes, which are rebuilt. Unused: auto-* runtimes
+    unused for keep_unused_days. Orphaned: the runtimes of pipelines that are gone. A busy
+    runtime is skipped, with a warning."""
 
     name = "runtimes.gc"
     params_cls = GcParams

@@ -1490,8 +1490,9 @@ class EnvTest(_Env):
 
 
 class EnvGcStore(_Env):
-    """Delete the package store's wheels no runtime uses (runtimes gc); --dry-run lists them
-    with their size."""
+    """Delete the package store's wheels no runtime uses (runtimes gc).
+
+    --dry-run lists them with their size."""
 
     name = "storage.env_gc_store"
     params_cls = EnvGcStoreParams

@@ -668,8 +668,7 @@ RECENT_RUNS = 10  # the runs `runtimes show` lists
 
 
 class Show(_Runtimes):
-    """Show a runtime: its definition, installed versions, unpinned packages and the last
-    runs that ran in it."""
+    """Show a runtime: definition, installed versions, unpinned packages, recent runs."""
 
     name = "runtimes.show"
     params_cls = NameParams

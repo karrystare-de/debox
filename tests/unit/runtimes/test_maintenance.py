@@ -35,12 +35,13 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params, describe
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runs import MODULE as RUNS
-from debox.runtime import Handler, ModuleSpec, Outcome, Request
+from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog
 from debox.runtimes.configs import RuntimesConfig
 from debox.session import NAMES, Session, operations
+from debox.storage import MODULE as STORAGE
 from debox.tenants import service
 
 STORE = "runtimes/store"
@@ -602,3 +603,34 @@ def test_gc_deletes_the_lock_folders_of_runtimes_that_are_gone(d, storage):
         assert lock_folder("dev").path.is_dir()  # a runtime that exists keeps its folder
     finally:
         held.release()
+
+
+def as_runtimes(disp, op: str, **args) -> dict:
+    """Storage operation `op`, called by the runtimes module."""
+    return dict(ok(as_(disp, "runtimes", f"storage.{op}", **args)))
+
+
+def test_the_fake_trash_and_store_gc_answer_like_the_real_ones(storage):
+    """The fake storage's trash and env_gc_store reports have the real ones' keys and value
+    types, so a change to storage's reports breaks this test, not only the module in use."""
+    service.create(debox_home(), "acme")
+    reports = []
+    for spec in (STORAGE, fake_storage(storage)):
+        with Dispatcher(tenant(), {}, NullRunStore()) as disp:
+            disp.register(spec)
+            disp.register(fake_module("runtimes"))
+
+            as_runtimes(disp, "ensure_module_scope", module="runtimes")
+            as_runtimes(disp, "create", scope=STORE, kind="store")
+            as_runtimes(disp, "create", scope=DEV, kind="runtime")
+            reports.append(
+                [
+                    as_runtimes(disp, "trash", scope=DEV, dry_run=True),
+                    as_runtimes(disp, "trash", scope=DEV),
+                    as_runtimes(disp, "env_gc_store", dry_run=True),
+                    as_runtimes(disp, "env_gc_store"),
+                ]
+            )
+    for real, fake in zip(*reports, strict=True):
+        assert set(fake) == set(real)
+        assert {k: type(v) for k, v in fake.items()} == {k: type(v) for k, v in real.items()}
