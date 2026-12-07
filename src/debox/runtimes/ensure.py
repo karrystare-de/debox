@@ -45,8 +45,14 @@ from debox.core.shell import word
 from debox.runtime import HandlerContext
 from debox.runtime.planner import debox_version
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
-from debox.runtimes.common import not_being_removed, not_found, progress, timestamp
-from debox.runtimes.handlers import KEEPS, RuntimeChanges, check_name, install_command
+from debox.runtimes.common import (
+    check_name,
+    not_being_removed,
+    not_found,
+    progress,
+    timestamp,
+)
+from debox.runtimes.handlers import KEEPS, RuntimeChanges, install_command
 from debox.runtimes.locks import ChangeLock, UseLock
 from debox.runtimes.select import auto_name, expired, features_of, fits, lacking, select, units
 

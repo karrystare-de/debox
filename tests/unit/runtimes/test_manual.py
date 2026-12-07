@@ -479,9 +479,9 @@ def test_expiry_from_create_or_the_config(make_d, storage):
     got = ok(d.dispatch("runtimes.create", name="never"))
     assert storage.last("storage.env_add")["expires_after_days"] is None
     assert got["expires_at"] is None
-    d = make_d(runtimes=RuntimesConfig(expire_after_days=-2))
-    e = err(d.dispatch("runtimes.create", name="neg"), "INVALID_PARAMS")
-    assert "expire_after_days config" in e.hint and "0" in e.hint
+    with pytest.raises(DeboxError) as caught:  # refused when the config is made, not at use
+        RuntimesConfig(expire_after_days=-2)
+    assert caught.value.code == "INVALID_CONFIG"
 
 
 def test_create_takes_over_what_a_lost_row_left(d, storage):

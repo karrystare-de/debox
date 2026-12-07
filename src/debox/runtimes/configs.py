@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.runtimes.common import check_name
 
 # the waits a thread can be given (`threading.TIMEOUT_MAX`): above 0, and at most this
 WAITS = ("busy_wait_s", "cursor_idle_s")
@@ -37,6 +38,28 @@ class RuntimesConfig(ModuleConfig):
             seconds = getattr(self, name)
             if not 0 < seconds <= threading.TIMEOUT_MAX:  # NaN is refused too
                 raise _bad_wait(name, seconds)
+        if self.keep_unused_days < 0:
+            raise _bad_days("keep_unused_days", self.keep_unused_days, "0 or more")
+        if self.expire_after_days is not None and self.expire_after_days < 0:
+            raise _bad_days("expire_after_days", self.expire_after_days, "0 or more, or None")
+        try:
+            check_name(self.default)
+        except DeboxError as exc:  # the name rule, said as the config's
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_CONFIG",
+                f"RuntimesConfig.default: {exc.message}",
+                exc.hint,
+            ) from None
+
+
+def _bad_days(name: str, days: int, allowed: str) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "INVALID_CONFIG",
+        f"RuntimesConfig.{name} is {days}, which is not a number of days",
+        f"Set {name} to {allowed}.",
+    )
 
 
 def _bad_wait(name: str, seconds: float) -> DeboxError:

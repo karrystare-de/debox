@@ -16,7 +16,6 @@ from typing import Any, Literal, cast
 
 from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.core.names import SEGMENT, is_reserved, slug
 from debox.core.params import Params
 from debox.core.shell import word
 from debox.core.tenant import TenantContext
@@ -32,6 +31,7 @@ from debox.runtimes.common import (
     STORE,
     NameParams,
     Names,
+    check_name,
     failure_code,
     human_size,
     not_being_removed,
@@ -283,14 +283,7 @@ class RuntimeChanges:
         (0 or None: none, as on the command line)."""
         if given is not None:
             return _days(given)
-        days = self.config.expire_after_days
-        if days is not None and days < 0:
-            raise _invalid(
-                f"a runtime expires 1 or more days after its build, not {days}",
-                "Set the expire_after_days config to 1 or more days, or to 0 (or leave it "
-                "out): no expiry.",
-            )
-        return days or None
+        return self.config.expire_after_days or None  # the config refuses a negative one
 
     def make(
         self,
@@ -478,39 +471,6 @@ def _finish_hint(hint: str | None, name: str, features: Sequence[str], days: int
         f"{hint or ''} Runtime {name} is kept, marked broken.{note} Once that is fixed, "
         f"finish it with: {finish}"
     ).strip()
-
-
-NAME_RULE = (
-    "NAME is the runtime's folder, runtimes/NAME: up to 100 of a-z, 0-9, '_', '.' and '-', "
-    "starting with a letter or digit; not 'store' (the package store's) and no Windows "
-    "device name (con, nul, aux, com1...)"
-)
-
-
-def check_name(name: str) -> None:
-    """A runtime's name is its scope's last segment, so it follows storage's segment rule;
-    checked before anything is made."""
-    if SEGMENT.fullmatch(name) and not is_reserved(name) and name != "store":
-        return
-    if name.lower() == "store":
-        why = "it is the package store's name"
-    elif is_reserved(name):
-        why = "it is a Windows device name"
-    else:
-        why = "it breaks the rule"
-    fix = slug(name)
-    usable = SEGMENT.fullmatch(fix) and not is_reserved(fix) and fix not in ("store", name)
-    raise DeboxError(
-        ErrorCategory.INVALID_INPUT,
-        "INVALID_NAME",
-        f"{name!r} can't name a runtime: {why}",
-        f"{NAME_RULE}; "
-        + (
-            f"try {fix!r}: debox runtimes create {fix}"
-            if usable
-            else "e.g. debox runtimes create dev"
-        ),
-    )
 
 
 def outcome(changed: Changed, report: dict[str, Any], warnings: tuple[Issue, ...] = ()) -> Outcome:

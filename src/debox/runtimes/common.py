@@ -12,6 +12,7 @@ from typing import Any
 
 from debox.core.checkout import checkout
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.names import SEGMENT, is_reserved, slug
 from debox.core.params import Params
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.plugins import Catalog, plugin_catalog
@@ -19,6 +20,39 @@ from debox.runtimes.plugins import Catalog, plugin_catalog
 MODULE_NAME = "runtimes"
 STORE = f"{MODULE_NAME}/store"  # the package store every runtime installs from
 ARTIFACT_TYPE = "runtime"
+
+NAME_RULE = (
+    "NAME is the runtime's folder, runtimes/NAME: up to 100 of a-z, 0-9, '_', '.' and '-', "
+    "starting with a letter or digit; not 'store' (the package store's) and no Windows "
+    "device name (con, nul, aux, com1...)"
+)
+
+
+def check_name(name: str) -> None:
+    """A runtime's name is its scope's last segment, so it follows storage's segment rule;
+    checked before anything is made."""
+    if SEGMENT.fullmatch(name) and not is_reserved(name) and name != "store":
+        return
+    if name.lower() == "store":
+        why = "it is the package store's name"
+    elif is_reserved(name):
+        why = "it is a Windows device name"
+    else:
+        why = "it breaks the rule"
+    fix = slug(name)
+    usable = SEGMENT.fullmatch(fix) and not is_reserved(fix) and fix not in ("store", name)
+    raise DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "INVALID_NAME",
+        f"{name!r} can't name a runtime: {why}",
+        f"{NAME_RULE}; "
+        + (
+            f"try {fix!r}: debox runtimes create {fix}"
+            if usable
+            else "e.g. debox runtimes create dev"
+        ),
+    )
+
 
 # Several names: on the CLI one word each (FEATURES) or a repeated flag (--kit a --kit b).
 Names = tuple[str, ...] | list[str]
