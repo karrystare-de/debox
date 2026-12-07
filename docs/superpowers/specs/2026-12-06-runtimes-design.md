@@ -833,11 +833,16 @@ Settled when it was built (Task 15b: running a call in a worker; cursors are 15c
   of `python -m debox.worker`, one ticket out and one result in over `WorkerChannel`,
   `apply_result`, then the value read from its file. `Ready.lock` is released in a `finally`.
   The ticket names the runtime the call runs in (`Ticket.runtime`), so the worker's hints name
-  it. The report gains `runtime`, `installed` (comma separated: history keeps short scalars
-  only) and `ticket_id`, failed calls too once the runtime was chosen; the Dispatcher keeps
-  those three in the history of every call an executor ran (`EXECUTOR_HISTORY_KEYS`), on top
-  of the handler's own keys. A call that opens a cursor fails with `CURSOR_NOT_READY` before
-  anything is made, until 15c.
+  it. The executor reports how it ran the call in `Outcome.execution`: `runtime`,
+  `installed` (comma separated, ending "and N more" past the 200 characters history keeps)
+  and `ticket_id`, failed calls too once the runtime was chosen (`EXECUTOR_HISTORY_KEYS`).
+  The Dispatcher adds them to the report only under keys the handler's report does not use,
+  and keeps the executor's values in run history on top of the handler's own keys. `wrap`
+  and `plain` leave them out when they choose a report's shape, so a listing stays `Rows`
+  and a table. The inline executor sets none: there is no runtime to name, and plugin tests
+  compare reports whole. A value main cannot read back (outside the temp scope, not Arrow)
+  fails the call on top of what was applied, whose effects and files stay in the report. A
+  call that opens a cursor fails with `CURSOR_NOT_READY` before anything is made, until 15c.
 - **Shared with the inline executor** (`debox.runtime.calls`): the plan and ticket, the
   NOT_JSON check, and `TempScopes`, which holds a call's temp scope for the call and for the
   value read from it (a holds count, a finalizer on the value, a queue for values released

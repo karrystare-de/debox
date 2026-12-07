@@ -311,7 +311,7 @@ def _check_versions(ticket: Ticket) -> None:
         try:
             have = metadata.version(f"debox-{name}")
         except metadata.PackageNotFoundError:
-            continue  # not installed here: `_spec` says so (PLUGIN_NOT_INSTALLED), a rebuild won't
+            continue  # not here at all: `_spec` says PLUGIN_NOT_INSTALLED, fixed by an install
         if have != wanted:
             raise _stale(ticket, f"this runtime has debox-{name} {have}, and main runs {wanted}")
 
