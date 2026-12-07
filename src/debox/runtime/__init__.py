@@ -2,6 +2,8 @@
 
 from debox.runtime.apply import apply_result
 from debox.runtime.dispatcher import (
+    EXECUTOR_HISTORY_KEYS,
+    HISTORY_TEXT_MAX,
     MAX_DEPTH,
     SESSION_CALLER,
     Dispatcher,
@@ -50,6 +52,8 @@ from debox.runtime.planner import Plan, Planner, call_of
 from debox.runtime.ticketrun import TicketRun
 
 __all__ = [
+    "EXECUTOR_HISTORY_KEYS",
+    "HISTORY_TEXT_MAX",
     "MAX_DEPTH",
     "SESSION_CALLER",
     "BufferedRunStore",

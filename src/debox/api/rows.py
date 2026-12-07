@@ -8,9 +8,16 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.runtime import EXECUTOR_HISTORY_KEYS
 
 HTML_ROWS = 50
 TEXT_WIDTH = 40
+
+
+def shape_of(report: Mapping[str, Any]) -> dict[str, Any]:
+    """The keys of a report that decide its shape (one list of records is a table): all but
+    how an executor ran the call (`EXECUTOR_HISTORY_KEYS`), which every runtime call adds."""
+    return {k: v for k, v in report.items() if k not in EXECUTOR_HISTORY_KEYS} or dict(report)
 
 
 def cell(value: Any) -> str:

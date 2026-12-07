@@ -15,6 +15,10 @@ shared with the runtimes module's executor.
 A cursor's effects are applied when it closes, through `close_cursor`; `close()` only
 abandons what main's Dispatcher left open, and the session's closing sweep takes the temp
 scopes left.
+
+Unlike the runtimes module's executor it sets no `Outcome.execution` (`runtime`, `installed`,
+`ticket_id`): there is no runtime to name, and a plugin's tests compare its reports whole
+(a ticket id differs on every call). `wrap` and `plain` give a report the same shape either way.
 """
 
 from __future__ import annotations

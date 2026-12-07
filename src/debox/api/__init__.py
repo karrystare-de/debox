@@ -9,7 +9,7 @@ from typing import Any
 
 from debox.api.cursor import Cursor
 from debox.api.errors import OperationError, checked
-from debox.api.rows import Item, Rows
+from debox.api.rows import Item, Rows, shape_of
 from debox.contracts import DispatchResult
 from debox.core.params import describe
 from debox.runtime import ModuleSpec, opens_cursor
@@ -28,10 +28,13 @@ __all__ = [
 
 
 def wrap(result: DispatchResult) -> Item | Rows:
-    """A report holding just one list of records becomes Rows; anything else an Item."""
+    """A report holding just one list of records becomes Rows; anything else an Item. How
+    an executor ran the call (`EXECUTOR_HISTORY_KEYS`) does not count: it stays in
+    `rows.result.report`."""
     report = dict(result.report)
-    if len(report) == 1:
-        (only,) = report.values()
+    shape = shape_of(report)
+    if len(shape) == 1:
+        (only,) = shape.values()
         if isinstance(only, list) and all(isinstance(r, dict) for r in only):
             return Rows(only, result)
     return Item(report, result)

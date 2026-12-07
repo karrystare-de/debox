@@ -17,7 +17,8 @@ One call, in order:
    the scope until it is released (`TempScopes`).
 
 The report gains `runtime` (where it ran), `installed` (what was installed for it, comma
-separated) and `ticket_id`; run history keeps those three, never the ticket.
+separated; a long list ends "and N more", so run history keeps it) and `ticket_id`, under
+keys the handler's own report does not use; run history keeps those three, never the ticket.
 
 Whatever happens after the spawn, the worker is gone when the call returns: killed if it
 still runs (with everything it started: `storage.procs`), reaped, its pipes closed. A
@@ -46,7 +47,14 @@ from typing import IO, Any, TypeVar
 
 from debox.contracts import BatchMessage, Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import HandlerContext, Outcome, RuntimeCall, apply_result, debugging
+from debox.runtime import (
+    HISTORY_TEXT_MAX,
+    HandlerContext,
+    Outcome,
+    RuntimeCall,
+    apply_result,
+    debugging,
+)
 from debox.runtime.calls import Temp, TempScopes, logged, plan_call, ticket_for, with_issue
 from debox.runtime.channel import WorkerChannel, WorkerProcess, check_hint
 from debox.runtime.executor import cursor_not_found
@@ -108,7 +116,7 @@ class RuntimeExecutor:
         try:
             where: dict[str, Any] = {
                 "runtime": ready.row.name,
-                "installed": ", ".join(ready.installed),
+                "installed": installed_text(ready.installed),
             }
             try:  # the ticket names the runtime it runs in, for the worker's hints
                 ticket = ticket_for(
@@ -118,9 +126,8 @@ class RuntimeExecutor:
                 outcome = self._in_worker(ready, ticket, temp)
             except DeboxError as exc:
                 outcome = Outcome(Status.FAILED, errors=(Issue.from_error(exc),))
-            report = {**outcome.report, **where}
             warnings = (*ready.warnings, *outcome.warnings)
-            return dataclasses.replace(outcome, report=report, warnings=warnings)
+            return dataclasses.replace(outcome, warnings=warnings, execution=where)
         finally:
             ready.lock.release()
 
@@ -141,6 +148,19 @@ class RuntimeExecutor:
         outcome = apply_result(self.context, ticket, result)
         table = self._temps.read(temp, result.value_file)
         return dataclasses.replace(outcome, value=self._temps.keep(table, temp))
+
+
+def installed_text(names: tuple[str, ...], limit: int = HISTORY_TEXT_MAX) -> str:
+    """What was installed for a call, comma separated, at most `limit` characters (what run
+    history keeps): a list too long for that ends "and N more"."""
+    text = ", ".join(names)
+    shown = len(names)
+    while len(text) > limit and shown > 1:
+        shown -= 1
+        text = f"{', '.join(names[:shown])} and {len(names) - shown} more"
+    if len(text) <= limit:
+        return text
+    return "1 feature" if len(names) == 1 else f"{len(names)} features"  # no name fits
 
 
 def worker_argv() -> list[str]:

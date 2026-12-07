@@ -30,7 +30,10 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
 )
 
 import debox_echo
+from debox.api import Item, Rows, wrap
+from debox.api.rows import text_table
 from debox.artifacts import MODULE as ARTIFACTS
+from debox.cli.render import plain
 from debox.contracts import BatchMessage, DispatchResult, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
@@ -39,6 +42,8 @@ from debox.runtime import Dispatcher, Handler, Outcome, Request
 from debox.runtime import channel as channel_module
 from debox.runtime.channel import read_frame, write_frame
 from debox.runtimes import MODULE as RUNTIMES
+from debox.runtimes import executor as executor_module
+from debox.runtimes.executor import installed_text
 from debox.storage import handlers as real
 from debox.storage import procs, projects, scopes
 from debox.tenants import service
@@ -144,9 +149,26 @@ class FakeProcess:
         write_frame(self._out, "result", _result(ticket, value_file="../out.arrow").to_bytes())
         return 0
 
+    def _rows(self) -> int:
+        ticket = self._ticket()
+        write_frame(self._out, "result", _result(ticket, report={"items": ROWS}).to_bytes())
+        return 0
 
-def _result(ticket: Ticket, value_file: str | None = None) -> RuntimeResult:
-    ran = DispatchResult(ticket.run_id, ticket.operation, Status.SUCCESS, report={"text": "hi"})
+    def _own_keys(self) -> int:
+        ticket = self._ticket()
+        write_frame(self._out, "result", _result(ticket, report=OWN_KEYS).to_bytes())
+        return 0
+
+
+ROWS = [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
+OWN_KEYS = {"text": "hi", "runtime": "theirs", "installed": 7, "ticket_id": None}
+
+
+def _result(
+    ticket: Ticket, value_file: str | None = None, report: dict | None = None
+) -> RuntimeResult:
+    report = {"text": "hi"} if report is None else report
+    ran = DispatchResult(ticket.run_id, ticket.operation, Status.SUCCESS, report=report)
     return RuntimeResult(ticket.ticket_id, ran.to_dict(), value_file=value_file)
 
 
@@ -285,6 +307,55 @@ def test_ctrl_c_kills_worker_and_cancels_run(d, spawns):
     (run,) = [r for r in runs if r["operation"] == "echo.say"]
     assert run["status"] == "cancelled"
     after(d)
+
+
+def test_a_report_with_one_list_of_records_keeps_its_shape(d, spawns):
+    """Where it ran does not turn a listing into an Item, nor a table into `key:` lines."""
+    spawns.mode = "rows"
+    res = d.dispatch("echo.say", text="hi")
+    rows = wrap(res)
+    assert isinstance(rows, Rows) and list(rows) == ROWS
+    assert rows.result.report["runtime"] == "default"  # still there, for whoever asks
+    assert plain(res.report) == text_table(ROWS)
+    spawns.mode = "serve"
+    said = d.dispatch("echo.say", text="hi")  # a report that is not one list stays an Item
+    assert isinstance(wrap(said), Item) and "runtime: default" in plain(said.report)
+
+
+def test_the_handlers_own_keys_are_never_overwritten(d, spawns):
+    spawns.mode = "own-keys"
+    res = d.dispatch("echo.say", text="hi")
+    assert ok(res) == OWN_KEYS  # the handler's own runtime, installed and ticket_id
+    summary = shown(d, res.run_id)["result"]["summary"]
+    assert (summary["runtime"], summary["installed"]) == ("default", "echo")  # where it ran
+    assert len(summary["ticket_id"]) == 26
+    after(d)
+
+
+def test_a_long_install_list_stays_in_history(d, monkeypatch):
+    names = tuple(f"feature-{i:02d}" for i in range(40))
+    ensure = executor_module.ensure_runtime
+
+    def installing_many(*args, **kwargs):
+        return dataclasses.replace(ensure(*args, **kwargs), installed=names)
+
+    monkeypatch.setattr(executor_module, "ensure_runtime", installing_many)
+    res = d.dispatch("echo.say", text="hi")
+    installed = ok(res)["installed"]
+    assert installed.startswith("feature-00, feature-01, ")
+    assert installed.endswith(" more") and len(installed) <= 200
+    kept = installed.removesuffix(" more").rsplit(" and ", 1)
+    assert len(kept[0].split(", ")) + int(kept[1]) == 40  # every name, shown or counted
+    assert shown(d, res.run_id)["result"]["summary"]["installed"] == installed
+    after(d)
+
+
+def test_installed_text_fits_what_history_keeps():
+    assert installed_text(()) == ""
+    assert installed_text(("echo", "db")) == "echo, db"
+    assert installed_text(("a" * 30, "b" * 30, "c" * 30), limit=70) == f"{'a' * 30} and 2 more"
+    assert installed_text(("a" * 30, "b"), limit=10) == "2 features"  # not even one name fits
+    assert installed_text(("a" * 30,), limit=10) == "1 feature"
 
 
 # -- the value and the effects ----------------------------------------------------------------

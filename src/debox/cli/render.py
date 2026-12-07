@@ -8,7 +8,7 @@ import sys
 from collections.abc import Mapping
 from typing import Any
 
-from debox.api.rows import cell, text_table
+from debox.api.rows import cell, shape_of, text_table
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import ErrorCategory
 from debox.core.params import GLOBAL_FLAG_NAMES, FieldInfo, is_option_block
@@ -72,9 +72,12 @@ def issue_lines(kind: str, issue: Issue, fields: list[FieldInfo]) -> list[str]:
 
 
 def plain(report: Mapping[str, Any]) -> str:
-    """A report as a table (one list of records) or `key: value` lines."""
-    if len(report) == 1:
-        ((key, only),) = report.items()
+    """A report as a table (one list of records) or `key: value` lines. How an executor ran
+    the call (`runtime`, `installed`, `ticket_id`) does not keep a list of records from
+    being a table; `--json` shows it."""
+    shape = shape_of(report)
+    if len(shape) == 1:
+        ((key, only),) = shape.items()
         if isinstance(only, list) and all(isinstance(r, Mapping) for r in only):
             return text_table(only) if only else f"(no {key})"
     lines = []

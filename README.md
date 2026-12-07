@@ -296,11 +296,14 @@ makes the runtime ready and holds it, then starts `python -m debox.worker` in th
 clean environment, in the temp scope. It sends the worker the call's ticket and receives one
 result, applies the effects the worker asked for (an artifact to register, a file to write),
 and reads the call's value from its file in the temp scope. The report says where it ran:
-`runtime`, `installed` (what was installed for this call, comma separated, often empty) and
-`ticket_id`; run history keeps those three, never the ticket. A first query that needed
-`db[oracle]` installed would end its `--json` report with
+`runtime`, `installed` (what was installed for this call, comma separated, often empty; a long
+list ends "and N more") and `ticket_id`, each under a key the operation's own report does not
+use (its own `runtime` stays as it is). Run history keeps those three, never the ticket. A
+first query that needed `db[oracle]` installed would end its `--json` report with
 `"runtime": "default", "installed": "db[oracle]", "ticket_id": "01JF..."`, and `debox runs
-show @last-run` keeps them.
+show @last-run` keeps them. They don't change a report's shape: a listing is still `Rows` in a
+notebook and a table in the terminal. Calls run inline (`debox.testing.inline_session`) carry
+none of them: there is no runtime, and a plugin's tests compare its reports whole.
 
 - What the worker and the plugin print goes to stderr, never into the channel, and main copies
   it to its own stderr as it comes: your terminal, or in a notebook the cell's output.

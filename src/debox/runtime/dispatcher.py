@@ -76,6 +76,7 @@ SESSION_CALLER = "session"  # the caller of what a session runs for itself (its 
 # what run history keeps of every call an executor ran, on top of its handler's own keys: the
 # runtime it ran in, what was installed for it, and its ticket's id (never the ticket itself)
 EXECUTOR_HISTORY_KEYS = ("runtime", "installed", "ticket_id")
+HISTORY_TEXT_MAX = 200  # run history keeps text up to this long (reports can quote much more)
 # calls running on this thread, in any Dispatcher: a finalizer can run in the middle of one
 # (even inside a catalog transaction), so it must not dispatch while this is above zero
 _IN_CALL: ContextVar[int] = ContextVar("debox-in-call", default=0)
@@ -215,6 +216,7 @@ class _CursorRun:
     operation: str
     history_keys: tuple[str, ...]
     record: bool
+    execution: Mapping[str, Any]  # how the executor ran the call that opened it
 
 
 def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
@@ -484,13 +486,16 @@ class Dispatcher:
             executed = cls.runs_in == "runtime" and self._grants is None
             if executed and cls.opens_cursor:
                 outcome = _cursor_outcome(outcome, outcome.cursor or run_id)
-            result = _result(run_id, operation, outcome)
-            keys = (*cls.history_keys, *EXECUTOR_HISTORY_KEYS) if executed else cls.history_keys
+            execution = _execution(outcome) if executed else {}
+            result = _result(run_id, operation, outcome, execution)
+            keys = cls.history_keys
             if executed and outcome.cursor is not None:  # its run goes on until it closes
                 with self._lock:
-                    self._cursors[outcome.cursor] = _CursorRun(run_id, operation, keys, record)
+                    self._cursors[outcome.cursor] = _CursorRun(
+                        run_id, operation, keys, record, execution
+                    )
             elif record:
-                note = self._finish(result, keys) or note
+                note = self._finish(result, keys, execution) or note
             if note:
                 result = dataclasses.replace(result, warnings=(*result.warnings, note))
             return result
@@ -676,8 +681,13 @@ class Dispatcher:
             return None
         return self._record("imported", [dict(r) for r in records], parent_run_id)
 
-    def _finish(self, result: DispatchResult, history_keys: tuple[str, ...]) -> Issue | None:
-        kept = _for_history(result, history_keys)
+    def _finish(
+        self,
+        result: DispatchResult,
+        history_keys: tuple[str, ...],
+        execution: Mapping[str, Any],
+    ) -> Issue | None:
+        kept = _for_history(result, history_keys, execution)
         failed = self._record("finished", kept)
         if failed:  # once more: a short lock should not leave the row `running`
             failed = self._record("finished", kept)
@@ -756,14 +766,17 @@ class Dispatcher:
         finally:
             _IN_CALL.reset(calling)
             self._runs.reset(token)
-        result = _result(cursor.run_id, cursor.operation, _cursor_outcome(outcome, cursor_id))
+        stepped = _cursor_outcome(outcome, cursor_id)
+        result = _result(cursor.run_id, cursor.operation, stepped, cursor.execution)
         if not close:
             if outcome.cursor is not None:
                 return result
             with self._lock:  # the batch closed it; a close that took it finishes the run
                 if self._cursors.pop(cursor_id, None) is None:
                     return result
-        note = self._finish(result, cursor.history_keys) if cursor.record else None
+        note = (
+            self._finish(result, cursor.history_keys, cursor.execution) if cursor.record else None
+        )
         if note:
             result = dataclasses.replace(result, warnings=(*result.warnings, note))
         return result
@@ -903,21 +916,35 @@ def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
     print("\n".join(lines), file=sys.stderr)
 
 
-def _for_history(result: DispatchResult, keys: tuple[str, ...]) -> DispatchResult:
+def _for_history(
+    result: DispatchResult, keys: tuple[str, ...], execution: Mapping[str, Any]
+) -> DispatchResult:
     """The result as run history may keep it: only the handler's `history_keys` of the
-    report, and only short scalars (reports can quote file lines, paths and values)."""
+    report and how an executor ran it (`execution`: its values, even where the handler's
+    report has a key of the same name), and only short scalars (reports can quote file
+    lines, paths and values)."""
 
     def short(v: Any) -> bool:
         return (
-            v is None or isinstance(v, bool | int | float) or (isinstance(v, str) and len(v) <= 200)
+            v is None
+            or isinstance(v, bool | int | float)
+            or (isinstance(v, str) and len(v) <= HISTORY_TEXT_MAX)
         )
 
     report = {k: result.report[k] for k in keys if k in result.report and short(result.report[k])}
+    report |= {k: v for k, v in execution.items() if short(v)}
     metrics = {k: v for k, v in result.metrics.items() if isinstance(v, bool | int | float)}
     return dataclasses.replace(result, report=report, metrics=metrics)
 
 
-def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:
+def _execution(outcome: Outcome) -> dict[str, Any]:
+    """How the executor ran the call: its `EXECUTOR_HISTORY_KEYS`, nothing else."""
+    return {k: outcome.execution[k] for k in EXECUTOR_HISTORY_KEYS if k in outcome.execution}
+
+
+def _result(
+    run_id: str, operation: str, o: Outcome, execution: Mapping[str, Any] | None = None
+) -> DispatchResult:
     errors = o.errors
     if o.status is Status.FAILED and not errors:
         errors = (
@@ -928,11 +955,14 @@ def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:
                 ErrorCategory.INTERNAL,
             ),
         )
+    report = o.report
+    if execution:  # never over a key of the handler's own: history has the executor's value
+        report = {**o.report, **{k: v for k, v in execution.items() if k not in o.report}}
     return DispatchResult(
         run_id,
         operation,
         o.status,
-        report=o.report,
+        report=report,
         warnings=o.warnings,
         errors=errors,
         metrics=o.metrics,
