@@ -360,6 +360,21 @@ def test_unknown_words_are_never_echoed_only_a_flag_is_named(capsys, acme, words
             assert "ambiguous option: --e could match" in said
 
 
+def test_bare_words_after_a_flag_say_positional_words_go_together(capsys, acme):
+    # `install dev db --kit a dataset`: `dataset` is a second run of positional words
+    for json_ in ([], ["--json"]):
+        code, out, err = run(
+            capsys, "runtimes", "install", "dev", "db", "--kit", "a", "UNKNOWN-S3CRET-7", *json_
+        )
+        said = out + err
+        assert code == 2 and "UNKNOWN-S3CRET-7" not in said, said
+        assert "Positional words go together, before the flags" in said
+    code, out, err = run(capsys, "runtimes", "list", "UNKNOWN-S3CRET-7")  # no positional list
+    assert code == 2 and "Positional words" not in out + err
+    code, out, err = run(capsys, "runtimes", "install", "dev", "--pakage", "UNKNOWN-S3CRET-7")
+    assert code == 2 and "Positional words" not in out + err  # a flag was named: no such hint
+
+
 def test_an_options_invalid_choice_never_echoes_its_value():
     # no operation flag has argparse choices today; the parser still holds the line
     from debox.cli.main import ArgError, Parser

@@ -26,8 +26,10 @@ Errors print `error CODE: message` and then `hint: ...` with the fix. In a termi
 required values are asked for (choices numbered, secrets hidden); a secret flag also takes
 `-` to type it hidden or read one line from stdin. An argument that takes several values
 takes one word each where it is positional (`runtimes install dev db dataset`) and a repeated
-flag otherwise (`--kit a --kit b`); one JSON list (`'["a", "b"]'`) still works too, but not in
-cmd.exe. Run-id arguments accept `@last-run`;
+flag otherwise (`--kit a --kit b`). Positional words go together, before the flags
+(`runtimes install dev db dataset --kit a`, not `... db --kit a dataset`). zsh needs a feature
+with extras quoted: `"db[oracle]"` (it reads the brackets as a glob). One JSON list
+(`'["a", "b"]'`) still works too, but not in cmd.exe. Run-id arguments accept `@last-run`;
 name arguments accept `@last`: the newest artifact of that type a run touched (for a
 scope argument, the newest scope, project or lake).
 
@@ -231,7 +233,7 @@ expires, the last error's code). Runtimes made by hand:
 uv run debox runtimes plugins             # what a runtime can install: plugins, kits, features
 uv run debox runtimes plugins --kind kit  # only the kits (toolkit/tools, toolkit/utils)
 uv run debox runtimes create dev          # runtimes/dev with debox alone (the store comes first)
-uv run debox runtimes install dev db[oracle] dataset --kit fixedwidth --package requests
+uv run debox runtimes install dev "db[oracle]" dataset --kit fixedwidth --package requests
 uv run debox runtimes show dev            # definition, installed versions, "not pinned" packages
 uv run debox runtimes list                # status, features, size, when built and last used
 uv run debox runtimes uninstall dev --package requests
@@ -297,8 +299,8 @@ runtime default: syncing it, as plugins/db/pyproject.toml changed
 With the `auto_install` config off a call installs nothing into `default` (one the call makes
 holds debox alone), and with `auto_create` off it makes neither `default` nor an `auto-*`
 runtime: it fails with `FEATURE_MISSING`, whose hint is the command that would (`debox
-runtimes install default db[oracle]`, or `debox runtimes create default --features
-db[oracle]`). A pipeline's plan names a runtime of its own, made and filled with exactly the
+runtimes install default "db[oracle]"`, or `debox runtimes create default --features
+"db[oracle]"`). A pipeline's plan names a runtime of its own, made and filled with exactly the
 pipeline's features on its run whatever these flags say, and never chosen for another call; a
 plan that names a runtime it does not make for itself gets `RUNTIME_NOT_FOUND` when it is
 missing and `FEATURE_MISSING` when it lacks a feature.
@@ -379,7 +381,7 @@ uv run debox runtimes check dev             # the worker's self-test: drivers im
 uv run debox runtimes test dev db           # the db plugin's tests, inside runtime dev
 uv run debox runtimes reset dev --dry-run   # what a reset would delete
 uv run debox runtimes reset dev             # delete it and rebuild it from its runtime.toml
-uv run debox runtimes fetch db[oracle] dataset  # fill the package store before going offline
+uv run debox runtimes fetch "db[oracle]" dataset  # fill the package store before going offline
 uv run debox runtimes remove dev --dry-run  # what would go, and its size
 uv run debox runtimes remove dev            # into the tenant's trash; debox storage gc frees the disk
 uv run debox runtimes gc --dry-run          # what gc would remove, each with why and its size

@@ -20,7 +20,7 @@ from typing import Any, cast
 from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.core.shell import quoted
+from debox.core.shell import quoted, word
 from debox.core.tenant import TenantContext
 from debox.runtime import HandlerContext, Outcome
 from debox.runtimes import locks
@@ -373,7 +373,7 @@ def _again(row: RuntimeRow, now: datetime) -> str:
     """The commands that make runtime `row` again, with its features, its expiry and its
     packages, then which days the expiry is: a removed runtime's scope is the runtimes
     module's, so storage restore refuses it."""
-    make = [f"debox runtimes create {row.name}", *(f"--features {f}" for f in row.features)]
+    make = [f"debox runtimes create {row.name}", *(f"--features {word(f)}" for f in row.features)]
     expiry = _expiry_days(row, now)
     if expiry is not None:
         make.append(f"--expires-after {expiry[0]}")

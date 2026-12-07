@@ -773,3 +773,17 @@ def test_foresee_decides_as_ensure_runtime_does(make_d, storage, capsys, case):
     assert what(seen) == does
     assert (ready.row.name, lines) == (seen.runtime, expected)
     assert ready.installed == (*seen.create_with, *seen.install)
+
+
+def test_a_fix_command_with_a_bracketed_feature_is_one_shell_word(make_d, storage):
+    # zsh reads `db[oracle]` as a glob ("no matches found"): it is printed quoted
+    d = make_d(runtimes=RuntimesConfig(auto_install=False))
+    e = refused(lambda: ensure(d, "db[oracle]", "dataset"), "FEATURE_MISSING")
+    assert 'debox runtimes install default dataset "db[oracle]"' in e.hint
+    assert shlex.split(e.hint.rsplit(": ", 1)[1])[4:] == ["dataset", "db[oracle]"]
+
+
+def test_a_make_it_command_with_a_bracketed_feature_is_one_shell_word(make_d, storage):
+    d = make_d(runtimes=RuntimesConfig(auto_create=False))
+    e = refused(lambda: ensure(d, "db[oracle]"), "FEATURE_MISSING")
+    assert shlex.split(e.hint.rsplit("Make it: ", 1)[1])[-2:] == ["--features", "db[oracle]"]

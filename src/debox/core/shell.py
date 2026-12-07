@@ -11,6 +11,12 @@ import shlex
 _EXPANDS_IN_DOUBLE = re.compile(r'["$`\\%]|!(?!=)')
 
 
+def word(value: str) -> str:
+    """`value` as one shell word, quoted only when a shell would treat it specially (zsh:
+    `db[oracle]` is a glob and fails with "no matches found")."""
+    return value if re.fullmatch(r"[A-Za-z0-9_.-]+", value) else quoted(value)
+
+
 def quoted(value: str) -> str:
     """`value` as one shell word. Double quotes when nothing in it expands there: that one
     form works in bash, zsh, cmd.exe and PowerShell. Otherwise single quotes, which cmd.exe

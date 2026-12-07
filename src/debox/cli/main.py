@@ -113,7 +113,16 @@ def _unrecognized(
         near = difflib.get_close_matches(shown.replace("_", "-"), _valid_flags(info), n=1)
         renamed = RENAMED_FLAGS.get((operation, shown.replace("_", "-")))
         near = [renamed] if renamed else near
-    return message, (f"Did you mean `{near[0]}`? " if near else "") + f"Run: {where} --help"
+    hint = f"Run: {where} --help"
+    if not shown and all(not x.startswith("-") for x in extra) and _takes_words(info):
+        hint = f"Positional words go together, before the flags. {hint}"
+    return message, (f"Did you mean `{near[0]}`? " if near else "") + hint
+
+
+def _takes_words(info: OperationInfo | None) -> bool:
+    """Whether the operation has a positional field that takes several words."""
+    fields = describe(info.params_cls) if info is not None else ()
+    return any(f.positional and list_type(f.type) is not None for f in fields)
 
 
 def _globals(parser: argparse.ArgumentParser, *, top: bool) -> None:

@@ -1025,3 +1025,10 @@ def test_the_fake_trash_and_store_gc_answer_like_the_real_ones(storage):
     assert [w["wheel"] for w in real[2]["kept"]] == [YOUNG_WHEEL]
     for real_report, fake_report in zip(*reports, strict=True):
         assert shape(fake_report) == shape(real_report)
+
+
+def test_the_remove_note_quotes_a_bracketed_feature(d, storage):
+    ok(d.dispatch("runtimes.create", name="dev", features=["db[oracle]"]))
+    note = ok(d.dispatch("runtimes.remove", name="dev"))["note"]
+    again = note.split("make it anew: ", 1)[1].split(";")[0]
+    assert shlex.split(again)[-2:] == ["--features", "db[oracle]"]

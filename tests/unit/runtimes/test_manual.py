@@ -304,7 +304,7 @@ def test_failed_env_op_marks_the_runtime_broken(make_d, storage):
     storage.fail["storage.env_add"] = failure("UV_FAILED")
     e = err(d.dispatch("runtimes.create", name="dev", features=["db[oracle]"]), "UV_FAILED")
     assert "fix UV_FAILED" in e.hint  # storage's own fix first
-    assert "kept" in e.hint and "debox runtimes install dev db[oracle]" in e.hint
+    assert "kept" in e.hint and 'debox runtimes install dev "db[oracle]"' in e.hint
     r = row("dev")
     assert (r.status, r.last_error_code) == ("broken", "UV_FAILED")
     assert ok(d.dispatch("artifacts.get", type="runtime", name="dev"))["module"] == "runtimes"
@@ -317,7 +317,7 @@ def test_failed_env_op_marks_the_runtime_broken(make_d, storage):
         ),
         "UV_FAILED",
     )
-    assert "debox runtimes install erp db[oracle] dataset" in e.hint and '["' not in e.hint
+    assert 'debox runtimes install erp "db[oracle]" dataset' in e.hint and '["' not in e.hint
     assert "expiry (5 days) was not set" in e.hint
     # once the cause is gone, installing again finishes it
     del storage.fail["storage.env_add"]

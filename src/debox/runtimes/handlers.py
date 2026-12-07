@@ -18,6 +18,7 @@ from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.names import SEGMENT, is_reserved, slug
 from debox.core.params import Params
+from debox.core.shell import word
 from debox.core.tenant import TenantContext
 from debox.runtime import Handler, HandlerContext, Outcome, Request
 from debox.runtime.planner import debox_version
@@ -56,7 +57,7 @@ def _invalid(message: str, hint: str) -> DeboxError:
 
 def install_command(name: str, features: Sequence[str]) -> str:
     """The command that installs `features` into runtime `name`, as the CLI parses it."""
-    return " ".join(["debox runtimes install", name, *features])
+    return " ".join(["debox runtimes install", name, *map(word, features)])
 
 
 def _expiry(built_at: str | None, days: int | None) -> str | None:

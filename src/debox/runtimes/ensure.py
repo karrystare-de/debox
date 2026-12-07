@@ -41,6 +41,7 @@ from typing import Any, Literal
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.shell import word
 from debox.runtime import HandlerContext
 from debox.runtime.planner import debox_version
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
@@ -405,7 +406,7 @@ def _missing(
         fix = f"Install {'it' if len(todo) == 1 else 'them'}: {install_command(target.name, todo)}"
     else:
         message = f"runtime {target.name} does not exist; it would be made {target.why}"
-        made = ["debox runtimes create", target.name, *(f"--features {f}" for f in todo)]
+        made = ["debox runtimes create", target.name, *(f"--features {word(f)}" for f in todo)]
         fix = f"Make it: {' '.join(made)}"
     if flag == "auto_install":
         why = "auto_install is off in the runtimes config, so a call installs nothing itself."
