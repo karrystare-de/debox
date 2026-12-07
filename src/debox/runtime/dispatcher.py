@@ -741,10 +741,12 @@ class Dispatcher:
                 cursor_id, reason = self._released.get_nowait()
             except queue.Empty:
                 return problems
-            closed = self._cursor_step(cursor_id, None, close=True)
-            if reason is not None and closed.operation != "close_cursor":  # it closed here
+            closed = self._close_open(cursor_id)
+            if closed is None:  # closed already (its last batch, its owner, the session)
+                continue
+            if reason is not None:
                 self._remember(cursor_id, reason)
-            problems += [(cursor_id, issue) for issue in _close_problems(closed)]
+            problems += [(cursor_id, issue) for issue in _problems(closed)]
 
     def _remember(self, cursor_id: str, reason: Issue) -> None:
         with self._lock:
@@ -752,14 +754,29 @@ class Dispatcher:
             while len(self._ended) > ENDED_KEPT:
                 self._ended.popitem(last=False)
 
+    def _close_open(self, cursor_id: str) -> DispatchResult | None:
+        """Close the cursor if it is still open: what its close gave, or None when it was not
+        open (a safe point's close of a cursor that closed meanwhile reports nothing)."""
+        with self._lock:  # a close takes the cursor at once: no second close finishes its run
+            cursor = self._cursors.pop(cursor_id, None)
+        return None if cursor is None else self._step_open(cursor, cursor_id, None, close=True)
+
     def _cursor_step(self, cursor_id: str, size: int | None, close: bool) -> DispatchResult:
         with self._lock:  # a close takes the cursor at once: no second close finishes its run
             cursor = self._cursors.pop(cursor_id, None) if close else self._cursors.get(cursor_id)
-        step = "close_cursor" if close else "next_batch"
         if cursor is None:
             with self._lock:  # why it ended, when its executor said
                 why = self._ended.get(cursor_id) or Issue.from_error(cursor_not_found(cursor_id))
+            step = "close_cursor" if close else "next_batch"
             return DispatchResult(new_id(), step, Status.FAILED, errors=(why,))
+        return self._step_open(cursor, cursor_id, size, close)
+
+    def _step_open(
+        self, cursor: _CursorRun, cursor_id: str, size: int | None, close: bool
+    ) -> DispatchResult:
+        """One step of cursor `cursor`, open when it was looked up (a close has taken it out
+        of the open cursors already, so no second close finishes its run)."""
+        step = "close_cursor" if close else "next_batch"
         if size is not None and (type(size) is not int or size < 1):
             err = _err(
                 ErrorCategory.INVALID_INPUT,
@@ -830,7 +847,8 @@ class Dispatcher:
             open_ids = list(self._cursors)
         for cursor_id in open_ids:
             try:
-                problems += _close_problems(self._cursor_step(cursor_id, None, close=True))
+                closed = self._close_open(cursor_id)
+                problems += _problems(closed) if closed is not None else ()
             except BaseException as exc:  # Ctrl-C: still close the rest, then re-raise
                 interrupted = interrupted or exc
         if interrupted is not None:
@@ -907,11 +925,8 @@ def unexpected(exc: BaseException, operation: str, run_id: str) -> Issue:
     )
 
 
-def _close_problems(closed: DispatchResult) -> tuple[Issue, ...]:
-    """What closing a cursor reported; nothing when it was no longer open (closed already
-    by its last batch, its owner or the session)."""
-    if closed.operation == "close_cursor":  # refused before the executor: nothing was open
-        return ()
+def _problems(closed: DispatchResult) -> tuple[Issue, ...]:
+    """What closing a cursor reported: its errors, then its warnings."""
     return (*closed.errors, *closed.warnings)
 
 

@@ -317,7 +317,7 @@ def test_a_session_collected_inside_a_call_closes_at_the_next_safe_point():
 
 
 def test_a_cursor_released_with_a_reason_says_it_at_its_next_step():
-    """An executor that closes a cursor on its own (a runtime's idle timer) releases it with
+    """An executor that closes a cursor on its own (a runtime's idle watch) releases it with
     the reason: the next safe point closes it, effects applied and run finished, and a later
     step on the id says why it is gone instead of a bare CURSOR_NOT_FOUND."""
     with inline_session(modules=(TALLY,)) as s:
@@ -344,6 +344,18 @@ def test_a_cursor_released_with_a_reason_says_it_at_its_next_step():
         other.close()
         bare = s.dispatcher.next_batch(other.run_id).errors[0]
         assert bare.code == "CURSOR_NOT_FOUND" and bare.message != reason.message
+
+
+def test_a_safe_point_close_learns_whether_the_cursor_was_open():
+    """The closes at a safe point (released cursors, a session closing) close a cursor only
+    if it is still open, and learn whether it was without reading a not-found result."""
+    with inline_session(modules=(TALLY,)) as s:
+        cur = s.tally.fetch_many(n=9, size=2)
+        closed = s.dispatcher._close_open(cur.run_id)
+        assert closed is not None and closed.ok and closed.run_id == cur.run_id
+        assert s.dispatcher._close_open(cur.run_id) is None  # closed already
+        assert s.dispatcher._close_open("01JNEVEROPENED0000000000000") is None
+        cur.close()  # gone already: nothing raised
 
 
 def test_cursor_keeps_its_session_alive():
