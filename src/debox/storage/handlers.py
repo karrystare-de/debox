@@ -29,7 +29,7 @@ _PATH = {
     "positional": True,
     "complete": "scope_path",
 }
-Kind = Literal["folder", "lake", "project"]
+Kind = Literal["folder", "lake", "project", "runtime", "store", "temp"]
 Status = Literal["open", "done", "archived"]
 
 
@@ -59,7 +59,7 @@ class CreateParams(Params):
 
 @dataclass(frozen=True, kw_only=True)
 class ListParams(Params):
-    kind: Literal["folder", "lake", "project", "module"] | None = field(
+    kind: Literal["folder", "lake", "project", "module", "runtime", "store", "temp"] | None = field(
         default=None, metadata={"help": "Only this kind."}
     )
     status: Status | None = field(default=None, metadata={"help": "Only this status."})
@@ -1084,7 +1084,14 @@ def _left_behind(ids: list[str]) -> Issue:
     )
 
 
-ARTIFACT_TYPES = {"folder": "scope", "module": "scope", "project": "project", "lake": "lake"}
+ARTIFACT_TYPES = {
+    "folder": "scope",
+    "module": "scope",
+    "project": "project",
+    "lake": "lake",
+    "runtime": "scope",
+    "store": "scope",
+}  # temp scopes are never artifacts
 
 
 def _registration(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:

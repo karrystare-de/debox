@@ -26,6 +26,8 @@ from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage import projects
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
+    ENV_KINDS,
+    ENV_OWNER,
     LAKE_OWNER,
     LEVELS,
     Cat,
@@ -44,6 +46,7 @@ from debox.storage.scopes import (
     _write_lake_toml,
     busy_error,
     check_classification,
+    check_env_managed,
     check_not_owned,
     check_reserved,
     check_scope,
@@ -140,9 +143,20 @@ def _invalid(message: str, hint: str) -> DeboxError:
     return _err(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
 
-def _whole(cat: Cat, files: Path, scope: str) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+def _whole(
+    cat: Cat, files: Path, scope: str, caller: str | None
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     rows = _subtree(cat, scope)
-    owned = [r for r in rows if r["owner"] and r["kind"] != "lake"]
+    for r in rows:
+        if r["kind"] in ENV_KINDS:
+            check_env_managed(cat, r["name"], "trashing", allowed=caller == ENV_OWNER)
+    owned = [
+        r
+        for r in rows
+        if r["owner"]
+        and r["kind"] != "lake"
+        and not (r["kind"] in ENV_KINDS and r["owner"] == caller)
+    ]
     if owned:
         raise _err(
             ErrorCategory.PERMISSION,
@@ -213,7 +227,7 @@ def trash(
     if rel is None:
         if lake_table:
             raise _invalid("lake_table needs the table's path", "Pass path=TABLE.")
-        src, snapshot, report = _whole(cat, files, scope)
+        src, snapshot, report = _whole(cat, files, scope, caller)
         level = max(snapshot["levels"].values(), key=LEVELS.index)  # strictest inside
         if report.get("unsaved") and not force and not dry_run:
             message, hint = projects.describe_work(report["unsaved"])
@@ -254,6 +268,7 @@ def trash(
                     row, "Only the dataset module drops tables; run: debox dataset drop."
                 )
         else:
+            check_env_managed(cat, name, "trashing", allowed=caller == ENV_OWNER)
             _check_owner(cat, name, caller, "trash")
         if not _there(src):
             raise _not_found(src, rel)

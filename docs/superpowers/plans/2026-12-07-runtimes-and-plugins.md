@@ -638,14 +638,14 @@ fake `vault` and a fake `storage` module).
     scope that is not a project.
   - `ListParams.kind` gains `runtime`, `store` and `temp`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_top_level_create_runtime_refused_with_hint`.
   - `test_runtimes_creates_runtime_and_store`.
   - `test_user_write_into_runtime_refused_env_managed`.
   - `test_project_ops_refuse_runtime`.
   - `test_list_and_show_runtime`.
   - `test_only_runtimes_trashes_runtime`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Add runtime, store and temp scope kinds`.
 
 ### Task 11: Temp scopes, the session sweep, `storage.doctor` and `debox doctor`

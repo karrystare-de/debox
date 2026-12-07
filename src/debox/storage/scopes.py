@@ -23,7 +23,11 @@ from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfi
 SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
 SEGMENT_RULE = "^[a-z0-9][a-z0-9_.-]{0,99}$"
 MAX_DEPTH = 8
-SEALED_KINDS = ("project", "lake")  # hold plain folders only: no child scopes
+SEALED_KINDS = ("project", "lake", "runtime", "store", "temp")  # plain folders only
+RESERVED_KINDS = ("runtime", "store", "temp")  # made by debox itself, never by `storage.create`
+ENV_KINDS = ("runtime", "store")  # written only by the environment operations
+ENV_OWNER = "runtimes"
+STORE_NAME = f"{ENV_OWNER}/store"
 ALIAS = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 RESERVED_ALIASES = frozenset(
     {"main", "memory", "temp", "scratch", "system", "information_schema", "pg_catalog"}
@@ -252,6 +256,61 @@ def check_not_owned(cat: Cat, name: str, caller: str | None, whole_lake_ok: bool
     raise owned_error(row, _owner_hint(row["owner"]) + ".")
 
 
+def check_kind_allowed(kind: str, name: str, caller: str | None) -> None:
+    """Refuse a reserved kind to anyone but its maker, and a runtime or store named wrongly."""
+    if kind not in RESERVED_KINDS:
+        return
+    if kind == "temp":
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "KIND_RESERVED",
+            "temp scopes are made by debox for each runtime call, not with storage.create",
+            "Nothing to create: debox makes one when a runtime call needs it and removes it "
+            "afterwards. Look at them with: debox storage list --kind temp",
+        )
+    if caller != ENV_OWNER:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "KIND_RESERVED",
+            f"{kind} scopes are made by the {ENV_OWNER} module",
+            "Run: debox runtimes create NAME"
+            + (" (the package store is made with the first runtime)" if kind == "store" else ""),
+        )
+    parts = name.split("/")
+    ok = (
+        name == STORE_NAME
+        if kind == "store"
+        else len(parts) == 2 and parts[0] == ENV_OWNER and parts[1] != "store"
+    )
+    if not ok:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_NAME",
+            f"a {kind} scope is named {STORE_NAME if kind == 'store' else ENV_OWNER + '/NAME'}, "
+            f"not {name!r}",
+            f"Create it as {STORE_NAME if kind == 'store' else ENV_OWNER + '/NAME'} "
+            "('store' is taken by the package store).",
+        )
+
+
+def env_managed_error(name: str, action: str) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "ENV_MANAGED",
+        f"{name} is a runtime environment; {action} is not allowed in it",
+        "Its files are changed only by the runtimes operations: debox runtimes --help",
+    )
+
+
+def check_env_managed(cat: Cat, name: str, action: str, *, allowed: bool = False) -> None:
+    """Refuse `action` on `name` inside a runtime or the package store unless `allowed`.
+    Who is allowed is the caller's call: `gate(env_write=True)` is how storage's own
+    environment operations write (Task 13); trash allows the runtimes module."""
+    row = cat.one("SELECT name, kind FROM scopes WHERE name = ?", (deepest_scope(cat, name),))
+    if row and row["kind"] in ENV_KINDS and not allowed:
+        raise env_managed_error(row["name"], action)
+
+
 def check_reserved(
     cat: Cat, files: Path, name: str, caller: str | None, reserved: Mapping[str, str]
 ) -> None:
@@ -358,16 +417,19 @@ def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[P
 
 def gate(
     cat: Cat, tenant: TenantContext, files: Path, scope: str, rel: str, caller: str | None,
-    *, write_path: bool = False,
+    *, write_path: bool = False, env_write: bool = False,
 ) -> tuple[Path, str]:  # fmt: skip
     """The path for `rel` in `scope` and its real name, refused inside an owned scope or
     lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
-    caller) a user scope; modules write into user scopes through write_file/write_parquet."""
+    caller) a user scope; modules write into user scopes through write_file/write_parquet.
+    A runtime or the package store takes writes only with `env_write` (storage's
+    environment operations), from anyone."""
     get(cat, scope)
     path, name = resolve(tenant, files, scope, rel)
     link = _link_on(files, folder(files, scope) / rel)
     if deepest_scope(cat, name) is None:  # e.g. a scope folder linked to files/ itself
         raise _outside(rel, link)
+    check_env_managed(cat, name, "writing", allowed=env_write)
     row = owned_by(cat, name)
     if row and not (write_path and row["owner"] == caller):
         hint = _owner_hint(row["owner"])
@@ -550,6 +612,7 @@ def create(
     """`register(row)` runs for each new scope row (parents first) before the commit; if it
     raises, the rows roll back and the folder is undone."""
     check_scope(name)
+    check_kind_allowed(kind, name, caller)
     wrong = [
         n
         for n, v, k in (
@@ -614,7 +677,7 @@ def create(
                 alias if kind == "lake" else None,
                 classification,
                 purpose,
-                LAKE_OWNER if kind == "lake" else None,
+                LAKE_OWNER if kind == "lake" else ENV_OWNER if kind in ENV_KINDS else None,
                 now,
                 now,
             ),
