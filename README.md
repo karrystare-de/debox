@@ -388,7 +388,10 @@ uv run debox runtimes gc
 - `list`'s `size` is the runtime's folder, its venv included, as `storage.show --size` measures
   it: one walk of each runtime's folder per list (about 0.2 s for 13,000 files, a runtime with
   pyarrow and a database driver). A runtime storage can't measure has none, with a
-  `SIZE_UNKNOWN` warning. `show`'s `recent_runs` are the runs whose history records
+  `SIZE_UNKNOWN` warning. uv installs a package's files as hard links to the store's uv cache
+  where it can, so a file several runtimes share counts once in each runtime's size: the
+  sizes `list`, `remove` and `gc` report can be more than `debox storage gc` then frees (it
+  frees a file only once nothing else links it). `show`'s `recent_runs` are the runs whose history records
   `runtime=NAME`, newest first; `debox runs list --where runtime=NAME --all` lists more.
 - `check` and `test` hold the runtime as a call does, so no change runs meanwhile (one
   removed just before is `RUNTIME_NOT_FOUND`, with close names). A `check` whose self-test did
@@ -423,7 +426,9 @@ uv run debox runtimes gc
   instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
   that are gone (an archived pipeline keeps its runtime, so it can be restored), and the
   package store's wheels no runtime uses once their last fetch is `keep_unused_days` old (the
-  younger ones are listed under `kept`, with their age). It removes each runtime as
+  younger ones are listed under `kept`, with their age). Its `bytes` add up the runtimes' sizes
+  as `list` measures them, hard links once per runtime, so they can overstate what `debox
+  storage gc` frees. It removes each runtime as
   `remove` does, looking at it again as soon as it holds it, so one a call took meanwhile
   stays at once, without waiting for that call. A busy runtime is skipped with a warning
   naming it (exit 5); the next gc tries again.

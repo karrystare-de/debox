@@ -1089,7 +1089,10 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
   what was fetched ahead once that fetch is `keep_unused_days` old, unless a runtime installed
   it meanwhile; the report says so.
 - **list size** costs one `storage.show --size` per runtime, which walks its folder (about
-  0.2 s for 13,000 files on the Windows machine it was built on). A runtime storage can't
+  0.2 s for 13,000 files on the Windows machine it was built on). uv installs files as hard
+  links to the store's cache where it can, and the walk counts a file once per runtime that
+  links it, so `list`'s, `remove`'s and `gc`'s bytes can overstate what `debox storage gc`
+  frees; the README says so. A runtime storage can't
   measure has no size, with `SIZE_UNKNOWN`.
 - **Completion** reads the `runtime` artifacts (`artifacts.find`), not `runtimes.list`, so a
   Tab press never walks the runtimes' folders; a runtime whose artifact is missing
