@@ -13,17 +13,16 @@ a row (rows come first, so nothing will claim it) and the old `temp/inline/` fol
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from debox.contracts import Issue
 from debox.core.errors import ErrorCategory
 from debox.core.ids import new_id
+from debox.core.locks import drop, try_lock, wait_for
 from debox.core.tenant import TenantContext
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
@@ -34,8 +33,6 @@ from debox.storage.scopes import (
     _now,
     not_this_session,
     temp_root,
-    try_lock,
-    unlock,
 )
 
 SESSION = re.compile(r"^[0-9A-Za-z]{1,64}$")  # a session id is a name, never a path
@@ -138,27 +135,25 @@ def release(path: Path) -> None:
         if held[1] > 0:
             return
         del _held[path]
-    _drop(held[0], path)
+    drop(held[0], path)
 
 
 def _take(path: Path, session: str) -> Any:
-    deadline = time.monotonic() + LOCK_WAIT
-    while (fh := _lock(path)) is None:
-        if time.monotonic() >= deadline:
-            raise _err(
-                ErrorCategory.CONFLICT,
-                "SESSION_IN_USE",
-                f"the lock of session {session} is held by another debox process",
-                "Each session sweeps with its own id (its Dispatcher's session_id); open a "
-                "new session if this one was copied from another process.",
-            )
-        time.sleep(0.05)
+    fh = wait_for(lambda: _lock(path), wait_s=LOCK_WAIT)
+    if fh is None:
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "SESSION_IN_USE",
+            f"the lock of session {session} is held by another debox process",
+            "Each session sweeps with its own id (its Dispatcher's session_id); open a "
+            "new session if this one was copied from another process.",
+        )
     return fh
 
 
 def _lock(path: Path) -> Any:
-    """The lock on `path`, or None when someone holds it. The file is checked to still be
-    the one at `path` (a sweep may have removed it meanwhile), else it counts as held."""
+    """The lock on `path`, or None when someone holds it. `try_lock` checks the file is
+    still the one at `path` (a sweep may have removed it meanwhile), else it counts as held."""
     try:
         _ensure_dir(path.parent.parent)  # a user may have deleted the tenant's temp/ folder
         _mkdirs(path.parent.parent, path.parent)
@@ -171,15 +166,6 @@ def _lock(path: Path) -> Any:
             f"Check free disk space and the permissions of {path.parent}, then run the "
             "command again.",
         ) from None
-    if fh is None:
-        return None
-    try:
-        same = os.path.samestat(os.fstat(fh.fileno()), os.stat(path))
-    except OSError:
-        same = False
-    if not same:
-        unlock(fh)
-        return None
     return fh
 
 
@@ -189,19 +175,6 @@ def _ensure_dir(path: Path) -> None:
     if not path.is_dir():
         path.mkdir(mode=0o700, exist_ok=True)
         path.chmod(0o700)  # mkdir's mode is masked by umask
-
-
-def _drop(fh: Any, path: Path) -> None:
-    """Release a lock and remove its file. POSIX removes it while still holding the lock,
-    so no one locks a file that is about to go; Windows cannot remove an open file, so it
-    unlocks first (a file someone opened meanwhile stays, and the next sweep removes it)."""
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            path.unlink()
-    unlock(fh)
-    if os.name == "nt":
-        with contextlib.suppress(OSError):
-            path.unlink()
 
 
 def _held_here(path: Path) -> bool:
@@ -332,7 +305,7 @@ def sweep(
         try:
             drop_all(rows)
         finally:
-            _drop(fh, path)
+            drop(fh, path)
     _remove_stale_locks(tenant, {*groups, session})
     problems += _remove_leftovers(cat, tenant)
     report = {"discarded": discarded, "left": left, "sessions_gone": gone}
@@ -373,7 +346,7 @@ def _remove_stale_locks(tenant: TenantContext, known: set[str]) -> None:
             continue
         fh = _lock(path)
         if fh is not None:
-            _drop(fh, path)
+            drop(fh, path)
 
 
 def failed(cat: Cat, tenant: TenantContext) -> list[dict[str, Any]]:

@@ -104,6 +104,15 @@ def test_value_path_refuses_a_drive_name_and_a_link_out_of_temp(tmp_path):
         value_path(temp, "link")
 
 
+def test_value_path_refuses_a_nul_byte_before_it_resolves(tmp_path):
+    from debox.runtime.values import value_path
+
+    for bad in ("a" + chr(0) + "b.arrow", chr(0)):  # resolve() would raise ValueError on these
+        with pytest.raises(DeboxError) as e:
+            value_path(tmp_path, bad)
+        assert e.value.code == "VALUE_NOT_IN_TEMP" and e.value.hint
+
+
 def test_value_path_resolves_a_plain_name_inside_temp(tmp_path):
     from debox.runtime.values import value_path
 

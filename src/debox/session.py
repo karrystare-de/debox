@@ -12,14 +12,21 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from debox import modules
-from debox.api import Cursor, Facade, checked, facade_for, wrap
+from debox.api import Cursor, Facade, checked, facade_for, facade_groups, wrap
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import describe
 from debox.core.tenant import TenantContext, check_name, debox_home, resolve_tenant, tenant_statuses
-from debox.runtime import Dispatcher, ModuleSpec, NullRunStore, OperationInfo, operation_info
+from debox.runtime import (
+    Dispatcher,
+    ModuleSpec,
+    NullRunStore,
+    OperationInfo,
+    close_dropped,
+    operation_info,
+)
 
 log = logging.getLogger("debox.session")
 
@@ -78,6 +85,12 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         for x in (r["name"], r["id"])
     ],
     "artifact_type": lambda values, prefix: _artifact_types(),
+    # from the artifacts, not runtimes.list, which measures every runtime's folder
+    "runtime": lambda values, prefix: sorted(
+        r["name"]
+        for r in _report("artifacts.find", values, type="runtime", limit=500).get("artifacts", [])
+    ),
+    "operation": lambda values, prefix: [o.name for o in operations()],
     "trash": lambda values, prefix: [
         r["trash_id"]
         for r in _report("storage.trash_list", values).get("trash", [])
@@ -152,11 +165,6 @@ def operations() -> list[OperationInfo]:
     )
 
 
-def _close(dispatcher: Dispatcher) -> None:
-    for issue in dispatcher.close():
-        log.warning("%s: %s", issue.code, issue.message)
-
-
 class Session:
     """Runs operations for one tenant (or none: then only tenant commands work).
 
@@ -191,13 +199,18 @@ class Session:
         history = next((s.run_store for s in specs if s.run_store), None)
         store = history(context) if history and context and record else NullRunStore()
         self.dispatcher = Dispatcher(context, configs, store)
-        # closes the dispatcher when a session not used with `with` is dropped
-        self._finalizer = weakref.finalize(self, _close, self.dispatcher)
-        self._facades: dict[str, Facade] = {}
+        # closes the dispatcher when a session not used with `with` is dropped; never inside
+        # another session's call, where the cyclic GC can run it (close_dropped)
+        self._finalizer = weakref.finalize(self, close_dropped, self.dispatcher)
+        # A facade's methods hold the session (they call self.run): the session holds its
+        # facades weakly, built on first use, so it is in no reference cycle and goes as soon
+        # as nothing names it (a cursor names it while it is open).
+        self._groups: dict[str, ModuleSpec] = {}
+        self._facades: weakref.WeakValueDictionary[str, Facade] = weakref.WeakValueDictionary()
         for spec in specs:
             self.dispatcher.register(spec)
-            facades = facade_for(spec, self.run)
-            clash = sorted(set(facades) & set(dir(Session)))
+            groups = facade_groups(spec)
+            clash = sorted(set(groups) & set(dir(Session)))
             if clash:
                 raise DeboxError(
                     ErrorCategory.INTERNAL,
@@ -205,7 +218,7 @@ class Session:
                     f"command group {clash[0]!r} of module {spec.name!r} hides a Session attribute",
                     f"Rename the `{clash[0]}.*` operations.",
                 )
-            self._facades.update(facades)
+            self._groups.update(dict.fromkeys(groups, spec))
         self._ops: dict[str, OperationInfo] = {o.name: o for o in self.dispatcher.operations()}
         self._sweeps = sweep  # completion opens sessions that leave the sweep to the next one
         self._sweep(closing=False)
@@ -258,28 +271,36 @@ class Session:
                         "pass the name instead.",
                     )
                 out[key] = resolve(self, fields[key].complete)
+        for f in fields.values():  # explain's params: resolved as the operation's own call
+            inner, of = out.get(f.name), out.get(f.params_of or "")
+            if f.params_of and isinstance(inner, Mapping) and isinstance(of, str):
+                out[f.name] = self._shortcuts(of, dict(inner))
         return out
 
     # -- facades and lifecycle --------------------------------------------------------
 
     def __getattr__(self, name: str) -> Facade:
-        facades = self.__dict__.get("_facades", {})
-        if name in facades:
-            return facades[name]
-        near = difflib.get_close_matches(name, list(facades), n=1)
+        groups: dict[str, ModuleSpec] = self.__dict__.get("_groups", {})
+        if name in groups:
+            facades = self.__dict__["_facades"]
+            facade = facades.get(name)
+            if facade is None:
+                facade = facades[name] = facade_for(groups[name], self.run)[name]
+            return facade
+        near = difflib.get_close_matches(name, list(groups), n=1)
         raise AttributeError(
             f"session has no {name!r}"
             + (f"; did you mean {near[0]!r}?" if near else "")
-            + f" (groups: {', '.join(sorted(facades))})"
+            + f" (groups: {', '.join(sorted(groups))})"
         )
 
     def __dir__(self) -> list[str]:
-        return [*super().__dir__(), *self._facades]
+        return [*super().__dir__(), *self._groups]
 
     def __repr__(self) -> str:
         t = self.context
         where = f"tenant={t.name!r}, environment={t.environment!r}" if t else "no tenant"
-        return f"<debox session: {where}; groups: {', '.join(sorted(self._facades))}>"
+        return f"<debox session: {where}; groups: {', '.join(sorted(self._groups))}>"
 
     def close(self) -> None:
         """Close open cursors (their effects are applied), discard this session's temp
@@ -292,7 +313,9 @@ class Session:
                 log.warning("%s: %s", issue.code, issue.message)
             self._sweep(closing=True)
         finally:
-            self._finalizer()
+            if self._finalizer.detach() is not None:  # closed here and now, even in a call
+                for issue in self.dispatcher.close():
+                    log.warning("%s: %s", issue.code, issue.message)
 
     def _sweep(self, closing: bool) -> None:
         """Discard the temp scopes of sessions that are gone, and this session's own when

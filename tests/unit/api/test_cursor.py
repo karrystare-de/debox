@@ -13,7 +13,7 @@ import pytest
 
 import debox_echo
 from debox.api import Cursor, OperationError
-from debox.contracts import Status
+from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.runtime import FetchConfig, FetchHandler, Handler, ModuleSpec, Outcome, Request
@@ -226,6 +226,33 @@ def temps_of(s) -> list:
     return list(folder.iterdir()) if folder.exists() else []
 
 
+def batch_files(s) -> set[str]:
+    (scope,) = temps_of(s)
+    return {p.name for p in scope.glob("value-*.arrow")}
+
+
+def test_a_released_batch_has_its_file_removed_at_the_next_step():
+    """A long cursor does not fill the disk: once a batch's table is released its file goes,
+    at the cursor's next step (a finalizer only queues it, never removes it there)."""
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        cur = s.echo.fetch_many(n=40, size=2)
+        seen = batch_files(s)
+        assert len(seen) == 1
+        for _ in range(5):
+            cur.fetch_many()  # the cursor lets go of the batch before it
+            gc.collect()
+            files = batch_files(s)
+            assert len(files) == 2, files  # the released one is still there until a step
+            seen |= files
+        assert len(seen) == 6  # one file per batch, each gone a step after its release
+        held = cur.to_arrow()  # a batch still used keeps its file
+        cur.fetch_many()
+        cur.fetch_many()
+        assert ids(held) == [10, 11] and len(batch_files(s)) == 3
+        cur.close()
+        assert temps_of(s) == []
+
+
 def test_gc_close_waits_for_the_next_top_level_call():
     with inline_session(modules=(TALLY,)) as s:
         cur = s.tally.fetch_many(n=9, size=2)
@@ -246,6 +273,89 @@ def test_gc_close_waits_for_the_next_top_level_call():
         assert shown["status"] == "success"
         assert NOTES == ["opened 9"] and EVENTS == ["closed"]
         assert temps_of(s) == []
+
+
+def test_a_dropped_session_closes_when_dropped_not_inside_another_sessions_call():
+    """A session nobody names, dropped with its open cursor, closes right where it is dropped
+    (it is in no reference cycle), never later inside another session's call when the cyclic
+    GC happens to run there (the probe from the PR 4.2 review)."""
+    with inline_session(modules=(TALLY,)) as a:
+        gc.disable()  # only a collection inside a's call could free a cycle
+        try:
+            cur = inline_session(modules=(TALLY,)).tally.fetch_many(n=9, size=2)
+            run_id = cur.run_id
+            del cur  # the cursor and its session go here, outside any call
+            assert NOTES == ["opened 9"] and EVENTS == ["closed"]
+            inside = a.dispatch("tally.collect", run_id=run_id)
+        finally:
+            gc.enable()
+        assert inside.ok, inside.errors
+        assert dict(inside.report) == {"status": "success", "notes": 1}  # nothing new inside
+
+
+def test_a_session_collected_inside_a_call_closes_at_the_next_safe_point():
+    """A session caught in a reference cycle is freed by the cyclic GC, which may run in the
+    middle of another session's call: it is closed at the next top-level call instead."""
+    with inline_session(modules=(TALLY,)) as a:
+        b = inline_session(modules=(TALLY,))
+        cur = b.tally.fetch_many(n=9, size=2)
+        run_id = cur.run_id
+        gc.disable()
+        try:
+            holder: list = [b, cur]
+            holder.append(holder)  # a cycle: only the cyclic GC frees it
+            del b, cur, holder
+            inside = a.dispatch("tally.collect", run_id=run_id)
+        finally:
+            gc.enable()
+        assert inside.ok, inside.errors
+        assert dict(inside.report) == {"status": "running", "notes": 0}  # nothing ran inside
+        assert NOTES == []
+        shown = run_of(a, run_id)  # a's next call closes b first
+        assert shown["status"] == "success"
+        assert NOTES == ["opened 9"] and EVENTS == ["closed"]
+
+
+def test_a_cursor_released_with_a_reason_says_it_at_its_next_step():
+    """An executor that closes a cursor on its own (a runtime's idle watch) releases it with
+    the reason: the next safe point closes it, effects applied and run finished, and a later
+    step on the id says why it is gone instead of a bare CURSOR_NOT_FOUND."""
+    with inline_session(modules=(TALLY,)) as s:
+        cur = s.tally.fetch_many(n=9, size=2)
+        reason = Issue(
+            "CURSOR_NOT_FOUND",
+            f"cursor {cur.run_id} was closed: it got no request for a while",
+            "Open a new one.",
+            ErrorCategory.NOT_FOUND,
+        )
+        s.dispatcher.release_cursor(cur.run_id, reason)
+        assert NOTES == []  # only queued
+        with pytest.raises(OperationError) as e:
+            cur.fetch_many()  # its safe point closes the cursor, then the step says why
+        assert (e.value.code, e.value.message, e.value.hint) == (
+            reason.code,
+            reason.message,
+            reason.hint,
+        )
+        assert NOTES == ["opened 9"] and EVENTS == ["closed"]
+        assert run_of(s, cur.run_id)["status"] == "success"
+        cur.close()  # gone already: nothing to close, nothing raised
+        other = s.tally.fetch_many(n=9, size=2)  # a cursor closed without a reason
+        other.close()
+        bare = s.dispatcher.next_batch(other.run_id).errors[0]
+        assert bare.code == "CURSOR_NOT_FOUND" and bare.message != reason.message
+
+
+def test_a_safe_point_close_learns_whether_the_cursor_was_open():
+    """The closes at a safe point (released cursors, a session closing) close a cursor only
+    if it is still open, and learn whether it was without reading a not-found result."""
+    with inline_session(modules=(TALLY,)) as s:
+        cur = s.tally.fetch_many(n=9, size=2)
+        closed = s.dispatcher._close_open(cur.run_id)
+        assert closed is not None and closed.ok and closed.run_id == cur.run_id
+        assert s.dispatcher._close_open(cur.run_id) is None  # closed already
+        assert s.dispatcher._close_open("01JNEVEROPENED0000000000000") is None
+        cur.close()  # gone already: nothing raised
 
 
 def test_cursor_keeps_its_session_alive():

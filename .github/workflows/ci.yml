@@ -118,6 +118,5 @@ jobs:
           enable-cache: true
       - name: Install pinned environment
         run: uv sync --locked --all-packages --all-extras
-      # pytest exits 5 when nothing is collected; the first e2e test lands in a later task.
       - name: End-to-end tests
-        run: uv run pytest -m e2e || [ $? -eq 5 ]
+        run: uv run pytest -m e2e

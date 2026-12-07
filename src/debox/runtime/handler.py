@@ -84,6 +84,10 @@ class Outcome:
     # set by an executor only: the id of the cursor this call left open (fetch_many). The
     # Dispatcher finishes the call's run when the cursor closes, not when the call returns.
     cursor: str | None = None
+    # set by an executor only: how it ran the call, under `EXECUTOR_HISTORY_KEYS` (the runtime,
+    # what was installed for it, its ticket's id). The Dispatcher adds these to the report
+    # under keys the handler's report does not use, and run history keeps them.
+    execution: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
 
 @dataclass(frozen=True)

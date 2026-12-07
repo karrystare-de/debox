@@ -31,7 +31,12 @@ class Executor(Protocol):
     `Outcome.cursor` set to the cursor's id, the call's run id, while the cursor stays open.
     Each next step returns its batch the same way; the step that closes the cursor (it ran
     out of rows, or `close_cursor`) returns the final outcome, effects applied, with
-    `cursor` None. An unknown id raises CURSOR_NOT_FOUND (`cursor_not_found`)."""
+    `cursor` None. An unknown id raises CURSOR_NOT_FOUND (`cursor_not_found`).
+
+    A failed step whose `cursor` is still set leaves the cursor open for main's Dispatcher
+    to close. An executor that ends a cursor on its own (a runtime's idle watch) never
+    applies its effects there: it hands the id, with why, to `Dispatcher.release_cursor`,
+    and the Dispatcher closes it through `close_cursor` at its next safe point."""
 
     def execute(self, call: RuntimeCall) -> Outcome:
         """Plan the call, run it with only what its ticket grants, and apply its effects."""
@@ -56,5 +61,6 @@ def cursor_not_found(cursor_id: str) -> DeboxError:
         "CURSOR_NOT_FOUND",
         f"no open cursor {cursor_id!r}",
         "Open one with <module>.fetch_many. A cursor closes when it runs out of rows, when "
-        "it is closed and when its session ends.",
+        "it is closed, when its session ends, and in a runtime when it gets no request for "
+        "cursor_idle_s (the runtimes config, 600 s by default).",
     )

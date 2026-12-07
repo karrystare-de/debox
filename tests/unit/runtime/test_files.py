@@ -343,6 +343,14 @@ def test_download_targets_dry_run_defers_nothing():
         p = planner(**kw)
         assert p.download_targets(target, classification="internal") == ""
         assert p.finish().deferred == ()
+    # explain names the folder write it leaves out; a call that is a dry run itself has none
+    p = planner(explain=True)
+    p.download_targets(FileTarget(to_scope="raw"), classification="internal")
+    ((grant, under),) = [(g.call, g.path_under) for g in p.finish().would_defer]
+    assert (grant.operation, grant.params["scope"], under) == ("storage.write_file", "raw", "")
+    p = planner(explain=True)
+    p.download_targets(FileTarget(to_scope="raw", dry_run=True), classification="internal")
+    assert p.finish().would_defer == ()
     # the scope is still checked
     with pytest.raises(DeboxError) as e:
         planner(dry_run=True).download_targets(

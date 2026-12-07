@@ -36,6 +36,17 @@ def test_echo_runs_through_the_ticket_path():
         assert s.echo.register(name="r1")["deferred"] is True
 
 
+def test_a_cursor_source_that_registers_defers_it_to_its_close():
+    """`register` makes the source register an artifact when it opens: the plan defers that
+    write, so it is applied once, when the cursor closes."""
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        cur = s.echo.fetch_many(n=6, size=2, register="early")
+        cur.fetch_many()
+        assert list(s.artifacts.find(type="echo")) == []  # deferred until it closes
+        cur.close()
+        assert [a["name"] for a in s.artifacts.find(type="echo")] == ["early"]
+
+
 def test_plugin_tests_get_a_temporary_home(tmp_path):
     # The root conftest.py gives plugin tests the same isolation as tests/.
     assert Path(os.environ["DEBOX_HOME"]).is_relative_to(tmp_path)
@@ -56,3 +67,16 @@ def test_env_reports_variable_names_never_values():
         names = s.echo.env()["names"]
     assert names == sorted(names) and "DEBOX_HOME" in names
     assert os.environ["DEBOX_HOME"] not in str(names)
+
+
+def test_token_reports_its_length_and_no_run_keeps_the_token():
+    """echo.token takes a secret param: it travels in the ticket, and the run history keeps
+    it redacted (the end-to-end test looks for it on disk after a real runtime call)."""
+    marker = "ECHO-T0KEN-MARKER-7"
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        assert s.echo.token(token=marker) == {"length": len(marker)}
+        (run,) = [r for r in s.runs.list(all=True) if r["operation"] == "echo.token"]
+        shown = s.runs.show(run_id=run["run_id"])
+    assert marker not in repr(shown) and marker not in repr(run)
+    home = Path(os.environ["DEBOX_HOME"])
+    assert not [p for p in home.rglob("*") if p.is_file() and marker.encode() in p.read_bytes()]

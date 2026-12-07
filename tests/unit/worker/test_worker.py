@@ -10,6 +10,8 @@ import contextlib
 import io
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 from importlib.metadata import version
@@ -26,6 +28,7 @@ from tests.unit.worker.worker_helpers import (
     make_ticket,
 )
 
+from debox.cli.main import PREFIX, build_parser
 from debox.contracts import (
     Answer,
     BatchRequest,
@@ -36,10 +39,13 @@ from debox.contracts import (
     Status,
 )
 from debox.core.errors import DeboxError
+from debox.core.params import parse
 from debox.runtime import channel as channel_module
+from debox.runtime import planner as planner_module
 from debox.runtime.channel import WorkerChannel, write_frame
 from debox.runtime.planner import debox_version
 from debox.runtime.values import read_value
+from debox.session import operations
 from debox.worker import __main__ as worker_main
 
 
@@ -93,15 +99,41 @@ def test_worker_stale_debox_version(tmp_path, changes):
     assert "debox runtimes reset NAME" in error["hint"]
 
 
-def test_worker_missing_plugin_version_hints_the_install_command(tmp_path):
+def test_a_plugin_main_has_and_the_runtime_lacks_is_not_installed(tmp_path, monkeypatch):
+    """Main has debox-nope 1.0.0, so its planner names it in the ticket; the runtime has no
+    such plugin: installing it is the fix, not a rebuild (RUNTIME_STALE)."""
+    found = planner_module.version
+
+    def main_has_nope(dist: str) -> str:
+        return "1.0.0" if dist == "debox-nope" else found(dist)
+
+    monkeypatch.setattr(planner_module, "version", main_has_nope)
+    versions = planner_module._plugin_versions("nope.say")
+    assert versions == {"nope": "1.0.0"}
     w = Worker(tmp_path)
     try:
-        result = w.run(make_ticket(tmp_path, plugin_versions={"nope": "1.0.0"}, runtime="default"))
+        ticket = make_ticket(
+            tmp_path, operation="nope.say", plugin_versions=versions, runtime="default"
+        )
+        result = w.run(ticket)
     finally:
         w.close()
     (error,) = errors_of(result)
-    assert error["code"] == "RUNTIME_STALE" and "debox-nope none" in error["message"]
+    assert error["code"] == "PLUGIN_NOT_INSTALLED" and "debox-nope" in error["message"]
     assert "debox runtimes install default nope" in error["hint"]  # not a reset
+    p = install_command(error["hint"])
+    assert (p.name, p.features) == ("default", ("nope",))  # one word per feature
+
+
+def install_command(hint: str):
+    """The params the real CLI reads from the `debox runtimes install ...` command in a
+    hint: the command the hint names must be one the CLI takes as it is written."""
+    m = re.search(r"debox (runtimes install [^.]+)", hint)
+    assert m, hint
+    args, extra = build_parser(operations()).parse_known_args(shlex.split(m[1]))
+    assert not extra and args.info.name == "runtimes.install", (extra, m[1])
+    raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+    return parse(args.info.params_cls, raw, from_cli=True)
 
 
 def test_worker_matches_its_plugin_versions(worker, tmp_path):
@@ -176,10 +208,12 @@ def test_ticket_never_written_to_disk(worker, tmp_path):
 
 
 def test_worker_unknown_plugin_is_a_hinted_error(worker, tmp_path):
-    result = worker.run(make_ticket(tmp_path, operation="nope.say"))
+    result = worker.run(make_ticket(tmp_path, operation="nope.say", runtime="default"))
     (error,) = errors_of(result)
     assert error["code"] == "PLUGIN_NOT_INSTALLED"
     assert "debox-nope" in error["message"] and "debox runtimes install" in error["hint"]
+    p = install_command(error["hint"])  # the runtimes module's own CLI syntax
+    assert (p.name, p.features) == ("default", ("nope",))
 
 
 def test_worker_reads_value_in_only_from_temp(worker, tmp_path):
@@ -366,3 +400,96 @@ def test_import_name_is_the_one_matching_the_distribution(monkeypatch):
     assert names["duckdb"] == ["duckdb"]
     assert sorted(names["pyyaml"]) == ["_yaml", "yaml"]  # no match: all of them
     assert sorted(names["protobuf"]) == ["google", "other"]
+
+
+# -- serve, --debug and stderr --------------------------------------------------------------
+
+BOOM = '''
+from dataclasses import dataclass
+
+from debox.core.config import ModuleConfig
+from debox.core.params import Params
+from debox.runtime import Handler, ModuleSpec, Outcome
+
+
+@dataclass(frozen=True, kw_only=True)
+class GoParams(Params):
+    pass
+
+
+class Go(Handler):
+    """Fail with a bug whose message holds a secret."""
+
+    name = "boom.go"
+    module = "boom"
+    params_cls = GoParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    def on_handle(self, request):
+        raise RuntimeError("password=TICKET-SECRET-9c4e")
+
+
+MODULE = ModuleSpec("boom", ModuleConfig, (Go,))
+'''
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_debug_prints_where_a_bug_happened_and_never_its_message(tmp_path, debug):
+    """A worker's environment has no DEBOX_* variable: main passes --debug when it runs
+    with DEBOX_DEBUG=1, and the worker then prints the trace (file:line only)."""
+    (tmp_path / "debox_boom").mkdir()
+    (tmp_path / "debox_boom" / "__init__.py").write_text(BOOM, encoding="utf-8")
+    w = Worker(tmp_path, ("-m", "debox.worker", *(["--debug"] if debug else [])))
+    try:
+        result = w.run(make_ticket(tmp_path, operation="boom.go", params={}, features=()))
+        (e,) = errors_of(result)
+        assert e["code"] == "UNEXPECTED_ERROR"
+    finally:
+        w.close()
+    err = w.err_path.read_text(encoding="utf-8", errors="replace")
+    assert ("debox: RuntimeError in boom.go" in err) is debug
+    assert SECRET not in err and "password" not in err
+
+
+def test_serve_answers_a_ticket_over_any_pair_of_streams(tmp_path):
+    """`serve` is the worker loop without the process set-up, so a test can run the real
+    worker code on a thread (the runtime executor's fake process does)."""
+    ticket = make_ticket(tmp_path)
+    to_worker = io.BytesIO()
+    write_frame(to_worker, "ticket", ticket.to_bytes())
+    to_worker.seek(0)
+
+    class Kept(io.BytesIO):
+        def close(self) -> None:  # the worker closes its end: keep the bytes readable
+            self.flush()
+
+    out = Kept()
+    assert worker_main.serve(to_worker, out) == worker_main.EXIT_OK
+    out.seek(0)
+    channel = WorkerChannel(_Done(out))
+    channel._ticket_id = ticket.ticket_id
+    got = channel.receive()
+    assert isinstance(got, RuntimeResult) and got.outcome["report"] == {"text": "hi"}
+
+
+def test_serve_without_a_whole_ticket_says_why_and_exits_2(capsys):
+    assert worker_main.serve(io.BytesIO(b"DBX"), io.BytesIO()) == worker_main.EXIT_NO_TICKET
+    assert "NO_TICKET" in capsys.readouterr().err
+
+
+class _Done:
+    """A worker that has exited, its output `stdout`."""
+
+    def __init__(self, stdout) -> None:
+        self.stdin = None
+        self.stdout = stdout
+
+    def wait(self, timeout=None) -> int:
+        return 0
+
+    def poll(self) -> int:
+        return 0
+
+    def kill(self) -> None:
+        pass

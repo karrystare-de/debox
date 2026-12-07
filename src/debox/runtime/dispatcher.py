@@ -20,17 +20,24 @@
   cursor closes. `next_batch` and `close_cursor` go to the executor and are not runs of their
   own; the step that closes the cursor finishes its run (status, `rows`, `batches`). A cursor
   its owner dropped (`release_cursor`, from a finalizer) is closed at the next safe point: a
-  top-level dispatch, `next_batch`, `close_cursor` or `close()`, never inside the GC.
+  top-level dispatch, `next_batch`, `close_cursor` or `close()`, never inside the GC. An
+  executor that ends a cursor on its own (a runtime's idle watch) releases it the same way,
+  with the reason, which a later step on that id gets instead of a bare CURSOR_NOT_FOUND.
 - `close()` closes open cursors (their effects are applied and their runs finished), then the
   executor, then shuts down every handler whose init ran, newest first.
 - A `child_only` operation (storage's temp scopes) runs only as a child dispatch, or for the
   session itself through `session_call`; a top-level call is refused with CHILD_ONLY.
 - `in_call()` says whether any Dispatcher is running a call on this thread: a finalizer that
   would dispatch (a released value's temp scope) waits for a safe point while it is true.
+- `close_dropped(dispatcher)` closes a Dispatcher whose session was dropped (a finalizer): at
+  once outside any call on main's thread, else at the next top-level dispatch of any
+  Dispatcher (or when the process exits), never inside another session's call or on another
+  thread when the cyclic GC runs there.
 """
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import difflib
 import logging
@@ -39,6 +46,7 @@ import queue
 import sys
 import threading
 import traceback
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -69,6 +77,11 @@ MAX_DEPTH = 8  # child dispatch nesting; deeper means a cycle
 SAFETY_TIERS = ("S0", "S1", "S2")
 RUNS_IN = ("main", "runtime")
 SESSION_CALLER = "session"  # the caller of what a session runs for itself (its temp sweep)
+# what run history keeps of every call an executor ran, on top of its handler's own keys: the
+# runtime it ran in, what was installed for it, and its ticket's id (never the ticket itself)
+EXECUTOR_HISTORY_KEYS = ("runtime", "installed", "ticket_id")
+HISTORY_TEXT_MAX = 200  # run history keeps text up to this long (reports can quote much more)
+ENDED_KEPT = 256  # why released cursors ended: kept for this many, newest first
 # calls running on this thread, in any Dispatcher: a finalizer can run in the middle of one
 # (even inside a catalog transaction), so it must not dispatch while this is above zero
 _IN_CALL: ContextVar[int] = ContextVar("debox-in-call", default=0)
@@ -77,6 +90,56 @@ _IN_CALL: ContextVar[int] = ContextVar("debox-in-call", default=0)
 def in_call() -> bool:
     """Whether a Dispatcher is running a call (or a cursor step) on this thread."""
     return _IN_CALL.get() > 0
+
+
+_DEBUG = threading.Event()  # set by `python -m debox.worker --debug`
+
+
+def debugging() -> bool:
+    """Whether a bug prints where it happened on stderr: DEBOX_DEBUG=1, or a worker started
+    with --debug (a worker's clean environment has no DEBOX_* variable: main passes the flag
+    when it runs with DEBOX_DEBUG=1)."""
+    return _DEBUG.is_set() or os.environ.get("DEBOX_DEBUG") == "1"
+
+
+def debug_on() -> None:
+    """Print where bugs happen from now on, in this process (`--debug`)."""
+    _DEBUG.set()
+
+
+# dispatchers whose session was dropped in the middle of a call, or on a thread other than
+# main's: closing one there would apply its cursors' effects and shut its handlers down
+# inside that call, or stall a helper thread
+_ORPHANS: queue.SimpleQueue[Dispatcher] = queue.SimpleQueue()
+
+
+def close_dropped(dispatcher: Dispatcher) -> None:
+    """Close a Dispatcher whose owner was dropped (call it from a finalizer): now when no call
+    runs on this thread and it is main's, else at the next top-level dispatch, or when the
+    process exits. The cyclic GC can run on a debox helper thread (a stderr copier), which a
+    cursor's close could stall for as long as the source takes."""
+    if in_call() or threading.current_thread() is not threading.main_thread():
+        _ORPHANS.put(dispatcher)
+    else:
+        _close_quietly(dispatcher)
+
+
+def _close_orphans() -> None:
+    while True:
+        try:
+            dispatcher = _ORPHANS.get_nowait()
+        except queue.Empty:
+            return
+        _close_quietly(dispatcher)
+
+
+def _close_quietly(dispatcher: Dispatcher) -> None:
+    """Close and log what closing reported: nobody is left to return it to."""
+    for issue in dispatcher.close():
+        log.warning("%s: %s", issue.code, issue.message)
+
+
+atexit.register(_close_orphans)
 
 
 class RunStore(Protocol):
@@ -161,6 +224,7 @@ class _CursorRun:
     operation: str
     history_keys: tuple[str, ...]
     record: bool
+    execution: Mapping[str, Any]  # how the executor ran the call that opened it
 
 
 def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
@@ -209,8 +273,10 @@ class Dispatcher:
         self._started: list[Handler] = []  # every handler whose init ran, in start order
         self._failed: dict[str, Handler] = {}  # last failed init per operation
         self._cursors: dict[str, _CursorRun] = {}  # open cursors (fetch_many) by id
-        # cursors their owner dropped, closed at the next safe point (a finalizer only queues)
-        self._released: queue.SimpleQueue[str] = queue.SimpleQueue()
+        # cursors their owner dropped (or their executor ended), closed at the next safe
+        # point (a finalizer only queues), with why when the executor gave a reason
+        self._released: queue.SimpleQueue[tuple[str, Issue | None]] = queue.SimpleQueue()
+        self._ended: OrderedDict[str, Issue] = OrderedDict()  # why: what a later step gets
         self._runs: ContextVar[tuple[str, ...]] = ContextVar(f"debox-runs-{id(self)}", default=())
         self._closed = False
 
@@ -353,6 +419,8 @@ class Dispatcher:
         the context a handler was given) sets one, and nothing public makes a context for
         another module, so a caller cannot be forged from outside a handler."""
         if self._grants is None and not self._runs.get():  # top level: a safe point
+            if not in_call():  # another dispatcher's call is not one
+                _close_orphans()
             self._drain()
         return self._dispatch(operation, value, None, None, from_cli, raw)
 
@@ -428,14 +496,16 @@ class Dispatcher:
             executed = cls.runs_in == "runtime" and self._grants is None
             if executed and cls.opens_cursor:
                 outcome = _cursor_outcome(outcome, outcome.cursor or run_id)
-            result = _result(run_id, operation, outcome)
+            execution = _execution(outcome) if executed else {}
+            result = _result(run_id, operation, outcome, execution)
+            keys = cls.history_keys
             if executed and outcome.cursor is not None:  # its run goes on until it closes
                 with self._lock:
                     self._cursors[outcome.cursor] = _CursorRun(
-                        run_id, operation, cls.history_keys, record
+                        run_id, operation, keys, record, execution
                     )
             elif record:
-                note = self._finish(result, cls.history_keys) or note
+                note = self._finish(result, keys, execution) or note
             if note:
                 result = dataclasses.replace(result, warnings=(*result.warnings, note))
             return result
@@ -621,8 +691,13 @@ class Dispatcher:
             return None
         return self._record("imported", [dict(r) for r in records], parent_run_id)
 
-    def _finish(self, result: DispatchResult, history_keys: tuple[str, ...]) -> Issue | None:
-        kept = _for_history(result, history_keys)
+    def _finish(
+        self,
+        result: DispatchResult,
+        history_keys: tuple[str, ...],
+        execution: Mapping[str, Any],
+    ) -> Issue | None:
+        kept = _for_history(result, history_keys, execution)
         failed = self._record("finished", kept)
         if failed:  # once more: a short lock should not leave the row `running`
             failed = self._record("finished", kept)
@@ -643,18 +718,20 @@ class Dispatcher:
         self._drain()
         return self._cursor_step(cursor_id, None, close=True)
 
-    def release_cursor(self, cursor_id: str) -> None:
-        """A cursor's owner dropped it: close it at the next safe point (a top-level
-        dispatch, `next_batch`, `close_cursor` or `close()`). Only queues the id, so it is
-        safe in a finalizer, which can run in the middle of anything (the cyclic GC)."""
-        self._released.put(cursor_id)
+    def release_cursor(self, cursor_id: str, reason: Issue | None = None) -> None:
+        """A cursor's owner dropped it, or its executor ended it on its own: close it at the
+        next safe point (a top-level dispatch, `next_batch`, `close_cursor` or `close()`).
+        Only queues the id, so it is safe in a finalizer, which can run in the middle of
+        anything (the cyclic GC), and on any thread (a runtime's idle watch). `reason` (a
+        CURSOR_NOT_FOUND issue saying why) is what a later step on the id gets."""
+        self._released.put((cursor_id, reason))
 
     def _drain(self) -> None:
         """Close the cursors released since the last safe point; log what their closes
         reported (codes and safe messages: there is no caller to return them to)."""
         for cursor_id, issue in self._close_released():
             log.warning(
-                "dropped cursor %s closed with %s: %s; see: debox runs show %s",
+                "released cursor %s closed with %s: %s; see: debox runs show %s",
                 cursor_id,
                 issue.code,
                 issue.message,
@@ -665,19 +742,45 @@ class Dispatcher:
         problems: list[tuple[str, Issue]] = []
         while True:
             try:
-                cursor_id = self._released.get_nowait()
+                cursor_id, reason = self._released.get_nowait()
             except queue.Empty:
                 return problems
-            closed = self._cursor_step(cursor_id, None, close=True)
-            problems += [(cursor_id, issue) for issue in _close_problems(closed)]
+            closed = self._close_open(cursor_id)
+            if closed is None:  # closed already (its last batch, its owner, the session)
+                continue
+            if reason is not None:
+                self._remember(cursor_id, reason)
+            problems += [(cursor_id, issue) for issue in _problems(closed)]
+
+    def _remember(self, cursor_id: str, reason: Issue) -> None:
+        with self._lock:
+            self._ended[cursor_id] = reason
+            while len(self._ended) > ENDED_KEPT:
+                self._ended.popitem(last=False)
+
+    def _close_open(self, cursor_id: str) -> DispatchResult | None:
+        """Close the cursor if it is still open: what its close gave, or None when it was not
+        open (a safe point's close of a cursor that closed meanwhile reports nothing)."""
+        with self._lock:  # a close takes the cursor at once: no second close finishes its run
+            cursor = self._cursors.pop(cursor_id, None)
+        return None if cursor is None else self._step_open(cursor, cursor_id, None, close=True)
 
     def _cursor_step(self, cursor_id: str, size: int | None, close: bool) -> DispatchResult:
         with self._lock:  # a close takes the cursor at once: no second close finishes its run
             cursor = self._cursors.pop(cursor_id, None) if close else self._cursors.get(cursor_id)
-        step = "close_cursor" if close else "next_batch"
         if cursor is None:
-            err = cursor_not_found(cursor_id)
-            return DispatchResult(new_id(), step, Status.FAILED, errors=(Issue.from_error(err),))
+            with self._lock:  # why it ended, when its executor said
+                why = self._ended.get(cursor_id) or Issue.from_error(cursor_not_found(cursor_id))
+            step = "close_cursor" if close else "next_batch"
+            return DispatchResult(new_id(), step, Status.FAILED, errors=(why,))
+        return self._step_open(cursor, cursor_id, size, close)
+
+    def _step_open(
+        self, cursor: _CursorRun, cursor_id: str, size: int | None, close: bool
+    ) -> DispatchResult:
+        """One step of cursor `cursor`, open when it was looked up (a close has taken it out
+        of the open cursors already, so no second close finishes its run)."""
+        step = "close_cursor" if close else "next_batch"
         if size is not None and (type(size) is not int or size < 1):
             err = _err(
                 ErrorCategory.INVALID_INPUT,
@@ -701,14 +804,17 @@ class Dispatcher:
         finally:
             _IN_CALL.reset(calling)
             self._runs.reset(token)
-        result = _result(cursor.run_id, cursor.operation, _cursor_outcome(outcome, cursor_id))
+        stepped = _cursor_outcome(outcome, cursor_id)
+        result = _result(cursor.run_id, cursor.operation, stepped, cursor.execution)
         if not close:
             if outcome.cursor is not None:
                 return result
             with self._lock:  # the batch closed it; a close that took it finishes the run
                 if self._cursors.pop(cursor_id, None) is None:
                     return result
-        note = self._finish(result, cursor.history_keys) if cursor.record else None
+        note = (
+            self._finish(result, cursor.history_keys, cursor.execution) if cursor.record else None
+        )
         if note:
             result = dataclasses.replace(result, warnings=(*result.warnings, note))
         return result
@@ -745,7 +851,8 @@ class Dispatcher:
             open_ids = list(self._cursors)
         for cursor_id in open_ids:
             try:
-                problems += _close_problems(self._cursor_step(cursor_id, None, close=True))
+                closed = self._close_open(cursor_id)
+                problems += _problems(closed) if closed is not None else ()
             except BaseException as exc:  # Ctrl-C: still close the rest, then re-raise
                 interrupted = interrupted or exc
         if interrupted is not None:
@@ -822,11 +929,8 @@ def unexpected(exc: BaseException, operation: str, run_id: str) -> Issue:
     )
 
 
-def _close_problems(closed: DispatchResult) -> tuple[Issue, ...]:
-    """What closing a cursor reported; nothing when it was no longer open (closed already
-    by its last batch, its owner or the session)."""
-    if closed.operation == "close_cursor":  # refused before the executor: nothing was open
-        return ()
+def _problems(closed: DispatchResult) -> tuple[Issue, ...]:
+    """What closing a cursor reported: its errors, then its warnings."""
     return (*closed.errors, *closed.warnings)
 
 
@@ -839,7 +943,7 @@ def _cursor_outcome(outcome: Outcome, cursor_id: str) -> Outcome:
 def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
     """With DEBOX_DEBUG=1, print where an unexpected error happened: file:line and function
     names only, never the exception message or locals (they can carry secrets)."""
-    if os.environ.get("DEBOX_DEBUG") != "1":
+    if not debugging():
         return
     lines = [f"debox: {type(exc).__name__} in {operation} (run {run_id})"]
     lines += [
@@ -848,21 +952,35 @@ def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
     print("\n".join(lines), file=sys.stderr)
 
 
-def _for_history(result: DispatchResult, keys: tuple[str, ...]) -> DispatchResult:
+def _for_history(
+    result: DispatchResult, keys: tuple[str, ...], execution: Mapping[str, Any]
+) -> DispatchResult:
     """The result as run history may keep it: only the handler's `history_keys` of the
-    report, and only short scalars (reports can quote file lines, paths and values)."""
+    report and how an executor ran it (`execution`: its values, even where the handler's
+    report has a key of the same name), and only short scalars (reports can quote file
+    lines, paths and values)."""
 
     def short(v: Any) -> bool:
         return (
-            v is None or isinstance(v, bool | int | float) or (isinstance(v, str) and len(v) <= 200)
+            v is None
+            or isinstance(v, bool | int | float)
+            or (isinstance(v, str) and len(v) <= HISTORY_TEXT_MAX)
         )
 
     report = {k: result.report[k] for k in keys if k in result.report and short(result.report[k])}
+    report |= {k: v for k, v in execution.items() if short(v)}
     metrics = {k: v for k, v in result.metrics.items() if isinstance(v, bool | int | float)}
     return dataclasses.replace(result, report=report, metrics=metrics)
 
 
-def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:
+def _execution(outcome: Outcome) -> dict[str, Any]:
+    """How the executor ran the call: its `EXECUTOR_HISTORY_KEYS`, nothing else."""
+    return {k: outcome.execution[k] for k in EXECUTOR_HISTORY_KEYS if k in outcome.execution}
+
+
+def _result(
+    run_id: str, operation: str, o: Outcome, execution: Mapping[str, Any] | None = None
+) -> DispatchResult:
     errors = o.errors
     if o.status is Status.FAILED and not errors:
         errors = (
@@ -873,15 +991,18 @@ def _result(run_id: str, operation: str, o: Outcome) -> DispatchResult:
                 ErrorCategory.INTERNAL,
             ),
         )
+    # never over a key of the handler's own: history has the executor's value
+    added = {k: v for k, v in (execution or {}).items() if k not in o.report}
     return DispatchResult(
         run_id,
         operation,
         o.status,
-        report=o.report,
+        report={**o.report, **added},
         warnings=o.warnings,
         errors=errors,
         metrics=o.metrics,
         value=o.value,
         classification=o.classification,
         artifacts=o.artifacts,
+        executor_keys=tuple(added),
     )

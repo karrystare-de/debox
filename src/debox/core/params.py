@@ -25,7 +25,9 @@ GLOBAL_FLAG_NAMES = ("json", "tenant", "environment", "help", "version")
 @dataclass(frozen=True, kw_only=True)
 class Params:
     """Frozen base for operation params. Field metadata keys: help, secret, complete,
-    internal (child dispatch only), positional."""
+    internal (child dispatch only), positional, params_of (the field holds the params of the
+    operation another field names: the CLI parses the words after it with that operation's
+    own parser)."""
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class FieldInfo:
     secret: bool
     complete: str | None
     positional: bool = False
+    params_of: str | None = None
 
 
 def _required(f: dataclasses.Field) -> bool:
@@ -67,6 +70,7 @@ def describe(cls: type[Params]) -> list[FieldInfo]:
                 secret=bool(f.metadata.get("secret")),
                 complete=f.metadata.get("complete"),
                 positional=bool(f.metadata.get("positional")),
+                params_of=f.metadata.get("params_of"),
             )
         )
     return out
@@ -127,24 +131,65 @@ def _coerce(value: str, annotation: Any) -> Any:
     return value
 
 
+def list_type(annotation: Any) -> Any | None:
+    """The list, tuple or set type a field takes several values as (`tuple[int, ...]`), or
+    None. The CLI takes such a field as a repeated flag, or as several positional words."""
+    for a in _candidates(annotation):
+        origin = typing.get_origin(a) or a
+        if (
+            isinstance(origin, type)
+            and origin not in (str, bytes)
+            and issubclass(origin, Sequence | set | frozenset)
+        ):
+            return a
+    return None
+
+
+def _item_type(many: Any) -> Any | None:
+    """What each value of list type `many` is (`tuple[int, ...]` -> int); None: anything."""
+    origin, args = typing.get_origin(many) or many, typing.get_args(many)
+    if not args or (origin is tuple and not (len(args) == 2 and args[1] is Ellipsis)):
+        return None
+    return args[0]
+
+
+def cli_value(value: str | list[str], annotation: Any) -> Any:
+    """CLI words -> the annotated type. A list field gets one word per value (a repeated
+    flag, several positional words), each read as its item type. One word is first read as
+    before (a JSON list, `none`, or the text a `str | list` field parses itself), and else
+    taken as the one item."""
+    many = list_type(annotation)
+    if many is None:
+        return _coerce(value, annotation) if isinstance(value, str) else value
+    words = [value] if isinstance(value, str) else list(value)
+    if len(words) == 1 and check_type(one := _coerce(words[0], annotation), annotation):
+        return one
+    origin, item = typing.get_origin(many) or many, _item_type(many)
+    items = [w if item is None else _coerce(w, item) for w in words]
+    return origin(items) if origin in (tuple, set, frozenset) else items
+
+
 def check_cli(text: str, annotation: Any) -> str | None:
     """None if CLI text converts to `annotation`, else what was expected ('expected int')."""
     return (
         None
-        if check_type(_coerce(text, annotation), annotation)
+        if check_type(cli_value(text, annotation), annotation)
         else f"expected {_name(annotation)}"
     )
 
 
 def _cli_hint(key: str, annotation: Any) -> str:
     cands = _candidates(annotation)
+    if (many := list_type(annotation)) is not None:
+        item = _item_type(many)
+        each = f" (each {_name(item)})" if item is not None else ""
+        return f"Give `{key}` once per value{each}: repeat the flag, or list the words."
     if any(
         isinstance(typing.get_origin(a) or a, type)
-        and issubclass(typing.get_origin(a) or a, Mapping | Sequence | set | frozenset)
-        and a not in (str, bytes)
+        and issubclass(typing.get_origin(a) or a, Mapping)
         for a in cands
     ):
-        return f'Pass `{key}` as JSON, e.g. --{key} \'["a", "b"]\' or --{key} \'{{"k": 1}}\'.'
+        return f"Pass `{key}` as JSON, e.g. --{key} '{{\"k\": 1}}'."
     if bool in cands:
         return f"Set `{key}` to one of: true/false/yes/no/1/0."
     if float in cands:
@@ -176,8 +221,8 @@ def parse[P: Params](
             problems.append(f"`{key}` is internal and cannot be set directly")
             fixes.append(f"Remove `{key}`.")
         else:
-            if from_cli and isinstance(value, str):
-                value = _coerce(value, hints[key])
+            if from_cli and isinstance(value, str | list):
+                value = cli_value(value, hints[key])
             if check_type(value, hints[key]):
                 values[key] = value
             else:

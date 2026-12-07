@@ -2,12 +2,17 @@
 
 from debox.runtime.apply import apply_result
 from debox.runtime.dispatcher import (
+    EXECUTOR_HISTORY_KEYS,
+    HISTORY_TEXT_MAX,
     MAX_DEPTH,
     SESSION_CALLER,
     Dispatcher,
     NullRunStore,
     OperationInfo,
     RunStore,
+    close_dropped,
+    debugging,
+    in_call,
     operation_info,
 )
 from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
@@ -47,6 +52,8 @@ from debox.runtime.planner import Plan, Planner, call_of
 from debox.runtime.ticketrun import TicketRun
 
 __all__ = [
+    "EXECUTOR_HISTORY_KEYS",
+    "HISTORY_TEXT_MAX",
     "MAX_DEPTH",
     "SESSION_CALLER",
     "BufferedRunStore",
@@ -84,10 +91,13 @@ __all__ = [
     "XmlOptions",
     "apply_result",
     "call_of",
+    "close_dropped",
     "cursor_not_found",
+    "debugging",
     "download_report",
     "fill_dir_template",
     "fill_name_template",
+    "in_call",
     "not_granted",
     "opens_cursor",
     "operation_info",

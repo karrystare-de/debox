@@ -20,19 +20,27 @@ import tomllib
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from tests.unit.storage.storage_helpers import CallParams, err, files, ok
 
+from debox.core import locks
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
-from debox.storage import MODULE, envdef, envs, projects, scopes, wheels
+from debox.storage import MODULE, envdef, envgc, envs, projects, scopes, wheels
 from debox.storage import uv as uvmod
 from debox.storage.configs import StorageConfig
-from debox.storage.envdef import RuntimeDef, read_runtime_toml, write_runtime_toml
+from debox.storage.envdef import (
+    RuntimeDef,
+    pin_at,
+    pinned,
+    read_runtime_toml,
+    write_runtime_toml,
+)
 from debox.storage.uv import UvResult
 from debox.tenants import service
 
@@ -299,6 +307,8 @@ OPS: dict[str, dict] = {
     "env_check": {"scope": DEV},
     "env_test": {"scope": DEV, "plugin": "echo"},
     "env_spawn": {"scope": DEV, "argv": ["-c", "pass"], "temp": "X"},
+    "env_status": {"scope": DEV},
+    "env_gc_store": {"dry_run": True},
 }
 
 
@@ -323,7 +333,7 @@ def test_env_ops_refuse_project(d, uv, kind):
     make_envs(d)
     ok(d.dispatch("storage.create", scope="work", kind=kind))
     for op, args in OPS.items():
-        if op == "env_fetch":
+        if op in ("env_fetch", "env_gc_store"):  # they take the store, not a runtime
             continue
         e = err(rt(d, op, **{**args, "scope": "work"}), "NOT_A_RUNTIME")
         assert f"work is a {kind}" in e.message
@@ -660,6 +670,15 @@ def test_unknown_feature_is_hinted(d, uv):
     assert uv.calls == []
 
 
+def test_a_refused_package_is_named_by_position_not_value(d, uv):
+    make_envs(d)
+    e = err(
+        rt(d, "env_add", scope=DEV, packages=["ok", "git+https://u:UNKNOWN-S3CRET-7@h/r"]),
+        "INVALID_PARAMS",
+    )
+    assert "#2" in e.message and "UNKNOWN-S3CRET-7" not in e.message + (e.hint or "")
+
+
 def test_uv_config_cannot_come_from_json():
     for value in ("C:/uv.exe", {"run": "x"}):
         with pytest.raises(DeboxError) as caught:
@@ -728,12 +747,14 @@ def test_env_test_runs_plugin_tests_offline_in_an_overlay(d, uv):
 
 
 def test_checkout_outside_a_checkout_is_hinted(tmp_path):
+    """The helper lives in debox.core.checkout (tests/unit/core/test_checkout.py); storage
+    builds from the checkout it finds."""
     fake = tmp_path / "site-packages" / "debox" / "storage" / "envdef.py"
     fake.parent.mkdir(parents=True)
     with pytest.raises(DeboxError) as caught:
-        envdef.checkout(fake)
+        envs.checkout(fake)
     assert caught.value.code == "NOT_A_CHECKOUT" and "checkout" in caught.value.hint
-    assert envdef.checkout() == CHECKOUT
+    assert envs.checkout() == CHECKOUT
 
 
 # -- the review of 66ea0bd --------------------------------------------------------------------
@@ -786,13 +807,26 @@ def test_env_spawn_ignores_modules_in_the_temp_folder(d, monkeypatch):
     assert Path(out.decode()).parent != Path(temp["path"])
 
 
-@pytest.mark.parametrize("days", [0, -3])
-def test_env_add_refuses_expiry_below_one_day(d, uv, days):
+@pytest.mark.parametrize("days", [-1, -3])
+def test_env_add_refuses_a_negative_expiry(d, uv, days):
     make_envs(d)
     res = rt(d, "env_add", scope=DEV, features=["echo"], expires_after_days=days)
     e = err(res, "INVALID_PARAMS")
-    assert "expires_after_days" in e.message and "1 or more" in e.hint
+    assert "expires_after_days" in e.message and "1 or more" in e.hint and "0" in e.hint
     assert uv.calls == [] and not (root() / "runtime.toml").exists()
+
+
+def test_env_add_sets_keeps_and_clears_the_expiry(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], expires_after_days=30))
+    assert read_runtime_toml(root() / "runtime.toml").expires_after_days == 30
+    calls = len(uv.calls)
+    ok(rt(d, "env_add", scope=DEV))  # None keeps it
+    assert read_runtime_toml(root() / "runtime.toml").expires_after_days == 30
+    got = ok(rt(d, "env_add", scope=DEV, expires_after_days=0))  # 0 clears it: no expiry
+    assert read_runtime_toml(root() / "runtime.toml").expires_after_days is None
+    assert "expires_after_days" not in (root() / "runtime.toml").read_text(encoding="utf-8")
+    assert got["note"] and len(uv.calls) == calls  # only the definition changed
 
 
 @pytest.mark.parametrize(
@@ -900,7 +934,7 @@ def test_env_spawn_failures_say_which_fix(d, monkeypatch, tmp_path):
         raise OSError(errno.ENAMETOOLONG, "File name too long")
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(envs.subprocess, "Popen", too_long)
+        mp.setattr(envs.procs, "start", too_long)
         e = err(rt(d, "env_spawn", **args), "PATH_TOO_LONG")
     assert "DEBOX_HOME" in e.hint
     # the temp scope's folder went away: run the call again, the runtime is fine
@@ -913,12 +947,12 @@ def test_env_spawn_failures_say_which_fix(d, monkeypatch, tmp_path):
 def test_a_busy_store_is_hinted(d, uv, monkeypatch):
     make_envs(d)
     monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
-    held = scopes.try_lock(store_root() / ".store.lock")
+    held = locks.try_lock(store_root() / ".store.lock")
     assert held is not None
     try:
         e = err(rt(d, "env_fetch", store=STORE, features=["echo"]), "STORE_BUSY")
     finally:
-        scopes.unlock(held)
+        locks.unlock(held)
     assert "again" in e.hint and uv.calls == []
 
 
@@ -1265,12 +1299,12 @@ def test_a_busy_store_after_the_install_only_warns(d, uv, monkeypatch):
     make_envs(d)
     monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
     held: list = []
-    uv.hooks["add"] = lambda c: held.append(scopes.try_lock(store_root() / ".store.lock"))
+    uv.hooks["add"] = lambda c: held.append(locks.try_lock(store_root() / ".store.lock"))
     try:
         res = rt(d, "env_add", scope=DEV, features=["echo"])
     finally:
         for fh in held:
-            scopes.unlock(fh)
+            locks.unlock(fh)
     ok(res)
     assert held[0] is not None and [w.code for w in res.warnings] == ["STORE_USERS_STALE"]
     warning = res.warnings[0]
@@ -1357,3 +1391,429 @@ def test_every_uv_run_ignores_the_users_uv_config(d, uv):
     seen = set(uv.cmds())
     assert {"export", "pip compile", "pip download", "add", "run", "remove", "sync"} <= seen
     assert all(c.env.get("UV_NO_CONFIG") == "1" for c in uv.calls)
+
+
+# -- env_status: what runtimes show reads (Task 14) ------------------------------------------
+
+LOCK = """version = 1
+revision = 2
+requires-python = ">=3.12, <3.13"
+
+[[package]]
+name = "debox"
+version = "0.1.0"
+source = { editable = "../../../../.." }
+
+[[package]]
+name = "debox-runtime-dev"
+version = "0"
+source = { virtual = "." }
+
+[[package]]
+name = "pyarrow"
+version = "26.0.1"
+source = { registry = "../store/wheels" }
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "../store/wheels" }
+"""
+
+
+def no_process(*args, **kwargs):
+    raise AssertionError("env_status started a process")
+
+
+def test_env_status_reports_definition_lock_and_not_pinned(d, uv, monkeypatch):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests", "pyarrow>=20"]))
+    (root() / "uv.lock").write_text(LOCK, encoding="utf-8")
+    calls = len(uv.calls)
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    monkeypatch.setattr(subprocess, "run", no_process)
+    res = rt(d, "env_status", scope=DEV)
+    got = ok(res)
+    assert len(uv.calls) == calls and not res.warnings
+    defined = read_runtime_toml(root() / "runtime.toml")
+    assert got["scope"] == DEV and got["built"] is True
+    assert got["features"] == ["echo"] and got["packages"] == ["pyarrow>=20", "requests"]
+    assert got["built_at"] == defined.built_at and got["expires_after_days"] is None
+    assert got["source"] == str(CHECKOUT) and got["python"] == "3.12"
+    assert got["stale"] == {}
+    # the lock's versions, without the runtime's own project
+    assert got["installed"] == {"debox": "0.1.0", "pyarrow": "26.0.1", "requests": "2.32.3"}
+    # pyarrow is one of the workspace lock's pins (the runtime's constraints); requests is not
+    assert got["not_pinned"] == ["requests"]
+    # the exact spec that pins it at the version installed now (what runtimes doctor offers)
+    assert got["pin_now"] == {"requests": "requests==2.32.3"} and got["pins_read"] is True
+    # one exact version is pinned too, though not by the lock
+    ok(rt(d, "env_add", scope=DEV, packages=["requests==2.32.3"]))
+    (root() / "uv.lock").write_text(LOCK, encoding="utf-8")
+    again = ok(rt(d, "env_status", scope=DEV))
+    assert again["packages"] == ["pyarrow>=20", "requests==2.32.3"]
+    assert again["not_pinned"] == [] and again["pin_now"] == {}
+
+
+@pytest.mark.parametrize(
+    "spec,pin",
+    [
+        ("requests", "requests==2.32.3"),
+        ("Requests_X>=2,<3", "Requests_X==2.32.3"),
+        ("requests[socks]~=2.31", "requests[socks]==2.32.3"),
+        ("requests>=2; python_version >= '3.12'", "requests==2.32.3; python_version >= '3.12'"),
+    ],
+)
+def test_pin_at_keeps_extras_and_markers(spec, pin):
+    assert pin_at(spec, "2.32.3") == pin and pinned(pin)
+
+
+def test_env_status_says_why_a_runtime_is_stale_and_when_it_is_not_built(d, uv):
+    make_envs(d)
+    fresh = ok(rt(d, "env_status", scope=DEV))
+    assert fresh["built"] is False and fresh["built_at"] is None
+    assert fresh["features"] == [] and fresh["installed"] == {} and fresh["stale"] == {}
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    built_elsewhere("plugin_hashes")
+    got = ok(rt(d, "env_status", scope=DEV))
+    real = scopes.sha256_of(CHECKOUT / ECHO_TOML)
+    assert got["stale"] == {ECHO_TOML: {"runtime": "0" * 12, "main": real[:12]}}
+
+
+def test_env_status_with_an_unreadable_lock_warns(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    (root() / "uv.lock").write_text("not [ toml", encoding="utf-8")
+    res = rt(d, "env_status", scope=DEV)
+    assert ok(res)["installed"] == {}
+    assert [w.code for w in res.warnings] == ["LOCK_UNREADABLE"]
+    assert "debox runtimes reset dev" in res.warnings[0].hint
+
+
+BAD_LOCKS = {
+    "package_not_a_list": "package = 5\n",
+    "package_not_a_table": "package = [1]\n",
+    "source_not_a_table": '[[package]]\nname = "x"\nversion = "1"\nsource = 1\n',
+    "wheels_not_a_list": '[[package]]\nname = "x"\nversion = "1"\nwheels = 5\n',
+}
+
+
+@pytest.mark.parametrize("text", BAD_LOCKS.values(), ids=BAD_LOCKS.keys())
+def test_a_lock_of_the_wrong_shape_is_unreadable_not_a_bug(d, uv, text, tmp_path):
+    lock = tmp_path / "uv.lock"
+    lock.write_text(text, encoding="utf-8")
+    assert wheels.lock_versions(lock) is None and wheels.lock_wheels(lock) is None
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    (root() / "uv.lock").write_text(text, encoding="utf-8")
+    res = rt(d, "env_status", scope=DEV)
+    assert ok(res)["installed"] == {}
+    assert [w.code for w in res.warnings] == ["LOCK_UNREADABLE"]
+
+
+@pytest.mark.parametrize("pins", ["5", "[5]", '"pyarrow"'])
+def test_constraints_of_the_wrong_shape_are_unreadable_not_a_bug(d, uv, pins):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    project = root() / "pyproject.toml"
+    text = re.sub(
+        r"constraint-dependencies = \[[^\]]*\]",
+        f"constraint-dependencies = {pins}",
+        project.read_text(encoding="utf-8"),
+    )
+    project.write_text(text, encoding="utf-8")
+    res = rt(d, "env_status", scope=DEV)
+    got = ok(res)
+    assert got["not_pinned"] == ["requests"]  # nothing is known to be pinned
+    assert got["pins_read"] is False
+    (w,) = res.warnings
+    assert w.code == "LOCK_UNREADABLE" and "pyproject.toml" in w.message
+    assert "debox runtimes reset dev" in w.hint
+
+
+# -- Task 16a: removing a runtime and the store's gc ------------------------------------------
+
+DEV_X = "runtimes/dev-x"
+
+
+def two_runtimes(d, uv) -> None:
+    """dev uses every wheel (requests too); dev-x the same but requests."""
+    make_envs(d)
+    ok(as_(d, "runtimes", "storage.create", scope=DEV_X, kind="runtime"))
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    uv.locked = [PYARROW]  # dev-x's lock: pyarrow; its fetch adds the build backend's wheels
+    ok(rt(d, "env_add", scope=DEV_X, features=["echo"]))
+    uv.locked = None
+    assert users() == {
+        PYARROW: [DEV, DEV_X],
+        HATCHLING: [DEV, DEV_X],
+        EDITABLES: [DEV, DEV_X],
+        REQUESTS: [DEV],
+    }
+
+
+def test_trashing_a_runtime_drops_its_store_users_and_test_logs(d, uv):
+    """storage.trash of a runtime (its owner, runtimes remove) also drops it from store.toml's
+    users and clears its env_test logs; a dry run says what it would."""
+    two_runtimes(d, uv)
+    logs = d.tenant.temp / "envs"
+    for name in ("test-dev-echo.log", "test-dev-x-echo.log", "test-devx-echo.log"):
+        (logs / name).write_text("1 failed\n", encoding="utf-8")
+    dry = ok(rt(d, "trash", scope=DEV, dry_run=True))
+    assert dry["store_wheels"] == 4 and dry["test_logs"] == ["test-dev-echo.log"]
+    assert root().is_dir() and DEV in users()[REQUESTS]
+    got = ok(rt(d, "trash", scope=DEV))
+    assert got["kind"] == "scope" and got["trash_id"]
+    assert got["store_wheels"] == 4 and got["test_logs"] == ["test-dev-echo.log"]
+    assert not root().exists()
+    assert users() == {PYARROW: [DEV_X], HATCHLING: [DEV_X], EDITABLES: [DEV_X], REQUESTS: []}
+    # dev-x's log is its own (a runtime dev-x exists); devx's never was dev's
+    assert sorted(p.name for p in logs.glob("test-*.log")) == [
+        "test-dev-x-echo.log",
+        "test-devx-echo.log",
+    ]
+
+
+def test_trashing_a_runtime_while_the_store_is_busy_warns(d, uv, monkeypatch):
+    two_runtimes(d, uv)
+    monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
+    held = locks.try_lock(store_root() / ".store.lock")
+    assert held is not None
+    try:
+        res = rt(d, "trash", scope=DEV)
+    finally:
+        locks.unlock(held)
+    got = ok(res)
+    assert got["trash_id"] and not root().exists()
+    (w,) = res.warnings
+    assert w.code == "STORE_USERS_STALE" and "dev" in w.message
+    assert "debox runtimes gc" in w.hint
+    assert DEV in users()[REQUESTS]  # still named: env_gc_store counts runtimes that exist
+
+
+def test_trashing_a_runtime_when_store_toml_cannot_be_written_warns(d, uv, monkeypatch):
+    """The scope is in the trash before store.toml changes, so a write that fails (Windows:
+    a reader has it open; a full disk) is a warning, never a failed trash."""
+    two_runtimes(d, uv)
+    real = envgc.replace_file
+
+    def refused(path, data):
+        if path.name == wheels.STORE_TOML:
+            raise PermissionError(errno.EACCES, "in use")
+        real(path, data)
+
+    monkeypatch.setattr(envgc, "replace_file", refused)
+    res = rt(d, "trash", scope=DEV)
+    got = ok(res)
+    assert got["trash_id"] and not root().exists()
+    (w,) = res.warnings
+    assert w.code == "STORE_USERS_STALE" and "PermissionError" in w.message
+    assert "debox runtimes gc" in w.hint
+    assert DEV in users()[REQUESTS]
+
+
+def test_a_test_log_that_cannot_be_deleted_is_left_with_a_warning(d, uv, monkeypatch):
+    two_runtimes(d, uv)
+    log = d.tenant.temp / "envs" / "test-dev-echo.log"
+    log.write_text("1 failed\n", encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def busy(self, missing_ok=False):
+        if self.name == log.name:
+            raise PermissionError(errno.EACCES, "in use")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    res = rt(d, "trash", scope=DEV)
+    got = ok(res)
+    assert got["trash_id"] and got["test_logs"] == [] and log.is_file()
+    (w,) = res.warnings
+    assert w.code == "TEST_LOG_LEFT" and log.name in w.message and "PermissionError" in w.message
+    assert "Close the program" in w.hint
+
+
+def link_folder(link: Path, target: Path) -> None:
+    """`link` pointing at folder `target`: a symlink, or on Windows without the privilege
+    to make one a junction; skipped when neither can be made."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except OSError:
+        if sys.platform != "win32":
+            raise
+    import _winapi
+
+    try:
+        _winapi.CreateJunction(str(target), str(link))
+    except OSError as exc:
+        pytest.skip(f"no link can be made here ({exc})")
+
+
+def test_trashing_a_runtime_never_writes_a_store_linked_outside_the_tenant(d, uv, tmp_path):
+    """store.toml is found as the env operations find the store (scopes.gate): a store
+    folder that is a link out of the tenant is refused, with a warning, not written."""
+    two_runtimes(d, uv)
+    elsewhere = tmp_path / "elsewhere"
+    shutil.copytree(store_root(), elsewhere)
+    before = (elsewhere / "store.toml").read_bytes()
+    shutil.rmtree(store_root())
+    link_folder(store_root(), elsewhere)
+    res = rt(d, "trash", scope=DEV)
+    assert ok(res)["trash_id"] and not root().exists()
+    (w,) = res.warnings
+    assert w.code == "STORE_USERS_STALE"
+    assert (elsewhere / "store.toml").read_bytes() == before
+
+
+def test_env_gc_store_removes_the_wheels_no_runtime_uses(d, uv):
+    two_runtimes(d, uv)
+    folder = store_root() / "wheels"
+    size = len(blob("requests", "2.32.3"))
+    # nothing unused while both runtimes exist; a dry run may count some as gone already
+    assert ok(rt(d, "env_gc_store", dry_run=True, keep_days=0))["wheels"] == []
+    dry = ok(rt(d, "env_gc_store", dry_run=True, gone=[DEV], keep_days=0))
+    assert dry["dry_run"] is True and dry["bytes"] == size and dry["keep_days"] == 0
+    assert dry["wheels"] == [
+        {
+            "wheel": REQUESTS,
+            "bytes": size,
+            "age_days": 0,
+            "reason": "no runtime uses it, fetched 0 days ago",
+        }
+    ]
+    assert (folder / REQUESTS).is_file()
+    e = err(rt(d, "env_gc_store", gone=[DEV]), "INVALID_PARAMS")
+    assert "--dry-run" in e.hint
+    ok(rt(d, "trash", scope=DEV))
+    (folder / "stray-1.0-py3-none-any.whl").write_bytes(b"12345")  # a fetch that died
+    (folder / "README.txt").write_text("not a wheel\n", encoding="utf-8")
+    got = ok(rt(d, "env_gc_store", keep_days=0))
+    assert got["dry_run"] is False and got["removed"] == 2 and got["bytes"] == size + 5
+    assert {w["wheel"]: w["reason"] for w in got["wheels"]} == {
+        REQUESTS: "no runtime uses it, fetched 0 days ago",
+        "stray-1.0-py3-none-any.whl": "not in store.toml, written 0 days ago",
+    }
+    assert sorted(p.name for p in folder.iterdir()) == sorted(
+        [PYARROW, HATCHLING, EDITABLES, "README.txt"]
+    )
+    assert REQUESTS not in users()
+    assert ok(rt(d, "env_gc_store", keep_days=0))["wheels"] == []
+
+
+def fetched(days_ago: float | None, *names: str) -> None:
+    """Record the store's wheels `names` (all, if none) as fetched `days_ago` days ago, or
+    with no fetch time (None), as a store.toml written before debox recorded it."""
+    path = store_root() / wheels.STORE_TOML
+    records = wheels.read_store(path)
+    at = None
+    if days_ago is not None:
+        at = (datetime.now(UTC) - timedelta(days=days_ago)).isoformat(timespec="seconds")
+    for name in names or list(records):
+        records[name] = dataclasses.replace(records[name], fetched_at=at)
+    path.write_text(wheels.store_text(records), encoding="utf-8")
+
+
+def test_fetch_records_when_each_wheel_was_last_fetched(d, uv):
+    make_envs(d)
+    before = datetime.now(UTC).replace(microsecond=0)
+    ok(rt(d, "env_fetch", store=STORE, features=["echo"]))
+    times = {n: w.fetched_at for n, w in wheels.read_store(store_root() / "store.toml").items()}
+    assert set(times) == {PYARROW, HATCHLING, EDITABLES}
+    assert all(datetime.fromisoformat(t) >= before for t in times.values())
+    assert 'fetched_at = "' in (store_root() / "store.toml").read_text(encoding="utf-8")
+    fetched(40)
+    ok(rt(d, "env_fetch", store=STORE, features=["echo"]))  # present: fetched again, now
+    again = wheels.read_store(store_root() / "store.toml")
+    assert all(datetime.fromisoformat(w.fetched_at) >= before for w in again.values())
+
+
+def test_env_gc_store_keeps_an_unused_wheel_fetched_lately(d, uv):
+    """keep_days (runtimes gc passes keep_unused_days): an unused wheel fetched fewer days
+    ago stays, so a fetch ahead of time (runtimes fetch) or the pytest wheels of runtimes
+    test survive a gc soon after. The age counts from the last fetch that needed it."""
+    two_runtimes(d, uv)
+    ok(rt(d, "trash", scope=DEV))
+    size = len(blob("requests", "2.32.3"))
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert got["wheels"] == [] and got["removed"] == 0 and got["bytes"] == 0
+    (kept,) = got["kept"]
+    assert kept["wheel"] == REQUESTS and kept["bytes"] == size and kept["age_days"] == 0
+    assert "fetched 0 days ago" in kept["reason"] and "30" in kept["reason"]
+    assert (store_root() / "wheels" / REQUESTS).is_file() and REQUESTS in users()
+    fetched(40, REQUESTS)
+    dry = ok(rt(d, "env_gc_store", dry_run=True, keep_days=30))
+    (item,) = dry["wheels"]
+    assert item["wheel"] == REQUESTS and item["age_days"] == 40
+    assert "no runtime uses it" in item["reason"] and "40 days ago" in item["reason"]
+    assert dry["kept"] == [] and (store_root() / "wheels" / REQUESTS).is_file()
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert [w["wheel"] for w in got["wheels"]] == [REQUESTS] and REQUESTS not in users()
+    e = err(rt(d, "env_gc_store", keep_days=-1), "INVALID_PARAMS")
+    assert "0 or more" in e.hint
+
+
+def test_env_gc_store_counts_a_wheel_with_no_fetch_time_as_fetched_now(d, uv):
+    """A store.toml from before fetch times were recorded: its unused wheels are kept by the
+    first gc, which records now as their time, so they age from then."""
+    two_runtimes(d, uv)
+    ok(rt(d, "trash", scope=DEV))
+    fetched(None)
+    dry = ok(rt(d, "env_gc_store", dry_run=True, keep_days=30))
+    (kept,) = dry["kept"]
+    assert kept["wheel"] == REQUESTS and kept["age_days"] == 0
+    assert "no fetch time" in kept["reason"]
+    assert wheels.read_store(store_root() / "store.toml")[REQUESTS].fetched_at is None
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert got["wheels"] == [] and [k["wheel"] for k in got["kept"]] == [REQUESTS]
+    assert wheels.read_store(store_root() / "store.toml")[REQUESTS].fetched_at is not None
+    # the wheels a runtime uses are none of gc's business: no time is written for them
+    assert wheels.read_store(store_root() / "store.toml")[PYARROW].fetched_at is None
+
+
+def test_env_gc_store_ages_a_wheel_store_toml_does_not_record_by_its_file(d, uv):
+    """A wheel a fetch that died left unrecorded counts its age from its file's time."""
+    two_runtimes(d, uv)
+    stray = store_root() / "wheels" / "stray-1.0-py3-none-any.whl"
+    stray.write_bytes(b"12345")
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert [k["wheel"] for k in got["kept"]] == [stray.name] and stray.is_file()
+    assert "not in store.toml" in got["kept"][0]["reason"]
+    old = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(stray, (old, old))
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    (item,) = got["wheels"]
+    assert item["wheel"] == stray.name and item["age_days"] == 40 and not stray.exists()
+    assert "not in store.toml" in item["reason"]
+
+
+def test_env_gc_store_counts_a_user_that_is_gone_as_none(d, uv, monkeypatch):
+    """A runtime trashed while the store was busy is still named in store.toml: gc goes by
+    the runtimes that exist."""
+    two_runtimes(d, uv)
+    monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
+    held = locks.try_lock(store_root() / ".store.lock")
+    try:
+        ok(rt(d, "trash", scope=DEV))
+    finally:
+        locks.unlock(held)
+    got = ok(rt(d, "env_gc_store", keep_days=0))
+    assert [w["wheel"] for w in got["wheels"]] == [REQUESTS]
+    assert REQUESTS not in users() and users()[PYARROW] == [DEV, DEV_X]
+
+
+def test_env_gc_store_keeps_the_record_of_a_wheel_it_cannot_delete(d, uv, monkeypatch):
+    two_runtimes(d, uv)
+    ok(rt(d, "trash", scope=DEV))
+    real_unlink = Path.unlink
+
+    def busy(self, missing_ok=False):
+        if self.name == REQUESTS:
+            raise PermissionError(errno.EACCES, "in use")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    res = rt(d, "env_gc_store", keep_days=0)
+    got = ok(res)
+    assert got["removed"] == 0 and REQUESTS in users()
+    (w,) = res.warnings
+    assert w.code == "WHEEL_NOT_REMOVED" and REQUESTS in w.message and "again" in w.hint

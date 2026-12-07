@@ -333,6 +333,66 @@ def test_unknown_flag_suggests_closest(capsys, acme, dummy):
     assert "debox echo say --help" in err
 
 
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["install", "dev", "--pakage", "UNKNOWN-S3CRET-7"],
+        ["install", "dev", "--pakage=UNKNOWN-S3CRET-7"],
+        ["install", "dev", "--pakage", "-UNKNOWN-S3CRET-7"],
+        ["install", "dev", "-UNKNOWN-S3CRET-7"],
+        ["list", "UNKNOWN-S3CRET-7"],
+        ["remove", "dev", "--dry-run=UNKNOWN-S3CRET-7"],
+        ["create", "dev", "--e=UNKNOWN-S3CRET-7"],
+    ],
+)
+def test_unknown_words_are_never_echoed_only_a_flag_is_named(capsys, acme, words):
+    # a word the parser does not take may be a value (a password): only `--flag` is named
+    for json_ in ([], ["--json"]):
+        code, out, err = run(capsys, "runtimes", *words, *json_)
+        assert code == 2 and "UNKNOWN-S3CRET-7" not in out + err, out + err
+        said = out + err
+        if "--pakage" in words[2:3] or words[2:3] == ["--pakage=UNKNOWN-S3CRET-7"]:
+            assert "`--pakage`" in said and "Did you mean `--package`?" in said
+        assert f"debox runtimes {words[0]} --help" in said
+        if "--dry-run=UNKNOWN-S3CRET-7" in words:
+            assert "`--dry-run` takes no value" in said
+        if "--e=UNKNOWN-S3CRET-7" in words:
+            assert "ambiguous option: --e could match" in said
+
+
+def test_bare_words_after_a_flag_say_positional_words_go_together(capsys, acme):
+    # `install dev db --kit a dataset`: `dataset` is a second run of positional words
+    for json_ in ([], ["--json"]):
+        code, out, err = run(
+            capsys, "runtimes", "install", "dev", "db", "--kit", "a", "UNKNOWN-S3CRET-7", *json_
+        )
+        said = out + err
+        assert code == 2 and "UNKNOWN-S3CRET-7" not in said, said
+        assert "Positional words go together, before the flags" in said
+    code, out, err = run(capsys, "runtimes", "list", "UNKNOWN-S3CRET-7")  # no positional list
+    assert code == 2 and "Positional words" not in out + err
+    code, out, err = run(capsys, "runtimes", "install", "dev", "--pakage", "UNKNOWN-S3CRET-7")
+    assert code == 2 and "Positional words" not in out + err  # a flag was named: no such hint
+
+
+def test_an_options_invalid_choice_never_echoes_its_value():
+    # no operation flag has argparse choices today; the parser still holds the line
+    from debox.cli.main import ArgError, Parser
+
+    parser = Parser(prog="debox x")
+    parser.add_argument("--mode", choices=["fast", "slow"])
+    parser.add_argument("word", nargs="?")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("create")
+    with pytest.raises(ArgError) as err:
+        parser.parse_args(["--mode", "UNKNOWN-S3CRET-7"])
+    assert "UNKNOWN-S3CRET-7" not in err.value.message + err.value.hint
+    assert "argument --mode: invalid choice" in err.value.message and "fast" in err.value.message
+    with pytest.raises(ArgError) as err:  # a sub-command keeps its name for the close match
+        parser.parse_args(["creat"])
+    assert "Did you mean `create`?" in err.value.hint
+
+
 def test_plain_shows_empty_containers_as_none():
     from debox.cli.render import plain
 
@@ -551,3 +611,65 @@ def test_overwrite_stays_valid_where_it_still_exists(capsys, acme):
     # copy_in still takes --overwrite: no renamed-flag hint, the flag is simply accepted
     code, _, err = run(capsys, "storage", "copy-in", "work", "--overwrite")
     assert "Did you mean" not in err and "unrecognized" not in err
+
+
+# -- list params: a repeated flag, several positional words -----------------------------------
+
+
+def cli_params(*argv):
+    """The operation and params the real CLI reads from `argv` (parsed, not run)."""
+    from debox.cli.main import PREFIX, build_parser
+    from debox.core.params import parse
+    from debox.session import operations
+
+    args, extra = build_parser(operations()).parse_known_args(list(argv))
+    assert not extra, extra
+    raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+    return args.info.name, parse(args.info.params_cls, raw, from_cli=True)
+
+
+def test_a_list_param_takes_several_values():
+    op, p = cli_params(
+        "runtimes", "install", "default", "db[oracle]", "dataset",
+        "--kit", "fixedwidth", "--kit", "activemq", "--package", "requests",
+    )  # fmt: skip
+    assert op == "runtimes.install"
+    assert p.name == "default" and p.features == ("db[oracle]", "dataset")
+    assert p.kit == ("fixedwidth", "activemq") and p.package == ("requests",)  # none dropped
+    assert cli_params("runtimes", "install", "dev", "--kit", "a", "db")[1].features == ("db",)
+    assert cli_params("runtimes", "install", "dev")[1].features == ()
+
+
+def test_a_json_list_still_gives_several_values():
+    _, p = cli_params("runtimes", "install", "dev", '["db", "dataset"]', "--kit", '["a", "b"]')
+    assert p.features == ("db", "dataset") and p.kit == ("a", "b")
+
+
+def test_other_modules_list_params_take_several_values(echo_plugin):
+    _, p = cli_params(
+        "echo",
+        "fetch-all",
+        "--n",
+        "1",
+        "--to",
+        "t",
+        "--mode",
+        "merge",
+        "--keys",
+        "id",
+        "--keys",
+        "k",
+    )
+    assert p.keys == ("id", "k")
+    _, p = cli_params("artifacts", "tag", "A1", "q3", "finance")
+    assert p.tags == ["q3", "finance"]
+    assert cli_params("artifacts", "tag", "A1", "q3,finance")[1].tags == "q3,finance"  # its own
+    assert cli_params("artifacts", "find", "--tags", "a", "--tags", "b")[1].tags == ["a", "b"]
+
+
+def test_list_params_in_help_and_usage(capsys):
+    with pytest.raises(SystemExit):
+        main(["runtimes", "install", "--help"])
+    out = capsys.readouterr().out
+    assert "[FEATURES ...]" in out and "--kit KIT" in out
+    assert "(default: ())" not in out

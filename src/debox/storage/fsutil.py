@@ -1,9 +1,11 @@
 """Deleting folder trees that may hold a git repo: git writes its object files read-only,
 and on Windows a read-only file can't be deleted until it is made writable. Also replacing a
-file whole (`replace_file`), so a reader never sees half of it."""
+file whole (`replace_file`), so a reader never sees half of it, and measuring a folder
+(`tree_size`)."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import stat
@@ -36,6 +38,29 @@ def _writable_retry(func: Callable[..., Any], path: str, exc: BaseException) -> 
         os.chmod(path, stat.S_IMODE(mode) | stat.S_IWRITE | stat.S_IREAD
                  | (stat.S_IEXEC if stat.S_ISDIR(mode) else 0))  # fmt: skip
     func(path)  # a second failure propagates
+
+
+def tree_size(path: Path) -> int:
+    """The bytes of `path`, or of every file under it: a link (or a Windows junction) counts
+    as itself, never as what it points at. A file that goes meanwhile counts as nothing.
+    `os.scandir` gives each entry's size without another system call on Windows, where a
+    runtime's venv holds thousands of files."""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size
+    total, todo = 0, [path]
+    while todo:
+        with contextlib.suppress(FileNotFoundError), os.scandir(todo.pop()) as entries:
+            for entry in entries:
+                with contextlib.suppress(FileNotFoundError):
+                    if entry.is_dir(follow_symlinks=False) and not entry.is_junction():
+                        todo.append(Path(entry.path))
+                    else:
+                        total += entry.stat(follow_symlinks=False).st_size
+    return total
 
 
 def remove_tree(path: Path, *, strict: bool = False) -> bool:

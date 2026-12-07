@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -36,6 +37,13 @@ class ListParams(Params):
         default=None, metadata={"help": "Started within an age (1h, 2d) or after an ISO time."}
     )
     all: bool = field(default=False, metadata={"help": "Also list child runs."})
+    where: str | None = field(
+        default=None,
+        metadata={
+            "help": "KEY=VALUE: only runs whose history recorded VALUE under KEY (compared as "
+            "text; true or false match a yes/no value), e.g. runtime=default, dry_run=true."
+        },
+    )
     limit: int = _limit(50)
 
 
@@ -71,6 +79,31 @@ def _invalid(message: str, hint: str) -> DeboxError:
 def _check_limit(limit: int) -> None:
     if limit < 1:
         raise _invalid(f"limit {limit} is below 1", "Pass --limit 1 or more.")
+
+
+HISTORY_KEY = re.compile(r"[a-z_][a-z0-9_]*")  # history keys are report keys: identifiers
+
+
+# A history value is compared as text, but SQLite reads a JSON true or false as 1 or 0, so a
+# yes/no value is matched by `true` or `false` (in any case) instead.
+WHERE_SQL = (
+    "CASE json_type(result_json, ?)"
+    " WHEN 'true' THEN lower(?) = 'true'"
+    " WHEN 'false' THEN lower(?) = 'false'"
+    " ELSE CAST(json_extract(result_json, ?) AS TEXT) = ? END"
+)
+
+
+def _where(text: str) -> tuple[str, str]:
+    """`KEY=VALUE` as (key, value). The key goes into a JSON path, so only an identifier."""
+    key, eq, value = text.partition("=")
+    if not eq or not HISTORY_KEY.fullmatch(key):
+        raise _invalid(
+            f"where {text!r} is not KEY=VALUE with a history key",
+            "Pass KEY=VALUE, KEY a key run history keeps (see debox runs show ID, under "
+            "result.summary), e.g. --where runtime=default.",
+        )
+    return key, value
 
 
 def _since(text: str) -> str:
@@ -178,6 +211,11 @@ class ListRuns(_Runs):
         if p.since:
             where.append("started_at >= ?")
             args.append(_since(p.since))
+        if p.where is not None:
+            key, value = _where(p.where)  # a run still running has no result yet: no match
+            where.append(WHERE_SQL)
+            path = f"$.summary.{key}"
+            args += [path, value, value, path, value]
         sql = (
             "SELECT *, (SELECT count(*) FROM runs c WHERE c.parent_run_id = runs.id) AS children"
             " FROM runs" + (" WHERE " + " AND ".join(where) if where else "")

@@ -95,6 +95,47 @@ def test_runtime_op_goes_to_the_executor_and_is_recorded(tmp_path):
     assert ex.closed
 
 
+def test_history_keeps_how_an_executor_ran_a_call_never_over_the_handlers_keys(tmp_path):
+    """Every executed call's history says which runtime ran it, what was installed for it
+    and its ticket's id, though the handler names none of them; never the ticket itself.
+    The report gains them only under keys the handler's own report does not use."""
+    kept: list = []
+
+    class Keeping(Store):
+        def finished(self, result):
+            kept.append((result.operation, dict(result.report)))
+
+    ran = {"runtime": "default", "installed": "echo", "ticket_id": "T1", "ticket": {"s": "x"}}
+
+    class Reporting(FakeExecutor):
+        def execute(self, call):
+            if call.request.operation == "echo.fetch_many":
+                return Outcome(cursor="C1", execution=ran)
+            return Outcome(report={"text": "hi", "runtime": "its own"}, execution=ran)
+
+        def close_cursor(self, cursor_id):
+            return Outcome(report={"rows": 0})
+
+    d = Dispatcher(tenant(tmp_path), {}, Keeping())
+    d.register(debox_echo.MODULE)
+    d.register(ModuleSpec("exec", ModuleConfig, (), executor=Reporting))
+    res = d.dispatch("echo.say", text="hi")
+    assert res.ok, res.errors
+    assert dict(res.report) == {
+        "text": "hi",
+        "runtime": "its own",  # the handler's, never overwritten
+        "installed": "echo",
+        "ticket_id": "T1",
+    }
+    opened = d.dispatch("echo.fetch_many", n=2, size=1)
+    assert opened.ok and opened.report["ticket_id"] == "T1"
+    closed = d.close_cursor("C1")  # the cursor's run finishes when it closes
+    assert closed.ok and closed.report["runtime"] == "default"
+    where = {"runtime": "default", "installed": "echo", "ticket_id": "T1"}
+    assert kept == [("echo.say", where), ("echo.fetch_many", where)]
+    d.close()
+
+
 def test_inline_echo_round_trip_records_run():
     with inline_session(modules=(debox_echo.MODULE,)) as s:
         res = s.dispatch("echo.say", text="hi")

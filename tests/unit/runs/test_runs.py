@@ -231,6 +231,40 @@ def test_list_filters(s):
     assert s.dispatch("runs.list", limit=0).errors[0].code == "INVALID_PARAMS"
 
 
+def test_list_filters_on_a_history_key(s):
+    """`--where KEY=VALUE`: only runs whose history recorded that value under that key (a
+    handler's `history_keys`, or how an executor ran it: `runtime=default`)."""
+    one = s.dispatch("probe.ok", text="one")
+    s.dispatch("probe.ok", text="two")
+    big = s.dispatch("probe.big")  # n=3, flag=True
+    s.dispatch("probe.fail")  # records no keys
+    top = s.dispatch("probe.parent")  # its child probe.ok records text=child
+    more = [s.dispatch("probe.ok", text="one") for _ in range(2)]
+    assert [r["run_id"] for r in runs(s, where="text=one")] == [
+        more[1].run_id,
+        more[0].run_id,
+        one.run_id,
+    ]
+    assert [r["run_id"] for r in runs(s, where="text=one", limit=2)] == [
+        more[1].run_id,
+        more[0].run_id,
+    ]
+    assert [r["run_id"] for r in runs(s, where="n=3")] == [big.run_id]  # compared as text
+    # a yes/no value: true or false, in any case
+    for said in ("flag=true", "flag=True", "flag=TRUE"):
+        assert [r["run_id"] for r in runs(s, where=said)] == [big.run_id]
+    assert runs(s, where="flag=false") == [] and runs(s, where="flag=1") == []
+    assert runs(s, where="text=nope") == [] and runs(s, where="runtime=default") == []
+    # child runs only with --all, as for every other filter
+    assert runs(s, where="text=child") == []
+    (child,) = runs(s, where="text=child", all=True)
+    assert child["parent"] == top.run_id
+    assert [r["operation"] for r in runs(s, operation="probe.ok", where="text=two")] == ["probe.ok"]
+    for bad in ("text", "=one", "bad key=1", "text.x=1"):
+        e = s.dispatch("runs.list", where=bad).errors[0]
+        assert e.code == "INVALID_PARAMS" and "KEY=VALUE" in e.hint and "runtime=" in e.hint
+
+
 def test_crashed_run_shows_interrupted(s):
     res = s.dispatch("probe.ok")
     dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],

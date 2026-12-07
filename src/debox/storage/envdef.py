@@ -20,17 +20,16 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from debox.core.checkout import PYPROJECT, split_feature
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.packages import NAME, normal
 from debox.storage import scopes, wheels
 from debox.storage.configs import toml_str
 from debox.storage.fsutil import replace_file
 
 RUNTIME_TOML = "runtime.toml"
-PYPROJECT = "pyproject.toml"
 PYTHON = "3.12"
-FEATURE = re.compile(r"^([a-z][a-z0-9_-]*)(?:\[([a-z0-9][a-z0-9_,-]*)\])?$")
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-INSTALL_HINT = "debox runtimes install NAME FEATURE"
+HEAD = re.compile(r"\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\])?")  # a name, its extras
 
 
 def invalid(message: str, hint: str) -> DeboxError:
@@ -128,27 +127,6 @@ def _bad_runtime_toml(path: Path, why: str) -> DeboxError:
 # -- the checkout and its plugins -----------------------------------------------------------
 
 
-def checkout(start: Path | None = None) -> Path:
-    """The source checkout main runs from (`src/debox/storage/envdef.py` lies in it):
-    runtimes install debox and its plugins from it, as editable path installs."""
-    here = (start or Path(__file__)).resolve()
-    root = here.parents[3] if len(here.parents) > 3 else here.parent
-    try:
-        name = tomllib.loads((root / PYPROJECT).read_text(encoding="utf-8"))["project"]["name"]
-    except (OSError, ValueError, KeyError, TypeError):
-        name = None
-    if name != "debox" or not (root / "uv.lock").is_file() or not (root / "src").is_dir():
-        raise DeboxError(
-            ErrorCategory.UNSUPPORTED,
-            "NOT_A_CHECKOUT",
-            f"debox runs from {here.parents[1]}, which is not in a source checkout",
-            "Runtimes install debox and its plugins from the checkout main runs from: clone "
-            "the repository, run uv sync in it, and start debox from that checkout "
-            "(run.sh / run.bat).",
-        )
-    return root
-
-
 def venv_python(root: Path) -> Path:
     return root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
@@ -181,22 +159,6 @@ class Feature:
     def requirement(self) -> str:
         extras = self.lock_extras
         return self.dist + (f"[{','.join(extras)}]" if extras else "")
-
-
-def split_feature(text: str) -> tuple[str, frozenset[str]]:
-    """`db[oracle,mssql]` -> ("db", {"oracle", "mssql"}); `run` is implied."""
-    m = FEATURE.fullmatch(text.strip().lower())
-    if m is None:
-        raise invalid(
-            f"{text!r} is not a feature",
-            "A feature is a plugin's name, with its extras in brackets: echo, db[oracle].",
-        )
-    return m[1], frozenset(x for x in (m[2] or "").split(",") if x and x != "run")
-
-
-def feature_text(plugin: str, extras: Iterable[str]) -> str:
-    extras = sorted(extras)
-    return plugin + (f"[{','.join(extras)}]" if extras else "")
 
 
 def features_of(ck: Path, texts: Iterable[str]) -> dict[str, Feature]:
@@ -239,31 +201,9 @@ def _feature(ck: Path, plugin: str, extras: set[str]) -> Feature:
 # -- plain packages -------------------------------------------------------------------------
 
 
-def check_packages(specs: Iterable[str]) -> tuple[str, ...]:
-    """Plain requirements from the index: no paths, URLs or pip options, and not debox."""
-    out = []
-    for raw in specs:
-        spec = " ".join(raw.split())
-        name = NAME.match(spec)
-        option = any(token.startswith("-") for token in spec.split())
-        if name is None or option or any(c in spec for c in "@/\\"):
-            raise invalid(
-                f"{raw!r} is not a package requirement",
-                "Name a package from the index, with an optional version: requests, "
-                "'requests>=2.31'. Paths, URLs and options are not taken.",
-            )
-        if wheels.normal(name[0]) == "debox" or wheels.normal(name[0]).startswith("debox-"):
-            raise invalid(
-                f"{name[0]} is part of debox, not a plain package",
-                f"debox is always installed; a plugin is a feature: {INSTALL_HINT}",
-            )
-        out.append(spec)
-    return tuple(out)
-
-
 def package_name(spec: str) -> str:
     m = NAME.match(spec)
-    return wheels.normal(m[0] if m else spec)
+    return normal(m[0] if m else spec)
 
 
 def pinned(spec: str) -> bool:
@@ -272,6 +212,15 @@ def pinned(spec: str) -> bool:
     req = spec.split(";", 1)[0]
     m = wheels.PIN.search(req)
     return m is not None and "*" not in m[1] and "," not in req
+
+
+def pin_at(spec: str, version: str) -> str:
+    """`spec` pinned at one exact `version`, its name, extras and marker kept:
+    `requests[socks]>=2` -> `requests[socks]==2.32.3`."""
+    req, sep, marker = spec.partition(";")
+    head = HEAD.match(req)
+    named = head[0].replace(" ", "") if head else package_name(spec)
+    return f"{named}=={version}" + (f";{marker}" if sep else "")
 
 
 def merge_packages(old: Sequence[str], new: Sequence[str]) -> tuple[str, ...]:
@@ -354,6 +303,22 @@ def pyproject_text(
         ),
     ]
     return "\n".join(lines) + "\n"
+
+
+def pinned_names(project: Path) -> set[str] | None:
+    """The packages the generated project constrains to the workspace lock's versions (its
+    `[tool.uv] constraint-dependencies`): none before the runtime is first built (no
+    project yet), None when the project can't be read or has another shape."""
+    if not project.exists():
+        return set()
+    try:
+        data = tomllib.loads(project.read_text(encoding="utf-8"))
+        pins = data["tool"]["uv"]["constraint-dependencies"]
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, KeyError, TypeError):
+        return None
+    if not isinstance(pins, list) or not all(isinstance(p, str) for p in pins):
+        return None
+    return {package_name(p) for p in pins}
 
 
 def pytest_pin(ck: Path) -> str:

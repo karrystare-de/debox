@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
+
 import pytest
 
-from debox.core.paths import locate
+from debox.core.paths import LONG_PATHS_HINT, locate, path_too_long
 from debox.core.tenant import case_insensitive, debox_home
 from debox.tenants import service
 
@@ -78,3 +80,25 @@ def test_case_insensitive_probe_documented():
     from debox.core import paths
 
     assert "letters" in paths.case_insensitive.__doc__
+
+
+def _win(code: int) -> OSError:
+    """A Windows error `code`, on any system."""
+    return type("WinError", (FileNotFoundError,), {"winerror": code})(errno.ENOENT, "not found")
+
+
+def test_path_too_long_reads_the_os_error():
+    deep = "C:/debox/" + "x" * 260
+    assert path_too_long(_win(206))  # the filename or extension is too long
+    assert path_too_long(OSError(errno.ENAMETOOLONG, "File name too long"))
+    assert path_too_long(_win(3), deep)  # not found, past the limit: a deep folder
+    assert not path_too_long(_win(3), "C:/debox/short")  # really missing
+    assert not path_too_long(_win(3))
+    assert not path_too_long(PermissionError(errno.EACCES, "denied"), deep)
+    assert "DEBOX_HOME" in LONG_PATHS_HINT and "LongPathsEnabled" in LONG_PATHS_HINT
+
+
+def test_storage_says_path_too_long_with_the_core_hint():
+    from debox.storage import uv
+
+    assert uv.LONG_HINT is LONG_PATHS_HINT

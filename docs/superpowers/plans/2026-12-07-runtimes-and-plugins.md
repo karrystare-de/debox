@@ -843,7 +843,9 @@ Modify `src/debox/modules.py`; Test: `tests/unit/runtimes/test_manual.py`,
     - features and packages (JSON), debox_version;
     - built_at, expires_at, created_at, last_used_at;
     - last_error_code.
-  - **`plugin_catalog(checkout: Path, *, internal=False) -> list[ProcessorInfo]`:**
+  - **`plugin_catalog(checkout: Path, *, internal=False) -> Catalog`** (iterates its
+    `ProcessorInfo`s; one whose `pyproject.toml` is broken is left out, in `broken`, and
+    warns `BAD_PROCESSOR`; only installing that one fails):
     - `ProcessorInfo(name, kind: Literal["plugin","kit"], title, summary,
       features: Mapping[str, str], tags)`;
     - plugins come from `plugins/*/pyproject.toml [tool.debox]`, and kits from `toolkit/tools`
@@ -860,16 +862,18 @@ Modify `src/debox/modules.py`; Test: `tests/unit/runtimes/test_manual.py`,
   - **An unknown feature or kit** gives `FEATURE_UNKNOWN` with close names.
   - `ModuleSpec(name="runtimes", owns_scope=True, artifact_types=("runtime",))`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_create_registers_scope_and_artifact`.
   - `test_install_feature_marks_runnable`.
   - `test_install_kit_maps_to_toolkit_feature`.
   - `test_install_package_marks_nothing_and_not_pinned`.
   - `test_unknown_feature_hint`.
   - `test_plugins_lists_features_and_kits`.
-  - `test_all_changes_go_through_storage`: `subprocess.Popen` is monkeypatched to raise;
-    the fake storage records every operation.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q`, then commit
+  - `test_all_changes_go_through_storage`: `subprocess.Popen`, `os.system` and
+    `os.startfile` are monkeypatched to raise; the fake storage records every operation; the
+    `DEBOX_HOME` tree and the checkout are unchanged apart from the module's own catalogs. A
+    static check: `debox.runtimes` imports no `subprocess`, `shutil` or `os.system`.
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q`, then commit
   `Add the runtimes module: catalog and runtimes made by hand`.
 
 ### Task 15: Selection, auto install, expiry, locks and the runtime executor
@@ -923,8 +927,13 @@ that runs `TicketRun` on a thread over OS pipes.
   - **Ctrl-C** kills the worker, records the run as cancelled and discards the temp scope.
   - **Cursors:** a cursor that gets no request for `cursor_idle_s` is closed by a timer, and
     its effects are applied.
+  - **Expiry after create:** a later command must be able to set (or clear) a runtime's
+    expiry. A failed `runtimes create` keeps the runtime without the `--expires-after` it
+    asked for (its hint says so), and `runtimes install` passes `expires_after_days=None`
+    (Task 14), so today nothing can set it afterwards. For example
+    `runtimes install NAME --expires-after DAYS`, passed on to `env_add`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_select_prefers_default_then_fewest_then_recent`.
   - `test_select_skips_expired_stale_and_pipeline_runtimes`.
   - `test_missing_features_added_to_default`.
@@ -943,8 +952,59 @@ that runs `TicketRun` on a thread over OS pipes.
   - `test_idle_cursor_closed_and_effects_applied`.
   - `test_abandoned_cursor_frees_runtime` (Review Focus 3).
   - `test_history_has_runtime_and_ticket_id_not_ticket`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
+  - `test_expiry_set_after_a_failed_create`.
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
   -q`, then commit `Select, build and run in runtimes through storage`.
+
+**Built in three parts.** *15a landed* (commit `Select and build runtimes through storage`):
+`select.py`, `locks.py` and `ensure.py`, whose `ensure_runtime(context, features, *,
+runtime=None, made_for=None) -> Ready(row, lock, installed, warnings)` is the executor's step 3,
+returning the runtime held by a use lock (`Ready.lock`, released once); `runtimes install
+--expires-after DAYS` (`env_add` now takes `0` to clear the expiry); and `debox.core.locks`
+(`try_lock`, moved out of storage). It has the first 12 tests above and
+`test_expiry_set_after_a_failed_create` (`test_select.py`), plus `test_locks.py` (threads and
+processes). Its decisions are in the spec, "Settled when it was built (Task 15a)".
+
+*15b landed* (commit `Run calls in runtimes through the worker`, after its carries):
+`executor.py` (`RuntimeExecutor(context)`, wired as the runtimes module's `executor=`) runs a
+call that opens no cursor: the temp scope, the plan, `ensure_runtime`, `env_spawn` of the
+worker, one ticket and one result over the channel, `apply_result`, then the value, which
+holds its temp scope (`debox.runtime.calls.TempScopes`, shared with the inline executor).
+`Ready.lock` is released in a `finally`. The report gains `runtime`, `installed` and
+`ticket_id`, and history keeps them for every executed call (`EXECUTOR_HISTORY_KEYS`). A
+crashed worker is `RUNTIME_CRASHED`; Ctrl-C kills the worker and cancels the run. Its tests
+are `test_crashed_worker_runtime_crashed_hint`, `test_ctrl_c_kills_worker_and_cancels_run`
+and `test_history_has_runtime_and_ticket_id_not_ticket` (`test_executor.py`, with a fake
+worker process running the real `serve` loop, and one real `python -m debox.worker`). The
+carries from the earlier reviews landed with it: a Session closes when dropped, never inside
+another call (`close_dropped`); `value_path` refuses NUL; `Grants.use` takes a lock;
+`storage.procs` starts the worker in a job object (Windows) or a session (POSIX) so `kill()`
+reaches the real Python behind a venv launcher; the channel bounds every wait
+(`WORKER_NOT_EXITED`) and kills a worker whose channel fails; the worker loop is
+`serve(channel_in, channel_out)`, its stderr is copied to main's, and `DEBOX_DEBUG` reaches it
+as `--debug`; tickets name main's plugin versions; and `ensure_runtime` checks drift before
+the change lock. The decisions are in the spec, "Settled when it was built (Task 15b)".
+
+*15c landed* (commit `Keep a fetch_many cursor open in its runtime's worker`, after its
+carries): a cursor in a runtime keeps its worker, its `Ready.lock` and its temp scope until it
+closes. `next_batch` is one request and one batch over the same channel, and every close
+applies the final result in main, stops the worker, frees the runtime and lets go of the scope.
+A cursor ticket's first message may be its result (refused, or ended before its first batch).
+Batches are read through `value_path` and do not hold the scope: a released batch's file is
+removed at the next step (`TempScopes.batch`). A worker that dies closes the cursor FAILED;
+Ctrl-C drops it without its effects; the executor's `close()` abandons what is left. The idle
+watch (one thread per open cursor, `cursor_idle_s`) closes the worker side and hands the
+cursor, with why it ended, to the Dispatcher's release queue (`release_cursor(id, reason)`),
+whose next safe point applies the kept result; that id's next step says it idled. A worker that
+does not answer the idle close within the exit wait is killed (`CURSOR_NOT_CLOSED`); other
+closes wait for its answer. Its tests are `test_cursors.py` (with
+`test_idle_cursor_closed_and_effects_applied` and `test_abandoned_cursor_frees_runtime`, and
+one real `python -m debox.worker` cursor). The carries landed with it: a report's shape comes
+from the handler's own keys (`DispatchResult.executor_keys`), the echo source plans its
+`register` as a deferred effect, and `CURSOR_NOT_READY` is gone. The decisions are in the spec,
+"Settled when it was built (Task 15c)". For Task 16: `reset` and `remove` change a runtime
+through `RuntimeChanges.change`, which takes its change lock, and `remove` also deletes its
+lock folder, `temp/runtimes/NAME/`.
 
 ### Task 16: Maintenance operations, explain, doctor, QoL and the end-to-end test
 
@@ -965,25 +1025,73 @@ that runs `TicketRun` on a thread over OS pipes.
   - `runtimes.doctor`: stale, broken or expired runtimes, unpinned packages, store size,
     unused runtimes, each with its fix. (Failed temp discards are `storage.doctor`'s; `debox
     doctor` would print them twice.)
+  - **`runtimes.list` size:** a `size` column per runtime, the size of its scope
+    `runtimes/<name>` as storage reports it (a scope's size from `storage.show`; add it there
+    if storage does not report one yet). The runtimes module never measures a folder itself.
+  - **`runtimes.show` recent runs:** `recent_runs`, the last 10 runs whose history records
+    `runtime == <name>` (the key Task 15 records), newest first: id, operation, status, when.
+    They come from the run history through the `runs` module (a filter on a history key, added
+    to `runs.list` if it has none), never by reading `runs.sqlite`.
   - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
+  - **Rule for the first plugin that starts processes** (none does: Task 16b searched
+    `plugins/` and found none): on POSIX a process the worker leaves running after a normal
+    exit survives the call (the spec, "What a call started, by OS"). That plugin's own task
+    owns the change: `doctor` or `explain` says so for its operations, or the executor ends the
+    worker's group after a normal exit too, in a way macOS supports (no `os.waitid`).
   - **The end-to-end test:**
     - `runtimes.fetch echo` (the only network step);
     - then, with `UV_OFFLINE=1`, an `echo.register` call through a real runtime;
     - it checks the result, the run history, the applied effect, that `echo.env` sees no
       `DEBOX_*`, and that no file under `DEBOX_HOME` holds the ticket's secret marker.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_explain_shows_names_never_values`.
   - `test_reset_restarts_expiry`.
   - `test_default_cannot_be_removed`.
   - `test_gc_dry_run_lists_expired_auto_and_orphaned_pipeline_runtimes`.
   - `test_doctor_reports_with_fixes`.
   - `test_runtime_names_complete`.
+  - `test_list_shows_each_runtime_size_from_storage`.
+  - `test_show_lists_recent_runs_of_that_runtime_only`: runs recorded with another
+    `runtime`, or none, are left out.
   - The e2e test.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q` and
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q` and
   `uv run pytest -m e2e`, then commit `Add runtime maintenance, explain, doctor and the e2e
   test`.
-- [ ] Step 6: Open **PR 4.5**. Update the runtimes spec if the build changed anything it says.
+- [x] Step 6: Open **PR 4.5**. Update the runtimes spec if the build changed anything it says.
+
+**Built in two parts.** *16a landed*: `maintenance.py` with `runtimes.reset`, `check`, `test`,
+`fetch`, `remove` and `gc`; `runtimes.list`'s `size` (from `storage.show --size`, new) and
+`runtimes.show`'s `recent_runs` (through `runs.list --where KEY=VALUE`, new); runtime-name
+completion. Storage gained `storage.env_gc_store`, and `storage.trash` of a runtime drops it
+from `store.toml`'s users and deletes its test logs; `locks.remove` deletes a removed runtime's
+lock folder, and `debox.core.locks.try_lock` refuses a lock on a file removed meanwhile (POSIX).
+Its tests are `test_reset_restarts_expiry`, `test_default_cannot_be_removed`,
+`test_gc_dry_run_lists_expired_auto_and_orphaned_pipeline_runtimes`,
+`test_runtime_names_complete`, `test_list_shows_each_runtime_size_from_storage` and
+`test_show_lists_recent_runs_of_that_runtime_only` (`test_maintenance.py`, with one test per
+remove carry, a busy runtime, a remove that fails part-way, gc skipping a busy runtime and the
+store-wheel gc). The decisions are in the spec, "Settled when it was built (Task 16a)".
+Its review's fix round 1 added: the row marked `broken` (`REMOVING`) before the trash, a store
+wheel's grace period (`fetched_at` in `store.toml`, `keep_days` from `keep_unused_days`), gc's
+re-check before it drains, `check`/`test` reading the row under their lock, `--where
+KEY=true|false`, and the shared `runtimes/common.py` and `storage/envgc.py`. Fix round 2: a
+row marked `REMOVING` is refused by calls, `check`, `test`, changes and `create`
+(`RUNTIME_BEING_REMOVED`), gc finishes it ("a remove that did not finish"), and the remove
+note's commands keep the runtime's expiry (`--expires-after`).
+*16b landed*: `runtimes.explain` (`explain.py`: `explain_plan` in `debox.runtime.calls`, the
+explain planner's `Plan.would_ask`, `would_defer` and `profiles`, and `ensure.foresee`, which
+works the runtime out by `ensure_runtime`'s rules without taking a step; the CLI takes
+OPERATION's own flags (fix round 1), `--params JSON` the fallback; operation names complete), `runtimes.doctor` (`doctor.py`, run by `debox doctor`; gc's rules
+shared as `GcRules`, the stale reasons as `ensure.behind`; storage's `env_status` counts one
+exact version as pinned and gives `pin_now`), the POSIX check (no plugin starts processes, so
+nothing was added; the rule above stays), the `echo.token` fixture (a secret param) and
+`tests/e2e/test_runtime_e2e.py` (about 20 s; `fetch` is its only network step). CI's e2e job
+no longer accepts exit 5, `test_affected_core_change_runs_all` passes `exists=`, and the local
+check lines run `-m "not integration and not e2e"`, with `pytest -m e2e` on its own. Its tests
+are `test_explain.py` (with `test_explain_shows_names_never_values`), `test_doctor.py` (with
+`test_doctor_reports_with_fixes`), the planner's and storage's new cases, and the e2e test.
+The decisions are in the spec, "Settled when it was built (Task 16b)".
 
 ---
 
@@ -1517,6 +1625,11 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
   - **The script** loads from the checkout (`toolkit/tools|utils/<kit>/<kit>.py`).
   - **A kit without `process`** gives `KIT_NOT_READY`, with the hint
     `uv run toolkit/tools/<kit>/<kit>.py`.
+- **Kit features in a runtime:** the runtimes catalog offers `toolkit[<kit>]` for every kit
+  (`runtimes install --kit KIT`), but real storage's `features_of` accepts it only when the
+  toolkit plugin declares the extra `<kit>` and the workspace `uv.lock` has it. Give every
+  kit an extra (empty when main already has its dependencies), or `toolkit[<kit>]` stays
+  refused (`FEATURE_UNKNOWN` from storage) for the kits without one.
 
 - [ ] Step 1: Write the tests.
   - `test_catalog_light_no_script_import`: after `toolkit.list` and `debox --help`, no kit
@@ -1530,6 +1643,8 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
   - `test_kit_not_ready_hint`.
   - `test_bundle_replaces_fetch`.
   - `test_kit_extras_in_sync`.
+  - `test_every_kit_feature_is_accepted_by_storage`: storage's `features_of` on the real
+    checkout accepts `toolkit[<kit>]` for every kit `runtimes plugins` lists.
   - `test_lazy_params_loaded_only_for_described_operation`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/toolkit tests/unit -q`, then
   commit `Add the toolkit plugin with one operation per kit`.
@@ -1680,6 +1795,10 @@ that order, with these substitutions applied to every one of them.
   - **`pipeline.save`** plans the new revision on `Planner.for_explain` and refuses a clash
     with `ENV_CONFLICT`, naming the features.
   - **Rules:**
+    - a new revision also removes the features the pipeline no longer needs (`env_remove`):
+      `ensure_runtime` (Task 15a) only ever adds to a pipeline's own runtime, so this task's
+      revision step does the removing, and `test_new_revision_updates_runtime_features`
+      covers a dropped feature;
     - an expired pipeline runtime is rebuilt before the next run;
     - two runs of one pipeline share its runtime;
     - `runtimes.gc` removes a pipeline runtime whose pipeline artifact is gone.

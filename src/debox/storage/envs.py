@@ -2,14 +2,14 @@
 env_* operations. The handlers check the caller, then hand over to `EnvOps`. A runtime's
 definition (`runtime.toml`, its features, the generated `pyproject.toml`) is
 `debox.storage.envdef`; uv runs through a `UvRunner` (`debox.storage.uv`); the package store
-and its fetch are `debox.storage.wheels`.
+and its fetch are `debox.storage.wheels`; what a trashed runtime leaves behind, and the store's
+gc, are `debox.storage.envgc`.
 
 Every install is offline from the store (`--offline --no-index --find-links <store>/wheels`),
 with the store's own uv cache and no uv config file (`Uv.run`); only `env_fetch` downloads."""
 
 from __future__ import annotations
 
-import errno
 import json
 import re
 import subprocess
@@ -22,11 +22,14 @@ from pathlib import Path
 from typing import Any
 
 from debox.contracts import Issue
+from debox.core.checkout import checkout, feature_text, split_feature
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
+from debox.core.packages import check_packages
+from debox.core.paths import path_too_long
 from debox.core.tenant import TenantContext
 from debox.runtime.planner import debox_version
-from debox.storage import projects, scopes, temp, wheels
+from debox.storage import envgc, procs, projects, scopes, temp, wheels
 from debox.storage import uv as uvmod
 from debox.storage.catalog import StorageCatalog
 from debox.storage.envdef import (
@@ -35,22 +38,20 @@ from debox.storage.envdef import (
     RUNTIME_TOML,
     Feature,
     RuntimeDef,
-    check_packages,
-    checkout,
     drift,
-    feature_text,
     features_of,
     invalid,
     merge_packages,
     package_name,
+    pin_at,
     pinned,
+    pinned_names,
     plugin_hashes,
     pyproject_text,
     pytest_pin,
     read_runtime_toml,
     requirements,
     short,
-    split_feature,
     venv_python,
     write_runtime_toml,
 )
@@ -192,11 +193,12 @@ class EnvOps:
     def add(
         self, scope: str, features: Sequence[str], packages: Sequence[str], expires: int | None
     ) -> dict[str, Any]:
-        if expires is not None and expires < 1:
+        if expires is not None and expires < 0:
             raise invalid(
-                f"expires_after_days must be a whole number of days, 1 or more (not {expires})",
-                "Give 1 or more: the runtime expires that many days after its last build. "
-                "Leave it out to keep the runtime's expiry (none by default).",
+                f"expires_after_days must be a whole number of days, 0 or more (not {expires})",
+                "Give 1 or more: the runtime expires that many days after its last build; 0 "
+                "clears it (no expiry). Leave it out to keep the runtime's expiry (none by "
+                "default).",
             )
         root, store, ck = self.runtime(scope), self.store(), checkout()
         old = read_runtime_toml(root / RUNTIME_TOML)
@@ -209,7 +211,8 @@ class EnvOps:
             old,
             features=tuple(f.text for f in feats.values()),
             packages=pkgs,
-            expires_after_days=old.expires_after_days if expires is None else expires,
+            # None keeps the expiry; 0 clears it
+            expires_after_days=old.expires_after_days if expires is None else expires or None,
         )
         report: dict[str, Any] = {
             "scope": scope,
@@ -418,7 +421,46 @@ class EnvOps:
                 )
             )
 
-    # -- env_check / env_test -------------------------------------------------------------
+    # -- env_status / env_check / env_test --------------------------------------------------
+
+    def status(self, scope: str) -> dict[str, Any]:
+        """What the runtime is, read from its files only (no process starts): its
+        definition, what makes it stale, what its lock installs, the packages added by hand
+        that neither the workspace lock nor one exact version pins (`not_pinned`; every one
+        when `pins_read` is false), and the exact spec that would pin each at the version
+        installed now (`pin_now`)."""
+        root = self.runtime(scope)
+        d = read_runtime_toml(root / RUNTIME_TOML)
+        built = venv_python(root).is_file()
+        installed = wheels.lock_versions(root / UV_LOCK)
+        if installed is None:
+            installed = {}
+            if built or (root / UV_LOCK).exists():
+                self.warnings.append(_unreadable(scope, UV_LOCK, "its installed versions"))
+        read = pinned_names(root / PYPROJECT)
+        if read is None:
+            self.warnings.append(_unreadable(scope, PYPROJECT, "which packages the lock pins"))
+        pins = read or set()  # unread: every package added by hand counts as not pinned
+        loose = [s for s in d.packages if package_name(s) not in pins and not pinned(s)]
+        return {
+            "scope": scope,
+            "built": built,
+            "features": list(d.features),
+            "packages": list(d.packages),
+            "expires_after_days": d.expires_after_days,
+            "built_at": d.built_at,
+            "python": d.python,
+            "source": d.source,
+            "stale": drift(d, checkout()),
+            "installed": installed,
+            "not_pinned": loose,
+            "pins_read": read is not None,
+            "pin_now": {
+                s: pin_at(s, installed[package_name(s)])
+                for s in loose
+                if package_name(s) in installed
+            },
+        }
 
     def check(self, scope: str) -> dict[str, Any]:
         root = self.runtime(scope)
@@ -543,14 +585,42 @@ class EnvOps:
             where = f"The end of their output is in {log}."
         return DeboxError(ErrorCategory.EXTERNAL, "TESTS_FAILED", message, f"{where} {compare}")
 
+    # -- env_gc_store ---------------------------------------------------------------------
+
+    def gc_store(self, dry_run: bool, gone: Sequence[str], keep_days: int) -> dict[str, Any]:
+        """Delete the package store's wheels no runtime uses: none of their users is a runtime
+        that exists, or store.toml does not record them (a fetch that died between moving
+        them in and recording them), once they were fetched `keep_days` or more days ago. A
+        dry run may count the runtimes in `gone` as removed already, to say what removing
+        them frees (`envgc.gc_store`)."""
+        if gone and not dry_run:
+            raise invalid(
+                "gone is only for a dry run: a gc deletes only what no runtime that exists uses",
+                "Remove those runtimes first (debox runtimes remove NAME); with --dry-run, gone "
+                "says what removing them would free.",
+            )
+        if keep_days < 0:
+            raise invalid(
+                f"keep_days is {keep_days}: an unused wheel can't be kept for fewer than 0 days",
+                "Give keep_days 0 or more (0: delete every wheel no runtime uses).",
+            )
+        store = self.store()
+        live = {r["name"] for r in self.cat.rows("SELECT name FROM scopes WHERE kind = 'runtime'")}
+        report, warnings = envgc.gc_store(
+            store, live, dry_run=dry_run, gone=gone, keep_days=keep_days, now=datetime.now(UTC)
+        )
+        self.warnings += warnings
+        return report
+
     # -- env_spawn ------------------------------------------------------------------------
 
     def spawn(
         self, scope: str, argv: Sequence[str], temp_scope: str, session: str
-    ) -> tuple[dict[str, Any], subprocess.Popen]:
+    ) -> tuple[dict[str, Any], procs.RuntimeProcess]:
         """Start the runtime's Python, isolated (`-I`: no module from the temp folder or
-        the user's site shadows the venv's), with `argv`, stdin and stdout as pipes, in the
-        call's temp scope (TEMP, TMP and TMPDIR point at it) with a clean environment."""
+        the user's site shadows the venv's), with `argv`, stdin, stdout and stderr as pipes,
+        in the call's temp scope (TEMP, TMP and TMPDIR point at it) with a clean environment.
+        Its `kill()` ends it and every process it started (`procs`)."""
         root = self.runtime(scope)
         row = scopes.get(self.cat, temp_scope)
         temp.check_use(
@@ -562,13 +632,8 @@ class EnvOps:
         folder = scopes.temp_root(self.tenant) / row["name"]
         py = self.python(root, scope)
         try:
-            proc = subprocess.Popen(
-                [str(py), ISOLATED, *argv],
-                cwd=folder,
-                env=projects.base_env(folder),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-            )
+            env = projects.base_env(folder)
+            proc = procs.start([str(py), ISOLATED, *argv], cwd=folder, env=env)
         except OSError as exc:
             raise _not_started(scope, row["name"], folder, exc) from None
         return {"scope": scope, "temp": row["name"], "pid": proc.pid}, proc
@@ -613,7 +678,7 @@ def _delete(path: Path, scope: str) -> None:
 
 def _too_long(scope: str, exc: OSError) -> DeboxError | None:
     """PATH_TOO_LONG, when that is why the runtime's Python did not start."""
-    if getattr(exc, "winerror", None) == 206 or exc.errno == errno.ENAMETOOLONG:
+    if path_too_long(exc):
         return DeboxError(
             ErrorCategory.RESOURCE,
             "PATH_TOO_LONG",
@@ -680,6 +745,15 @@ def _stale_issue(scope: str, stale: Mapping[str, Mapping[str, Any]]) -> Issue:
         "RUNTIME_STALE",
         f"runtime {short(scope)} does not match main: {_said(stale)}",
         f"Rebuild it: debox runtimes reset {short(scope)}",
+    )
+
+
+def _unreadable(scope: str, file: str, what: str) -> Issue:
+    return Issue(
+        "LOCK_UNREADABLE",
+        f"runtime {short(scope)}'s {file} can't be read or has another shape, so {what} "
+        "can't be shown",
+        f"Rebuild the runtime: debox runtimes reset {short(scope)}",
     )
 
 

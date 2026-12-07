@@ -4,6 +4,7 @@ and on-disk names, never by spelling: on a case-insensitive volume `.../SCRATCH/
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from dataclasses import dataclass
@@ -14,6 +15,23 @@ Area = Literal[
     "outside", "above", "home", "tenants", "tenant", "own", "catalogs", "files", "temp"
 ]  # fmt: skip
 OWN_AREAS = ("catalogs", "files", "temp")
+
+MAX_PATH = 260  # Windows' limit on a path, unless long paths are enabled
+LONG_PATHS_HINT = (
+    "Windows limits paths to 260 characters: enable long paths (as administrator: reg add "
+    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem /v LongPathsEnabled /t REG_DWORD "
+    "/d 1 /f, then sign in again), or set DEBOX_HOME to a shorter folder, e.g. C:\\debox."
+)
+
+
+def path_too_long(exc: OSError, path: str | os.PathLike[str] | None = None) -> bool:
+    """Whether `exc` failed because a path is too long: Windows' "filename or extension is
+    too long" (206), a name too long on POSIX, or Windows' "path not found" (3) for a `path`
+    past MAX_PATH, which is what a deep folder gives while long paths are off."""
+    winerror = getattr(exc, "winerror", None)
+    if winerror == 206 or exc.errno == errno.ENAMETOOLONG:
+        return True
+    return winerror == 3 and path is not None and len(os.fspath(path)) >= MAX_PATH
 
 
 @dataclass(frozen=True)

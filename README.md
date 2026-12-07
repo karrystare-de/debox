@@ -24,7 +24,12 @@ uv run debox doctor                  # every module's checks with fixes; exits 5
 
 Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
 required values are asked for (choices numbered, secrets hidden); a secret flag also takes
-`-` to type it hidden or read one line from stdin. Run-id arguments accept `@last-run`;
+`-` to type it hidden or read one line from stdin. An argument that takes several values
+takes one word each where it is positional (`runtimes install dev db dataset`) and a repeated
+flag otherwise (`--kit a --kit b`). Positional words go together, before the flags
+(`runtimes install dev db dataset --kit a`, not `... db --kit a dataset`). zsh needs a feature
+with extras quoted: `"db[oracle]"` (it reads the brackets as a glob). One JSON list
+(`'["a", "b"]'`) still works too, but not in cmd.exe. Run-id arguments accept `@last-run`;
 name arguments accept `@last`: the newest artifact of that type a run touched (for a
 scope argument, the newest scope, project or lake).
 
@@ -56,6 +61,7 @@ past its cutoff, running or not.
 uv run debox runs list                       # top-level runs, newest first, with child counts
 uv run debox runs list --all                 # child runs too
 uv run debox runs list storage --failed --since 2d   # operation prefix, filters
+uv run debox runs list runtimes.gc --where dry_run=false  # a value its history keeps
 uv run debox runs show @last-run             # params, result codes and child runs as a tree
 uv run debox runs gc --older-than 90d --dry-run
 ```
@@ -91,7 +97,8 @@ and dependencies are locked in `uv.lock`.
 ```sh
 uv sync --all-packages --all-extras   # .venv with the pinned interpreter, main and every plugin
 uv run debox --version
-uv run pytest      # unit tests
+uv run pytest -m "not integration and not e2e"   # unit tests
+uv run pytest -m e2e   # end to end, on its own: needs the network once and builds a runtime's venv
 uv run ruff check . && uv run ruff format --check .
 ```
 
@@ -173,12 +180,29 @@ they need. The operations: `storage.env_fetch`, `env_add`, `env_remove`, `env_sy
 then reset it again, as it is half-deleted until then), `env_check` (the worker's `--self-test`,
 compared with main's versions and the checkout), `env_test` (a plugin's tests from the checkout, run
 in the runtime through a `uv run --with pytest` overlay; when they fail, `TESTS_FAILED` says where
-their output is: above in a terminal, else its end is kept in the tenant's `temp/envs/`) and
+their output is: above in a terminal, else its end is kept in the tenant's `temp/envs/`),
 `env_spawn` (starts the runtime's Python isolated, `-I`, with a clean environment and `TEMP` in the
-call's temp scope; a temp folder that vanished gives `TEMP_SCOPE_GONE`: run the call again). A
-runtime's folder holds `runtime.toml` (its whole definition: features, packages, expiry, when it was
-built, Python 3.12, the checkout it came from and each plugin's `pyproject.toml` hash), a generated
-`pyproject.toml` that installs `debox` and its plugins as editable path installs from the checkout
+call's temp scope, its stdin, stdout and stderr as pipes; its handle's `kill()` ends it and
+everything it started, through a job object on Windows, where a venv's `python.exe` is only a
+launcher, and its process group on POSIX; a temp folder that vanished gives `TEMP_SCOPE_GONE`:
+run the call again) and
+`env_status` (what `runtimes show` reads, from the runtime's files alone, with no process started:
+its definition, whether it is built, what makes it stale, the versions its `uv.lock` installs, and
+the hand-added packages the workspace lock does not pin; a lock it can't read warns
+`LOCK_UNREADABLE`, as does one of another shape). `env_gc_store` (for `runtimes gc`) deletes the
+store's wheels that no runtime that exists uses, and wheel files `store.toml` does not record (a
+fetch that died), once they were fetched `--keep-days` (30; `runtimes gc` passes
+`keep_unused_days`) or more days ago: `store.toml` records when a fetch last needed each wheel
+(`fetched_at`; a file it does not record counts from the file's time, and a wheel recorded
+before debox kept the time counts as fetched now). `--dry-run` lists them with their size and
+age, the younger ones under `kept` with why, and `gone` counts runtimes as removed already. Trashing a runtime (`storage.trash`, for the runtimes module only: `runtimes remove`) also
+drops it from `store.toml`'s users and clears its `env_test` logs; what can't be done then (a busy
+store, a `store.toml` another program has open, a store folder that is a link out of the tenant, a
+log open in an editor) is a warning (`STORE_USERS_STALE`, `TEST_LOG_LEFT`), never a failed trash.
+Its disk is freed by `storage gc`. A runtime's folder holds `runtime.toml` (its
+whole definition: features, packages, expiry, when it was built, Python 3.12, the checkout it
+came from and each plugin's `pyproject.toml` hash), a generated `pyproject.toml` that installs
+`debox` and its plugins as editable path installs from the checkout
 and locks for this system only (`[tool.uv] environments`, as the store holds this system's wheels),
 `uv.lock` and `.venv/`. A runtime built from another checkout, or whose plugins' `pyproject.toml`
 changed, is stale: `env_check` reports it (`RUNTIME_STALE`), `env_remove` rebuilds it rather than
@@ -199,6 +223,286 @@ runtimes fetch FEATURES`, behind a proxy set `HTTPS_PROXY` / `UV_INDEX_URL`), `P
 (Windows: enable long paths or use a shorter `DEBOX_HOME`), else `UV_FAILED`. Errors and run history
 never show a proxy's or index's password or token: uv's output is redacted first (a `name=URL`
 index's URL too).
+
+`debox runtimes` makes and changes runtimes. It never touches a runtime's folder itself: every
+change is one of storage's environment operations, and the module keeps its own record in
+`catalogs/runtimes.sqlite` (status, how it was made, features, packages, when it was built and
+expires, the last error's code). Runtimes made by hand:
+
+```sh
+uv run debox runtimes plugins             # what a runtime can install: plugins, kits, features
+uv run debox runtimes plugins --kind kit  # only the kits (toolkit/tools, toolkit/utils)
+uv run debox runtimes create dev          # runtimes/dev with debox alone (the store comes first)
+uv run debox runtimes install dev "db[oracle]" dataset --kit fixedwidth --package requests
+uv run debox runtimes show dev            # definition, installed versions, "not pinned" packages
+uv run debox runtimes list                # status, features, size, when built and last used
+uv run debox runtimes uninstall dev --package requests
+```
+
+`install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...]` (and `uninstall`) take one word
+per feature and a repeated flag per kit or package; `create NAME --features F --features G` takes
+features the same way. NAME is the runtime's folder, `runtimes/NAME`: lower case letters, digits,
+`_`, `.` and `-`, not `store` (the package store's) and no Windows device name (`con`, `nul`...);
+any other is `INVALID_NAME` before anything is made, with a name to try. A feature is a plugin,
+with its extras in brackets (`db[oracle]`); a kit (`--kit fixedwidth`) is the toolkit plugin's
+feature `toolkit[fixedwidth]`, and until the checkout has that plugin it is `KIT_NOT_READY` (run
+the kit on its own: `uv run --project toolkit kit show fixedwidth`). A plain library
+(`--package`) marks nothing as runnable and is not pinned by the lock: `show` marks it "not
+pinned", unless it names one exact version (`requests==2.32.3`). A name that is not in the catalog is `FEATURE_UNKNOWN`, with the close names (a kit given
+as a feature says `--kit`); `--internal` lists plugins only tests use (echo). A plugin or kit whose
+`pyproject.toml` is broken is left out of the catalog with a `BAD_PROCESSOR` warning; only
+installing that one fails. An unknown runtime is `RUNTIME_NOT_FOUND` (with the close name and the
+`create` command), a taken name `RUNTIME_EXISTS`.
+
+A runtime is `building` while storage changes it. When storage refuses before it changes anything
+(`ENV_CONFLICT`, `PACKAGES_UNAVAILABLE`, `INVALID_PARAMS`, `FEATURE_UNKNOWN`, `NOT_IN_RUNTIME`) the
+runtime keeps its status; any other failure marks it `broken`, a stopped run (Ctrl-C) too. Either
+way `list` shows the `last_error_code` (`INTERRUPTED` for a stopped run). When the change worked
+but reading the runtime back did not, it is `ready` with what the change reported, and a
+`RUNTIME_UNREAD` warning says why its build time and expiry are not up to date. A `create` that
+fails keeps the runtime, broken, and its hint gives the `runtimes install` command that finishes
+it (and says when the expiry it asked for was not set); one stopped before it was recorded is
+taken over by the next `create` of that name (`RUNTIME_ADOPTED`). `create --expires-after DAYS`
+(or the `expire_after_days` config; none by default) sets its expiry, counted from its last
+build; `install NAME --expires-after DAYS` sets it later, with or without features to install,
+and `0` means it never expires (`create --expires-after 0` too, whatever the config says, and
+`expire_after_days = 0` in the config). Each
+runtime is a `runtime` artifact, so `debox runtimes show @last` works; a change registers the
+artifact when a failed `create` could not.
+
+Each runtime operation runs in a runtime that debox chooses and makes ready for it, as
+described here (`src/debox/runtimes/ensure.py`). It takes one that already has every
+feature the call needs: ready, not past its expiry,
+built for main's debox version and not a pipeline's own; `default` first, then the one with
+the fewest extra features, then the most recently used. Otherwise it installs what is missing
+into `default`, which the first runtime call makes, with debox alone. When uv can't install
+them next to what `default` holds (`ENV_CONFLICT`), they get a runtime of their own, made with
+exactly those features and named `auto-` and 8 hex digits of their SHA-256 (sorted, one per
+line), for example `auto-3f2a9c1b`; missing packages (`PACKAGES_UNAVAILABLE`) never make one.
+Before a call uses it, a runtime is rebuilt (`env_reset`) when its last change failed or was
+interrupted, when it is past its expiry, or when it was built from another checkout, and synced
+(`env_sync`) when it was built for another debox version or a plugin's `pyproject.toml`
+changed. One whose first build storage refused before changing anything (`ENV_CONFLICT`,
+`PACKAGES_UNAVAILABLE`) is not rebuilt: that build is tried again. Whether a ready runtime
+drifted is checked before its change lock, so calls with nothing to change never wait for each
+other just to look. Each step says what it does and why, on stderr, and so does a wait (see
+the locks below), before the step it waits for:
+
+```text
+runtime default: creating it with debox only (first runtime call)
+runtime default: waiting for 1 call or open cursor using it to end (up to 60 s)
+runtime default: installing db[oracle] (first use)
+runtime default: rebuilding it, as it expired on 2026-01-31
+runtime default: syncing it, as plugins/db/pyproject.toml changed
+```
+
+With the `auto_install` config off a call installs nothing into `default` (one the call makes
+holds debox alone), and with `auto_create` off it makes neither `default` nor an `auto-*`
+runtime: it fails with `FEATURE_MISSING`, whose hint is the command that would (`debox
+runtimes install default "db[oracle]"`, or `debox runtimes create default --features
+"db[oracle]"`). A pipeline's plan names a runtime of its own, made and filled with exactly the
+pipeline's features on its run whatever these flags say, and never chosen for another call; a
+plan that names a runtime it does not make for itself gets `RUNTIME_NOT_FOUND` when it is
+missing and `FEATURE_MISSING` when it lacks a feature.
+
+How a call runs (`src/debox/runtimes/executor.py`): main makes the call a temp scope, plans it,
+makes the runtime ready and holds it, then starts `python -m debox.worker` in the runtime with a
+clean environment, in the temp scope. It sends the worker the call's ticket and receives one
+result, applies the effects the worker asked for (an artifact to register, a file to write),
+and reads the call's value from its file in the temp scope. The report says where it ran:
+`runtime`, `installed` (what was installed for this call, comma separated, often empty; a long
+list ends "and N more") and `ticket_id`, each under a key the operation's own report does not
+use (its own `runtime` stays as it is). Run history keeps those three, never the ticket. A
+first query that needed `db[oracle]` installed would end its `--json` report with
+`"runtime": "default", "installed": "db[oracle]", "ticket_id": "01JF..."`, and `debox runs
+show @last-run` keeps them. They don't change a report's shape: a listing is still `Rows` in a
+notebook and a table in the terminal. Calls run inline (`debox.testing.inline_session`) carry
+none of them: there is no runtime, and a plugin's tests compare its reports whole.
+
+- What the worker and the plugin print goes to stderr, never into the channel, and main copies
+  it to its own stderr as it comes: your terminal, or in a notebook the cell's output.
+- A worker that exits without a result is `RUNTIME_CRASHED`: what it printed is above the
+  error, and the hint says so, then `debox runtimes check NAME, then debox runtimes reset
+  NAME`. The run is recorded as failed.
+- Ctrl-C stops the call at once: the worker is killed, the run recorded as `cancelled`, the
+  temp scope removed, the runtime let go, and the KeyboardInterrupt goes on. Ctrl-C reaches
+  main only (the worker runs in a process group of its own, with no console window on
+  Windows), and main decides.
+- A worker that sends its result but does not exit within 30 s is killed, and its result
+  still counts: `WORKER_NOT_EXITED` is a warning, the effects it asked for were applied, so
+  don't run the call again for it. Killing a worker ends everything it started too, the real
+  Python behind a Windows venv's launcher included. On Windows that holds after a normal exit
+  too; on POSIX a process the worker leaves running after it exits normally keeps running
+  (no plugin starts one today).
+- A value main can't read back (a file outside the temp scope, or not Arrow) fails the call,
+  but what was applied stays in its report: the effects, and the files written.
+- With `DEBOX_DEBUG=1`, main starts the worker with `--debug` (its clean environment has no
+  `DEBOX_*` variable), so a bug in the runtime prints where it happened, file and line only.
+- `fetch_many` keeps its cursor open in the worker: each `cur.fetch_many()` is one request to
+  that worker, and the run stays `running` until the cursor closes (it runs out, you call
+  `cur.close()`, you drop the cursor object, or its session ends). What the cursor writes is
+  applied when it closes. While it is open it holds the worker (and the secrets its call
+  needed), the runtime (a change waits for it: `RUNTIME_BUSY` says to close the cursor) and
+  the call's temp folder. A batch's file is removed once you let go of the batch.
+- A cursor that gets no request for `cursor_idle_s` (600 s) is closed: its worker stops at
+  once and the runtime is free, and your next debox call applies what it wrote and finishes
+  its run, with a `CURSOR_IDLE_CLOSED` warning. The next `cur.fetch_many()` says so
+  (`CURSOR_NOT_FOUND`, "it got no request for 600 s"). To keep cursors open longer, raise
+  `cursor_idle_s` in the runtimes config (above 0; at most `threading.TIMEOUT_MAX`, about 49
+  days on Windows, as for `busy_wait_s`).
+- Ctrl-C during a batch kills the worker and drops the cursor without its writes (the run is
+  `cancelled`). A worker that dies mid-cursor fails it (`RUNTIME_CRASHED`). `cur.close()`
+  waits for the source to close, however long that takes, as a one-shot call does; only the
+  idle close gives the worker 30 s to answer, and one that does not is killed
+  (`CURSOR_NOT_CLOSED`): the rows you fetched are complete, but what it would have written is
+  not done.
+
+A runtime never changes while a call runs in it. Each call, and each cursor it leaves open,
+holds a use lock on its runtime; a change (`create`, `install`, `uninstall`, and the builds
+above) holds the runtime's change lock, which lets no new call in and waits for the running
+ones to end. The `busy_wait_s` config (60 s) bounds each wait: for another command changing
+the runtime, then for the calls and open cursors using it, in this process too (a notebook's
+own open cursor counts). After that it fails with `RUNTIME_BUSY`: close the notebook or cursor
+using the runtime, or let its calls end, then run it again. Two
+first calls at once build `default` once: the second waits for the first, then uses what it
+built. The locks are OS locks, which the OS drops when a process dies, in the tenant's
+`temp/runtimes/NAME/` (`change.lock`, and one `use-<id>.lock` per holder, removed when it is
+released); they hold between threads of one process as they do between processes. When the
+lock can't be taken at all (a full disk, a permission), the error is `RUNTIME_LOCK_FAILED`,
+naming that folder; one whose path is too long (Windows) is `PATH_TOO_LONG`: enable long paths
+or use a shorter `DEBOX_HOME`.
+
+Keeping runtimes in shape (`src/debox/runtimes/maintenance.py`):
+
+```sh
+uv run debox runtimes list                  # each runtime's size too: 1.2 GiB (bytes in --json)
+uv run debox runtimes show dev              # ... and its last 10 runs (recent_runs)
+uv run debox runtimes check dev             # the worker's self-test: drivers import, versions match
+uv run debox runtimes test dev db           # the db plugin's tests, inside runtime dev
+uv run debox runtimes reset dev --dry-run   # what a reset would delete
+uv run debox runtimes reset dev             # delete it and rebuild it from its runtime.toml
+uv run debox runtimes fetch "db[oracle]" dataset  # fill the package store before going offline
+uv run debox runtimes remove dev --dry-run  # what would go, and its size
+uv run debox runtimes remove dev            # into the tenant's trash; debox storage gc frees the disk
+uv run debox runtimes gc --dry-run          # what gc would remove, each with why and its size
+uv run debox runtimes gc
+uv run debox runtimes doctor                # what is wrong with them, each with the command that fixes it
+uv run debox runtimes explain runtimes.install dev --package requests  # a main-side call: no runtime, nothing planned (see below)
+```
+
+- `list`'s `size` is the runtime's folder, its venv included, as `storage.show --size` measures
+  it: one walk of each runtime's folder per list (about 0.2 s for 13,000 files, a runtime with
+  pyarrow and a database driver). A runtime storage can't measure has none, with a
+  `SIZE_UNKNOWN` warning. uv installs a package's files as hard links to the store's uv cache
+  where it can, so a file several runtimes share counts once in each runtime's size: the
+  sizes `list`, `remove` and `gc` report can be more than `debox storage gc` then frees (it
+  frees a file only once nothing else links it). `show`'s `recent_runs` are the runs whose history records
+  `runtime=NAME`, newest first; `debox runs list --where runtime=NAME --all` lists more.
+- `check` and `test` hold the runtime as a call does, so no change runs meanwhile (one
+  removed just before is `RUNTIME_NOT_FOUND`, with close names; one being removed,
+  `RUNTIME_BEING_REMOVED`). A `check` whose self-test did
+  not pass is partial (exit 5), with what to do; `test` runs the plugin's
+  `pytest -m "not integration"` from the checkout, and its failure says where the output is.
+  The pytest wheels it fetches stay in the store for `keep_unused_days` after that fetch, so a
+  gc soon after keeps them.
+- `reset` is a change: it waits for the calls and cursors using the runtime (as `remove`
+  does), deletes everything but `runtime.toml` and rebuilds from it, so its expiry counts from
+  the new build.
+- `fetch` fills `runtimes/store` (made first if missing) with what features, kits (`--kit`)
+  and packages (`--package`) need, so installing them later needs no network. No runtime uses
+  those wheels yet: `runtimes gc` keeps them for `keep_unused_days` (30) after this fetch,
+  then deletes the ones no runtime installed. Fetching them again starts that count again.
+- `remove` waits like a change (`RUNTIME_BUSY` after `busy_wait_s`: close the cursor or
+  notebook using it; nothing is killed), marks the runtime `broken` (`REMOVING`) so no call
+  picks it, then moves its folder to the tenant's trash, removes its artifact and, last, its
+  record. The package store stops listing it as a user, and its test logs go. Its disk is
+  freed only by `debox storage gc` (trash older than `trash_days`; `--older-than 0m` empties
+  it now). `default` can only be reset (`DEFAULT_RESET_ONLY`). When storage refuses the trash,
+  the runtime is put back as it was; a remove that stopped any other way (an unexpected
+  error, Ctrl-C, a killed process) leaves it marked (`broken`, `REMOVING`). Nothing else
+  touches a marked runtime: a call that needs it (the plan's runtime, a pipeline's own, an
+  `auto-*` one after `ENV_CONFLICT`), `check`, `test`, `reset`, `install`, `uninstall` and
+  `create` refuse it with `RUNTIME_BEING_REMOVED` and leave it as it is. Run `remove` again to
+  finish, or `gc`, which finishes it too. Its lock folder goes too; one another process holds
+  stays, the report's `note` says why, and the next gc deletes it.
+- A removed runtime is not restored: `debox storage restore` refuses its folder
+  (`SCOPE_OWNED`: only the runtimes module writes there), and the trash only keeps the files
+  until `storage gc`. Make it again instead; the report's `note` gives the commands, e.g.
+  `debox runtimes create dev --features db --features dataset --expires-after 7`, then
+  `debox runtimes install dev --package "requests>=2.31"` for its packages. `--expires-after`
+  comes only for a runtime that had an expiry: the days it was made with, or, when its record
+  has no build time, the days it had left, rounded up (the note says which). The build installs
+  from the package store (offline while its wheels are still there) and lists the runtime as
+  their user again.
+- `gc` removes expired runtimes (but `default` and pipeline runtimes, which are rebuilt
+  instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
+  that are gone (an archived pipeline keeps its runtime, so it can be restored), the
+  runtimes a remove that stopped left marked (`REMOVING`; reason "a remove that did not
+  finish"), and the package store's wheels no runtime uses once their last fetch is
+  `keep_unused_days` old (the younger ones are listed under `kept`, with their age). Its
+  `bytes` add up the runtimes' sizes as `list` measures them, hard links once per runtime, so
+  they can overstate what `debox storage gc` frees. It removes each runtime as `remove` does,
+  looking at it again as soon as it holds it, so one a call took meanwhile stays at once,
+  without waiting for that call. A busy runtime is skipped with a warning naming it (exit 5);
+  the next gc tries again.
+- Runtime names complete in the shell, and `@last` names the runtime last made or changed:
+  `debox runtimes check @last`.
+- `doctor` reports, for each runtime, its first problem and the command that fixes it: one a
+  remove left half done (`RUNTIME_HALF_REMOVED`: `debox runtimes remove NAME`, or `gc`),
+  expired (`RUNTIME_EXPIRED`: `reset NAME` for `default` and pipeline runtimes, which their
+  next use rebuilds anyway; `gc` for the others), unused (`RUNTIME_UNUSED`: what `gc` would
+  remove, with its reason), broken (`RUNTIME_BROKEN`: `reset NAME`), out of date
+  (`RUNTIME_STALE`: `reset NAME`; its next use syncs or rebuilds it first anyway) and packages
+  no lock pins (`RUNTIME_UNPINNED`: `debox runtimes install NAME --package "requests==2.32.3"`,
+  the versions installed now; a package given one exact version counts as pinned, and `show`
+  marks it so). A file storage can't read (`LOCK_UNREADABLE`: `reset NAME`) is a finding too.
+  It also gives the package store's size, a finding (`STORE_LARGE`: `gc --dry-run`, then
+  `gc`) past 2 GiB. `--json` lists every finding in `findings`. It changes nothing and takes
+  no lock. `debox doctor` runs it with the other checks and exits 5 when it finds something.
+  A temp folder a call could not remove is `storage.doctor`'s.
+- The fix lines (doctor's and a remove's `note`) put each package in double quotes, so the
+  same line pastes into bash, zsh, cmd.exe and PowerShell. A package whose marker holds double
+  quotes (`python_version >= "3.12"`) gets single quotes instead, which bash and zsh take but
+  cmd.exe and PowerShell 5.1 do not: there, write the marker's quotes as single quotes and put
+  the package in double quotes (`--package "idna; python_version >= '3.12'"`).
+- `explain OPERATION [--param value ...]` plans a call as the executor would and works out the
+  runtime it would use by the same rules, without taking a step: nothing is made, installed,
+  rebuilt or locked, no secret is fetched and no write is granted. It names the features, the
+  runtime, what it would install (or where it would stop: `would` starts with `stop:`, and the
+  warning is the error the call would give, with its fix), the `auto-*` runtime an
+  `ENV_CONFLICT` would make instead (`on_conflict`), and the profiles, scopes and operations
+  the call would be allowed. Names only, never values: the params are kept out of its result
+  and of the run history. The words after OPERATION are its own flags and words, read
+  exactly as its own command reads them, `@last` included (`debox runtimes explain OPERATION
+  --help` lists them), so the line needs no quotes and runs the same in bash, cmd.exe and
+  PowerShell; what its command refuses (a misspelled flag: the close one is named) is the
+  operation's own `INVALID_PARAMS`, and a word it does not take is never shown. `--params JSON` is the fallback (one
+  JSON value, quoted as your shell needs); Python passes a dict:
+  `runtimes.explain(operation, params={"name": "x"})`. For the echo test plugin on a new
+  tenant (made with echo registered: the CLI does not load plugins yet):
+
+  ```sh
+  uv run debox runtimes explain echo.register --name x
+  ```
+
+  ```text
+  operation: echo.register
+  runs_in: runtime
+  features: echo
+  runtime: default
+  would: create runtime default with debox only (first runtime call); then install echo into it
+  install: echo
+  on_conflict: auto-092c79e8
+  profiles: none
+  scopes: none
+  reads: none
+  children: none
+  writes: artifacts.register
+  ```
+
+  An operation that runs in main says so (`runs_in: main`); an unknown one suggests the close
+  name (`UNKNOWN_OPERATION`), and bad params are the operation's own `INVALID_PARAMS`, without
+  their values. Operation names complete in the shell.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 
@@ -496,7 +800,8 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
-| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`) |
+| `src/debox/runtimes/` | Runtimes (`runtimes.*`): the processor catalog (`plugins.py`: plugins and kits from the checkout), the runtimes catalog and runtimes made by hand, every change through storage's environment operations; choosing a runtime for a call (`select.py`), making it ready (`ensure.py`) and the runtime locks (`locks.py`); maintenance (`maintenance.py`), `explain.py` and `doctor.py` |
+| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`, what a trashed runtime leaves and the store's gc in `envgc.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |
 | `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |
@@ -507,6 +812,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/modules/database/types/postgres/` | PostgreSQL adapter: settings, error diagnosis, connection test, permissions probes, catalog collector and batch reader |
 | `connections/postgres/` | PostgreSQL setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
+| `tests/e2e/` | End-to-end tests (marker `e2e`): a call through a real runtime; the first run fetches packages |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
 | `docs/superpowers/specs/` | Design specs (newest only) |
 | `docs/superpowers/plans/` | Implementation plans (newest only) |

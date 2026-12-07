@@ -15,6 +15,8 @@ import signal
 import sys
 import threading
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
 import debox
 from debox.cli.complete import (
@@ -31,13 +33,14 @@ from debox.cli.render import EXIT, exit_code, flag, issue_lines, issues, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.params import FieldInfo, check_cli, describe
+from debox.core.params import FieldInfo, check_cli, describe, list_type, parse
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import OperationInfo
 from debox.runtime.files import split_dir_name
 from debox.session import Session, operations, session
 
 PREFIX = "p_"  # argparse dest of a field, so fields never clash with global options
+REST = "rest_of_operation"  # argparse dest of the words after a `params_of` field's operation
 
 
 class ArgError(Exception):
@@ -50,10 +53,21 @@ class Parser(argparse.ArgumentParser):
     def error(self, message: str):  # argparse would print usage; we print a fix instead
         hint = f"Run: {self.prog} --help"
         m = re.search(r"invalid choice: '([^']*)' \(choose from (.*)\)", message)
-        if m:
+        if m and not message.startswith("argument -"):  # a sub-command: its name is no value
             near = difflib.get_close_matches(m[1], re.findall(r"[\w.-]+", m[2]), n=1)
             hint = (f"Did you mean `{near[0]}`? " if near else "") + hint
-        raise ArgError(message, hint)
+        raise ArgError(_without_values(message), hint)
+
+
+def _without_values(message: str) -> str:
+    """argparse's message without what the user typed as a flag's value (a password may be
+    there): the text after `=`, and an option's invalid choice. A sub-command's choice stays."""
+    ignored = re.match(r"argument (-[^:]*): ignored explicit argument ", message, re.DOTALL)
+    if ignored:  # `--dry-run/--no-dry-run` -> the long flag, `--dry-run`
+        names = ignored[1].split("/")
+        return f"`{next((n for n in names if n.startswith('--')), names[0])}` takes no value"
+    message = re.sub(r"(ambiguous option: [^=\s]+)=\S*", r"\1", message)
+    return re.sub(r"^(argument -[^:]*: invalid choice):? '[^']*'", r"\1", message)
 
 
 # Flags an operation used to take, with what to pass now: (operation, old flag) -> new flag.
@@ -66,21 +80,49 @@ RENAMED_FLAGS = {
 def _unknown_args(args: argparse.Namespace, extra: list[str]) -> None:
     """Unknown arguments: suggest the operation's closest flag (`--dry_run` -> `--dry-run`)."""
     info: OperationInfo | None = getattr(args, "info", None)
-    valid = list(GLOBAL_FLAGS)
-    if info is not None:
-        for f in describe(info.params_cls):
-            if not f.positional:
-                valid += [flag(f), "--no-" + flag(f)[2:]] if is_bool(f) else [flag(f)]
-    bad = next((x.split("=", 1)[0] for x in extra if x.startswith("-")), extra[0])
-    near = difflib.get_close_matches(bad.replace("_", "-"), valid, n=1)
     operation = f"{args.command}.{getattr(args, 'op', '')}".replace("-", "_")
-    renamed = RENAMED_FLAGS.get((operation, bad.replace("_", "-")))
-    near = [renamed] if renamed else near
     where = " ".join(x for x in ("debox", args.command, getattr(args, "op", None)) if x)
-    raise ArgError(
-        f"unrecognized arguments: {' '.join(extra)}",
-        (f"Did you mean `{near[0]}`? " if near else "") + f"Run: {where} --help",
-    )
+    raise ArgError(*_unrecognized(extra, info, operation, where))
+
+
+def _valid_flags(info: OperationInfo | None) -> list[str]:
+    valid = list(GLOBAL_FLAGS)
+    for f in describe(info.params_cls) if info is not None else ():
+        if not f.positional:
+            valid += [flag(f), "--no-" + flag(f)[2:]] if is_bool(f) else [flag(f)]
+    return valid
+
+
+def _unrecognized(
+    extra: list[str], info: OperationInfo | None, operation: str, where: str
+) -> tuple[str, str]:
+    """The message and hint for words the parser did not take. Any of them may be a value (a
+    password), so only the first unknown `--flag` is named (before its `=`), with the close
+    flag; a word after it, a bare word and a `-x` word are counted, never shown."""
+    first = next((x for x in extra if x.startswith("-")), "")
+    shown = first.split("=", 1)[0] if first.startswith("--") else ""
+    hidden = len(extra) - (1 if shown else 0)
+    words = f"{hidden} word{'s' if hidden != 1 else ''}"
+    if shown:
+        message = f"unknown flag `{shown}`" + (f" (and {words} not shown)" if hidden else "")
+    else:
+        may = "they may be values" if hidden != 1 else "it may be a value"
+        message = f"{words} it does not take (not shown: {may})"
+    near = []
+    if shown:
+        near = difflib.get_close_matches(shown.replace("_", "-"), _valid_flags(info), n=1)
+        renamed = RENAMED_FLAGS.get((operation, shown.replace("_", "-")))
+        near = [renamed] if renamed else near
+    hint = f"Run: {where} --help"
+    if not shown and all(not x.startswith("-") for x in extra) and _takes_words(info):
+        hint = f"Positional words go together, before the flags. {hint}"
+    return message, (f"Did you mean `{near[0]}`? " if near else "") + hint
+
+
+def _takes_words(info: OperationInfo | None) -> bool:
+    """Whether the operation has a positional field that takes several words."""
+    fields = describe(info.params_cls) if info is not None else ()
+    return any(f.positional and list_type(f.type) is not None for f in fields)
 
 
 def _globals(parser: argparse.ArgumentParser, *, top: bool) -> None:
@@ -101,15 +143,23 @@ def _field_help(f: FieldInfo) -> str:
         text += " (secret: pass - to type it hidden)"
     if f.required and not f.positional:
         text += " (required)"
-    elif not f.required and f.default is not None:
+    elif not f.required and f.default not in (None, (), [], {}):  # empty says nothing
         text += f" (default: {f.default})"
+    if list_type(f.type) is not None:
+        text += " (several: " + ("one word each)" if f.positional else "repeat the flag)")
     return text.strip()
 
 
-def _add_field(p: argparse.ArgumentParser, f: FieldInfo) -> None:
+def _add_field(p: argparse.ArgumentParser, f: FieldInfo, *, nested: bool = True) -> None:
+    """One argument per field. A list field takes several values: positional words
+    (`nargs="*"`) or a repeated flag (`append`); `params.cli_value` reads them, a single JSON
+    list included. A `params_of` field (explain's `params`) is a flag that takes JSON, and
+    the words after its operation are kept for that operation's own parser (`_nested`)."""
     dest, help_ = PREFIX + f.name, _field_help(f)
+    many = list_type(f.type) is not None
     if f.positional:
-        p.add_argument(dest, nargs="?", default=argparse.SUPPRESS, metavar=flag(f), help=help_)
+        nargs = "*" if many else "?"
+        p.add_argument(dest, nargs=nargs, default=argparse.SUPPRESS, metavar=flag(f), help=help_)
     elif is_bool(f):
         p.add_argument(
             flag(f),
@@ -122,7 +172,27 @@ def _add_field(p: argparse.ArgumentParser, f: FieldInfo) -> None:
         meta = (
             "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.rstrip("_").upper()
         )
-        p.add_argument(flag(f), dest=dest, default=argparse.SUPPRESS, metavar=meta, help=help_)
+        action = "append" if many else "store"
+        p.add_argument(
+            flag(f), dest=dest, action=action, default=argparse.SUPPRESS, metavar=meta, help=help_
+        )
+    if f.params_of and nested:
+        of = f.params_of.upper()
+        p.add_argument(
+            REST,
+            nargs=argparse.REMAINDER,
+            metavar="--PARAM VALUE",
+            help=f"{of}'s own flags, as its own command takes them, e.g. --name x (to list "
+            f"them: {p.prog} {of} --help)",
+        )
+
+
+def _fill(op: argparse.ArgumentParser, info: OperationInfo, *, nested: bool = True) -> None:
+    """An operation's parser: its defaults, the global flags, and one argument per field."""
+    op.set_defaults(info=info)
+    _globals(op, top=False)
+    for f in describe(info.params_cls):
+        _add_field(op, f, nested=nested)
 
 
 def build_parser(ops: list[OperationInfo]) -> Parser:
@@ -138,10 +208,7 @@ def build_parser(ops: list[OperationInfo]) -> Parser:
         for name, info in sorted(members.items()):
             dashed = [name.replace("_", "-")] if "_" in name else []  # `fetch-many` works too
             op = opsub.add_parser(name, aliases=dashed, help=info.help, description=info.help)
-            op.set_defaults(info=info)
-            _globals(op, top=False)
-            for f in describe(info.params_cls):
-                _add_field(op, f)
+            _fill(op, info)
     checks = (
         "run every module's checks and print the fixes (exit code 5 when a check finds something)"
     )
@@ -229,6 +296,108 @@ def _split_file_name(raw: dict, fields: list[FieldInfo]) -> dict:
             )
         raw["dir"], raw["name"] = folder, leaf
     return raw
+
+
+@dataclass
+class _Nested:
+    """The params of the operation a `params_of` field names (`debox runtimes explain
+    OPERATION --name x`), from the words after it, parsed by that operation's own parser."""
+
+    field: FieldInfo  # the field that holds them
+    info: OperationInfo  # the operation they are for
+    raw: dict[str, Any]  # its fields, as its own command line gave them
+
+
+def _nested(
+    args: argparse.Namespace, raw: dict, fields: list[FieldInfo], ops: list[OperationInfo]
+) -> _Nested | None:
+    """The words after a `params_of` field's operation, parsed by that operation's own
+    parser: its flags, its types, its help. The global flags among them (--json, --tenant,
+    --environment) are this command's. None without such a field, for an unknown operation
+    (the operation reports it, with a close name) or when the params come as JSON
+    (`--params`, the fallback, before or after the operation)."""
+    f = next((g for g in fields if g.params_of), None)
+    target = None if f is None else _operation(ops, raw.get(f.params_of))
+    if f is None or target is None:
+        return None
+    own = describe(target.params_cls)
+    rest = list(getattr(args, REST, None) or [])
+    if not any(t.name == f.name for t in own):  # else the flag is the operation's own
+        rest = _take_flag(rest, flag(f), raw, f.name)
+    prog = f"debox {args.command} {args.op} {target.name}"
+    parser = Parser(prog=prog, description=target.help)
+    _fill(parser, target, nested=False)
+    try:
+        ns, extra = parser.parse_known_args(rest)
+    except ArgError as exc:  # what its own command says for the same words, as its error
+        args.json = args.json or "--json" in rest
+        raise _refused(target, exc.message, exc.hint) from None
+    for name in ("tenant", "environment", "json"):
+        if name in vars(ns):
+            setattr(args, name, getattr(ns, name))
+    given = {k[len(PREFIX) :]: v for k, v in vars(ns).items() if k.startswith(PREFIX)}
+    if f.name in raw:
+        if given or extra:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_ARGS",
+                f"{target.name}'s params came both as flags and as {flag(f)}",
+                f"Give them one way: its own flags after {target.name} (see: {prog} --help), "
+                f"or one JSON value with {flag(f)}.",
+            )
+        return None
+    if extra:  # refused as its own command refuses them: the flag named, never a value
+        raise _refused(target, *_unrecognized(extra, target, target.name, prog))
+    return _Nested(f, target, given)
+
+
+def _refused(target: OperationInfo, message: str, hint: str) -> DeboxError:
+    """What the operation's own command says of its words, as its own INVALID_PARAMS."""
+    cls = target.params_cls.__name__
+    return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", f"{cls}: {message}", hint)
+
+
+def _operation(ops: list[OperationInfo], name: object) -> OperationInfo | None:
+    return next((o for o in ops if o.name == name), None)
+
+
+def _take_flag(words: list[str], name: str, raw: dict, key: str) -> list[str]:
+    """`words` without flag `name` (and its value), which goes into `raw[key]`."""
+    out: list[str] = []
+    it = iter(words)
+    for w in it:
+        if w == name:
+            raw[key] = next(it, "")
+        elif w.startswith(name + "="):
+            raw[key] = w.split("=", 1)[1]
+        else:
+            out.append(w)
+    return out
+
+
+def _ask_missing(raw: dict, fields: list[FieldInfo]) -> None:
+    for f in fields:
+        if f.required and f.name not in raw and (answer := _prompt(f)) is not None:
+            raw[f.name] = answer
+
+
+def _typed(nested: _Nested, ask: bool) -> dict[str, Any]:
+    """The nested params, typed as the operation's own call types them: its INVALID_PARAMS
+    when they don't fit. Missing ones are asked for in a terminal; `-` reads a secret."""
+    fields = describe(nested.info.params_cls)
+    raw = _read_secrets(_split_file_name(nested.raw, fields), fields)
+    if ask:
+        _ask_missing(raw, fields)
+    parsed = parse(nested.info.params_cls, raw, from_cli=True)
+    return {k: getattr(parsed, k) for k in raw}
+
+
+def _args_of(nested: _Nested | None, raw: dict, fields: list[FieldInfo]) -> dict | None:
+    """Where `-- ARGS...` goes: the nested operation's params when it takes `args`, else
+    this operation's own; None when neither takes them."""
+    if nested is not None and any(f.name == "args" for f in describe(nested.info.params_cls)):
+        return nested.raw
+    return raw if any(f.name == "args" for f in fields) else None
 
 
 def _more() -> bool:
@@ -333,8 +502,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _usage(args.command, hint, args.json, args.group_parser)
         fields = describe(info.params_cls)
         raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+        try:
+            nested = _nested(args, raw, fields, ops)  # first: its words may hold --tenant
+        except DeboxError as exc:
+            return render(_failed(info.name, exc), as_json=args.json, fields=fields)
         if tail is not None:
-            if not any(f.name == "args" for f in fields):
+            gets = _args_of(nested, raw, fields)
+            if gets is None:
                 err = DeboxError(
                     ErrorCategory.INVALID_INPUT,
                     "INVALID_ARGS",
@@ -342,17 +516,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"Run: debox {args.command} {args.op} --help",
                 )
                 return render(_failed(info.name, err), as_json=args.json, fields=fields)
-            raw["args"] = json.dumps(tail)
+            gets["args"] = json.dumps(tail)
         try:
             raw = _read_secrets(_split_file_name(raw, fields), fields)
             # tenant commands need no tenant
             active = session(args.tenant, args.environment) if info.needs_tenant else Session(None)
         except DeboxError as exc:
             return render(_failed(info.name, exc), as_json=args.json, fields=fields)
-        if not args.json and _interactive():
-            for f in fields:
-                if f.required and f.name not in raw and (answer := _prompt(f)) is not None:
-                    raw[f.name] = answer
+        ask, had = not args.json and _interactive(), set(raw)
+        if ask:
+            _ask_missing(raw, fields)
+        try:
+            if nested is None and set(raw) != had:  # OPERATION was typed in just now
+                nested = _nested(args, raw, fields, ops)
+            if nested is not None:
+                raw[nested.field.name] = _typed(nested, ask)
+        except DeboxError as exc:
+            own = describe(nested.info.params_cls) if nested else fields  # its flags in the fix
+            return render(_failed(info.name, exc), as_json=args.json, fields=own)
         result = active.dispatch(info.name, from_cli=True, **raw)
         if args.tenant and not info.needs_tenant:
             result = dataclasses.replace(result, warnings=(TENANT_IGNORED, *result.warnings))

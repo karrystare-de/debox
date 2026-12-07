@@ -17,6 +17,7 @@ from debox_echo.params import (
     SayParams,
     ScopeParams,
     ShoutParams,
+    TokenParams,
 )
 
 if TYPE_CHECKING:
@@ -140,6 +141,16 @@ class Secret(_Echo):
         return Outcome(report={"length": len(found.report["secret"])})
 
 
+class Token(_Echo):
+    """Report the length of a token, never the token (a fixture for secret params)."""
+
+    name = "echo.token"
+    params_cls = TokenParams
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome(report={"length": len(request.params.token)})
+
+
 class Rows(FetchHandler):
     """Rows with ids 0 to n-1, in batches; the report counts opens, closes and batches made
     (a fixture for the fetch verbs)."""
@@ -151,6 +162,12 @@ class Rows(FetchHandler):
     def __init__(self) -> None:
         super().__init__()
         self.opened = self.closed = self.yielded = 0
+
+    @classmethod
+    def plan(cls, params, planner):
+        if params.register:  # a write the source makes: deferred, applied when the call ends
+            planner.defer("artifacts.register", type="echo", name=params.register)
+        super().plan(params, planner)
 
     def batches(self, params: RowsParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
         import pyarrow as pa
@@ -188,4 +205,4 @@ class Rows(FetchHandler):
         return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}
 
 
-HANDLERS = (Say, Env, Stdin, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())
+HANDLERS = (Say, Env, Stdin, AskPath, Register, Sneak, Nested, Secret, Token, *Rows.verbs())

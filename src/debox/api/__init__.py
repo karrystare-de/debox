@@ -9,7 +9,7 @@ from typing import Any
 
 from debox.api.cursor import Cursor
 from debox.api.errors import OperationError, checked
-from debox.api.rows import Item, Rows
+from debox.api.rows import Item, Rows, shape_of
 from debox.contracts import DispatchResult
 from debox.core.params import describe
 from debox.runtime import ModuleSpec, opens_cursor
@@ -22,15 +22,19 @@ __all__ = [
     "Rows",
     "checked",
     "facade_for",
+    "facade_groups",
     "wrap",
 ]
 
 
 def wrap(result: DispatchResult) -> Item | Rows:
-    """A report holding just one list of records becomes Rows; anything else an Item."""
+    """A report holding just one list of records becomes Rows; anything else an Item. The
+    keys an executor added to say how it ran the call (`result.executor_keys`) do not
+    count: they stay in `rows.result.report`."""
     report = dict(result.report)
-    if len(report) == 1:
-        (only,) = report.values()
+    shape = shape_of(report, result.executor_keys)
+    if len(shape) == 1:
+        (only,) = shape.values()
         if isinstance(only, list) and all(isinstance(r, dict) for r in only):
             return Rows(only, result)
     return Item(report, result)
@@ -97,6 +101,11 @@ def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[
     ] + (["    value: the data to write (in-process only)"] if handler.takes_value else [])
     method.__doc__ = head + ("\n\nParameters:\n" + "\n".join(args) if args else "")
     return method
+
+
+def facade_groups(spec: ModuleSpec) -> list[str]:
+    """The command groups a module's facades have (`facade_for` keys), without building them."""
+    return sorted({h.name.partition(".")[0] for h in spec.handlers if not h.hidden})
 
 
 def facade_for(spec: ModuleSpec, run: Callable[..., Any]) -> dict[str, Facade]:

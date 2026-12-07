@@ -22,9 +22,10 @@ from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
 from debox.runtime import SESSION_CALLER, Handler, Outcome, Request
 from debox.runtime.files import IfExists
-from debox.storage import envs, projects, reading, scopes, temp, trash
+from debox.storage import envgc, envs, projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
+from debox.storage.fsutil import tree_size
 from debox.storage.uv import SubprocessUv, UvRunner
 
 _SCOPE = {"help": "Scope name, e.g. work/2026-q3.", "positional": True, "complete": "scope"}
@@ -40,6 +41,18 @@ Status = Literal["open", "done", "archived"]
 @dataclass(frozen=True, kw_only=True)
 class ScopeParams(Params):
     scope: str = field(metadata=_SCOPE)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ShowParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    size: bool = field(
+        default=False,
+        metadata={
+            "help": "Also count its bytes (every file under its folder, child scopes "
+            "included); it reads the whole folder, so a big scope takes a while."
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -431,9 +444,10 @@ class Create(_Storage):
 
 
 class Show(_Storage):
-    """Show one scope with its folder path and child scopes."""
+    """Show one scope with its folder path and child scopes (--size: and its bytes)."""
 
     name = "storage.show"
+    params_cls = ShowParams
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
@@ -441,6 +455,8 @@ class Show(_Storage):
         report = scopes.show(cat, root, p.scope)
         if report["kind"] == "project":
             report.update(projects.show(cat, scopes.folder(files, p.scope), p.scope))
+        if p.size:
+            report["bytes"] = tree_size(scopes.folder(root, p.scope))
         return report
 
 
@@ -817,6 +833,13 @@ class Trash(_Storage):
         if rows:  # the trashed scopes' artifacts are archived until restore or gc
             self.sync(report, [_status(x["id"], "archived") for x in rows])
             report["artifact_id"] = rows[0]["id"]
+        # a runtime (only its owner trashes one) leaves the store's users and its test logs
+        runtimes = [s["name"] for s in report.get("scopes", ()) if s["kind"] == "runtime"]
+        if runtimes:
+            tenant = self.context.tenant
+            more, left = envgc.forget(cat, tenant, files, runtimes, dry_run=p.dry_run)
+            report.update(more)
+            report[WARNINGS] = [*report.get(WARNINGS, ()), *left]
         return report
 
 
@@ -1296,7 +1319,10 @@ class EnvAddParams(Params):
     packages: list[str] = field(default_factory=list, metadata=_PACKAGES)
     expires_after_days: int | None = field(
         default=None,
-        metadata={"help": "Set the runtime's expiry in days (1 or more), from its last build."},
+        metadata={
+            "help": "Set the runtime's expiry in days (1 or more), from its last build; 0 "
+            "clears it. Default: keep it."
+        },
     )
 
 
@@ -1322,6 +1348,28 @@ class EnvResetParams(Params):
 class EnvTestParams(Params):
     scope: str = field(metadata=_RUNTIME)
     plugin: str = field(metadata={"help": "The plugin whose tests run, e.g. echo."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvGcStoreParams(Params):
+    dry_run: bool = field(
+        default=False, metadata={"help": "Only list the wheels it would delete, with their size."}
+    )
+    gone: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "With --dry-run: runtime scopes to count as removed already (the ones "
+            "runtimes gc would remove first).",
+            "complete": "scope",
+        },
+    )
+    keep_days: int = field(
+        default=30,
+        metadata={
+            "help": "Keep a wheel no runtime uses while its last fetch is fewer than this many "
+            "days ago (runtimes gc passes keep_unused_days); 0 keeps none."
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1414,6 +1462,18 @@ class EnvReset(_Env):
         return ops.reset(p.scope, p.dry_run)
 
 
+class EnvStatus(_Env):
+    """What a runtime is, from its files alone: definition, staleness, the versions its lock
+    installs and the hand-added packages the workspace lock does not pin. Starts nothing."""
+
+    name = "storage.env_status"
+    safety_tier = "S0"
+    history_keys = ("scope", "built")
+
+    def env(self, ops, p):
+        return ops.status(p.scope)
+
+
 class EnvCheck(_Env):
     """The worker's self-test in a runtime: imports, and versions against main's."""
 
@@ -1436,8 +1496,22 @@ class EnvTest(_Env):
         return ops.test(p.scope, p.plugin)
 
 
+class EnvGcStore(_Env):
+    """Delete the package store's wheels no runtime uses (runtimes gc).
+
+    --dry-run lists them with their size."""
+
+    name = "storage.env_gc_store"
+    params_cls = EnvGcStoreParams
+    history_keys = ("dry_run", "bytes", "removed")
+
+    def env(self, ops, p):
+        return ops.gc_store(p.dry_run, p.gone, p.keep_days)
+
+
 class EnvSpawn(_Env):
-    """Start a process in a runtime; its handle (subprocess.Popen) is the value."""
+    """Start a process in a runtime; its handle (a subprocess.Popen whose kill() ends it and
+    what it started) is the value. Its stdin, stdout and stderr are pipes: read stderr too."""
 
     name = "storage.env_spawn"
     params_cls = EnvSpawnParams
@@ -1534,4 +1608,6 @@ HANDLERS = (
     EnvCheck,
     EnvTest,
     EnvSpawn,
+    EnvStatus,
+    EnvGcStore,
 )

@@ -16,16 +16,18 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import time
 import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.storage import scopes
+from debox.core.packages import normal
+from debox.core.shell import quoted
 from debox.storage import uv as uvmod
 from debox.storage.configs import toml_str
 from debox.storage.fsutil import remove_tree, replace_file
@@ -49,10 +51,6 @@ PIN = re.compile(r"(?<![<>!~=])==\s*([^\s;,]+)")
 HASH = re.compile(r"--hash=sha256:([0-9a-fA-F]{64})")
 
 PipRun = Callable[[list[str]], UvResult]  # runs `pip <args>` (through `uv tool run`)
-
-
-def normal(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 @dataclass(frozen=True)
@@ -128,12 +126,15 @@ def wheel_key(filename: str) -> tuple[str, str] | None:
 @dataclass(frozen=True)
 class StoreWheel:
     """A wheel in the store: its hash and size when it was checked, whether it belongs to
-    the build backend, and the runtimes that use it (a runtime scope name each)."""
+    the build backend, the runtimes that use it (a runtime scope name each), and when a fetch
+    last needed it (UTC, ISO 8601; None in a store.toml from before it was recorded), from
+    which `runtimes gc` counts the age of a wheel no runtime uses."""
 
     sha256: str
     size: int
     build: bool = False
     users: tuple[str, ...] = ()
+    fetched_at: str | None = None
 
 
 def read_store(path: Path) -> dict[str, StoreWheel]:
@@ -147,6 +148,7 @@ def read_store(path: Path) -> dict[str, StoreWheel]:
                 int(w["size"]),
                 bool(w.get("build", False)),
                 tuple(str(u) for u in w.get("users", [])),
+                _fetched_at(w.get("fetched_at")),
             )
             for name, w in data.get("wheels", {}).items()
             if WHEEL.fullmatch(name)
@@ -161,32 +163,84 @@ def read_store(path: Path) -> dict[str, StoreWheel]:
         ) from None
 
 
+def _fetched_at(value: Any) -> str | None:
+    """A recorded fetch time, checked: one that is no ISO 8601 text makes the file broken."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(value)
+    datetime.fromisoformat(value)  # ValueError: not a time
+    return value
+
+
+def fetch_time() -> str:
+    """Now, as store.toml records a fetch."""
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
 def store_text(wheels: Mapping[str, StoreWheel]) -> str:
     lines = [
-        "# Written by debox: the package store's wheels, each checked against its hash, and",
-        "# the runtimes that use it (runtimes gc removes a wheel no runtime uses).",
+        "# Written by debox: the package store's wheels, each checked against its hash, the",
+        "# runtimes that use it, and when a fetch last needed it (runtimes gc removes a wheel",
+        "# no runtime uses once that is keep_unused_days ago).",
     ]
     for name in sorted(wheels):
         w = wheels[name]
         lines += ["", f"[wheels.{toml_str(name)}]", f"sha256 = {toml_str(w.sha256)}"]
         lines += [f"size = {w.size}", *(["build = true"] if w.build else [])]
         lines.append("users = [" + ", ".join(toml_str(u) for u in sorted(set(w.users))) + "]")
+        if w.fetched_at is not None:
+            lines.append(f"fetched_at = {toml_str(w.fetched_at)}")
     return "\n".join(lines) + "\n"
 
 
-def lock_wheels(lock: Path) -> set[str] | None:
-    """The wheel file names a runtime's uv.lock installs, or None when it can't be read."""
+def _lock_packages(lock: Path) -> list[dict[str, Any]] | None:
+    """The `[[package]]` tables of a uv.lock, or None when it can't be read or has another
+    shape: a package, a source or a wheel that is no table, or wheels that are no list."""
     try:
         data = tomllib.loads(lock.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return None
+    packages = data.get("package", [])
+    if not isinstance(packages, list) or not all(isinstance(p, dict) for p in packages):
+        return None
+    for pkg in packages:
+        found = pkg.get("wheels", [])
+        if not isinstance(pkg.get("source", {}), dict) or not isinstance(found, list):
+            return None
+        if not all(isinstance(w, dict) for w in found):
+            return None
+    return packages
+
+
+def lock_wheels(lock: Path) -> set[str] | None:
+    """The wheel file names a runtime's uv.lock installs, or None when it can't be read."""
+    packages = _lock_packages(lock)
+    if packages is None:
+        return None
     names: set[str] = set()
-    for pkg in data.get("package", []):
-        for w in pkg.get("wheels", []) if isinstance(pkg, dict) else []:
-            ref = w.get("path") or w.get("url") or w.get("filename") if isinstance(w, dict) else ""
+    for pkg in packages:
+        for w in pkg.get("wheels", []):
+            ref = w.get("path") or w.get("url") or w.get("filename")
             if isinstance(ref, str) and ref:
                 names.add(re.split(r"[?#]", ref)[0].replace("\\", "/").rsplit("/", 1)[-1])
     return names
+
+
+def lock_versions(lock: Path) -> dict[str, str] | None:
+    """{package: version} a runtime's uv.lock installs, without the runtime's own project
+    (a virtual source), or None when it can't be read."""
+    packages = _lock_packages(lock)
+    if packages is None:
+        return None
+    versions: dict[str, str] = {}
+    for pkg in packages:
+        name, version = pkg.get("name"), pkg.get("version")
+        if "virtual" in pkg.get("source", {}):
+            continue
+        if isinstance(name, str) and isinstance(version, str):
+            versions[normal(name)] = version
+    return dict(sorted(versions.items()))
 
 
 def match_store(
@@ -277,7 +331,7 @@ def _build_one(
             "PACKAGES_UNAVAILABLE",
             f"{req.spec} has no wheel for this system, and it is not pure Python",
             "Pick a version that publishes a wheel for this system (debox runtimes install "
-            "NAME --package 'NAME==VERSION'), or leave the package out.",
+            f"NAME --package {quoted('NAME==VERSION')}), or leave the package out.",
         )
     dest.mkdir(parents=True, exist_ok=True)
     for w in wheels:
@@ -339,20 +393,18 @@ def move_in(checked: Iterable[str], dest: Path, folder: Path) -> None:
 @contextmanager
 def store_lock(store: Path) -> Iterator[None]:
     """The package store's lock: one fetch or store.toml update at a time."""
-    deadline = time.monotonic() + STORE_WAIT
-    while (fh := scopes.try_lock(store / STORE_LOCK)) is None:
-        if time.monotonic() > deadline:
-            raise DeboxError(
-                ErrorCategory.RESOURCE,
-                "STORE_BUSY",
-                "another debox process is filling the package store",
-                "Wait for it to finish, then run the command again.",
-            )
-        time.sleep(0.5)
+    fh = locks.wait_for(lambda: locks.try_lock(store / STORE_LOCK), wait_s=STORE_WAIT, every_s=0.5)
+    if fh is None:
+        raise DeboxError(
+            ErrorCategory.RESOURCE,
+            "STORE_BUSY",
+            "another debox process is filling the package store",
+            "Wait for it to finish, then run the command again.",
+        )
     try:
         yield
     finally:
-        scopes.unlock(fh)
+        locks.unlock(fh)
 
 
 @dataclass(frozen=True)
@@ -419,11 +471,12 @@ class Fetch:
         downloaded = self.download(missing, needed, found) if missing else []
         builds.update(n for n in downloaded if found[n].build)
         updated = dict(records)
+        now = fetch_time()  # every wheel this fetch needed, present or downloaded
         for name, w in found.items():
             users = set(records[name].users if name in records else w.users)
             if runtime is not None:
                 users.add(runtime)
-            updated[name] = replace(w, users=tuple(sorted(users)))
+            updated[name] = replace(w, users=tuple(sorted(users)), fetched_at=now)
         if updated != records:
             replace_file(self.store / STORE_TOML, store_text(updated).encode("utf-8"))
         return {

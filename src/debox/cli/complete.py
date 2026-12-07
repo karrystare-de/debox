@@ -20,6 +20,7 @@ NOT_ARTIFACTS = {
     "trash",
     "task",
     "run",
+    "operation",
 }  # `complete` types that @last does not apply to
 SHELLS = ("bash", "zsh", "powershell")
 
@@ -141,15 +142,20 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
     positional = [f for f in fields if f.positional]
     # params given so far (and "--tenant"), for completions that depend on them
     typed: dict[str, str] = {k: v for k, v in given.items() if k == "--tenant"}
-    used, skip = 0, None
-    for w in rest[2:]:
+    used, skip, at = 0, None, {}
+    for i, w in enumerate(rest[2:], 2):
         if skip:
             typed[skip.name], skip = w, None
         elif w.startswith("-"):
             skip = takes_value.get(w)
         elif used < len(positional):
-            typed[positional[used].name] = w
+            typed[positional[used].name], at[positional[used].name] = w, i
             used += 1
+    of = next((f for f in fields if f.params_of), None)
+    if of is not None and of.params_of in at:  # the words after OPERATION are its own
+        group, _, name = typed[of.params_of].partition(".")
+        tenant = [w for k, v in given.items() if k == "--tenant" for w in (k, v)]
+        return _candidates([*tenant, group, name, *rest[at[of.params_of] + 1 :], cur], ops)
     if prev in takes_value:
         return _completions(takes_value[prev], typed, cur)
     if cur.startswith("-"):

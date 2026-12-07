@@ -13,6 +13,14 @@ HTML_ROWS = 50
 TEXT_WIDTH = 40
 
 
+def shape_of(report: Mapping[str, Any], executor_keys: Sequence[str] = ()) -> dict[str, Any]:
+    """The keys of a report that decide its shape (one list of records is a table): what
+    the handler reported, without the keys an executor added to say how it ran the call
+    (`DispatchResult.executor_keys`). A handler's own `runtime` key counts like any other,
+    so a call has one shape inline and in a runtime."""
+    return {k: v for k, v in report.items() if k not in executor_keys}
+
+
 def cell(value: Any) -> str:
     """One value as short text: None is '-', containers are compact JSON."""
     if value is None:
