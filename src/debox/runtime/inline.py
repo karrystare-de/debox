@@ -107,8 +107,7 @@ class InlineExecutor:
                 sent = fail_result(sent, Issue.from_error(exc))
         result = RuntimeResult.from_bytes(wire("result", sent.to_bytes))  # what it sends back
         outcome = apply_result(self.context, ticket, result)
-        table = self._temps.read(temp, result.value_file)
-        return dataclasses.replace(outcome, value=self._temps.keep(table, temp))
+        return self._temps.value_of(outcome, temp, result.value_file)
 
     # -- cursors -----------------------------------------------------------------------
 

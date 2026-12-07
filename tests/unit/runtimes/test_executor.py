@@ -34,11 +34,20 @@ from debox.api import Item, Rows, wrap
 from debox.api.rows import text_table
 from debox.artifacts import MODULE as ARTIFACTS
 from debox.cli.render import plain
-from debox.contracts import BatchMessage, DispatchResult, RuntimeResult, Status, Ticket
+from debox.contracts import (
+    BatchMessage,
+    DeferredGrant,
+    DispatchResult,
+    Effect,
+    RuntimeResult,
+    Status,
+    Ticket,
+)
+from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runs import MODULE as RUNS
-from debox.runtime import Dispatcher, Handler, Outcome, Request
+from debox.runtime import Dispatcher, Handler, InlineExecutor, ModuleSpec, Outcome, Request
 from debox.runtime import channel as channel_module
 from debox.runtime.channel import read_frame, write_frame
 from debox.runtimes import MODULE as RUNTIMES
@@ -48,6 +57,7 @@ from debox.storage import handlers as real
 from debox.storage import procs, projects, scopes
 from debox.tenants import service
 from debox.worker.__main__ import serve
+from debox_echo import handlers as echo_handlers
 
 _PIDS = itertools.count(90001)
 
@@ -145,8 +155,12 @@ class FakeProcess:
         return self._until_killed()
 
     def _outside(self) -> int:
+        """A result whose value file is outside the call's temp scope, after the effects
+        its ticket allowed (one each)."""
         ticket = self._ticket()
-        write_frame(self._out, "result", _result(ticket, value_file="../out.arrow").to_bytes())
+        result = _result(ticket, value_file="../out.arrow")
+        effects = tuple(_effect(grant) for grant in ticket.deferred)
+        write_frame(self._out, "result", dataclasses.replace(result, effects=effects).to_bytes())
         return 0
 
     def _rows(self) -> int:
@@ -162,6 +176,14 @@ class FakeProcess:
 
 ROWS = [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
 OWN_KEYS = {"text": "hi", "runtime": "theirs", "installed": 7, "ticket_id": None}
+
+
+def _effect(grant: DeferredGrant) -> Effect:
+    """What a worker asks main to do under `grant`; a folder grant's file goes inside it."""
+    params = dict(grant.call.params)
+    if grant.path_under is not None:
+        params["path"] = f"{grant.path_under}/a.csv"
+    return Effect(grant.call.module, grant.call.operation, params)
 
 
 def _result(
@@ -210,9 +232,29 @@ def executor_storage(state: FakeStorage, spawns: Spawns):
             proc = spawns.start(list(p.argv), scopes.temp_root(self.context.tenant) / p.temp)
             return Outcome(report={"scope": p.scope, "temp": p.temp, "pid": proc.pid}, value=proc)
 
+    class WriteFile(Handler):
+        """Writes nothing: reports the file as storage would."""
+
+        name = "storage.write_file"
+        module = "storage"
+        params_cls = real.WriteFileParams
+        safety_tier = "S1"
+
+        def on_handle(self, request: Request) -> Outcome:
+            p = request.params
+            state.calls.append((self.name, request.caller, {"scope": p.scope, "path": p.path}))
+            written = {"scope": p.scope, "rel_path": p.path, "size": 0, "sha256": "-"}
+            return Outcome(report={**written, "action": "written"})
+
+    class TempCreate(real.TempCreate):
+        def on_handle(self, request: Request) -> Outcome:
+            if self.name in state.fail:
+                raise state.fail[self.name]
+            return super().on_handle(request)
+
     spec = fake_storage(state)
-    temp_ops = (real.TempCreate, real.TempDiscard, real.TempSweep)
-    return dataclasses.replace(spec, handlers=(*spec.handlers, *temp_ops, Spawn))
+    temp_ops = (TempCreate, real.TempDiscard, real.TempSweep)
+    return dataclasses.replace(spec, handlers=(*spec.handlers, *temp_ops, Spawn, WriteFile))
 
 
 @pytest.fixture
@@ -378,10 +420,24 @@ def test_effects_the_worker_asked_for_are_applied_in_main(d):
     assert [a["name"] for a in found["artifacts"]] == ["made-in-a-runtime"]
 
 
-def test_a_value_file_outside_the_temp_scope_is_refused(d, spawns):
+def test_a_value_outside_the_temp_scope_fails_the_call_after_its_effects(d, spawns, monkeypatch):
+    """The call fails, but what was applied is still reported: its effects and files."""
+
+    def plan(cls, params, planner):  # echo.register, writing a file too
+        planner.defer("artifacts.register", type="echo", name=params.name)
+        planner.defer("storage.write_file", path_under="in", scope="raw", path="in")
+
+    monkeypatch.setattr(echo_handlers.Register, "plan", classmethod(plan))
     spawns.mode = "outside"
-    res = d.dispatch("echo.say", text="hi")
+    res = d.dispatch("echo.register", name="kept")
     err(res, "VALUE_NOT_IN_TEMP")
+    assert [e["name"] for e in res.report["effects"] if "name" in e] == ["kept"]
+    assert [(f["to_dir"], f["to_name"]) for f in res.report["files"]] == [("in", "a.csv")]
+    assert res.artifacts and res.report["runtime"] == "default"
+    found = ok(d.dispatch("artifacts.find", type="echo"))
+    assert [a["name"] for a in found["artifacts"]] == ["kept"]
+    (proc,) = spawns.started
+    assert proc.gone
     after(d)
 
 
@@ -410,6 +466,41 @@ def test_a_worker_that_lingers_after_its_result_is_stopped(d, spawns, monkeypatc
     (proc,) = spawns.started
     assert proc.killed.is_set() and proc.gone
     after(d)
+
+
+NO_TEMP = DeboxError(
+    ErrorCategory.RESOURCE, "DISK_FULL", "no room for a temp scope", "Free some disk space."
+)
+
+
+def test_a_temp_scope_storage_cannot_make_is_storages_hinted_error(d, storage, spawns):
+    storage.fail["storage.temp_create"] = NO_TEMP
+    res = d.dispatch("echo.say", text="hi")
+    e = err(res, "DISK_FULL")
+    assert e.hint.startswith("Free some disk space.")
+    assert spawns.started == [] and temps(d) == []
+    after(d)
+
+
+def test_the_inline_executor_gives_the_same_error(storage, spawns):
+    storage.fail["storage.temp_create"] = NO_TEMP
+    if not (debox_home() / "tenants" / "acme").exists():
+        service.create(debox_home(), "acme")
+    tenant = resolve_tenant(debox_home(), "acme")
+    disp = Dispatcher(tenant, {}, RUNS.run_store(tenant))
+    inline = ModuleSpec(
+        "runtimes",
+        ModuleConfig,
+        (),
+        executor=lambda ctx: InlineExecutor(ctx, (debox_echo.MODULE,)),
+    )
+    for spec in (executor_storage(storage, spawns), inline, RUNS, debox_echo.MODULE):
+        disp.register(spec)
+    try:
+        e = err(disp.dispatch("echo.say", text="hi"), "DISK_FULL")
+        assert e.hint.startswith("Free some disk space.")
+    finally:
+        disp.close()
 
 
 def test_a_runtime_whose_python_does_not_start_releases_everything(d, storage):

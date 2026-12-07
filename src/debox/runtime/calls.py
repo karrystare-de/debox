@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from debox.contracts import Issue, Ticket
+from debox.contracts import Issue, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime.dispatcher import in_call
 from debox.runtime.executor import RuntimeCall
@@ -57,7 +57,8 @@ class TempScopes:
         self._closed = False
 
     def make(self, request: Request) -> Temp:
-        """A new temp scope for the call `request`, held by the call."""
+        """A new temp scope for the call `request`, held by the call. One storage cannot
+        make is storage's own hinted error (`dispatch` raises a failed child's error)."""
         made = self.context.dispatch(
             "storage.temp_create",
             purpose=f"{request.operation} run {request.run_id}",
@@ -69,6 +70,17 @@ class TempScopes:
         """The table in value file `name` of the scope, as main reads it (memory-mapped). The
         name comes from the runtime: `value_path` keeps it a plain name inside the scope."""
         return None if name is None else read_value(value_path(temp.path, name))
+
+    def value_of(self, outcome: Outcome, temp: Temp, name: str | None) -> Outcome:
+        """`outcome`, applied already, with the call's value read from file `name` of the
+        scope and held until it is released. A value that cannot be read fails the call but
+        keeps what was applied: the report (its effects and files), warnings and artifacts."""
+        try:
+            table = self.read(temp, name)
+        except DeboxError as exc:
+            errors = (*outcome.errors, Issue.from_error(exc))
+            return dataclasses.replace(outcome, status=Status.FAILED, errors=errors)
+        return dataclasses.replace(outcome, value=self.keep(table, temp))
 
     def keep(self, table: Any, temp: Temp) -> Any:
         """`table` holds the scope until it is released."""

@@ -146,8 +146,7 @@ class RuntimeExecutor:
             if worker is not None:
                 worker.stop()
         outcome = apply_result(self.context, ticket, result)
-        table = self._temps.read(temp, result.value_file)
-        return dataclasses.replace(outcome, value=self._temps.keep(table, temp))
+        return self._temps.value_of(outcome, temp, result.value_file)
 
 
 def installed_text(names: tuple[str, ...], limit: int = HISTORY_TEXT_MAX) -> str:
