@@ -933,7 +933,10 @@ Settled when it was built (Task 15c: cursors in a runtime):
   effects apply. A worker that dies is `RUNTIME_CRASHED`, whose hint says where its stderr
   went; the cursor closes FAILED with its lock and scope freed and nothing applied. Ctrl-C
   during a step kills the worker, frees the runtime, discards the scope and drops the cursor
-  without its effects; the run is `cancelled`. The executor's `close()` abandons what main's
+  without its effects; the run is `cancelled`. Main waits for a cursor's lock in short steps
+  too (a blocking acquire cannot be interrupted on Windows), so Ctrl-C is felt while the idle
+  watch holds it: the run is `cancelled`, and the cursor is left to the watch, which stops
+  its worker, and to the executor's `close()`. The executor's `close()` abandons what main's
   Dispatcher left open (it closes its cursors first) and raises nothing: an abandon that
   fails is logged by its type.
 - **Batch files are removed once released; batches do not hold the scope.** A batch's table

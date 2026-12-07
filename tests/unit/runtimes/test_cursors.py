@@ -207,6 +207,59 @@ def test_ctrl_c_during_a_batch_kills_the_worker_and_cancels_the_run(d, spawns):
     after(d)
 
 
+class InterruptedWait:
+    """A cursor's lock that another thread holds, with Ctrl-C pressed while main waits for
+    it. On Windows a wait without a bound cannot be interrupted, so it is refused here (it
+    would hang this test)."""
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self.lock = lock
+        self.waits = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self.waits += 1
+        if self.waits > 1:
+            raise KeyboardInterrupt  # Ctrl-C, felt between two short waits
+        if blocking and timeout < 0:
+            raise AssertionError("main waited for the cursor's lock without a bound")
+        return self.lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self.lock.release()
+
+    def __enter__(self) -> InterruptedWait:
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def test_ctrl_c_while_a_step_waits_for_the_cursor_goes_through(d, spawns):
+    cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2))["cursor"]
+    record = open_record(d, cursor)
+    lock = record.lock
+    held, let_go = threading.Event(), threading.Event()
+
+    def holding() -> None:  # the idle watch, say, closing the worker side
+        with lock:
+            held.set()
+            let_go.wait(10)
+
+    holder = threading.Thread(target=holding)
+    holder.start()
+    assert held.wait(10)
+    record.lock = InterruptedWait(lock)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            d.next_batch(cursor)
+    finally:
+        record.lock = lock
+        let_go.set()
+        holder.join(10)
+    assert shown(d, cursor)["status"] == "cancelled"
+
+
 def test_a_released_batch_has_its_file_removed_at_the_next_step(d):
     cur = Cursor(d, d.dispatch("echo.fetch_many", n=40, size=2))
     seen = batch_files(d)

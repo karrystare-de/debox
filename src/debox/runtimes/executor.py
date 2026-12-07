@@ -51,7 +51,9 @@ the cursor closes (a runtime with an open cursor is busy):
   cursor closes (`TempScopes.batch`).
 - A worker that dies closes the cursor FAILED (RUNTIME_CRASHED, whose hint says where its
   stderr went). Ctrl-C during a step kills the worker, frees the runtime, discards the scope
-  and drops the cursor without its effects; the KeyboardInterrupt goes on.
+  and drops the cursor without its effects; the KeyboardInterrupt goes on. Main waits for a
+  cursor's lock in short steps too (`_taken`), so Ctrl-C is felt while the idle watch holds
+  it.
 - `close()` abandons what main's Dispatcher left open (it closes its cursors first): the
   worker is stopped, the runtime freed, the effects dropped, and nothing raises.
 
@@ -73,10 +75,12 @@ close to the release queue. The watch ends when the cursor ends, however it ends
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -252,7 +256,7 @@ class RuntimeExecutor:
             if got.done:
                 closed = self._close_worker(record, ask=False)
                 return dataclasses.replace(self._outcome(record, closed), value=table)
-            with record.lock:
+            with _taken(record.lock):
                 self._watch_idle(record)  # a thread that cannot start fails the call as above
         except BaseException:  # Ctrl-C or a bug: nothing is left running
             worker.stop()
@@ -266,7 +270,7 @@ class RuntimeExecutor:
         record = self._cursors.get(cursor_id)
         if record is None:
             raise cursor_not_found(cursor_id)
-        with record.lock:
+        with _taken(record.lock):  # in short steps, so Ctrl-C is felt while it waits
             if record.ended.is_set():  # closed meanwhile (another step took it, or `close`)
                 raise cursor_not_found(cursor_id)
             record.last_request = time.monotonic()  # a request: the idle deadline moves
@@ -375,7 +379,7 @@ class RuntimeExecutor:
         try:
             record.worker.channel.stop()
         finally:
-            with record.lock:
+            with _taken(record.lock):
                 self._drop(record)
 
     # -- the idle watch ----------------------------------------------------------------
@@ -440,6 +444,18 @@ class RuntimeExecutor:
             "fetched until then is complete",
             "To keep cursors open longer, raise the runtimes config cursor_idle_s.",
         )
+
+
+@contextlib.contextmanager
+def _taken(lock: threading.Lock) -> Iterator[None]:
+    """`lock`, waited for in short steps: on Windows main's thread cannot be interrupted by
+    Ctrl-C in a blocking acquire, only between short ones."""
+    while not lock.acquire(timeout=POLL_S):
+        pass
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _applied(
