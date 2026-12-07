@@ -1058,7 +1058,7 @@ lock folder, `temp/runtimes/NAME/`.
 - [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q` and
   `uv run pytest -m e2e`, then commit `Add runtime maintenance, explain, doctor and the e2e
   test`.
-- [ ] Step 6: Open **PR 4.5**. Update the runtimes spec if the build changed anything it says.
+- [x] Step 6: Open **PR 4.5**. Update the runtimes spec if the build changed anything it says.
 
 **Built in two parts.** *16a landed*: `maintenance.py` with `runtimes.reset`, `check`, `test`,
 `fetch`, `remove` and `gc`; `runtimes.list`'s `size` (from `storage.show --size`, new) and
