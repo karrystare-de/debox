@@ -1202,7 +1202,9 @@ test):
   (see "What a call started, by OS"): nothing was added for it. The rule stays in the plan for
   the plugin that first does.
 - **The end-to-end test** (`tests/e2e/test_runtime_e2e.py`, marker `e2e`) shares one home and
-  one runtime per module (`tests/e2e/conftest.py` replaces the root conftest's per-test home).
+  one runtime per module: its module fixture (`world`) sets its own home and makes every call
+  while it is set up. Every test still gets the root conftest's per-test home, so an e2e test
+  that does not ask for `world` can never reach the real DEBOX_HOME (a test checks it).
   `runtimes fetch echo` is the only network step. Then `UV_OFFLINE=1` is set, as asked,
   though storage's `ENV_ALLOW` drops it for uv and its installs are `--offline` from the store
   anyway; what really shuts the network is every proxy (`HTTP_PROXY`, `HTTPS_PROXY`,

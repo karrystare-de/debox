@@ -11,6 +11,7 @@ has no vault module, so a profile's secret (echo.secret's answer) cannot reach o
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -136,3 +137,9 @@ def test_no_file_keeps_the_tickets_secret(world: World) -> None:
         if p.is_file() and marker in p.read_bytes()
     ]
     assert kept == []
+
+
+def test_a_test_without_the_world_gets_a_home_of_its_own(tmp_path: Path) -> None:
+    # the root conftest's per-test home: an e2e test that does not ask for `world` (whose
+    # home is the module's) never reaches the real DEBOX_HOME
+    assert os.environ["DEBOX_HOME"] == str(tmp_path / "debox_home")
