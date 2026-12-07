@@ -56,5 +56,6 @@ def cursor_not_found(cursor_id: str) -> DeboxError:
         "CURSOR_NOT_FOUND",
         f"no open cursor {cursor_id!r}",
         "Open one with <module>.fetch_many. A cursor closes when it runs out of rows, when "
-        "it is closed and when its session ends.",
+        "it is closed, when its session ends, and in a runtime when it gets no request for "
+        "cursor_idle_s (the runtimes config, 600 s by default).",
     )

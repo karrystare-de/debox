@@ -20,7 +20,9 @@
   cursor closes. `next_batch` and `close_cursor` go to the executor and are not runs of their
   own; the step that closes the cursor finishes its run (status, `rows`, `batches`). A cursor
   its owner dropped (`release_cursor`, from a finalizer) is closed at the next safe point: a
-  top-level dispatch, `next_batch`, `close_cursor` or `close()`, never inside the GC.
+  top-level dispatch, `next_batch`, `close_cursor` or `close()`, never inside the GC. An
+  executor that ends a cursor on its own (a runtime's idle timer) releases it the same way,
+  with the reason, which a later step on that id gets instead of a bare CURSOR_NOT_FOUND.
 - `close()` closes open cursors (their effects are applied and their runs finished), then the
   executor, then shuts down every handler whose init ran, newest first.
 - A `child_only` operation (storage's temp scopes) runs only as a child dispatch, or for the
@@ -43,6 +45,7 @@ import queue
 import sys
 import threading
 import traceback
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -77,6 +80,7 @@ SESSION_CALLER = "session"  # the caller of what a session runs for itself (its 
 # runtime it ran in, what was installed for it, and its ticket's id (never the ticket itself)
 EXECUTOR_HISTORY_KEYS = ("runtime", "installed", "ticket_id")
 HISTORY_TEXT_MAX = 200  # run history keeps text up to this long (reports can quote much more)
+ENDED_KEPT = 256  # why released cursors ended: kept for this many, newest first
 # calls running on this thread, in any Dispatcher: a finalizer can run in the middle of one
 # (even inside a catalog transaction), so it must not dispatch while this is above zero
 _IN_CALL: ContextVar[int] = ContextVar("debox-in-call", default=0)
@@ -265,8 +269,10 @@ class Dispatcher:
         self._started: list[Handler] = []  # every handler whose init ran, in start order
         self._failed: dict[str, Handler] = {}  # last failed init per operation
         self._cursors: dict[str, _CursorRun] = {}  # open cursors (fetch_many) by id
-        # cursors their owner dropped, closed at the next safe point (a finalizer only queues)
-        self._released: queue.SimpleQueue[str] = queue.SimpleQueue()
+        # cursors their owner dropped (or their executor ended), closed at the next safe
+        # point (a finalizer only queues), with why when the executor gave a reason
+        self._released: queue.SimpleQueue[tuple[str, Issue | None]] = queue.SimpleQueue()
+        self._ended: OrderedDict[str, Issue] = OrderedDict()  # why: what a later step gets
         self._runs: ContextVar[tuple[str, ...]] = ContextVar(f"debox-runs-{id(self)}", default=())
         self._closed = False
 
@@ -708,18 +714,20 @@ class Dispatcher:
         self._drain()
         return self._cursor_step(cursor_id, None, close=True)
 
-    def release_cursor(self, cursor_id: str) -> None:
-        """A cursor's owner dropped it: close it at the next safe point (a top-level
-        dispatch, `next_batch`, `close_cursor` or `close()`). Only queues the id, so it is
-        safe in a finalizer, which can run in the middle of anything (the cyclic GC)."""
-        self._released.put(cursor_id)
+    def release_cursor(self, cursor_id: str, reason: Issue | None = None) -> None:
+        """A cursor's owner dropped it, or its executor ended it on its own: close it at the
+        next safe point (a top-level dispatch, `next_batch`, `close_cursor` or `close()`).
+        Only queues the id, so it is safe in a finalizer, which can run in the middle of
+        anything (the cyclic GC), and on any thread (a runtime's idle timer). `reason` (a
+        CURSOR_NOT_FOUND issue saying why) is what a later step on the id gets."""
+        self._released.put((cursor_id, reason))
 
     def _drain(self) -> None:
         """Close the cursors released since the last safe point; log what their closes
         reported (codes and safe messages: there is no caller to return them to)."""
         for cursor_id, issue in self._close_released():
             log.warning(
-                "dropped cursor %s closed with %s: %s; see: debox runs show %s",
+                "released cursor %s closed with %s: %s; see: debox runs show %s",
                 cursor_id,
                 issue.code,
                 issue.message,
@@ -730,19 +738,28 @@ class Dispatcher:
         problems: list[tuple[str, Issue]] = []
         while True:
             try:
-                cursor_id = self._released.get_nowait()
+                cursor_id, reason = self._released.get_nowait()
             except queue.Empty:
                 return problems
             closed = self._cursor_step(cursor_id, None, close=True)
+            if reason is not None and closed.operation != "close_cursor":  # it closed here
+                self._remember(cursor_id, reason)
             problems += [(cursor_id, issue) for issue in _close_problems(closed)]
+
+    def _remember(self, cursor_id: str, reason: Issue) -> None:
+        with self._lock:
+            self._ended[cursor_id] = reason
+            while len(self._ended) > ENDED_KEPT:
+                self._ended.popitem(last=False)
 
     def _cursor_step(self, cursor_id: str, size: int | None, close: bool) -> DispatchResult:
         with self._lock:  # a close takes the cursor at once: no second close finishes its run
             cursor = self._cursors.pop(cursor_id, None) if close else self._cursors.get(cursor_id)
         step = "close_cursor" if close else "next_batch"
         if cursor is None:
-            err = cursor_not_found(cursor_id)
-            return DispatchResult(new_id(), step, Status.FAILED, errors=(Issue.from_error(err),))
+            with self._lock:  # why it ended, when its executor said
+                why = self._ended.get(cursor_id) or Issue.from_error(cursor_not_found(cursor_id))
+            return DispatchResult(new_id(), step, Status.FAILED, errors=(why,))
         if size is not None and (type(size) is not int or size < 1):
             err = _err(
                 ErrorCategory.INVALID_INPUT,

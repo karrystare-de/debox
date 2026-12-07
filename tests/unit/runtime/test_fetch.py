@@ -123,6 +123,7 @@ def test_unknown_cursor_id_refused(s):
         assert res.status is Status.FAILED
         (e,) = res.errors
         assert e.code == "CURSOR_NOT_FOUND" and "fetch_many" in e.hint
+        assert "no request for cursor_idle_s" in e.hint  # a runtime's idle cursor closes too
     assert s.dispatch("runs.recent", limit=20).report["runs"] == []  # refusals are not runs
 
     # a bad size is refused before it reaches the cursor, which stays where it was

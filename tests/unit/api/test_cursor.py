@@ -13,7 +13,7 @@ import pytest
 
 import debox_echo
 from debox.api import Cursor, OperationError
-from debox.contracts import Status
+from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.runtime import FetchConfig, FetchHandler, Handler, ModuleSpec, Outcome, Request
@@ -314,6 +314,36 @@ def test_a_session_collected_inside_a_call_closes_at_the_next_safe_point():
         shown = run_of(a, run_id)  # a's next call closes b first
         assert shown["status"] == "success"
         assert NOTES == ["opened 9"] and EVENTS == ["closed"]
+
+
+def test_a_cursor_released_with_a_reason_says_it_at_its_next_step():
+    """An executor that closes a cursor on its own (a runtime's idle timer) releases it with
+    the reason: the next safe point closes it, effects applied and run finished, and a later
+    step on the id says why it is gone instead of a bare CURSOR_NOT_FOUND."""
+    with inline_session(modules=(TALLY,)) as s:
+        cur = s.tally.fetch_many(n=9, size=2)
+        reason = Issue(
+            "CURSOR_NOT_FOUND",
+            f"cursor {cur.run_id} was closed: it got no request for a while",
+            "Open a new one.",
+            ErrorCategory.NOT_FOUND,
+        )
+        s.dispatcher.release_cursor(cur.run_id, reason)
+        assert NOTES == []  # only queued
+        with pytest.raises(OperationError) as e:
+            cur.fetch_many()  # its safe point closes the cursor, then the step says why
+        assert (e.value.code, e.value.message, e.value.hint) == (
+            reason.code,
+            reason.message,
+            reason.hint,
+        )
+        assert NOTES == ["opened 9"] and EVENTS == ["closed"]
+        assert run_of(s, cur.run_id)["status"] == "success"
+        cur.close()  # gone already: nothing to close, nothing raised
+        other = s.tally.fetch_many(n=9, size=2)  # a cursor closed without a reason
+        other.close()
+        bare = s.dispatcher.next_batch(other.run_id).errors[0]
+        assert bare.code == "CURSOR_NOT_FOUND" and bare.message != reason.message
 
 
 def test_cursor_keeps_its_session_alive():
