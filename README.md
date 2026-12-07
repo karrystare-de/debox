@@ -317,7 +317,9 @@ none of them: there is no runtime, and a plugin's tests compare its reports whol
 - A worker that sends its result but does not exit within 30 s is killed, and its result
   still counts: `WORKER_NOT_EXITED` is a warning, the effects it asked for were applied, so
   don't run the call again for it. Killing a worker ends everything it started too, the real
-  Python behind a Windows venv's launcher included.
+  Python behind a Windows venv's launcher included. On Windows that holds after a normal exit
+  too; on POSIX a process the worker leaves running after it exits normally keeps running
+  (no plugin starts one today).
 - With `DEBOX_DEBUG=1`, main starts the worker with `--debug` (its clean environment has no
   `DEBOX_*` variable), so a bug in the runtime prints where it happened, file and line only.
 - `fetch_many` does not run in a runtime yet (`CURSOR_NOT_READY`): use `fetch_all` or

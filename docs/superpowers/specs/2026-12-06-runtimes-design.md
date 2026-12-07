@@ -866,17 +866,29 @@ Settled when it was built (Task 15b: running a call in a worker; cursors are 15c
   running a call again must not write twice what a result already applied. Dropping the
   result would break both: its writes would go unregistered, and the call run again for them
   would write them twice. A worker whose output ended without a result gets as long before
-  it is killed.
-  A channel failure (`CHANNEL_CORRUPT`, `TICKET_MISMATCH`, `FRAME_TOO_LARGE`) kills and reaps
-  the worker, and a batch frame for a ticket that opens no cursor is `TICKET_MISMATCH`. Every
-  path after the spawn kills the worker and what it started (harmless once it exited: what a
-  call started ends with it), reaps it, and closes main's ends of its pipes once no helper
-  thread reads them. The channel decides for stdout (`close_pipes`): its drain may still read
-  it when something outside the worker holds the pipe open, and then it stays open, since
-  closing a stream another thread reads waits for that read.
+  it is killed. A channel failure (`CHANNEL_CORRUPT`, `TICKET_MISMATCH`, `FRAME_TOO_LARGE`)
+  kills and reaps the worker, and a batch frame for a ticket that opens no cursor is
+  `TICKET_MISMATCH`. Every path after the spawn kills the worker (harmless once it exited),
+  reaps it, and closes main's ends of its pipes once no helper thread reads them. The channel
+  decides for stdout (`close_pipes`): its drain may still read it when something outside the
+  worker holds the pipe open, and then it stays open, since closing a stream another thread
+  reads waits for that read.
+- **What a call started, by OS.** Windows: it ends with the call on every path, after a
+  normal exit too: the kill ends the worker's job, and a job whose handle goes (collected, or
+  main dies) ends what it holds. POSIX: main signals the worker's process group only while
+  the worker has not been reaped (after that its group id may belong to another process), so
+  a kill during the call (a timeout, a channel failure, Ctrl-C) ends what the worker started,
+  but a process the worker leaves running after a normal exit keeps running, as does one
+  that started a session of its own. No plugin starts processes today. Ending a group after a
+  normal exit needs the leader kept unreaped until then (`os.waitid` with `WNOWAIT`), and
+  macOS has no `os.waitid`: left until a plugin needs it (plan, Task 16).
 - **Ctrl-C.** Main exchanges frames on a helper thread and waits in 0.1 s steps (a blocking
   pipe read cannot be interrupted on Windows): KeyboardInterrupt kills the worker, the run is
   recorded `cancelled`, the temp scope discarded, the runtime released, and it is raised on.
+  Accepted gap: a Ctrl-C from the moment `env_spawn` has started the process (its child run
+  included) until `_Worker` holds it leaves the process to its collection. That limits
+  itself: collecting the process object closes main's ends of its pipes, the worker reads no
+  ticket and exits with code 2, and on Windows the job handle's finalizer ends the job.
 - **`DEBOX_DEBUG`** cannot reach the worker through its environment (no `DEBOX_*` there, and
   `env_spawn` keeps it that way): main passes `--debug`, and the worker prints where a bug
   happened, file and line only.

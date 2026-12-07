@@ -1025,6 +1025,10 @@ lock, and `remove` also deletes its lock folder, `temp/runtimes/NAME/`.
     They come from the run history through the `runs` module (a filter on a history key, added
     to `runs.list` if it has none), never by reading `runs.sqlite`.
   - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
+  - **Revisit when a plugin starts processes:** on POSIX a process the worker leaves running
+    after a normal exit survives the call (the spec, "What a call started, by OS"). When a
+    plugin starts one, `doctor` or `explain` says so for its operations, or the executor ends
+    the worker's group after a normal exit too, in a way macOS supports (no `os.waitid`).
   - **The end-to-end test:**
     - `runtimes.fetch echo` (the only network step);
     - then, with `UV_OFFLINE=1`, an `echo.register` call through a real runtime;
