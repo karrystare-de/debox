@@ -19,6 +19,11 @@
 A ticket that is refused still gets a failed result, so main learns why. Only a stream that
 never carries a whole ticket (or no ticket id) ends without one: exit 2, and the reason on
 stderr. The ticket is never written anywhere: it lives in this process's memory only.
+
+`serve(channel_in, channel_out)` is steps 2 to 5 over any pair of streams; `main` sets up the
+process first. stderr is UTF-8 (main forwards it to its own stderr, a notebook cell's
+output too). `--debug` prints where a bug happened, file:line only (main passes it when it
+runs with DEBOX_DEBUG=1: the worker's clean environment has no DEBOX_* variable).
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ import argparse
 import contextlib
 import dataclasses
 import importlib
+import io
 import json
 import os
 import platform
@@ -56,7 +62,7 @@ from debox.runtime.channel import (
     read_frame,
     write_frame,
 )
-from debox.runtime.dispatcher import unexpected
+from debox.runtime.dispatcher import debug_on, unexpected
 from debox.runtime.planner import debox_version
 from debox.runtime.ticketrun import fail_result
 from debox.runtime.values import read_value_in, write_value
@@ -70,9 +76,18 @@ _EXTRA = re.compile(r"\bextra\s*==")  # its marker names an extra
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    _utf8_stderr()
+    if args.debug:
+        debug_on()
     if args.self_test:
         return _self_test(_take_stdout())
     channel_in, channel_out = _take_std_streams()
+    return serve(channel_in, channel_out)
+
+
+def serve(channel_in: IO[bytes], channel_out: IO[bytes]) -> int:
+    """Answer the one ticket that arrives on `channel_in` on `channel_out` (the worker loop,
+    without the process set-up); the exit code."""
     try:
         raw = _read_ticket(channel_in)
     except EOFError:
@@ -104,7 +119,20 @@ def _parser() -> argparse.ArgumentParser:
         help="import every installed feature's packages, print their versions as JSON, and "
         "exit 1 if one fails to import",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="print where a bug happened (file and line, never its message) on stderr; main "
+        "passes it when it runs with DEBOX_DEBUG=1",
+    )
     return parser
+
+
+def _utf8_stderr() -> None:
+    """stderr in UTF-8 whatever the console's code page: main decodes what it forwards as
+    UTF-8 (a character that cannot be encoded is escaped, never an error)."""
+    if isinstance(sys.stderr, io.TextIOWrapper):
+        sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 # -- the channel ----------------------------------------------------------------------------

@@ -9,6 +9,7 @@ from debox.runtime.dispatcher import (
     OperationInfo,
     RunStore,
     close_dropped,
+    debugging,
     in_call,
     operation_info,
 )
@@ -88,6 +89,7 @@ __all__ = [
     "call_of",
     "close_dropped",
     "cursor_not_found",
+    "debugging",
     "download_report",
     "fill_dir_template",
     "fill_name_template",

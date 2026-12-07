@@ -386,3 +386,96 @@ def test_import_name_is_the_one_matching_the_distribution(monkeypatch):
     assert names["duckdb"] == ["duckdb"]
     assert sorted(names["pyyaml"]) == ["_yaml", "yaml"]  # no match: all of them
     assert sorted(names["protobuf"]) == ["google", "other"]
+
+
+# -- serve, --debug and stderr --------------------------------------------------------------
+
+BOOM = '''
+from dataclasses import dataclass
+
+from debox.core.config import ModuleConfig
+from debox.core.params import Params
+from debox.runtime import Handler, ModuleSpec, Outcome
+
+
+@dataclass(frozen=True, kw_only=True)
+class GoParams(Params):
+    pass
+
+
+class Go(Handler):
+    """Fail with a bug whose message holds a secret."""
+
+    name = "boom.go"
+    module = "boom"
+    params_cls = GoParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    def on_handle(self, request):
+        raise RuntimeError("password=TICKET-SECRET-9c4e")
+
+
+MODULE = ModuleSpec("boom", ModuleConfig, (Go,))
+'''
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_debug_prints_where_a_bug_happened_and_never_its_message(tmp_path, debug):
+    """A worker's environment has no DEBOX_* variable: main passes --debug when it runs
+    with DEBOX_DEBUG=1, and the worker then prints the trace (file:line only)."""
+    (tmp_path / "debox_boom").mkdir()
+    (tmp_path / "debox_boom" / "__init__.py").write_text(BOOM, encoding="utf-8")
+    w = Worker(tmp_path, ("-m", "debox.worker", *(["--debug"] if debug else [])))
+    try:
+        result = w.run(make_ticket(tmp_path, operation="boom.go", params={}, features=()))
+        (e,) = errors_of(result)
+        assert e["code"] == "UNEXPECTED_ERROR"
+    finally:
+        w.close()
+    err = w.err_path.read_text(encoding="utf-8", errors="replace")
+    assert ("debox: RuntimeError in boom.go" in err) is debug
+    assert SECRET not in err and "password" not in err
+
+
+def test_serve_answers_a_ticket_over_any_pair_of_streams(tmp_path):
+    """`serve` is the worker loop without the process set-up, so a test can run the real
+    worker code on a thread (the runtime executor's fake process does)."""
+    ticket = make_ticket(tmp_path)
+    to_worker = io.BytesIO()
+    write_frame(to_worker, "ticket", ticket.to_bytes())
+    to_worker.seek(0)
+
+    class Kept(io.BytesIO):
+        def close(self) -> None:  # the worker closes its end: keep the bytes readable
+            self.flush()
+
+    out = Kept()
+    assert worker_main.serve(to_worker, out) == worker_main.EXIT_OK
+    out.seek(0)
+    channel = WorkerChannel(_Done(out))
+    channel._ticket_id = ticket.ticket_id
+    got = channel.receive()
+    assert isinstance(got, RuntimeResult) and got.outcome["report"] == {"text": "hi"}
+
+
+def test_serve_without_a_whole_ticket_says_why_and_exits_2(capsys):
+    assert worker_main.serve(io.BytesIO(b"DBX"), io.BytesIO()) == worker_main.EXIT_NO_TICKET
+    assert "NO_TICKET" in capsys.readouterr().err
+
+
+class _Done:
+    """A worker that has exited, its output `stdout`."""
+
+    def __init__(self, stdout) -> None:
+        self.stdin = None
+        self.stdout = stdout
+
+    def wait(self, timeout=None) -> int:
+        return 0
+
+    def poll(self) -> int:
+        return 0
+
+    def kill(self) -> None:
+        pass

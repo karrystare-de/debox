@@ -86,6 +86,21 @@ def in_call() -> bool:
     return _IN_CALL.get() > 0
 
 
+_DEBUG = threading.Event()  # set by `python -m debox.worker --debug`
+
+
+def debugging() -> bool:
+    """Whether a bug prints where it happened on stderr: DEBOX_DEBUG=1, or a worker started
+    with --debug (a worker's clean environment has no DEBOX_* variable: main passes the flag
+    when it runs with DEBOX_DEBUG=1)."""
+    return _DEBUG.is_set() or os.environ.get("DEBOX_DEBUG") == "1"
+
+
+def debug_on() -> None:
+    """Print where bugs happen from now on, in this process (`--debug`)."""
+    _DEBUG.set()
+
+
 # dispatchers whose session was dropped in the middle of a call: closing one there would apply
 # its cursors' effects and shut its handlers down inside that call
 _ORPHANS: queue.SimpleQueue[Dispatcher] = queue.SimpleQueue()
@@ -879,7 +894,7 @@ def _cursor_outcome(outcome: Outcome, cursor_id: str) -> Outcome:
 def _debug_trace(exc: BaseException, operation: str, run_id: str) -> None:
     """With DEBOX_DEBUG=1, print where an unexpected error happened: file:line and function
     names only, never the exception message or locals (they can carry secrets)."""
-    if os.environ.get("DEBOX_DEBUG") != "1":
+    if not debugging():
         return
     lines = [f"debox: {type(exc).__name__} in {operation} (run {run_id})"]
     lines += [
