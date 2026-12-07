@@ -1,30 +1,33 @@
 """The runtime executor (Task 15b): a runtime call runs in a worker process in a runtime.
 
-Storage is the fake one (`runtimes_helpers`) with the real temp-scope operations, and an
-`env_spawn` that starts a `FakeProcess`: the real worker loop (`serve`) on a thread over OS
-pipes, or a worker that misbehaves on purpose. One test starts the real
-`python -m debox.worker` (this interpreter, with the echo plugin) instead."""
+Storage is the fake one with the real temp-scope operations and a fake `env_spawn`
+(`executor_helpers`): the real worker loop (`serve`) on a thread over OS pipes, or a worker
+that misbehaves on purpose. One test starts the real `python -m debox.worker` (this
+interpreter, with the echo plugin) instead. Cursors are in `test_cursors`."""
 
 from __future__ import annotations
 
-import _thread
-import contextlib
 import dataclasses
 import gc
-import itertools
 import os
-import subprocess
-import sys
 import threading
 from pathlib import Path
 
 import pytest
+from tests.unit.runtimes.executor_helpers import (  # noqa: F401 (pytest fixtures)
+    OWN_KEYS,
+    ROWS,
+    after,
+    exec_d_fixture,
+    executor_storage,
+    make_exec_d_fixture,
+    shown,
+    spawns_fixture,
+    temps,
+)
 from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixtures)
-    FakeStorage,
     checkout_fixture,
     err,
-    fake_storage,
-    free,
     ok,
     storage_fixture,
 )
@@ -34,268 +37,17 @@ from debox.api import Item, Rows, wrap
 from debox.api.rows import text_table
 from debox.artifacts import MODULE as ARTIFACTS
 from debox.cli.render import plain, render
-from debox.contracts import (
-    BatchMessage,
-    DeferredGrant,
-    DispatchResult,
-    Effect,
-    RuntimeResult,
-    Status,
-    Ticket,
-)
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runs import MODULE as RUNS
-from debox.runtime import Dispatcher, Handler, InlineExecutor, ModuleSpec, Outcome, Request
+from debox.runtime import Dispatcher, InlineExecutor, ModuleSpec, Outcome
 from debox.runtime import channel as channel_module
-from debox.runtime.channel import read_frame, write_frame
-from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import executor as executor_module
 from debox.runtimes.executor import installed_text
-from debox.storage import handlers as real
-from debox.storage import procs, projects, scopes
+from debox.storage import procs
 from debox.tenants import service
-from debox.worker.__main__ import serve
 from debox_echo import handlers as echo_handlers
-
-_PIDS = itertools.count(90001)
-
-
-class FakeProcess:
-    """A worker process: `mode` runs on a thread over OS pipes, as a real worker would on
-    its stdin, stdout and stderr. "serve" is the real worker loop; the others misbehave."""
-
-    def __init__(self, mode: str) -> None:
-        self.mode = mode
-        self.pid = next(_PIDS)
-        self.returncode: int | None = None
-        self.killed = threading.Event()
-        self._done = threading.Event()
-        to_r, to_w = os.pipe()
-        from_r, from_w = os.pipe()
-        err_r, err_w = os.pipe()
-        self.stdin = os.fdopen(to_w, "wb")
-        self.stdout = os.fdopen(from_r, "rb")
-        self.stderr = os.fdopen(err_r, "rb")
-        self._in = os.fdopen(to_r, "rb")
-        self._out = os.fdopen(from_w, "wb")
-        self._err = os.fdopen(err_w, "wb")
-        threading.Thread(target=self._main, name="fake-worker", daemon=True).start()
-
-    # -- the process handle main sees -------------------------------------------------------
-
-    def wait(self, timeout: float | None = None) -> int:
-        if not self._done.wait(timeout):
-            raise subprocess.TimeoutExpired("fake worker", timeout or 0)
-        assert self.returncode is not None
-        return self.returncode
-
-    def poll(self) -> int | None:
-        return self.returncode if self._done.is_set() else None
-
-    def kill(self) -> None:
-        self.killed.set()
-
-    @property
-    def gone(self) -> bool:
-        """Reaped, with main's ends of its pipes closed."""
-        streams = (self.stdin, self.stdout, self.stderr)
-        return self.poll() is not None and all(s.closed for s in streams)
-
-    # -- the worker -------------------------------------------------------------------------
-
-    def _main(self) -> None:
-        code = 1
-        try:
-            code = getattr(self, f"_{self.mode.replace('-', '_')}")()
-        finally:
-            for stream in (self._in, self._out, self._err):
-                with contextlib.suppress(OSError):
-                    stream.close()
-            self.returncode = -9 if self.killed.is_set() and self.mode != "serve" else code
-            self._done.set()
-
-    def _serve(self) -> int:
-        return serve(self._in, self._out)
-
-    def _ticket(self) -> Ticket:
-        _, raw = read_frame(self._in)
-        return Ticket.from_bytes(raw)
-
-    def _until_killed(self) -> int:
-        self.killed.wait(30)
-        return -9
-
-    def _crash(self) -> int:
-        self._ticket()
-        self._err.write(b"worker: something broke\n")
-        self._err.flush()
-        return 3
-
-    def _ctrl_c(self) -> int:
-        self._ticket()
-        _thread.interrupt_main()  # Ctrl-C in main while it waits for the result
-        return self._until_killed()
-
-    def _linger(self) -> int:
-        ticket = self._ticket()
-        write_frame(self._out, "result", _result(ticket).to_bytes())
-        return self._until_killed()  # never exits, never closes its stdout
-
-    def _held(self) -> int:
-        """Exits after its result, but something outside its reach holds its stdout open
-        (`held_fd`, until the test closes it)."""
-        ticket = self._ticket()
-        write_frame(self._out, "result", _result(ticket).to_bytes())
-        self.held_fd = os.dup(self._out.fileno())
-        return 0
-
-    def _batch(self) -> int:
-        self._ticket()
-        write_frame(self._out, "batch", BatchMessage(1, None, False).to_bytes())
-        return self._until_killed()
-
-    def _garbage(self) -> int:
-        self._ticket()
-        self._out.write(b"this is not a frame at all")
-        self._out.flush()
-        return self._until_killed()
-
-    def _outside(self) -> int:
-        """A result whose value file is outside the call's temp scope, after the effects
-        its ticket allowed (one each)."""
-        ticket = self._ticket()
-        result = _result(ticket, value_file="../out.arrow")
-        effects = tuple(_effect(grant) for grant in ticket.deferred)
-        write_frame(self._out, "result", dataclasses.replace(result, effects=effects).to_bytes())
-        return 0
-
-    def _rows(self) -> int:
-        ticket = self._ticket()
-        write_frame(self._out, "result", _result(ticket, report={"items": ROWS}).to_bytes())
-        return 0
-
-    def _own_keys(self) -> int:
-        ticket = self._ticket()
-        write_frame(self._out, "result", _result(ticket, report=OWN_KEYS).to_bytes())
-        return 0
-
-
-ROWS = [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
-OWN_KEYS = {"text": "hi", "runtime": "theirs", "installed": 7, "ticket_id": None}
-
-
-def _effect(grant: DeferredGrant) -> Effect:
-    """What a worker asks main to do under `grant`; a folder grant's file goes inside it."""
-    params = dict(grant.call.params)
-    if grant.path_under is not None:
-        params["path"] = f"{grant.path_under}/a.csv"
-    return Effect(grant.call.module, grant.call.operation, params)
-
-
-def _result(
-    ticket: Ticket, value_file: str | None = None, report: dict | None = None
-) -> RuntimeResult:
-    report = {"text": "hi"} if report is None else report
-    ran = DispatchResult(ticket.run_id, ticket.operation, Status.SUCCESS, report=report)
-    return RuntimeResult(ticket.ticket_id, ran.to_dict(), value_file=value_file)
-
-
-class Spawns:
-    """What the fake env_spawn starts: a FakeProcess in `mode`, or with "real" this
-    interpreter, isolated, in the call's temp folder with a clean environment."""
-
-    def __init__(self) -> None:
-        self.mode = "serve"
-        self.argv: list[list[str]] = []
-        self.started: list = []
-
-    def start(self, argv: list[str], folder: Path):
-        self.argv.append(argv)
-        if self.mode == "real":
-            env = projects.base_env(folder)
-            proc = procs.start([sys.executable, "-I", *argv], cwd=folder, env=env)
-        else:
-            proc = FakeProcess(self.mode)
-        self.started.append(proc)
-        return proc
-
-
-def executor_storage(state: FakeStorage, spawns: Spawns):
-    """The fake storage, with the real temp-scope operations and a fake env_spawn."""
-
-    class Spawn(Handler):
-        name = "storage.env_spawn"
-        module = "storage"
-        params_cls = real.EnvSpawnParams
-        safety_tier = "S0"
-        hidden = True
-
-        def on_handle(self, request: Request) -> Outcome:
-            p = request.params
-            state.calls.append((self.name, request.caller, {"scope": p.scope, "argv": p.argv}))
-            if self.name in state.fail:
-                raise state.fail[self.name]
-            proc = spawns.start(list(p.argv), scopes.temp_root(self.context.tenant) / p.temp)
-            return Outcome(report={"scope": p.scope, "temp": p.temp, "pid": proc.pid}, value=proc)
-
-    class WriteFile(Handler):
-        """Writes nothing: reports the file as storage would."""
-
-        name = "storage.write_file"
-        module = "storage"
-        params_cls = real.WriteFileParams
-        safety_tier = "S1"
-
-        def on_handle(self, request: Request) -> Outcome:
-            p = request.params
-            state.calls.append((self.name, request.caller, {"scope": p.scope, "path": p.path}))
-            written = {"scope": p.scope, "rel_path": p.path, "size": 0, "sha256": "-"}
-            return Outcome(report={**written, "action": "written"})
-
-    class TempCreate(real.TempCreate):
-        def on_handle(self, request: Request) -> Outcome:
-            if self.name in state.fail:
-                raise state.fail[self.name]
-            return super().on_handle(request)
-
-    spec = fake_storage(state)
-    temp_ops = (TempCreate, real.TempDiscard, real.TempSweep)
-    return dataclasses.replace(spec, handlers=(*spec.handlers, *temp_ops, Spawn, WriteFile))
-
-
-@pytest.fixture
-def spawns() -> Spawns:
-    return Spawns()
-
-
-@pytest.fixture
-def d(storage, checkout, spawns):
-    if not (debox_home() / "tenants" / "acme").exists():
-        service.create(debox_home(), "acme")
-    tenant = resolve_tenant(debox_home(), "acme")
-    disp = Dispatcher(tenant, {}, RUNS.run_store(tenant))
-    for spec in (executor_storage(storage, spawns), RUNTIMES, ARTIFACTS, RUNS, debox_echo.MODULE):
-        disp.register(spec)
-    yield disp
-    disp.close()
-
-
-def temps(d) -> list[str]:
-    root = scopes.temp_root(d.tenant)
-    return sorted(p.name for p in root.iterdir()) if root.is_dir() else []
-
-
-def shown(d, run_id: str) -> dict:
-    return dict(d.dispatch("runs.show", run_id=run_id).raise_for_error().report)
-
-
-def after(d) -> None:
-    """What every call leaves: its temp scope discarded and the runtime free."""
-    assert temps(d) == []
-    free("default")
-
 
 # -- a call through the worker --------------------------------------------------------------
 
