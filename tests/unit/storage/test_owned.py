@@ -728,3 +728,80 @@ def test_staged_skip_and_overwrite(d):
     assert got["action"] == "skipped" and (files() / "work" / "a").read_bytes() == b"one"
     got = ok(write(d, scope="work", path="a", staged=str(src), if_exists="overwrite"))
     assert got["action"] == "overwritten" and (files() / "work" / "a").read_bytes() == b"two!"
+
+
+def test_staged_file_of_another_session_refused(d):
+    """The row's session decides, not `made_for`: the plugin is the caller of a staged write."""
+    from debox.storage.catalog import StorageCatalog
+
+    ok(d.dispatch("storage.create", scope="work"))
+    src = staged_file(d)
+    with StorageCatalog.for_tenant(d.tenant) as cat:
+        cat.execute("UPDATE scopes SET session_id = ? WHERE name = ?", ("OTHER", src.parent.name))
+    e = err(write(d, scope="work", path="a", staged=str(src)), "SESSION_MISMATCH")
+    assert "session_id" in e.hint
+    assert src.exists() and not (files() / "work" / "a").exists()
+
+
+def test_staged_folder_is_not_a_staged_file(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    src = staged_file(d)
+    (src.parent / "sub").mkdir()
+    e = err(write(d, scope="work", path="a", staged=str(src.parent / "sub")), "NOT_STAGED")
+    assert "not a file" in e.message
+    assert (src.parent / "sub").is_dir()
+
+
+def test_staged_move_across_devices_is_hinted(d, monkeypatch):
+    import errno
+
+    ok(d.dispatch("storage.create", scope="work"))
+    src = staged_file(d)
+    real = os.replace
+
+    def replace(a, b, *args, **kw):
+        if Path(a) == src:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real(a, b, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", replace)
+        err(write(d, scope="work", path="a", staged=str(src)), "MOVE_ACROSS_DEVICES")
+    assert src.read_bytes() == b"staged!" and not (files() / "work" / "a").exists()
+    assert sorted(p.name for p in (files() / "work").iterdir()) == []  # no temp left
+
+
+def test_staged_file_comes_back_when_the_final_replace_fails(d, monkeypatch):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(write(d, b"one", scope="work", path="a"))
+    src = staged_file(d, b"two!")
+    real = os.replace
+
+    def replace(a, b, *args, **kw):
+        if Path(b) == files() / "work" / "a":  # the final replace, as Windows refuses it
+            exc = PermissionError(13, "The process cannot access the file")
+            exc.winerror = 32
+            raise exc
+        return real(a, b, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", replace)
+        err(
+            write(d, scope="work", path="a", staged=str(src), if_exists="overwrite"),
+            "RESOURCE_BUSY",
+        )
+    assert src.read_bytes() == b"two!"  # the runtime's output is not lost
+    assert (files() / "work" / "a").read_bytes() == b"one"
+    assert [p.name for p in (files() / "work").iterdir()] == ["a"]  # no temp left
+
+
+def test_write_parquet_skip_reports_no_rows(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    table = pa.table({"a": [1, 2, 3]})
+    ok(d.dispatch("storage.write_parquet", table, scope="work", path="t.parquet"))
+    got = ok(
+        d.dispatch("storage.write_parquet", table, scope="work", path="t.parquet", if_exists="skip")
+    )
+    assert got["action"] == "skipped" and got["size"] > 0 and "rows" not in got
+    made = ok(d.dispatch("storage.write_parquet", table, scope="work", path="u.parquet"))
+    assert made["rows"] == 3

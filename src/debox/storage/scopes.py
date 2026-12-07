@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import errno
 import hashlib
 import os
 import re
@@ -469,8 +470,8 @@ def gate(
     caller) a user scope; modules write into user scopes through write_file/write_parquet.
     A runtime or the package store takes writes only with `env_write`, which only storage's
     own environment operations set (never a param), and then only for the `runtimes` module
-    (the owner check passes for it there; nothing else changes). A temp scope takes writes only with `temp_ok`
-    (copy_in, for `planner.stage`), from the module it was made for."""
+    (the owner check passes for it there; nothing else changes). A temp scope takes writes
+    only with `temp_ok` (copy_in, for `planner.stage`), from the module it was made for."""
     row = get(cat, scope)
     if row["kind"] == "temp":
         return _temp_gate(tenant, row, rel, caller, temp_ok and not write_path)
@@ -574,12 +575,18 @@ def mkdir(files: Path, path: Path) -> dict[str, Any]:
 
 
 def write_atomic(
-    files: Path, path: Path, if_exists: str, write: Callable[[Path], None]
+    files: Path,
+    path: Path,
+    if_exists: str,
+    write: Callable[[Path], None],
+    restore: Callable[[Path], None] | None = None,
 ) -> Literal["written", "overwritten", "skipped"]:
     """Stage `write` in a temp file next to `path`, then os.replace it into place. An
     existing file is an error (`fail`), replaced (`overwrite`) or kept, with `write` never
     called (`skip`); a folder is always an error. On a case-insensitive volume a file whose
-    name differs only in case exists, because the volume says so."""
+    name differs only in case exists, because the volume says so. When `write` moved its
+    source in (a staged file), `restore(tmp)` gives it back if the final replace fails; if
+    that fails too, the staged data stays in the temp file rather than be deleted."""
     if path.is_dir() or (path.exists() and if_exists == "fail"):
         stem, suffix = path.stem, path.suffix
         free = _free(stem, lambda n: path.with_name(n + suffix).exists())
@@ -603,11 +610,20 @@ def write_atomic(
     overwrote = path.exists()
     made = _mkdirs(files, path.parent)
     tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+    wrote = False
     try:
         write(tmp)
+        wrote = True
         os.replace(tmp, path)
     except BaseException as exc:
-        tmp.unlink(missing_ok=True)
+        kept = False
+        if wrote and restore is not None:
+            try:
+                restore(tmp)
+            except OSError:
+                kept = True  # it is the only copy of the staged data
+        if not kept:
+            tmp.unlink(missing_ok=True)
         _undo_dirs(made)
         if busy := busy_error(exc, path.name):
             raise busy from exc
@@ -623,9 +639,21 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def staged_file(cat: Cat, tenant: TenantContext, staged: str) -> Path:
+def not_this_session(message: str) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "SESSION_MISMATCH",
+        message,
+        "A session makes, discards and sweeps only its own temp scopes: pass its "
+        "Dispatcher's session_id. The sweep removes another session's once it ends.",
+    )
+
+
+def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
     """`staged` as a file inside a temp scope's folder, else NOT_STAGED. Judged on the
-    resolved path (links followed), so no link or `..` leads out of the temp scope."""
+    resolved path (links followed), so no link or `..` leads out of the temp scope. The
+    scope must belong to `session` (its row's session, not the module it was made for: the
+    plugin that writes the file is not the executor that made the scope)."""
     try:
         path = Path(staged).resolve()
         rel = path.relative_to(temp_root(tenant).resolve())
@@ -634,7 +662,9 @@ def staged_file(cat: Cat, tenant: TenantContext, staged: str) -> Path:
     row = (
         rel
         and len(rel.parts) > 1
-        and cat.one("SELECT name FROM scopes WHERE kind = 'temp' AND name = ?", (rel.parts[0],))
+        and cat.one(
+            "SELECT name, session_id FROM scopes WHERE kind = 'temp' AND name = ?", (rel.parts[0],)
+        )
     )
     if not row:
         raise _err(
@@ -644,6 +674,15 @@ def staged_file(cat: Cat, tenant: TenantContext, staged: str) -> Path:
             "A runtime call stages its files in its temp scope (its `temp` folder); copy "
             "anything else in with --from-file instead.",
         )
+    if row["session_id"] != session:
+        raise not_this_session(f"temp scope {row['name']} belongs to another session")
+    if path.is_dir():
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            "`staged` is a folder, not a file",
+            "Stage one file and pass its path; write each file of a folder separately.",
+        )
     if not path.is_file():
         raise _err(
             ErrorCategory.NOT_FOUND,
@@ -652,6 +691,20 @@ def staged_file(cat: Cat, tenant: TenantContext, staged: str) -> Path:
             "Stage the file in the call's temp scope before writing it.",
         )
     return path
+
+
+def move_error(exc: OSError, label: str, other: str) -> DeboxError | None:
+    """What a refused move or rename of `label` means: files/ and temp/ on two disks
+    (`other` is what it was moved to or from), or a file another program holds open."""
+    if exc.errno == errno.EXDEV:
+        return _err(
+            ErrorCategory.RESOURCE,
+            "MOVE_ACROSS_DEVICES",
+            f"{label} is on another disk than {other}",
+            "The tenant's files/ and temp/ must be on one disk: move the folder (or "
+            "mount) back onto it, or copy the data out by hand.",
+        )
+    return busy_error(exc, label)
 
 
 def busy_error(exc: BaseException, name: str) -> DeboxError | None:

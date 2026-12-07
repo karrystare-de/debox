@@ -633,9 +633,12 @@ class _Write(_Storage):
             )
         level = p.classification or "internal"  # a user's own value counts as internal
         override = scopes.check_classification(cat, name, level, p.allow_classification)
-        action = scopes.write_atomic(files, path, p.if_exists, writer)
-        if action == "skipped" and self.hashes:  # say what is there, not what was refused
-            report["sha256"] = scopes.sha256_of(path)
+        restore = getattr(writer, "restore", None)  # a staged file goes back if the write fails
+        action = scopes.write_atomic(files, path, p.if_exists, writer, restore)
+        if action == "skipped":  # say what is there, not what was refused
+            report.pop("rows", None)
+            if self.hashes:
+                report["sha256"] = scopes.sha256_of(path)
         report.update(
             path=str(path),
             scope=p.scope,
@@ -715,14 +718,28 @@ class WriteFile(_Write):
                 "`staged` cannot be combined with a value or from_file",
                 "Give one source: staged=PATH, from_file=PATH or a value.",
             )
-        src = scopes.staged_file(cat, self.context.tenant, p.staged)
+        session = self.context.dispatcher.session_id
+        src = scopes.staged_file(cat, self.context.tenant, p.staged, session)
         report: dict[str, Any] = {"source": src.name}
+        return _MoveStaged(src, report), report
 
-        def move(tmp: Path) -> None:
-            report["sha256"] = scopes.sha256_of(src)
-            os.replace(src, tmp)
 
-        return move, report
+class _MoveStaged:
+    """The writer of a staged write: hashes the staged file and moves it to the staging
+    path. `restore` moves it back when the write fails after that."""
+
+    def __init__(self, src: Path, report: dict[str, Any]) -> None:
+        self.src, self.report = src, report
+
+    def __call__(self, tmp: Path) -> None:
+        self.report["sha256"] = scopes.sha256_of(self.src)
+        try:
+            os.replace(self.src, tmp)
+        except OSError as exc:
+            raise scopes.move_error(exc, "the staged file", "the scope's folder") or exc from exc
+
+    def restore(self, tmp: Path) -> None:
+        os.replace(tmp, self.src)
 
 
 class WriteParquet(_Write):
@@ -936,7 +953,7 @@ class _Temp(_Storage):
         its own temp scopes only, and holds no other session's lock."""
         mine = self.context.dispatcher.session_id
         if temp.check_session(session) != mine:
-            raise _not_this_session(f"session {session} is not this session ({mine})")
+            raise scopes.not_this_session(f"session {session} is not this session ({mine})")
         return session
 
     def on_shutdown(self):
@@ -982,7 +999,7 @@ class TempDiscard(_Temp):
                 "removes the rest.",
             )
         if row["session_id"] != self.context.dispatcher.session_id:
-            raise _not_this_session(f"temp scope {p.scope} belongs to another session")
+            raise scopes.not_this_session(f"temp scope {p.scope} belongs to another session")
         problem = temp.discard(cat, self.context.tenant, row)
         report: dict[str, Any] = {"scope": p.scope, "discarded": problem is None}
         if problem is not None:
@@ -1254,16 +1271,6 @@ class ProjectNotebook(_Project):
         if sys.stderr.isatty():  # the token goes to the terminal, never into results
             print(f"open: {jupyter.full_url(info)}", file=sys.stderr)
         return {**jupyter.public(info), "log": info["log"]}
-
-
-def _not_this_session(message: str) -> DeboxError:
-    return DeboxError(
-        ErrorCategory.PERMISSION,
-        "SESSION_MISMATCH",
-        message,
-        "A session makes, discards and sweeps only its own temp scopes: pass its "
-        "Dispatcher's session_id. The sweep removes another session's once it ends.",
-    )
 
 
 def _invalid(message: str, hint: str) -> DeboxError:

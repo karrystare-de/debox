@@ -7,7 +7,6 @@ still findable; gc renames a slot to `<id>.deleting` before removing anything.""
 from __future__ import annotations
 
 import difflib
-import errno
 import json
 import os
 import posixpath
@@ -55,6 +54,7 @@ from debox.storage.scopes import (
     deepest_scope,
     folder,
     get,
+    move_error,
     owned_by,
     owned_error,
     resolve,
@@ -88,15 +88,7 @@ def _move(src: Path, dst: Path, label: str) -> None:
     try:
         os.rename(src, dst)
     except OSError as exc:
-        if exc.errno == errno.EXDEV:
-            raise _err(
-                ErrorCategory.RESOURCE,
-                "MOVE_ACROSS_DEVICES",
-                f"{label} is on another disk than the tenant's trash",
-                "The tenant's files/ and temp/ must be on one disk: move the folder (or "
-                "mount) back onto it, or copy the data out by hand.",
-            ) from exc
-        raise busy_error(exc, label) or exc from exc
+        raise move_error(exc, label, "the tenant's trash") or exc from exc
 
 
 def _locate(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:
