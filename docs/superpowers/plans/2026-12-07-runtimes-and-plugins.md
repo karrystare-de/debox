@@ -1071,6 +1071,10 @@ Its tests are `test_reset_restarts_expiry`, `test_default_cannot_be_removed`,
 `test_show_lists_recent_runs_of_that_runtime_only` (`test_maintenance.py`, with one test per
 remove carry, a busy runtime, a remove that fails part-way, gc skipping a busy runtime and the
 store-wheel gc). The decisions are in the spec, "Settled when it was built (Task 16a)".
+Its review's fix round 1 added: the row marked `broken` (`REMOVING`) before the trash, a store
+wheel's grace period (`fetched_at` in `store.toml`, `keep_days` from `keep_unused_days`), gc's
+re-check before it drains, `check`/`test` reading the row under their lock, `--where
+KEY=true|false`, and the shared `runtimes/common.py` and `storage/envgc.py`.
 *16b owes*: `runtimes.explain` (`test_explain_shows_names_never_values`), `runtimes.doctor`
 (`test_doctor_reports_with_fixes`, in `debox doctor`), the POSIX revisit of what a worker leaves
 running, `tests/e2e/test_runtime_e2e.py`, removing the CI `|| [ $? -eq 5 ]`,
