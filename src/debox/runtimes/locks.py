@@ -220,10 +220,14 @@ def remove(where: LockFolder) -> str | None:
         return None
     try:
         gate = try_lock(path / GATE)
-        if gate is None:
-            return "another debox process holds its change lock"
+    except OSError as exc:
+        return f"its locks can't be looked at ({type(exc).__name__})"
+    if gate is None:
+        return "another debox process holds its change lock"
+    try:
         held = [p.name for p in sorted(path.glob(USES)) if not _free(p)]
     except OSError as exc:
+        unlock(gate)  # the next change, or the next gc's remove, takes it
         return f"its locks can't be looked at ({type(exc).__name__})"
     if held:
         unlock(gate)

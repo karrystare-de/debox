@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -216,6 +217,31 @@ def test_remove_leaves_a_lock_folder_someone_holds(tmp_path):
     assert use.path.name in why and use.path.is_file()
     assert locks.for_change(where, wait_s=0.1)  # the change lock was let go again
     use.release()
+    assert locks.remove(where) is None and not where.path.exists()
+
+
+def test_remove_lets_the_change_lock_go_when_its_use_locks_cannot_be_looked_at(
+    tmp_path, monkeypatch
+):
+    """An OSError looking at the use locks, after remove took the change lock, says why the
+    folder stays and lets the change lock go: the next change or remove can take it."""
+    where = locks.LockFolder(tmp_path, "dev")
+    locks.for_use(where, wait_s=1).release()
+
+    def unreadable(path):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(locks, "_free", unreadable)
+    (where.path / "use-01JDEAD.lock").write_bytes(b"")
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always", ResourceWarning)
+        why = locks.remove(where)
+        gc.collect()  # a handle left open warns as it is collected
+    assert "can't be looked at" in why and "PermissionError" in why
+    assert [str(w.message) for w in seen if issubclass(w.category, ResourceWarning)] == []
+    monkeypatch.undo()
+    with locks.for_change(where, wait_s=0.1):  # free at once: it was let go
+        pass
     assert locks.remove(where) is None and not where.path.exists()
 
 
