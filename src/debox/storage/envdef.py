@@ -318,6 +318,17 @@ def pyproject_text(
     return "\n".join(lines) + "\n"
 
 
+def pinned_names(project: Path) -> set[str]:
+    """The packages the generated project constrains to the workspace lock's versions (its
+    `[tool.uv] constraint-dependencies`); none before the runtime is first built."""
+    try:
+        data = tomllib.loads(project.read_text(encoding="utf-8"))
+        pins = data["tool"]["uv"]["constraint-dependencies"]
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, KeyError, TypeError):
+        return set()
+    return {package_name(p) for p in pins if isinstance(p, str)}
+
+
 def pytest_pin(ck: Path) -> str:
     """`pytest==<version>` from the checkout's lock: the version CI runs the tests with."""
     try:

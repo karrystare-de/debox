@@ -173,10 +173,13 @@ they need. The operations: `storage.env_fetch`, `env_add`, `env_remove`, `env_sy
 then reset it again, as it is half-deleted until then), `env_check` (the worker's `--self-test`,
 compared with main's versions and the checkout), `env_test` (a plugin's tests from the checkout, run
 in the runtime through a `uv run --with pytest` overlay; when they fail, `TESTS_FAILED` says where
-their output is: above in a terminal, else its end is kept in the tenant's `temp/envs/`) and
+their output is: above in a terminal, else its end is kept in the tenant's `temp/envs/`),
 `env_spawn` (starts the runtime's Python isolated, `-I`, with a clean environment and `TEMP` in the
-call's temp scope; a temp folder that vanished gives `TEMP_SCOPE_GONE`: run the call again). A
-runtime's folder holds `runtime.toml` (its whole definition: features, packages, expiry, when it was
+call's temp scope; a temp folder that vanished gives `TEMP_SCOPE_GONE`: run the call again) and
+`env_status` (what `runtimes show` reads, from the runtime's files alone, with no process started:
+its definition, whether it is built, what makes it stale, the versions its `uv.lock` installs, and
+the hand-added packages the workspace lock does not pin; a lock it can't read warns
+`LOCK_UNREADABLE`). A runtime's folder holds `runtime.toml` (its whole definition: features, packages, expiry, when it was
 built, Python 3.12, the checkout it came from and each plugin's `pyproject.toml` hash), a generated
 `pyproject.toml` that installs `debox` and its plugins as editable path installs from the checkout
 and locks for this system only (`[tool.uv] environments`, as the store holds this system's wheels),

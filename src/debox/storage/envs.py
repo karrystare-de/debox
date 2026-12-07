@@ -43,6 +43,7 @@ from debox.storage.envdef import (
     merge_packages,
     package_name,
     pinned,
+    pinned_names,
     plugin_hashes,
     pyproject_text,
     pytest_pin,
@@ -416,7 +417,41 @@ class EnvOps:
                 )
             )
 
-    # -- env_check / env_test -------------------------------------------------------------
+    # -- env_status / env_check / env_test --------------------------------------------------
+
+    def status(self, scope: str) -> dict[str, Any]:
+        """What the runtime is, read from its files only (no process starts): its
+        definition, what makes it stale, what its lock installs, and the packages added by
+        hand that the workspace lock does not pin."""
+        root = self.runtime(scope)
+        d = read_runtime_toml(root / RUNTIME_TOML)
+        built = venv_python(root).is_file()
+        installed = wheels.lock_versions(root / UV_LOCK)
+        if installed is None:
+            installed = {}
+            if built or (root / UV_LOCK).exists():
+                self.warnings.append(
+                    Issue(
+                        "LOCK_UNREADABLE",
+                        f"runtime {short(scope)}'s uv.lock can't be read, so its installed "
+                        "versions are not shown",
+                        f"Rebuild the runtime: debox runtimes reset {short(scope)}",
+                    )
+                )
+        pins = pinned_names(root / PYPROJECT)
+        return {
+            "scope": scope,
+            "built": built,
+            "features": list(d.features),
+            "packages": list(d.packages),
+            "expires_after_days": d.expires_after_days,
+            "built_at": d.built_at,
+            "python": d.python,
+            "source": d.source,
+            "stale": drift(d, checkout()),
+            "installed": installed,
+            "not_pinned": [s for s in d.packages if package_name(s) not in pins],
+        }
 
     def check(self, scope: str) -> dict[str, Any]:
         root = self.runtime(scope)

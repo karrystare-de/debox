@@ -1414,6 +1414,18 @@ class EnvReset(_Env):
         return ops.reset(p.scope, p.dry_run)
 
 
+class EnvStatus(_Env):
+    """What a runtime is, from its files alone: definition, staleness, the versions its lock
+    installs and the hand-added packages the workspace lock does not pin. Starts nothing."""
+
+    name = "storage.env_status"
+    safety_tier = "S0"
+    history_keys = ("scope", "built")
+
+    def env(self, ops, p):
+        return ops.status(p.scope)
+
+
 class EnvCheck(_Env):
     """The worker's self-test in a runtime: imports, and versions against main's."""
 
@@ -1534,4 +1546,5 @@ HANDLERS = (
     EnvCheck,
     EnvTest,
     EnvSpawn,
+    EnvStatus,
 )

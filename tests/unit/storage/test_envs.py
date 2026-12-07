@@ -299,6 +299,7 @@ OPS: dict[str, dict] = {
     "env_check": {"scope": DEV},
     "env_test": {"scope": DEV, "plugin": "echo"},
     "env_spawn": {"scope": DEV, "argv": ["-c", "pass"], "temp": "X"},
+    "env_status": {"scope": DEV},
 }
 
 
@@ -1359,3 +1360,79 @@ def test_every_uv_run_ignores_the_users_uv_config(d, uv):
     seen = set(uv.cmds())
     assert {"export", "pip compile", "pip download", "add", "run", "remove", "sync"} <= seen
     assert all(c.env.get("UV_NO_CONFIG") == "1" for c in uv.calls)
+
+
+# -- env_status: what runtimes show reads (Task 14) ------------------------------------------
+
+LOCK = """version = 1
+revision = 2
+requires-python = ">=3.12, <3.13"
+
+[[package]]
+name = "debox"
+version = "0.1.0"
+source = { editable = "../../../../.." }
+
+[[package]]
+name = "debox-runtime-dev"
+version = "0"
+source = { virtual = "." }
+
+[[package]]
+name = "pyarrow"
+version = "26.0.1"
+source = { registry = "../store/wheels" }
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "../store/wheels" }
+"""
+
+
+def no_process(*args, **kwargs):
+    raise AssertionError("env_status started a process")
+
+
+def test_env_status_reports_definition_lock_and_not_pinned(d, uv, monkeypatch):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests", "pyarrow>=20"]))
+    (root() / "uv.lock").write_text(LOCK, encoding="utf-8")
+    calls = len(uv.calls)
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    monkeypatch.setattr(subprocess, "run", no_process)
+    res = rt(d, "env_status", scope=DEV)
+    got = ok(res)
+    assert len(uv.calls) == calls and not res.warnings
+    defined = read_runtime_toml(root() / "runtime.toml")
+    assert got["scope"] == DEV and got["built"] is True
+    assert got["features"] == ["echo"] and got["packages"] == ["pyarrow>=20", "requests"]
+    assert got["built_at"] == defined.built_at and got["expires_after_days"] is None
+    assert got["source"] == str(CHECKOUT) and got["python"] == "3.12"
+    assert got["stale"] == {}
+    # the lock's versions, without the runtime's own project
+    assert got["installed"] == {"debox": "0.1.0", "pyarrow": "26.0.1", "requests": "2.32.3"}
+    # pyarrow is one of the workspace lock's pins (the runtime's constraints); requests is not
+    assert got["not_pinned"] == ["requests"]
+
+
+def test_env_status_says_why_a_runtime_is_stale_and_when_it_is_not_built(d, uv):
+    make_envs(d)
+    fresh = ok(rt(d, "env_status", scope=DEV))
+    assert fresh["built"] is False and fresh["built_at"] is None
+    assert fresh["features"] == [] and fresh["installed"] == {} and fresh["stale"] == {}
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    built_elsewhere("plugin_hashes")
+    got = ok(rt(d, "env_status", scope=DEV))
+    real = scopes.sha256_of(CHECKOUT / ECHO_TOML)
+    assert got["stale"] == {ECHO_TOML: {"runtime": "0" * 12, "main": real[:12]}}
+
+
+def test_env_status_with_an_unreadable_lock_warns(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    (root() / "uv.lock").write_text("not [ toml", encoding="utf-8")
+    res = rt(d, "env_status", scope=DEV)
+    assert ok(res)["installed"] == {}
+    assert [w.code for w in res.warnings] == ["LOCK_UNREADABLE"]
+    assert "debox runtimes reset dev" in res.warnings[0].hint

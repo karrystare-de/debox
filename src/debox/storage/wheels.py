@@ -189,6 +189,23 @@ def lock_wheels(lock: Path) -> set[str] | None:
     return names
 
 
+def lock_versions(lock: Path) -> dict[str, str] | None:
+    """{package: version} a runtime's uv.lock installs, without the runtime's own project
+    (a virtual source), or None when it can't be read."""
+    try:
+        data = tomllib.loads(lock.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return None
+    versions: dict[str, str] = {}
+    for pkg in data.get("package", []):
+        if not isinstance(pkg, dict) or "virtual" in (pkg.get("source") or {}):
+            continue
+        name, version = pkg.get("name"), pkg.get("version")
+        if isinstance(name, str) and isinstance(version, str):
+            versions[normal(name)] = version
+    return dict(sorted(versions.items()))
+
+
 def match_store(
     req: Requirement, records: Mapping[str, StoreWheel], folder: Path
 ) -> tuple[str, StoreWheel] | None:
