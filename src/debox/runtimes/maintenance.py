@@ -215,8 +215,9 @@ class Fetch(_Maintenance):
         report = {"features": feats, "packages": packages}
         report |= {k: got[k] for k in ("wheels", "present", "fetched", "downloaded")}
         report["note"] = (
-            "no runtime uses these wheels yet: install them (debox runtimes install NAME ...) "
-            "before the next debox runtimes gc, which deletes the wheels no runtime uses"
+            "no runtime uses these wheels yet: debox runtimes gc keeps them for "
+            f"keep_unused_days ({self.config.keep_unused_days}) after this fetch, then deletes "
+            "those no runtime installed (debox runtimes install NAME ...)"
         )
         return Outcome(report=report, warnings=found.warnings())
 
@@ -394,8 +395,9 @@ class Gc(_Removing):
     """Remove expired, unused and orphaned runtimes, and the wheels no runtime uses.
 
     Expired: not default or pipeline runtimes, which are rebuilt. Unused: auto-* runtimes
-    unused for keep_unused_days. Orphaned: the runtimes of pipelines that are gone. A busy
-    runtime is skipped, with a warning."""
+    unused for keep_unused_days. Orphaned: the runtimes of pipelines that are gone. Wheels:
+    once their last fetch is keep_unused_days old. A busy runtime is skipped, with a
+    warning."""
 
     name = "runtimes.gc"
     params_cls = GcParams
@@ -407,8 +409,8 @@ class Gc(_Removing):
         doomed, unknown = self.doomed(cat, now)
         if p.dry_run:
             items = [_item("runtime", r.name, why, self.preview(r)["bytes"]) for r, why in doomed]
-            wheels, warnings = self.wheels(dry_run=True, gone=[r.scope for r, _ in doomed])
-            report = {"dry_run": True, "items": items + wheels}
+            wheels, kept, warnings = self.wheels(dry_run=True, gone=[r.scope for r, _ in doomed])
+            report = {"dry_run": True, "items": items + wheels, "kept": kept}
             warnings = (*unknown, *warnings)
             return self.done(report, warnings, partial=bool(warnings))
         items, warnings, skipped = [], list(unknown), bool(unknown)
@@ -427,9 +429,9 @@ class Gc(_Removing):
             if got:
                 items.append(_item("runtime", r.name, why, got["bytes"]))
                 warnings += more
-        wheels, left = self.wheels(dry_run=False, gone=[])
+        wheels, kept, left = self.wheels(dry_run=False, gone=[])
         self.drop_leftovers(cat)
-        report: dict[str, Any] = {"dry_run": False, "items": items + wheels}
+        report: dict[str, Any] = {"dry_run": False, "items": items + wheels, "kept": kept}
         if items:
             report["note"] = f"the runtimes' files are in the tenant's trash: {GC_NOTE}"
         return self.done(report, (*warnings, *left), partial=skipped or bool(left))
@@ -491,17 +493,29 @@ class Gc(_Removing):
             got.raise_for_error()
         return f"its {kind} {name} is gone"
 
-    def wheels(self, *, dry_run: bool, gone: list[str]) -> tuple[list[dict], tuple[Issue, ...]]:
-        """The store's wheels no runtime uses (deleted, unless a dry run), and the warnings."""
+    def wheels(
+        self, *, dry_run: bool, gone: list[str]
+    ) -> tuple[list[dict], list[dict], tuple[Issue, ...]]:
+        """The store's wheels no runtime uses: those whose last fetch is keep_unused_days old
+        (deleted, unless a dry run), those kept as they were fetched since, each with why,
+        and the warnings."""
         try:
-            got = self.context.dispatch("storage.env_gc_store", dry_run=dry_run, gone=gone)
+            got = self.context.dispatch(
+                "storage.env_gc_store",
+                dry_run=dry_run,
+                gone=gone,
+                keep_days=self.config.keep_unused_days,
+            )
         except DeboxError as exc:
             if exc.code == "STORE_NOT_FOUND":  # no runtime was ever made
-                return [], ()
+                return [], [], ()
             issue = Issue(exc.code, f"the package store was not cleaned: {exc.message}", exc.hint)
-            return [], (issue,)
-        found = [_item("wheel", w["wheel"], w["reason"], w["bytes"]) for w in got.report["wheels"]]
-        return found, tuple(got.warnings)
+            return [], [], (issue,)
+
+        def said(key: str) -> list[dict]:
+            return [_item("wheel", w["wheel"], w["reason"], w["bytes"]) for w in got.report[key]]
+
+        return said("wheels"), said("kept"), tuple(got.warnings)
 
     def drop_leftovers(self, cat: RuntimeCatalog) -> None:
         """The lock folders of runtimes that are gone (a remove left one someone held)."""

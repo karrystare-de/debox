@@ -188,8 +188,11 @@ its definition, whether it is built, what makes it stale, the versions its `uv.l
 the hand-added packages the workspace lock does not pin; a lock it can't read warns
 `LOCK_UNREADABLE`, as does one of another shape). `env_gc_store` (for `runtimes gc`) deletes the
 store's wheels that no runtime that exists uses, and wheel files `store.toml` does not record (a
-fetch that died); `--dry-run` lists them with their size, and `gone` counts runtimes as removed
-already. Trashing a runtime (`storage.trash`, for the runtimes module only: `runtimes remove`) also
+fetch that died), once they were fetched `--keep-days` (30; `runtimes gc` passes
+`keep_unused_days`) or more days ago: `store.toml` records when a fetch last needed each wheel
+(`fetched_at`; a file it does not record counts from the file's time, and a wheel recorded
+before debox kept the time counts as fetched now). `--dry-run` lists them with their size and
+age, the younger ones under `kept` with why, and `gone` counts runtimes as removed already. Trashing a runtime (`storage.trash`, for the runtimes module only: `runtimes remove`) also
 drops it from `store.toml`'s users and clears its `env_test` logs; what can't be done then (a busy
 store, a `store.toml` another program has open, a store folder that is a link out of the tenant, a
 log open in an editor) is a warning (`STORE_USERS_STALE`, `TEST_LOG_LEFT`), never a failed trash.
@@ -388,15 +391,18 @@ uv run debox runtimes gc
   `SIZE_UNKNOWN` warning. `show`'s `recent_runs` are the runs whose history records
   `runtime=NAME`, newest first; `debox runs list --where runtime=NAME --all` lists more.
 - `check` and `test` hold the runtime as a call does, so no change runs meanwhile (one
-  removed just before is `RUNTIME_NOT_FOUND`, with close names). A `check`
-  whose self-test did not pass is partial (exit 5), with what to do; `test` runs the plugin's
+  removed just before is `RUNTIME_NOT_FOUND`, with close names). A `check` whose self-test did
+  not pass is partial (exit 5), with what to do; `test` runs the plugin's
   `pytest -m "not integration"` from the checkout, and its failure says where the output is.
+  The pytest wheels it fetches stay in the store for `keep_unused_days` after that fetch, so a
+  gc soon after keeps them.
 - `reset` is a change: it waits for the calls and cursors using the runtime (as `remove`
   does), deletes everything but `runtime.toml` and rebuilds from it, so its expiry counts from
   the new build.
 - `fetch` fills `runtimes/store` (made first if missing) with what features, kits (`--kit`)
   and packages (`--package`) need, so installing them later needs no network. No runtime uses
-  those wheels yet, so `runtimes gc` deletes them: install them before the next gc.
+  those wheels yet: `runtimes gc` keeps them for `keep_unused_days` (30) after this fetch,
+  then deletes the ones no runtime installed. Fetching them again starts that count again.
 - `remove` waits like a change (`RUNTIME_BUSY` after `busy_wait_s`: close the cursor or
   notebook using it; nothing is killed), marks the runtime `broken` (`REMOVING`) so no call
   picks it, then moves its folder to the tenant's trash, removes its artifact and, last, its
@@ -416,7 +422,8 @@ uv run debox runtimes gc
 - `gc` removes expired runtimes (but `default` and pipeline runtimes, which are rebuilt
   instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
   that are gone (an archived pipeline keeps its runtime, so it can be restored), and the
-  package store's wheels no runtime uses. It removes each runtime as
+  package store's wheels no runtime uses once their last fetch is `keep_unused_days` old (the
+  younger ones are listed under `kept`, with their age). It removes each runtime as
   `remove` does, looking at it again as soon as it holds it, so one a call took meanwhile
   stays at once, without waiting for that call. A busy runtime is skipped with a warning
   naming it (exit 5); the next gc tries again.

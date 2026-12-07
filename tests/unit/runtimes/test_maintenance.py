@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -45,6 +46,7 @@ from debox.runtimes.catalog import RuntimeCatalog
 from debox.runtimes.configs import RuntimesConfig
 from debox.session import NAMES, Session, operations
 from debox.storage import MODULE as STORAGE
+from debox.storage import wheels
 from debox.tenants import service
 
 STORE = "runtimes/store"
@@ -140,8 +142,8 @@ def test_gc_dry_run_lists_expired_auto_and_orphaned_pipeline_runtimes(d, storage
     set_row("pipeline-due", made_by="pipeline", made_for="pipeline:kept", expires_at=ago(1))
     storage.sizes = {"runtimes/old": 1000, "runtimes/auto-1a2b": 2000}
     storage.wheels = {
-        "requests-2.32.3-py3-none-any.whl": (300, ("runtimes/old",)),
-        "pyarrow-26.0.1-py3-none-any.whl": (500, ("runtimes/default", "runtimes/old")),
+        "requests-2.32.3-py3-none-any.whl": (300, ("runtimes/old",), 40),
+        "pyarrow-26.0.1-py3-none-any.whl": (500, ("runtimes/default", "runtimes/old"), 40),
     }
     res = d.dispatch("runtimes.gc", dry_run=True)
     got = ok(res)
@@ -159,7 +161,8 @@ def test_gc_dry_run_lists_expired_auto_and_orphaned_pipeline_runtimes(d, storage
     assert "unused for 40 days" in items[("runtime", "auto-1a2b")]["reason"]
     assert "keep_unused_days 30" in items[("runtime", "auto-1a2b")]["reason"]
     assert "pipeline sales is gone" in items[("runtime", "pipeline-sales")]["reason"]
-    assert items[("wheel", "requests-2.32.3-py3-none-any.whl")]["reason"] == "no runtime uses it"
+    wheel = items[("wheel", "requests-2.32.3-py3-none-any.whl")]
+    assert wheel["reason"] == "no runtime uses it, fetched 40 days ago"
     assert items[("runtime", "old")]["bytes"] == 1000 and got["bytes"] == 1000 + 2000 + 300
     # the store's dry run counts the runtimes gc would remove as gone already
     gone = storage.last("storage.env_gc_store")
@@ -647,7 +650,7 @@ def test_gc_removes_through_remove_and_skips_a_busy_runtime(make_d, storage):
     set_row("old", status="expired", expires_at=ago(2))
     set_row("auto-1a2b", made_by="auto", last_used_at=ago(40))
     storage.sizes["runtimes/old"] = 1000
-    storage.wheels = {"requests-2.32.3-py3-none-any.whl": (300, ("runtimes/old",))}
+    storage.wheels = {"requests-2.32.3-py3-none-any.whl": (300, ("runtimes/old",), 40)}
     use = hold("auto-1a2b")
     try:
         res = d.dispatch("runtimes.gc")
@@ -666,7 +669,7 @@ def test_gc_removes_through_remove_and_skips_a_busy_runtime(make_d, storage):
     assert storage.trashed == ["runtimes/old"] and row("old") is None
     assert artifact(d, "old") is None and storage.wheels == {}
     assert row("auto-1a2b") is not None and row("dev") is not None
-    assert storage.last("storage.env_gc_store") == {"dry_run": False, "gone": []}
+    assert storage.last("storage.env_gc_store") == {"dry_run": False, "gone": [], "keep_days": 30}
     # once it is free, the next gc removes it
     got = ok(d.dispatch("runtimes.gc"))
     assert [i["name"] for i in got["items"]] == ["auto-1a2b"] and row("auto-1a2b") is None
@@ -764,20 +767,21 @@ def test_gc_removes_store_wheels_no_runtime_uses(d, storage):
     assert ok(d.dispatch("runtimes.gc")) == {
         "dry_run": False,
         "items": [],
+        "kept": [],
         "bytes": 0,
         "removed": 0,
     }  # no runtime, no store: nothing to do
     ok(d.dispatch("runtimes.create", name="dev"))
     storage.wheels = {
-        "pyarrow-26.0.1-py3-none-any.whl": (500, (DEV,)),
-        "requests-2.32.3-py3-none-any.whl": (300, ()),  # fetched ahead, never used
+        "pyarrow-26.0.1-py3-none-any.whl": (500, (DEV,), 40),
+        "requests-2.32.3-py3-none-any.whl": (300, (), 40),  # fetched ahead, never used
     }
     dry = ok(d.dispatch("runtimes.gc", dry_run=True))
     assert dry["items"] == [
         {
             "kind": "wheel",
             "name": "requests-2.32.3-py3-none-any.whl",
-            "reason": "no runtime uses it",
+            "reason": "no runtime uses it, fetched 40 days ago",
             "bytes": 300,
         }
     ]
@@ -786,6 +790,28 @@ def test_gc_removes_store_wheels_no_runtime_uses(d, storage):
     assert got["removed"] == 1 and got["bytes"] == 300
     assert list(storage.wheels) == ["pyarrow-26.0.1-py3-none-any.whl"]
     assert "note" not in got  # no runtime went to the trash
+
+
+def test_gc_keeps_the_wheels_fetched_within_keep_unused_days(make_d, storage):
+    """A wheel no runtime uses stays until its last fetch is keep_unused_days old, so a fetch
+    ahead of time, or the pytest wheels runtimes test fetched, survive a gc soon after."""
+    d = make_d(runtimes=RuntimesConfig(keep_unused_days=7))
+    ok(d.dispatch("runtimes.create", name="dev"))
+    storage.wheels = {
+        "pytest-8.3.4-py3-none-any.whl": (200, (), 2),  # runtimes test fetched it lately
+        "requests-2.32.3-py3-none-any.whl": (300, (), 9),
+    }
+    dry = ok(d.dispatch("runtimes.gc", dry_run=True))
+    assert storage.last("storage.env_gc_store")["keep_days"] == 7
+    (item,) = dry["items"]
+    assert item["name"] == "requests-2.32.3-py3-none-any.whl" and "9 days ago" in item["reason"]
+    (kept,) = dry["kept"]
+    assert (kept["kind"], kept["name"]) == ("wheel", "pytest-8.3.4-py3-none-any.whl")
+    assert "2 days ago" in kept["reason"] and "kept 7 days" in kept["reason"]
+    assert dry["bytes"] == 300 and "kept" in plain(dry)
+    got = ok(d.dispatch("runtimes.gc"))
+    assert got["removed"] == 1 and [k["name"] for k in got["kept"]] == [kept["name"]]
+    assert list(storage.wheels) == ["pytest-8.3.4-py3-none-any.whl"]
 
 
 def test_gc_deletes_the_lock_folders_of_runtimes_that_are_gone(d, storage):
@@ -807,10 +833,41 @@ def as_runtimes(disp, op: str, **args) -> dict:
     return dict(ok(as_(disp, "runtimes", f"storage.{op}", **args)))
 
 
+OLD_WHEEL, YOUNG_WHEEL = "old-1.0-py3-none-any.whl", "young-1.0-py3-none-any.whl"
+
+
+def fill_the_real_store() -> None:
+    """In real storage's folders: two wheels no runtime uses, one fetched 40 days ago (gc
+    deletes it) and one today (gc keeps it), and an env_test log of runtime dev."""
+    store = tenant().root / "files" / "runtimes" / "store"
+    (store / "wheels").mkdir(parents=True, exist_ok=True)
+    records = {}
+    for name, days in ((OLD_WHEEL, 40), (YOUNG_WHEEL, 0)):
+        (store / "wheels" / name).write_bytes(b"12345")
+        at = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+        records[name] = wheels.StoreWheel("ab" * 32, 5, fetched_at=at)
+    (store / wheels.STORE_TOML).write_text(wheels.store_text(records), encoding="utf-8")
+    logs = tenant().temp / "envs"
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "test-dev-echo.log").write_text("1 failed", encoding="utf-8")
+
+
+def shape(value):
+    """A report's keys and value types, all the way down (a list: its first item's)."""
+    if isinstance(value, Mapping):
+        return {k: shape(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [shape(v) for v in value[:1]]
+    return type(value).__name__
+
+
 def test_the_fake_trash_and_store_gc_answer_like_the_real_ones(storage):
     """The fake storage's trash and env_gc_store reports have the real ones' keys and value
-    types, so a change to storage's reports breaks this test, not only the module in use."""
+    types, down to the items of their lists (the wheels gc deletes and keeps, the test logs a
+    trash clears), so a change to storage's reports breaks this test, not only the module in
+    use."""
     service.create(debox_home(), "acme")
+    storage.wheels = {OLD_WHEEL: (5, (), 40), YOUNG_WHEEL: (5, (), 0)}
     reports = []
     for spec in (STORAGE, fake_storage(storage)):
         with Dispatcher(tenant(), {}, NullRunStore()) as disp:
@@ -820,14 +877,19 @@ def test_the_fake_trash_and_store_gc_answer_like_the_real_ones(storage):
             as_runtimes(disp, "ensure_module_scope", module="runtimes")
             as_runtimes(disp, "create", scope=STORE, kind="store")
             as_runtimes(disp, "create", scope=DEV, kind="runtime")
+            if spec is STORAGE:
+                fill_the_real_store()
             reports.append(
                 [
                     as_runtimes(disp, "trash", scope=DEV, dry_run=True),
                     as_runtimes(disp, "trash", scope=DEV),
-                    as_runtimes(disp, "env_gc_store", dry_run=True),
-                    as_runtimes(disp, "env_gc_store"),
+                    as_runtimes(disp, "env_gc_store", dry_run=True, keep_days=30),
+                    as_runtimes(disp, "env_gc_store", keep_days=30),
                 ]
             )
-    for real, fake in zip(*reports, strict=True):
-        assert set(fake) == set(real)
-        assert {k: type(v) for k, v in fake.items()} == {k: type(v) for k, v in real.items()}
+    real = reports[0]
+    assert real[0]["test_logs"] == ["test-dev-echo.log"]  # each list has an item to compare
+    assert [w["wheel"] for w in real[2]["wheels"]] == [OLD_WHEEL]
+    assert [w["wheel"] for w in real[2]["kept"]] == [YOUNG_WHEEL]
+    for real_report, fake_report in zip(*reports, strict=True):
+        assert shape(fake_report) == shape(real_report)

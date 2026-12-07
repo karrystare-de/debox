@@ -6,7 +6,8 @@ drops it from store.toml's users and deletes the logs env_test kept for it; `gc_
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -62,31 +63,47 @@ def forget(
 
 
 def gc_store(
-    store: Path, live: set[str], *, dry_run: bool, gone: Sequence[str]
+    store: Path,
+    live: set[str],
+    *,
+    dry_run: bool,
+    gone: Sequence[str],
+    keep_days: int,
+    now: datetime,
 ) -> tuple[dict[str, Any], list[Issue]]:
     """storage.env_gc_store's work on package store `store` once its checks passed: the
-    wheels no runtime in `live` uses (a dry run may count those in `gone` as removed) are
-    listed, or deleted under the store's lock with their records. A wheel that can't be
-    deleted keeps its record, with a warning."""
+    wheels no runtime in `live` uses (a dry run may count those in `gone` as removed) and
+    that were fetched `keep_days` or more days ago are listed, or deleted under the store's
+    lock with their records. The younger ones are kept, and listed with why. A wheel with no
+    recorded fetch time counts as fetched now, and a real run records now for it, so it ages
+    from then. A wheel that can't be deleted keeps its record, with a warning."""
     warnings: list[Issue] = []
     if dry_run:
-        _, unused = _unused(store, live - set(gone))
-        return _gc_report(unused, dry_run=True), warnings
+        _, unused = _unused(store, live - set(gone), now)
+        doomed, kept = _split(unused, keep_days)
+        return _gc_report(doomed, kept, keep_days, dry_run=True), warnings
     with wheels.store_lock(store):
-        records, unused = _unused(store, live)
+        records, unused = _unused(store, live, now)
+        doomed, kept = _split(unused, keep_days)
         removed = []
-        for item in unused:
+        for u in doomed:
             try:
-                (store / "wheels" / item["wheel"]).unlink(missing_ok=True)
+                (store / "wheels" / u.wheel).unlink(missing_ok=True)
             except OSError as exc:  # Windows: a uv or pip run has it open
-                warnings.append(_wheel_left(item["wheel"], exc))
+                warnings.append(_wheel_left(u.wheel, exc))
                 continue
-            removed.append(item)
-        gone_now = {i["wheel"] for i in removed}
-        kept = {n: w for n, w in records.items() if n not in gone_now}
-        if kept != records:
-            replace_file(store / wheels.STORE_TOML, wheels.store_text(kept).encode("utf-8"))
-    return _gc_report(removed, dry_run=False), warnings
+            removed.append(u)
+        gone_now = {u.wheel for u in removed}
+        untimed = {u.wheel for u in kept if u.recorded and not u.timed}  # ages from now on
+        stamp = now.isoformat(timespec="seconds")
+        updated = {
+            n: replace(w, fetched_at=stamp) if n in untimed else w
+            for n, w in records.items()
+            if n not in gone_now
+        }
+        if updated != records:
+            replace_file(store / wheels.STORE_TOML, wheels.store_text(updated).encode("utf-8"))
+    return _gc_report(removed, kept, keep_days, dry_run=False), warnings
 
 
 def _drop_users(store: Path, gone: set[str], dry_run: bool) -> int:
@@ -140,26 +157,88 @@ def _test_logs(cat: StorageCatalog, tenant: TenantContext, gone: Sequence[str]) 
     return sorted(found)
 
 
-def _unused(store: Path, live: set[str]) -> tuple[dict[str, wheels.StoreWheel], list[dict]]:
-    """store.toml's records, and the wheels no runtime in `live` uses, each with its size and
-    why it goes."""
+@dataclass(frozen=True)
+class _Unused:
+    """A wheel no runtime uses: its file name and size, how long ago it was fetched (for a
+    file store.toml does not record: written), and whether that time is known."""
+
+    wheel: str
+    size: int
+    age: timedelta
+    recorded: bool = True
+    timed: bool = True
+
+    def keep(self, keep_days: int) -> bool:
+        return self.age < timedelta(days=keep_days)
+
+    def item(self, keep_days: int) -> dict[str, Any]:
+        """What the report says about it: why it goes, or why it stays."""
+        why = UNUSED if self.recorded else UNRECORDED
+        when = ("fetched " if self.recorded else "written ") + f"{_days(self.age.days)} ago"
+        if not self.timed:
+            when = "no fetch time was recorded: it counts as fetched now"
+        if self.keep(keep_days):
+            reason = f"{why}, but {when} (kept {_days(keep_days)})"
+        else:
+            reason = f"{why}, {when}"
+        return {
+            "wheel": self.wheel,
+            "bytes": self.size,
+            "age_days": self.age.days,
+            "reason": reason,
+        }
+
+
+def _unused(
+    store: Path, live: set[str], now: datetime
+) -> tuple[dict[str, wheels.StoreWheel], list[_Unused]]:
+    """store.toml's records, and the wheels no runtime in `live` uses. A record's age counts
+    from its fetch time (none recorded: now); a wheel file store.toml does not record (a
+    fetch that died) from its file's time."""
     records = wheels.read_store(store / wheels.STORE_TOML)
-    items = [
-        {"wheel": n, "bytes": w.size, "reason": UNUSED}
+    found = [
+        _Unused(n, w.size, _since(w.fetched_at, now), timed=w.fetched_at is not None)
         for n, w in sorted(records.items())
         if not live & set(w.users)
     ]
     folder = store / "wheels"
     for path in sorted(folder.iterdir()) if folder.is_dir() else []:
         if path.name not in records and wheels.WHEEL.fullmatch(path.name) and path.is_file():
-            items.append({"wheel": path.name, "bytes": path.stat().st_size, "reason": UNRECORDED})
-    return records, items
+            info = path.stat()
+            age = _ago(now, datetime.fromtimestamp(info.st_mtime, UTC))
+            found.append(_Unused(path.name, info.st_size, age, recorded=False))
+    return records, found
 
 
-def _gc_report(items: list[dict], *, dry_run: bool) -> dict[str, Any]:
-    report = {"store": STORE_NAME, "dry_run": dry_run, "wheels": items}
-    report["bytes"] = sum(i["bytes"] for i in items)
-    return report if dry_run else {**report, "removed": len(items)}
+def _since(at: str | None, now: datetime) -> timedelta:
+    """How long ago store.toml's time `at` was; no time counts as now."""
+    if at is None:
+        return timedelta(0)
+    then = datetime.fromisoformat(at)
+    return _ago(now, then if then.tzinfo else then.replace(tzinfo=UTC))
+
+
+def _ago(now: datetime, then: datetime) -> timedelta:
+    return max(now - then, timedelta(0))  # a clock that went back: no negative age
+
+
+def _split(unused: list[_Unused], keep_days: int) -> tuple[list[_Unused], list[_Unused]]:
+    """The unused wheels that go (fetched `keep_days` or more days ago) and those kept."""
+    return [u for u in unused if not u.keep(keep_days)], [u for u in unused if u.keep(keep_days)]
+
+
+def _days(count: int) -> str:
+    return f"{count} day" if count == 1 else f"{count} days"
+
+
+def _gc_report(
+    gone: list[_Unused], kept: list[_Unused], keep_days: int, *, dry_run: bool
+) -> dict[str, Any]:
+    report: dict[str, Any] = {"store": STORE_NAME, "dry_run": dry_run, "keep_days": keep_days}
+    report["wheels"] = [u.item(keep_days) for u in gone]
+    report["kept"] = [u.item(keep_days) for u in kept]
+    report["bytes"] = sum(u.size for u in gone)
+    return report if dry_run else {**report, "removed": len(gone)}
 
 
 def _wheel_left(name: str, exc: OSError) -> Issue:

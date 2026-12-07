@@ -577,21 +577,28 @@ class EnvOps:
 
     # -- env_gc_store ---------------------------------------------------------------------
 
-    def gc_store(self, dry_run: bool, gone: Sequence[str]) -> dict[str, Any]:
+    def gc_store(self, dry_run: bool, gone: Sequence[str], keep_days: int) -> dict[str, Any]:
         """Delete the package store's wheels no runtime uses: none of their users is a runtime
         that exists, or store.toml does not record them (a fetch that died between moving
-        them in and recording them). A dry run may count the runtimes in `gone` as removed
-        already, to say what removing them frees. A wheel that can't be deleted keeps its
-        record, with a warning."""
+        them in and recording them), once they were fetched `keep_days` or more days ago. A
+        dry run may count the runtimes in `gone` as removed already, to say what removing
+        them frees (`envgc.gc_store`)."""
         if gone and not dry_run:
             raise invalid(
                 "gone is only for a dry run: a gc deletes only what no runtime that exists uses",
                 "Remove those runtimes first (debox runtimes remove NAME); with --dry-run, gone "
                 "says what removing them would free.",
             )
+        if keep_days < 0:
+            raise invalid(
+                f"keep_days is {keep_days}: an unused wheel can't be kept for fewer than 0 days",
+                "Give keep_days 0 or more (0: delete every wheel no runtime uses).",
+            )
         store = self.store()
         live = {r["name"] for r in self.cat.rows("SELECT name FROM scopes WHERE kind = 'runtime'")}
-        report, warnings = envgc.gc_store(store, live, dry_run=dry_run, gone=gone)
+        report, warnings = envgc.gc_store(
+            store, live, dry_run=dry_run, gone=gone, keep_days=keep_days, now=datetime.now(UTC)
+        )
         self.warnings += warnings
         return report
 

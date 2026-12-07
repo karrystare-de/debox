@@ -24,6 +24,7 @@ from debox.runtimes import common as runtimes_common
 from debox.runtimes import locks
 from debox.storage import handlers as real
 from debox.storage.configs import StorageConfig
+from debox.storage.envgc import UNUSED
 from debox.storage.scopes import STORE_NAME
 from debox.tenants import service
 
@@ -57,8 +58,9 @@ class FakeStorage:
     stale: dict[str, dict[str, dict[str, str | None]]] = field(default_factory=dict)
     sizes: dict[str, int] = field(default_factory=dict)  # storage.show --size, by scope
     trashed: list[str] = field(default_factory=list)  # scopes storage.trash moved away
-    # the store's wheels env_gc_store finds unused (wheel -> bytes), by the runtimes using them
-    wheels: dict[str, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
+    # the store's wheels for env_gc_store: wheel -> (bytes, the runtimes using it, how many
+    # days ago a fetch last needed it)
+    wheels: dict[str, tuple[int, tuple[str, ...], int]] = field(default_factory=dict)
 
     def ops(self) -> list[str]:
         return [op for op, _, _ in self.calls]
@@ -310,17 +312,37 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 )
             live = {s for s, kind in state.scopes.items() if kind == "runtime"} - set(p.gone)
             unused = [
-                {"wheel": w, "bytes": size, "reason": "no runtime uses it"}
-                for w, (size, users) in sorted(state.wheels.items())
+                (w, size, age)
+                for w, (size, users, age) in sorted(state.wheels.items())
                 if not live & set(users)
             ]
-            report = {"store": STORE_NAME, "dry_run": p.dry_run, "wheels": unused}
-            report["bytes"] = sum(i["bytes"] for i in unused)
+            gone = [
+                {
+                    "wheel": w,
+                    "bytes": size,
+                    "age_days": age,
+                    "reason": f"{UNUSED}, fetched {age} days ago",
+                }
+                for w, size, age in unused
+                if age >= p.keep_days
+            ]
+            kept = [
+                {
+                    "wheel": w,
+                    "bytes": size,
+                    "age_days": age,
+                    "reason": f"{UNUSED}, but fetched {age} days ago (kept {p.keep_days} days)",
+                }
+                for w, size, age in unused
+                if age < p.keep_days
+            ]
+            report = {"store": STORE_NAME, "dry_run": p.dry_run, "keep_days": p.keep_days}
+            report |= {"wheels": gone, "kept": kept, "bytes": sum(i["bytes"] for i in gone)}
             if p.dry_run:
                 return report
-            for item in unused:
+            for item in gone:
                 del state.wheels[item["wheel"]]
-            return {**report, "removed": len(unused)}
+            return {**report, "removed": len(gone)}
 
     handlers = (Ensure, Show, Create, EnvAdd, EnvRemove, EnvSync, EnvReset, EnvStatus)
     handlers += (EnvCheck, EnvTest, EnvFetch, Trash, EnvGcStore)

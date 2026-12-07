@@ -1363,6 +1363,13 @@ class EnvGcStoreParams(Params):
             "complete": "scope",
         },
     )
+    keep_days: int = field(
+        default=30,
+        metadata={
+            "help": "Keep a wheel no runtime uses while its last fetch is fewer than this many "
+            "days ago (runtimes gc passes keep_unused_days); 0 keeps none."
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1499,7 +1506,7 @@ class EnvGcStore(_Env):
     history_keys = ("dry_run", "bytes", "removed")
 
     def env(self, ops, p):
-        return ops.gc_store(p.dry_run, p.gone)
+        return ops.gc_store(p.dry_run, p.gone, p.keep_days)
 
 
 class EnvSpawn(_Env):

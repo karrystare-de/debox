@@ -20,6 +20,7 @@ import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -127,12 +128,15 @@ def wheel_key(filename: str) -> tuple[str, str] | None:
 @dataclass(frozen=True)
 class StoreWheel:
     """A wheel in the store: its hash and size when it was checked, whether it belongs to
-    the build backend, and the runtimes that use it (a runtime scope name each)."""
+    the build backend, the runtimes that use it (a runtime scope name each), and when a fetch
+    last needed it (UTC, ISO 8601; None in a store.toml from before it was recorded), from
+    which `runtimes gc` counts the age of a wheel no runtime uses."""
 
     sha256: str
     size: int
     build: bool = False
     users: tuple[str, ...] = ()
+    fetched_at: str | None = None
 
 
 def read_store(path: Path) -> dict[str, StoreWheel]:
@@ -146,6 +150,7 @@ def read_store(path: Path) -> dict[str, StoreWheel]:
                 int(w["size"]),
                 bool(w.get("build", False)),
                 tuple(str(u) for u in w.get("users", [])),
+                _fetched_at(w.get("fetched_at")),
             )
             for name, w in data.get("wheels", {}).items()
             if WHEEL.fullmatch(name)
@@ -160,16 +165,34 @@ def read_store(path: Path) -> dict[str, StoreWheel]:
         ) from None
 
 
+def _fetched_at(value: Any) -> str | None:
+    """A recorded fetch time, checked: one that is no ISO 8601 text makes the file broken."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(value)
+    datetime.fromisoformat(value)  # ValueError: not a time
+    return value
+
+
+def fetch_time() -> str:
+    """Now, as store.toml records a fetch."""
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
 def store_text(wheels: Mapping[str, StoreWheel]) -> str:
     lines = [
-        "# Written by debox: the package store's wheels, each checked against its hash, and",
-        "# the runtimes that use it (runtimes gc removes a wheel no runtime uses).",
+        "# Written by debox: the package store's wheels, each checked against its hash, the",
+        "# runtimes that use it, and when a fetch last needed it (runtimes gc removes a wheel",
+        "# no runtime uses once that is keep_unused_days ago).",
     ]
     for name in sorted(wheels):
         w = wheels[name]
         lines += ["", f"[wheels.{toml_str(name)}]", f"sha256 = {toml_str(w.sha256)}"]
         lines += [f"size = {w.size}", *(["build = true"] if w.build else [])]
         lines.append("users = [" + ", ".join(toml_str(u) for u in sorted(set(w.users))) + "]")
+        if w.fetched_at is not None:
+            lines.append(f"fetched_at = {toml_str(w.fetched_at)}")
     return "\n".join(lines) + "\n"
 
 
@@ -450,11 +473,12 @@ class Fetch:
         downloaded = self.download(missing, needed, found) if missing else []
         builds.update(n for n in downloaded if found[n].build)
         updated = dict(records)
+        now = fetch_time()  # every wheel this fetch needed, present or downloaded
         for name, w in found.items():
             users = set(records[name].users if name in records else w.users)
             if runtime is not None:
                 users.add(runtime)
-            updated[name] = replace(w, users=tuple(sorted(users)))
+            updated[name] = replace(w, users=tuple(sorted(users)), fetched_at=now)
         if updated != records:
             replace_file(self.store / STORE_TOML, store_text(updated).encode("utf-8"))
         return {

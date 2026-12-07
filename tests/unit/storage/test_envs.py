@@ -20,6 +20,7 @@ import tomllib
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -1632,27 +1633,120 @@ def test_env_gc_store_removes_the_wheels_no_runtime_uses(d, uv):
     folder = store_root() / "wheels"
     size = len(blob("requests", "2.32.3"))
     # nothing unused while both runtimes exist; a dry run may count some as gone already
-    assert ok(rt(d, "env_gc_store", dry_run=True))["wheels"] == []
-    dry = ok(rt(d, "env_gc_store", dry_run=True, gone=[DEV]))
-    assert dry["dry_run"] is True and dry["bytes"] == size
-    assert dry["wheels"] == [{"wheel": REQUESTS, "bytes": size, "reason": "no runtime uses it"}]
+    assert ok(rt(d, "env_gc_store", dry_run=True, keep_days=0))["wheels"] == []
+    dry = ok(rt(d, "env_gc_store", dry_run=True, gone=[DEV], keep_days=0))
+    assert dry["dry_run"] is True and dry["bytes"] == size and dry["keep_days"] == 0
+    assert dry["wheels"] == [
+        {
+            "wheel": REQUESTS,
+            "bytes": size,
+            "age_days": 0,
+            "reason": "no runtime uses it, fetched 0 days ago",
+        }
+    ]
     assert (folder / REQUESTS).is_file()
     e = err(rt(d, "env_gc_store", gone=[DEV]), "INVALID_PARAMS")
     assert "--dry-run" in e.hint
     ok(rt(d, "trash", scope=DEV))
     (folder / "stray-1.0-py3-none-any.whl").write_bytes(b"12345")  # a fetch that died
     (folder / "README.txt").write_text("not a wheel\n", encoding="utf-8")
-    got = ok(rt(d, "env_gc_store"))
+    got = ok(rt(d, "env_gc_store", keep_days=0))
     assert got["dry_run"] is False and got["removed"] == 2 and got["bytes"] == size + 5
     assert {w["wheel"]: w["reason"] for w in got["wheels"]} == {
-        REQUESTS: "no runtime uses it",
-        "stray-1.0-py3-none-any.whl": "not in store.toml",
+        REQUESTS: "no runtime uses it, fetched 0 days ago",
+        "stray-1.0-py3-none-any.whl": "not in store.toml, written 0 days ago",
     }
     assert sorted(p.name for p in folder.iterdir()) == sorted(
         [PYARROW, HATCHLING, EDITABLES, "README.txt"]
     )
     assert REQUESTS not in users()
-    assert ok(rt(d, "env_gc_store"))["wheels"] == []
+    assert ok(rt(d, "env_gc_store", keep_days=0))["wheels"] == []
+
+
+def fetched(days_ago: float | None, *names: str) -> None:
+    """Record the store's wheels `names` (all, if none) as fetched `days_ago` days ago, or
+    with no fetch time (None), as a store.toml written before debox recorded it."""
+    path = store_root() / wheels.STORE_TOML
+    records = wheels.read_store(path)
+    at = None
+    if days_ago is not None:
+        at = (datetime.now(UTC) - timedelta(days=days_ago)).isoformat(timespec="seconds")
+    for name in names or list(records):
+        records[name] = dataclasses.replace(records[name], fetched_at=at)
+    path.write_text(wheels.store_text(records), encoding="utf-8")
+
+
+def test_fetch_records_when_each_wheel_was_last_fetched(d, uv):
+    make_envs(d)
+    before = datetime.now(UTC).replace(microsecond=0)
+    ok(rt(d, "env_fetch", store=STORE, features=["echo"]))
+    times = {n: w.fetched_at for n, w in wheels.read_store(store_root() / "store.toml").items()}
+    assert set(times) == {PYARROW, HATCHLING, EDITABLES}
+    assert all(datetime.fromisoformat(t) >= before for t in times.values())
+    assert 'fetched_at = "' in (store_root() / "store.toml").read_text(encoding="utf-8")
+    fetched(40)
+    ok(rt(d, "env_fetch", store=STORE, features=["echo"]))  # present: fetched again, now
+    again = wheels.read_store(store_root() / "store.toml")
+    assert all(datetime.fromisoformat(w.fetched_at) >= before for w in again.values())
+
+
+def test_env_gc_store_keeps_an_unused_wheel_fetched_lately(d, uv):
+    """keep_days (runtimes gc passes keep_unused_days): an unused wheel fetched fewer days
+    ago stays, so a fetch ahead of time (runtimes fetch) or the pytest wheels of runtimes
+    test survive a gc soon after. The age counts from the last fetch that needed it."""
+    two_runtimes(d, uv)
+    ok(rt(d, "trash", scope=DEV))
+    size = len(blob("requests", "2.32.3"))
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert got["wheels"] == [] and got["removed"] == 0 and got["bytes"] == 0
+    (kept,) = got["kept"]
+    assert kept["wheel"] == REQUESTS and kept["bytes"] == size and kept["age_days"] == 0
+    assert "fetched 0 days ago" in kept["reason"] and "30" in kept["reason"]
+    assert (store_root() / "wheels" / REQUESTS).is_file() and REQUESTS in users()
+    fetched(40, REQUESTS)
+    dry = ok(rt(d, "env_gc_store", dry_run=True, keep_days=30))
+    (item,) = dry["wheels"]
+    assert item["wheel"] == REQUESTS and item["age_days"] == 40
+    assert "no runtime uses it" in item["reason"] and "40 days ago" in item["reason"]
+    assert dry["kept"] == [] and (store_root() / "wheels" / REQUESTS).is_file()
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert [w["wheel"] for w in got["wheels"]] == [REQUESTS] and REQUESTS not in users()
+    e = err(rt(d, "env_gc_store", keep_days=-1), "INVALID_PARAMS")
+    assert "0 or more" in e.hint
+
+
+def test_env_gc_store_counts_a_wheel_with_no_fetch_time_as_fetched_now(d, uv):
+    """A store.toml from before fetch times were recorded: its unused wheels are kept by the
+    first gc, which records now as their time, so they age from then."""
+    two_runtimes(d, uv)
+    ok(rt(d, "trash", scope=DEV))
+    fetched(None)
+    dry = ok(rt(d, "env_gc_store", dry_run=True, keep_days=30))
+    (kept,) = dry["kept"]
+    assert kept["wheel"] == REQUESTS and kept["age_days"] == 0
+    assert "no fetch time" in kept["reason"]
+    assert wheels.read_store(store_root() / "store.toml")[REQUESTS].fetched_at is None
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert got["wheels"] == [] and [k["wheel"] for k in got["kept"]] == [REQUESTS]
+    assert wheels.read_store(store_root() / "store.toml")[REQUESTS].fetched_at is not None
+    # the wheels a runtime uses are none of gc's business: no time is written for them
+    assert wheels.read_store(store_root() / "store.toml")[PYARROW].fetched_at is None
+
+
+def test_env_gc_store_ages_a_wheel_store_toml_does_not_record_by_its_file(d, uv):
+    """A wheel a fetch that died left unrecorded counts its age from its file's time."""
+    two_runtimes(d, uv)
+    stray = store_root() / "wheels" / "stray-1.0-py3-none-any.whl"
+    stray.write_bytes(b"12345")
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    assert [k["wheel"] for k in got["kept"]] == [stray.name] and stray.is_file()
+    assert "not in store.toml" in got["kept"][0]["reason"]
+    old = (datetime.now(UTC) - timedelta(days=40)).timestamp()
+    os.utime(stray, (old, old))
+    got = ok(rt(d, "env_gc_store", keep_days=30))
+    (item,) = got["wheels"]
+    assert item["wheel"] == stray.name and item["age_days"] == 40 and not stray.exists()
+    assert "not in store.toml" in item["reason"]
 
 
 def test_env_gc_store_counts_a_user_that_is_gone_as_none(d, uv, monkeypatch):
@@ -1665,7 +1759,7 @@ def test_env_gc_store_counts_a_user_that_is_gone_as_none(d, uv, monkeypatch):
         ok(rt(d, "trash", scope=DEV))
     finally:
         locks.unlock(held)
-    got = ok(rt(d, "env_gc_store"))
+    got = ok(rt(d, "env_gc_store", keep_days=0))
     assert [w["wheel"] for w in got["wheels"]] == [REQUESTS]
     assert REQUESTS not in users() and users()[PYARROW] == [DEV, DEV_X]
 
@@ -1681,7 +1775,7 @@ def test_env_gc_store_keeps_the_record_of_a_wheel_it_cannot_delete(d, uv, monkey
         real_unlink(self, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", busy)
-    res = rt(d, "env_gc_store")
+    res = rt(d, "env_gc_store", keep_days=0)
     got = ok(res)
     assert got["removed"] == 0 and REQUESTS in users()
     (w,) = res.warnings

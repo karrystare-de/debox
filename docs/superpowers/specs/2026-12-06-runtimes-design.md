@@ -417,7 +417,7 @@ exception: storage itself may call `env_fetch`, as the child run its own `env_ad
 | `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. It reports what is stale (see "Stale runtimes") with a `RUNTIME_STALE` warning. A Python whose path is too long to start is `PATH_TOO_LONG`. |
 | `storage.env_status(scope)` | What `runtimes show` reads, from the runtime's files alone (no process starts): `runtime.toml`'s definition, whether the venv is built, what makes it stale (`envdef.drift`), the versions its `uv.lock` installs (without the runtime's own project), and `not_pinned`: the packages added by hand that the generated project's `constraint-dependencies` (the workspace lock's pins) don't name. A lock it can't read warns `LOCK_UNREADABLE` (the hint names `debox runtimes reset NAME`). |
 | `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`), with the lock's pytest in a `uv run --with` overlay, so pytest is never installed in the runtime. A stale runtime is refused (`RUNTIME_STALE`, the hint names `debox runtimes reset NAME`). When the store lacks pytest and it can't be fetched, the hint says to run the tests once while online, which fetches it. On a failure, `TESTS_FAILED` says where pytest's output is: above, in a terminal; otherwise (a notebook) its redacted end is kept in the tenant's `temp/envs/` and named in the hint. |
-| `storage.env_gc_store(dry_run=False, gone=())` | Deletes the store's wheels that no runtime that exists uses (`store.toml`'s users are read against the runtime scopes there are), and wheel files `store.toml` does not record (a fetch that died). The dry run lists each wheel with its size and the total; `gone`, for a dry run only, counts runtime scopes as removed already (what `runtimes gc --dry-run` would remove first). A wheel that can't be deleted keeps its record (`WHEEL_NOT_REMOVED`). `runtimes gc` calls it. |
+| `storage.env_gc_store(dry_run=False, gone=(), keep_days=30)` | Deletes the store's wheels that no runtime that exists uses (`store.toml`'s users are read against the runtime scopes there are), and wheel files `store.toml` does not record (a fetch that died), once they were fetched `keep_days` or more days ago (`runtimes gc` passes `keep_unused_days`). The age counts from `store.toml`'s `fetched_at`, the last fetch that needed the wheel; a file it does not record counts from the file's time; a record with no time (written before it was kept) counts as fetched now, and a real run records now for it. The report lists what goes (`wheels`: size, `age_days`, reason) and what stays (`kept`, with why); `gone`, for a dry run only, counts runtime scopes as removed already (what `runtimes gc --dry-run` would remove first). A wheel that can't be deleted keeps its record (`WHEEL_NOT_REMOVED`). `runtimes gc` calls it. |
 | `storage.env_spawn(scope, argv, temp)` | Starts the runtime's Python, isolated (`-I`: nothing in the temp folder shadows the venv's modules), with a clean environment, and returns its handle as the in-process value. `temp` is the call's temp scope, made for the runtimes module in this session; if its folder is gone the call fails with `TEMP_SCOPE_GONE` (run it again), not as a broken runtime. |
 
 - **Stale runtimes.** A runtime is stale when it was built from another checkout (`source` in
@@ -1020,7 +1020,13 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
     says how many wheels name the runtime and which logs would go.
   - `storage.env_gc_store` (new, above) deletes the wheels no runtime uses. It goes by the
     runtime scopes that exist, not by `store.toml` alone, so a user a busy store left there
-    does not keep a wheel.
+    does not keep a wheel. Ruling (fix round 1): a wheel gets a grace period, so what
+    `runtimes fetch` fetched ahead (offline prep) and the pytest wheels `runtimes test`
+    fetched survive a gc soon after. Its age counts from when storage last fetched it:
+    `store.toml` records `fetched_at` (storage owns that file and its readers ignore unknown
+    fields), set by every fetch that needs the wheel, present or downloaded, so fetching it
+    again re-arms it. A wheel with no recorded time counts as fetched now, so the first gc
+    after the upgrade keeps it, and records now for it.
   - `storage.show --size` reports a scope's bytes (`fsutil.tree_size`: links and junctions
     counted as themselves, never followed; the trash uses it too). `runs.list --where
     KEY=VALUE` filters on a key run history keeps, compared as text; `true` or `false` (any
@@ -1058,7 +1064,8 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
 - **gc.** It removes, each with its reason: expired runtimes (not `default` or pipeline ones,
   which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
   creation) is `keep_unused_days` or more ago, pipeline runtimes whose `made_for`
-  (`pipeline:<name>`) `artifacts.get` no longer finds, then the wheels no runtime uses. An
+  (`pipeline:<name>`) `artifacts.get` no longer finds, then the wheels no runtime uses whose
+  last fetch is `keep_unused_days` old (the younger ones are listed under `kept`). An
   archived pipeline keeps its runtime: it can be restored, and gc must not break the restore
   (`artifacts.get` still finds it). A lookup that fails any other way keeps the runtime, with
   a warning carrying the lookup's code and hint, and the result is PARTIAL. Each
@@ -1069,16 +1076,18 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
   remove (busy first of all) is a warning naming it, and gc goes on; the result is then
   PARTIAL. Each busy runtime waits
   `busy_wait_s`. The dry run locks nothing and lists runtimes and wheels in one table (`kind`,
-  `name`, `reason`, `bytes`); its store part counts the runtimes it would remove as gone.
+  `name`, `reason`, `bytes`; a wheel's reason says its age); its store part counts the
+  runtimes it would remove as gone.
 - **check and test** hold a use lock, as a call does, so no change runs while the self-test or
   the tests use the runtime. They read the row again under the lock: a runtime removed between
   the first read and the lock is `RUNTIME_NOT_FOUND` with close names, not storage's error, and
   the lock folder the lock made again is deleted at once (`locks.remove`; not making it at all
-  would need a lock that never makes its folder, for this one race). A check that does not pass is PARTIAL, with storage's warnings
-  (or `CHECK_FAILED` when storage gave none).
+  would need a lock that never makes its folder, for this one race). A check that does not
+  pass is PARTIAL, with storage's warnings (or `CHECK_FAILED` when storage gave none).
 - **fetch** makes the store if it is missing and checks the features against the catalog
   first (`FEATURE_UNKNOWN` fetches nothing). It records no runtime as a user, so `gc` deletes
-  what was fetched ahead until a runtime installs it; the report says so.
+  what was fetched ahead once that fetch is `keep_unused_days` old, unless a runtime installed
+  it meanwhile; the report says so.
 - **list size** costs one `storage.show --size` per runtime, which walks its folder (about
   0.2 s for 13,000 files on the Windows machine it was built on). A runtime storage can't
   measure has no size, with `SIZE_UNKNOWN`.
