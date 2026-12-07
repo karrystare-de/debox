@@ -95,6 +95,36 @@ def test_runtime_op_goes_to_the_executor_and_is_recorded(tmp_path):
     assert ex.closed
 
 
+def test_history_keeps_where_an_executed_call_ran_on_top_of_the_handlers_keys(tmp_path):
+    """Every executed call's history says which runtime ran it, what was installed for it
+    and its ticket's id, though the handler names none of them; never the ticket itself."""
+    kept: list = []
+
+    class Keeping(Store):
+        def finished(self, result):
+            kept.append(dict(result.report))
+
+    class Reporting(FakeExecutor):
+        def execute(self, call):
+            return Outcome(
+                report={
+                    "text": "hi",
+                    "runtime": "default",
+                    "installed": "echo",
+                    "ticket_id": "T1",
+                    "ticket": {"secret": "s3cr3t"},
+                }
+            )
+
+    d = Dispatcher(tenant(tmp_path), {}, Keeping())
+    d.register(debox_echo.MODULE)
+    d.register(ModuleSpec("exec", ModuleConfig, (), executor=Reporting))
+    res = d.dispatch("echo.say", text="hi")
+    assert res.ok, res.errors
+    assert kept == [{"runtime": "default", "installed": "echo", "ticket_id": "T1"}]
+    d.close()
+
+
 def test_inline_echo_round_trip_records_run():
     with inline_session(modules=(debox_echo.MODULE,)) as s:
         res = s.dispatch("echo.say", text="hi")

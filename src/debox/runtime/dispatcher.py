@@ -73,6 +73,9 @@ MAX_DEPTH = 8  # child dispatch nesting; deeper means a cycle
 SAFETY_TIERS = ("S0", "S1", "S2")
 RUNS_IN = ("main", "runtime")
 SESSION_CALLER = "session"  # the caller of what a session runs for itself (its temp sweep)
+# what run history keeps of every call an executor ran, on top of its handler's own keys: the
+# runtime it ran in, what was installed for it, and its ticket's id (never the ticket itself)
+EXECUTOR_HISTORY_KEYS = ("runtime", "installed", "ticket_id")
 # calls running on this thread, in any Dispatcher: a finalizer can run in the middle of one
 # (even inside a catalog transaction), so it must not dispatch while this is above zero
 _IN_CALL: ContextVar[int] = ContextVar("debox-in-call", default=0)
@@ -467,13 +470,12 @@ class Dispatcher:
             if executed and cls.opens_cursor:
                 outcome = _cursor_outcome(outcome, outcome.cursor or run_id)
             result = _result(run_id, operation, outcome)
+            keys = (*cls.history_keys, *EXECUTOR_HISTORY_KEYS) if executed else cls.history_keys
             if executed and outcome.cursor is not None:  # its run goes on until it closes
                 with self._lock:
-                    self._cursors[outcome.cursor] = _CursorRun(
-                        run_id, operation, cls.history_keys, record
-                    )
+                    self._cursors[outcome.cursor] = _CursorRun(run_id, operation, keys, record)
             elif record:
-                note = self._finish(result, cls.history_keys) or note
+                note = self._finish(result, keys) or note
             if note:
                 result = dataclasses.replace(result, warnings=(*result.warnings, note))
             return result
