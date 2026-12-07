@@ -69,21 +69,40 @@ RENAMED_FLAGS = {
 def _unknown_args(args: argparse.Namespace, extra: list[str]) -> None:
     """Unknown arguments: suggest the operation's closest flag (`--dry_run` -> `--dry-run`)."""
     info: OperationInfo | None = getattr(args, "info", None)
-    valid = list(GLOBAL_FLAGS)
-    if info is not None:
-        for f in describe(info.params_cls):
-            if not f.positional:
-                valid += [flag(f), "--no-" + flag(f)[2:]] if is_bool(f) else [flag(f)]
-    bad = next((x.split("=", 1)[0] for x in extra if x.startswith("-")), extra[0])
-    near = difflib.get_close_matches(bad.replace("_", "-"), valid, n=1)
     operation = f"{args.command}.{getattr(args, 'op', '')}".replace("-", "_")
-    renamed = RENAMED_FLAGS.get((operation, bad.replace("_", "-")))
-    near = [renamed] if renamed else near
     where = " ".join(x for x in ("debox", args.command, getattr(args, "op", None)) if x)
-    raise ArgError(
-        f"unrecognized arguments: {' '.join(extra)}",
-        (f"Did you mean `{near[0]}`? " if near else "") + f"Run: {where} --help",
-    )
+    raise ArgError(*_unrecognized(extra, info, operation, where))
+
+
+def _valid_flags(info: OperationInfo | None) -> list[str]:
+    valid = list(GLOBAL_FLAGS)
+    for f in describe(info.params_cls) if info is not None else ():
+        if not f.positional:
+            valid += [flag(f), "--no-" + flag(f)[2:]] if is_bool(f) else [flag(f)]
+    return valid
+
+
+def _unrecognized(
+    extra: list[str], info: OperationInfo | None, operation: str, where: str
+) -> tuple[str, str]:
+    """The message and hint for words the parser did not take. Any of them may be a value (a
+    password), so only the first unknown `--flag` is named (before its `=`), with the close
+    flag; a word after it, a bare word and a `-x` word are counted, never shown."""
+    first = next((x for x in extra if x.startswith("-")), "")
+    shown = first.split("=", 1)[0] if first.startswith("--") else ""
+    hidden = len(extra) - (1 if shown else 0)
+    words = f"{hidden} word{'s' if hidden != 1 else ''}"
+    if shown:
+        message = f"unknown flag `{shown}`" + (f" (and {words} not shown)" if hidden else "")
+    else:
+        may = "they may be values" if hidden != 1 else "it may be a value"
+        message = f"{words} it does not take (not shown: {may})"
+    near = []
+    if shown:
+        near = difflib.get_close_matches(shown.replace("_", "-"), _valid_flags(info), n=1)
+        renamed = RENAMED_FLAGS.get((operation, shown.replace("_", "-")))
+        near = [renamed] if renamed else near
+    return message, (f"Did you mean `{near[0]}`? " if near else "") + f"Run: {where} --help"
 
 
 def _globals(parser: argparse.ArgumentParser, *, top: bool) -> None:

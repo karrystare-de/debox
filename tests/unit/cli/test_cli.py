@@ -333,6 +333,27 @@ def test_unknown_flag_suggests_closest(capsys, acme, dummy):
     assert "debox echo say --help" in err
 
 
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["install", "dev", "--pakage", "UNKNOWN-S3CRET-7"],
+        ["install", "dev", "--pakage=UNKNOWN-S3CRET-7"],
+        ["install", "dev", "--pakage", "-UNKNOWN-S3CRET-7"],
+        ["install", "dev", "-UNKNOWN-S3CRET-7"],
+        ["list", "UNKNOWN-S3CRET-7"],
+    ],
+)
+def test_unknown_words_are_never_echoed_only_a_flag_is_named(capsys, acme, words):
+    # a word the parser does not take may be a value (a password): only `--flag` is named
+    for json_ in ([], ["--json"]):
+        code, out, err = run(capsys, "runtimes", *words, *json_)
+        assert code == 2 and "UNKNOWN-S3CRET-7" not in out + err, out + err
+        said = out + err
+        if "--pakage" in words[2:3] or words[2:3] == ["--pakage=UNKNOWN-S3CRET-7"]:
+            assert "`--pakage`" in said and "Did you mean `--package`?" in said
+        assert f"debox runtimes {words[0]} --help" in said
+
+
 def test_plain_shows_empty_containers_as_none():
     from debox.cli.render import plain
 
