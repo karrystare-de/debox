@@ -152,6 +152,12 @@ class Rows(FetchHandler):
         super().__init__()
         self.opened = self.closed = self.yielded = 0
 
+    @classmethod
+    def plan(cls, params, planner):
+        if params.register:  # a write the source makes: deferred, applied when the call ends
+            planner.defer("artifacts.register", type="echo", name=params.register)
+        super().plan(params, planner)
+
     def batches(self, params: RowsParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
         import pyarrow as pa
 

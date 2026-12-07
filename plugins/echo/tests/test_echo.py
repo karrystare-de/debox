@@ -36,6 +36,17 @@ def test_echo_runs_through_the_ticket_path():
         assert s.echo.register(name="r1")["deferred"] is True
 
 
+def test_a_cursor_source_that_registers_defers_it_to_its_close():
+    """`register` makes the source register an artifact when it opens: the plan defers that
+    write, so it is applied once, when the cursor closes."""
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        cur = s.echo.fetch_many(n=6, size=2, register="early")
+        cur.fetch_many()
+        assert list(s.artifacts.find(type="echo")) == []  # deferred until it closes
+        cur.close()
+        assert [a["name"] for a in s.artifacts.find(type="echo")] == ["early"]
+
+
 def test_plugin_tests_get_a_temporary_home(tmp_path):
     # The root conftest.py gives plugin tests the same isolation as tests/.
     assert Path(os.environ["DEBOX_HOME"]).is_relative_to(tmp_path)
