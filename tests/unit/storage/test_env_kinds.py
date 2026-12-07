@@ -11,6 +11,9 @@ from tests.unit.storage.storage_helpers import (  # noqa: F401 (pytest fixture)
     make_d_fixture,
     ok,
 )
+from debox.core.errors import DeboxError
+from debox.storage import scopes
+from debox.storage.catalog import StorageCatalog
 
 
 @pytest.fixture(name="d")
@@ -240,3 +243,44 @@ def test_migration_keeps_a_lake_and_the_trash():
         assert (row["kind"], row["status"], row["alias"]) == ("lake", "done", "sales_a")
         assert (row["classification"], row["owner"]) == ("restricted", "dataset")
         assert cat.one("SELECT bytes FROM trash WHERE id = 't'")["bytes"] == 7
+
+
+# -- gate(env_write=True): only the runtimes module, only runtime and store scopes -------------
+
+
+def gate_result(d, scope, caller, env_write):
+    t = d.tenant
+    with StorageCatalog.for_tenant(t) as cat:
+        try:
+            scopes.gate(cat, t, t.files_root, scope, "x.txt", caller, env_write=env_write)
+        except DeboxError as exc:
+            return exc.code
+    return "ok"
+
+
+@pytest.mark.parametrize("scope", ["runtimes/dev", "runtimes/store"])
+def test_env_write_lets_only_runtimes_into_an_env_scope(d, scope):
+    make_envs(d)
+    got = {
+        (caller, flag): gate_result(d, scope, caller, flag)
+        for caller in ("runtimes", None, "dataset")
+        for flag in (False, True)
+    }
+    assert got == {
+        ("runtimes", False): "ENV_MANAGED",
+        (None, False): "ENV_MANAGED",
+        ("dataset", False): "ENV_MANAGED",
+        ("runtimes", True): "ok",
+        (None, True): "SCOPE_OWNED",
+        ("dataset", True): "SCOPE_OWNED",
+    }
+
+
+def test_env_write_changes_nothing_outside_env_scopes(d):
+    make_envs(d)
+    ok(as_(d, "dataset", "storage.ensure_module_scope", module="dataset"))
+    ok(d.dispatch("storage.create", scope="mine"))
+    for scope, caller in (("dataset", "runtimes"), ("dataset", None), ("mine", "runtimes")):
+        assert gate_result(d, scope, caller, True) == gate_result(d, scope, caller, False)
+    assert gate_result(d, "dataset", "runtimes", True) == "SCOPE_OWNED"
+    assert gate_result(d, "mine", "runtimes", True) == "ok"

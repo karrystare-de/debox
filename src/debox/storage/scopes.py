@@ -333,10 +333,16 @@ def env_managed_error(name: str, action: str) -> DeboxError:
 def check_env_managed(cat: Cat, name: str, action: str, *, allowed: bool = False) -> None:
     """Refuse `action` on `name` inside a runtime or the package store unless `allowed`.
     Who is allowed is the caller's call: `gate(env_write=True)` is how storage's own
-    environment operations write (Task 13); trash allows the runtimes module."""
+    environment operations write (Task 13), and it then passes the owner check for the
+    `runtimes` module only; trash allows the runtimes module."""
     row = cat.one("SELECT name, kind FROM scopes WHERE name = ?", (deepest_scope(cat, name),))
     if row and row["kind"] in ENV_KINDS and not allowed:
         raise env_managed_error(row["name"], action)
+
+
+def _in_env_scope(cat: Cat, name: str) -> bool:
+    row = cat.one("SELECT kind FROM scopes WHERE name = ?", (deepest_scope(cat, name),))
+    return bool(row and row["kind"] in ENV_KINDS)
 
 
 def check_reserved(
@@ -450,8 +456,9 @@ def gate(
     """The path for `rel` in `scope` and its real name, refused inside an owned scope or
     lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
     caller) a user scope; modules write into user scopes through write_file/write_parquet.
-    A runtime or the package store takes writes only with `env_write` (storage's
-    environment operations), from anyone. A temp scope takes writes only with `temp_ok`
+    A runtime or the package store takes writes only with `env_write`, which only storage's
+    own environment operations set (never a param), and then only for the `runtimes` module
+    (the owner check passes for it there; nothing else changes). A temp scope takes writes only with `temp_ok`
     (copy_in, for `planner.stage`), from the module it was made for."""
     row = get(cat, scope)
     if row["kind"] == "temp":
@@ -461,6 +468,8 @@ def gate(
     if deepest_scope(cat, name) is None:  # e.g. a scope folder linked to files/ itself
         raise _outside(rel, link)
     check_env_managed(cat, name, "writing", allowed=env_write)
+    if env_write and caller == ENV_OWNER and _in_env_scope(cat, name):
+        return path, name
     row = owned_by(cat, name)
     if row and not (write_path and row["owner"] == caller):
         hint = _owner_hint(row["owner"])
