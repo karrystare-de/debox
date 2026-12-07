@@ -1,0 +1,3066 @@
+# debox design
+
+Status: approved. Merged on 2026-12-08 from five approved designs, which it replaces:
+- the foundation design, `2026-12-06-foundation-design.md` (approved 2026-12-06);
+- the pipeline design, `2026-12-06-pipeline-design.md` (2026-12-06; adopted, with changes, by
+  the foundation design);
+- the runtimes design, `2026-12-06-runtimes-design.md` (approved 2026-12-07);
+- the plugins design, `2026-12-06-plugins-design.md` (approved 2026-12-07);
+- the projects design, `2026-12-07-projects-design.md` (approved 2026-12-07).
+
+Read any of them with `git show c2b9c7d:docs/superpowers/specs/<file>`. Phases 1–4 are built;
+the plan in `docs/superpowers/plans/` builds the rest (see "Build order").
+
+This is a greenfield build: nothing is deployed and there is no existing state to keep.
+Decisions marked *(owner)* were made by the owner, and those marked *(call)* were made without
+them. A "Settled when it was built (Task N)" section records what was decided while that task
+was built. It is binding, and it wins over the text it settles.
+
+## Intent
+
+debox is a personal, local-first engineering workbench. Each employer, and personal work, is a
+separate tenant. Inside each tenant live work, knowledge, tools, data and execution. Everything
+is built on **two foundations, storage and catalog**, with **clear separation of concerns and
+one gate per action**. That way every domain, today's and later ones (tasks, notes, documents,
+dictionaries, tools), is built the same way, and the workbench UI can sit on stable typed
+contracts.
+
+It is Phase 01 of the end goal, the owner's "Data Engineering Workbench — Tenant-First UI Screen
+Inventory": tenant isolation, workspace context, storage contracts, artifact registry and
+relationship model, plus the data path and pipeline built on them. It covers the backend only.
+
+**Managing is split from executing *(owner)*.** debox has many expansion points: database
+engines, the lake, APIs, SFTP, mail, the pipeline, the toolkit. Each needs its own drivers. With
+one environment, every driver would have to be installed in it, and that is hard to manage: big
+installs, version clashes, and a broken driver breaking everything. So:
+- **Main** stays light. It runs the CLI, the notebook, the catalogs and the managing modules,
+  and it never imports a driver.
+- **Runtimes** are separate environments that execute operations. A **runtime manager** picks
+  or builds the right runtime for each call, and gives it exactly what that call needs, once.
+
+It works like a homemade Docker *(owner)*: a runtime is a throwaway environment built from a
+definition, and it can be reset (deleted and rebuilt) at any time.
+
+**Each part has one job, and data moves one way *(owner)*.**
+- Modules and kits process. Pipeline helps with data. Storage only manages files and folders.
+- Every module uses the same flows and the same verbs. There is no `db.extract`, `api.get` or
+  `file.fetch`: someone who knows one module knows them all. Quick shortcuts exist, but each is
+  built from the proper flows, and those flows stay exposed.
+- There are exactly two ways to add a processor: a debox module (a plugin), or a toolkit kit. A
+  kit gets an importable interface with a config, like a module.
+
+**Notebook work becomes repeatable jobs.** The owner works in notebooks and wants to clean,
+reshape and check data, then land it in a lake. Some of that is a one-off on a table in hand.
+The rest becomes a job that should rerun the same way later, from any notebook, without the
+original notebook's state. So the pipeline is two faces of one library: **direct functions**
+that take an Arrow table and return one (`pipeline.trim(table)`), and **saved pipelines** of the
+same steps, which can be dry-run while drafting and rerun from a catalog. Lake tables also get
+the management features the owner uses (profile, check, reconcile, annotate) and a quality
+contract that guards every write.
+
+**Projects are the owner's own space.** A project is a storage scope of kind `project`, with
+full permission inside it and no debox access. The owner wants a full project template,
+configured in advance (lint, format, test and git ready on day one), and storage acting like a
+Makefile for it *(owner)*. That stays storage's job because it is a folder's interface: storage
+runs the project's own tools inside the project's folder, and never processes data itself.
+
+## Words used here
+
+- **Tenant:** one employer, or personal work. A folder of its own under `DEBOX_HOME/tenants/`,
+  with its own catalogs, vault and files. Every operation except the tenant commands runs in a
+  tenant.
+- **Main:** the debox environment the owner runs (`run.sh` / `run.bat`, the CLI, the main
+  notebook's kernel). Also the main workspace: one per tenant, with full access.
+- **Module:** one area of debox with its own `ModuleSpec`, operations, and usually a catalog and
+  a scope. The **managing modules** (tenants, storage, notebook, runs, artifacts, vault,
+  runtimes) live in `src/debox/`; every other module is a plugin.
+- **Plugin:** a package that adds one module (db, dataset, query, pipeline, ...). Its light
+  part is importable in main; its drivers come as extras that only runtimes install.
+- **Kit:** a toolkit item (a tool or a utility) with an importable interface. Plugins and kits
+  are the only two kinds of **processor** *(owner)*.
+- **Feature:** what a runtime installs: a plugin plus extras (`db[oracle]`, `dataset`,
+  `transfer[sftp]`), or a kit (`toolkit[fixedwidth]`).
+- **Operation and handler:** an operation is named `<module>.<operation>` (`storage.create`). A
+  handler implements it, with typed `Params`, a safety tier and where it runs (`runs_in`).
+- **Safety tier:** `S0`, `S1` or `S2`, declared by every handler. S0 is for reads (and the
+  steps a read needs, such as its temp scope), which still run on an archived tenant; S1 and
+  S2 change things and are refused there (`TENANT_ARCHIVED`).
+- **Dispatcher:** the one gate every call goes through. A **child operation** is one a handler
+  dispatches from inside its own call (`context.dispatch`); its **caller** is the calling
+  handler's module.
+- **Catalog:** a SQLite file of records, one per record-keeping module.
+- **Scope:** a storage folder with a record in storage's catalog. Kinds: `folder`, `project`,
+  `lake`, `runtime`, `store` and `temp`. A **module scope** is one a module owns.
+- **Lake:** a scope of kind `lake`, owned by `dataset`, holding Delta **lake tables**
+  (`alias.table`, for example `sales.orders`).
+- **Project:** a scope of kind `project`: the owner's own code, environment and Jupyter, with no
+  debox access.
+- **Runtime:** an execution environment. It is a storage scope of kind `runtime`, owned by the
+  `runtimes` module, defined by its `runtime.toml`.
+- **Package store:** a storage scope of kind `store` that holds the wheels runtimes install
+  from.
+- **Temp scope:** a storage scope of kind `temp` that holds one call's scratch files: its
+  output values, the files a `download` stages, and a shortcut's buffer. Storage creates it
+  and discards it.
+- **Environment:** a name such as `dev` or `prod`. It affects execution only: which vault
+  profiles resolve. (A runtime's Python environment is its venv, not an environment.)
+- **Profile:** a vault entry for one connection: platform, settings, secret references,
+  connector config values, environment and classification.
+- **Classification:** `public`, `internal`, `confidential` or `restricted`, on scopes, profiles
+  and the data that comes from them.
+- **Artifact:** a named thing in the registry, with a stable id, a type, common metadata and
+  typed links. A **run** is one recorded call; runs are link targets, not artifacts.
+- **Plan and planner:** before a runtime operation runs, main plans it: the features it needs,
+  the answers it may read, the children it may run and the writes it may ask for.
+- **Ticket:** what main hands a runtime for one call: the call, and everything it is allowed to
+  see, resolved in advance. Used once.
+- **Grant:** one thing a ticket allows: a child operation, an answered read, or a deferred
+  write.
+- **Effects:** writes a runtime asks main to make for it after the call (register an
+  artifact, move a downloaded file into a user folder).
+- **Executor:** what runs a runtime operation for the Dispatcher: the runtimes module's
+  `RuntimeExecutor` (a worker process in a runtime), or the inline executor in tests.
+- **Cursor:** what `fetch_many` opens. It returns the next batch of rows each time it is
+  called, as a DB-API cursor does.
+- **Flow:** one of the fixed ways data moves (external → Arrow, external → file, ...). The
+  **fetch verbs** are `fetch_one`, `fetch_many` and `fetch_all`; **`download`** brings files
+  in. A **shortcut** does several flows in one call.
+- **Pipeline:** a saved DAG of steps, kept in a catalog and run by hand. A **dry run** runs it
+  on a sample and writes nothing.
+- **Contract:** quality rules stored with a lake table and checked on every write to it.
+- **Task (project):** a command under `[tool.debox.tasks]` in a project's `pyproject.toml`,
+  run by `storage.run`.
+
+## Goals
+
+**Foundations and gates**
+1. **Two foundations *(owner)*.**
+   - **Storage** manages scopes, which are plain folders.
+   - **Catalog** is an abstract SQLite-backed base class. Every module that keeps records
+     extends it with **its own database file**.
+2. **One owner per kind of thing, one gate per action, no bypass *(owner)*.**
+   - A module's catalog and its scope are changed only by that module's operations.
+   - Others go through its operations via the Dispatcher, including as a **child operation**
+     from inside a handler.
+   - **Only the dataset module writes lake (Delta) tables.**
+   - **Processors that bring data in only fetch or download:** the fetch verbs return Arrow,
+     and their `to=` option child-dispatches the dataset write *(owner, as convenience)*;
+     `download` brings files in through storage. See "How data moves".
+   - Writing an Arrow table into a file is `files.write`, because storage only manages files
+     and folders.
+3. **Typed configuration everywhere *(owner)*.**
+   - Every module and every connector engine has a frozen config dataclass, for example
+     `OracleConfig(arraysize, prefetchrows, ...)` and `QueriesConfig(max_text_bytes)`.
+   - Every operation takes **keyword-only typed params** declared as a `Params` dataclass.
+   - Layering is class defaults < values saved on a vault profile (connector configs) < per
+     call. Module configs can be passed when a session opens.
+   - **No settings file** *(owner)*.
+4. **The single-gate rule is enforced by CI:** an import-boundary test fails the build when a
+   module imports another module (see "Import boundary").
+5. **Tests are laid out per module and per plugin**, so a change runs only the tests it can
+   affect *(owner)*. The full suite runs in CI.
+
+**Tenants, workspaces and environments**
+
+6. **Tenants, physically separate *(owner)*.** Each tenant has its own folder with its own
+   catalogs, vault and files. A small global catalog lists the tenants.
+7. **Workspaces *(owner)*.**
+   - **Main**, one per tenant, runs debox with full access, and its Jupyter has `debox`.
+   - **Project** workspaces are managed storage folders with their own environment and
+     Jupyter, and **no debox access**. Main reaches a project only through storage, never the
+     reverse.
+   - **Runtimes** are a third kind: managed environments for execution only, changed only
+     through `runtimes` commands, and kept strictly apart from projects.
+8. **Environments *(owner)*** (`dev`, `prod`, ...) affect **execution only**: which vault
+   profiles resolve. Every other catalog is the same in every environment.
+9. **Artifact registry *(owner)*.**
+   - Every named thing is an artifact, with a stable id, type, common metadata and typed links.
+   - **Runs are link targets, not artifacts.**
+   - The registry is the single gate for identity, common metadata and links. Modules keep
+     their domain data.
+
+**Runtimes**
+
+10. **Main is light *(owner)*.** Main installs the core packages, the managing modules (tenants,
+    storage, notebook, runs, artifacts, vault, runtimes), DuckDB *(owner)*, pyarrow *(call:
+    main must receive Arrow tables)*, `requests` and `cryptography` *(owner: so the main
+    notebook can use the kits that need nothing else)*, defusedxml *(owner: for the direct
+    pipeline functions)*, keyring and the `notebook` extra. It never installs or imports a
+    database, lake, transfer or mail driver. (How that is packaged: "The repository".)
+11. **A runtime manager runs every driver-bound call in a runtime *(owner)*.**
+    - It works out what the call needs (features, profiles, paths, child operations).
+    - It uses a runtime that already has those features.
+    - If there is none, it installs them into the default runtime.
+    - If that install fails, it creates a new runtime and installs them there.
+12. **Two runtimes exist by default *(owner)*:** main (with the main notebook) and `default`,
+    the executor that grows as calls need features.
+13. **Storage is the only gate for runtimes and their packages *(owner)*.** The runtime manager
+    never creates a folder, runs `uv`, downloads a package or starts a process itself. It
+    dispatches storage operations: create, fetch packages, `uv add`, `uv sync`, reset, run
+    checks or tests, start the worker, and create or discard a call's temp scope. Storage
+    manages files and folders only, and each folder kind's interface; it never processes data
+    *(owner)*.
+14. **One-way, single-use tickets *(owner: approach B)*.** A runtime never opens a catalog or
+    the keyring. Main resolves everything the call may use before it starts, passes it down
+    once, and the runtime cannot ask for more.
+15. **Runtimes and projects stay strictly apart *(owner)*.** A runtime is a managed execution
+    environment that the owner never edits. A project is the owner's own space, with full
+    permission inside it and no debox access. Neither can be used as the other.
+16. **Pipelines run through the same flow *(owner)*.** A pipeline run is planned like any other
+    call, and executes in **the pipeline's own runtime** *(owner)*, which no other call uses.
+17. **A runtime can be reset at any time *(owner)*.** Nothing worth keeping lives in it: data
+    is in storage and the catalogs, and its definition is its `runtime.toml`.
+18. **Runtimes can also be made by hand *(owner)*.** The owner can create one and add a plugin,
+    a kit or a plain library to it. Adding a plugin or a kit installs its requirements and
+    marks the runtime as able to run it.
+19. **A runtime can expire *(owner)*,** so debox stops using one with stale libraries instead of
+    running them. The default is no expiry.
+
+**Processors and how data moves**
+
+20. **Every module beyond the managing ones is a plugin *(owner)*,** shaped like a toolkit item
+    (the toolkit is the template). Main imports each plugin's light part: its `MODULE`,
+    `Params`, `Config` classes and catalog operations. The CLI, completion, prompts, facades
+    and the vault's connector-config checks keep working without any driver installed.
+21. **Kits are the only other kind of processor *(owner)*:** toolkit items with an importable
+    interface and a config, like a module (see "Toolkit and kits").
+22. **Each part has one job, and data moves one way everywhere *(owner)*:** see "Who does
+    what" and "How data moves".
+
+**Lake tables and the pipeline**
+
+23. **Lake tables can be managed:** profiled, checked against quality rules, reconciled and
+    annotated, and guarded by a **quality contract** checked on every write. "Check" means
+    quality rules everywhere; the lake-health check is `dataset.doctor`. See "Dataset".
+24. **Direct pipeline functions.** Each takes an Arrow table, or several for `join`/`union`, and
+    returns an Arrow table. Check functions return findings instead.
+25. **Three ways to build one pipeline** (a list, a chain, handles), all saving the same
+    document; **a dry run** of every step that writes nothing; **saved, immutable revisions**
+    that run by hand. See "Pipeline".
+26. **A saved pipeline is self-contained.** It reruns from any notebook or the CLI with only
+    debox, the lakes it names and the vault profiles it names.
+
+**Projects**
+
+27. A new project can lint, format, test and use git with no setup.
+28. The common jobs have short commands: `debox storage lint|format|test|git SCOPE`.
+29. An existing project can get the same setup without losing anything it already has.
+
+## Non-goals
+
+- **The VS Code extension, screens and cross-tenant UI views.** The contracts must support
+  them, but they are not built now.
+- **Scheduling *(owner)*.** A pipeline is a DAG of steps, kept in a catalog and run by hand
+  (`debox pipeline run NAME`, or `p.run()` in a notebook). debox has no scheduler, and nothing
+  is designed around one.
+- **The later domains** (tasks, notes, documents, dictionaries, tool catalog).
+- **Multi-user RBAC, billing and organisations.** debox is single-user and local-first.
+- **Third-party plugins.** The plugin contract is open, but only debox's own plugins, in this
+  repository, are supported now. Discovering outside packages (entry points) comes later.
+- **Installing debox from a wheel or index.** debox runs from a checkout, as `run.sh` does, and
+  runtimes install debox and its plugins from that checkout.
+- **Remote or containerised runtimes.** Runtimes are local folders with uv environments.
+- **Mixing projects into runtimes.** Projects keep their behaviour (`storage.run`,
+  `storage.notebook`, approved secrets) and the Makefile-like interface of "Projects". They
+  never install from the package store.
+- **A warm worker pool.** Each call starts a fresh worker process. A warm worker is a later
+  option if start-up time hurts (see "Left to the builder").
+- **debox access from a project.** A project can't dispatch debox operations, reach a catalog
+  or the keyring, except the secrets the owner approved.
+- **A plugin or kit inside a project.** Processors run in main or in runtimes only.
+- **Mapping's review workflow:** revisions with submit, approve and reject, the spreadsheet
+  round trip, and suggestions. The owner doesn't need it, and debox has no `mapping` module.
+- **Arbitrary Python inside saved pipelines** (pickles, lambdas). The escape hatch is the `sql`
+  step.
+- **Distributed execution.** A pipeline runs in one process (its runtime's worker), as every
+  debox call does.
+
+## Anti-goals
+
+- **A second route to anything:** a module writing another module's catalog or folder,
+  importing another module's code, or a processor writing a lake except through
+  `dataset.write`; the runtime manager touching folders, running `uv` or downloading by itself;
+  a runtime writing a catalog.
+- **A tenant leak:** any path, connection, credential or row of tenant A reachable from a
+  session of tenant B.
+- **A project workspace that is handed debox, `DEBOX_*` variables, or any secret not approved
+  for it.**
+- **A runtime that can reach a catalog, the keyring or another tenant** through debox, or that
+  receives `DEBOX_HOME` or `DEBOX_TENANT`.
+- **A ticket that is written to disk,** logged, stored in run history, or usable twice.
+- **A runtime changed other than through `runtimes` commands** (editing its files, running `uv`
+  in it), or a runtime being used as a project (or the reverse).
+- **Main growing a driver** "just for one operation".
+- **A plugin that behaves differently in a runtime than in its unit tests,** because it reached
+  around the Dispatcher.
+- **Untyped params, or configuration read from ad-hoc places.**
+- **Credentials, connection strings or bound values in results, messages, run history, logs,
+  saved pipelines or run reports.** This is a standing rule.
+- **A saved pipeline that silently depends on the notebook that made it:** its variables,
+  imports or working directory.
+- **A write that skips the table's contract** because it came by a different route.
+- **A dry run that writes anything**, including run history entries that look like real runs.
+
+## Constraints
+
+- Every rule in `AGENTS.md` holds: every call goes through a handler and the Dispatcher, params
+  and configs are typed, errors are safe to persist, and contracts are versioned.
+- Handlers never import drivers. Large values move as Arrow: in process inside main or inside
+  one runtime, and as Arrow IPC files in a temp scope between them.
+- Lakes change only through `dataset`, so a pipeline write is a `dataset.write`.
+- The protection level matches projects: it **prevents mistakes, not hostile code**. Runtimes
+  and projects run as the same OS user with a clean environment, not in a sandbox.
+- Linux, macOS and Windows; Python 3.12 everywhere, so runtimes use main's interpreter
+  *(call)* and never download Python.
+- DuckDB runs with the old `lake.sql` sandbox: external access off, allowed directories only,
+  no extension autoload. JSON, ICU and Parquet are built in; XML is not.
+- The QoL baseline applies to every new operation (see "Quality of life").
+- Test-driven development. CI must be green before a merge.
+
+## How it is built
+
+**Approaches considered (how to build it).**
+1. Grow it one merged piece at a time on `main`. Slow, and each step must keep the whole tool
+   working.
+2. A new core beside an old one. Not applicable to a greenfield build.
+3. **Build it on its own branch, `rewrite/foundation`** *(owner's choice)*. Phases landed as PRs
+   into that branch, and code and tests were written to this design from the start. The branch
+   merged into `main` after Phase 3 (#116), because nothing depended on the old code. From
+   Phase 4 on, each phase branches from `main` and merges back into it through a PR.
+
+**The old code is the reference.** The last commit before the rewrite merged stays readable
+with `git show dc3289409f21:<path>`. It is the reference for behaviours this design names but
+doesn't restate:
+- quality rule semantics and the `[[rules]]` TOML format (`src/debox/datasets/quality.py`);
+- the DuckDB sandbox and statement checks (`src/debox/lake/`);
+- the expression DSL (`src/debox/mapping/dsl.py`);
+- the extract, transfer, mail, files, toolkit and backup operations (each plugin's section
+  names its source).
+
+Builders port them to the new shape; they don't reinvent them.
+
+## Layout
+
+### `DEBOX_HOME`
+
+```
+DEBOX_HOME/
+  tenants.sqlite               # TenantCatalog: name, display_name, status (active|archived),
+                               #   created_at, archived_at
+  tenants/<tenant>/
+    catalogs/<module>.sqlite   # one per record-keeping module: storage, artifacts, runs, vault,
+                               #   runtimes, dataset, query, pipeline, lookups, ...
+    files/                     # storage root: user scopes and module scopes
+                               #   (runtimes/<name> and runtimes/store live here)
+    temp/                      # the tenant's scratch; TEMP/TMP/TMPDIR point here for its sessions
+      scopes/<id>/             # temp scopes
+      sessions/<id>.lock       # each open session's lock
+      runtimes/<name>/         # each runtime's lock folder
+      envs/                    # env_test logs
+```
+- Tenant names match `^[a-z0-9][a-z0-9_-]{0,99}$`.
+- Catalog files are created at mode 0600 in folders at mode 0700.
+- Keyring entries are namespaced `debox/<tenant>/<profile>`.
+- Git holds fresh source only. State lives under `DEBOX_HOME`, never in the repository.
+
+### The repository
+
+```
+src/debox/              main package `debox`: core, runtime, contracts, cli, api, session,
+                        the worker, and the managing modules
+plugins/<name>/         one folder per plugin, package `debox-<name>`, import name
+                        `debox_<name>` (see "Rules every plugin follows")
+toolkit/                the instant toolkit, a separate project (`debox-kit`)
+```
+- **Packaging.** The root `pyproject.toml` makes the repository a uv workspace
+  (`[tool.uv.workspace] members = ["plugins/*"]`). Main depends on every first-party plugin
+  **without extras**, so their light parts are importable in main. `debox/modules.py` lists
+  their `MODULE`s next to the managing modules.
+- **Main's dependencies.** The base dependencies are `pyarrow` and `tzdata` (Windows only).
+  The `main` extra adds what main itself uses (duckdb, keyring, requests, cryptography,
+  defusedxml), and `notebook` adds JupyterLab. Runtimes install `debox` with no extras, plus the
+  features a call needs. Drivers live in plugin extras, never in main's.
+- **The managing modules stay in `src/debox/`:** tenants, storage, notebook, runs, artifacts,
+  vault and runtimes.
+- **These are plugins:** db (with the oracle, postgres and sqlite engines), dataset, query,
+  httpapi, transfer, mail, files, toolkit, backup, lookups and pipeline. Each is built as a
+  plugin from the start. A plugin that exists only for tests carries `[tool.debox] internal =
+  true` (`plugins/echo/`).
+
+## Core packages and contracts
+
+The core packages are `debox.core`, `debox.runtime` and `debox.contracts`. They are the only
+debox code a module or plugin may import.
+
+### `debox.core`
+
+- **`debox.core.catalog`:** `Catalog(path, migrations)`.
+  - **Opening:** numbered migrations recorded in `PRAGMA user_version`, each applied inside
+    `BEGIN IMMEDIATE`. A file migrated by a newer debox is refused. WAL mode, `busy_timeout`,
+    foreign keys on.
+  - **Methods:** `transaction()` (a context manager) and `query`/`execute` helpers returning
+    typed rows.
+  - Subclasses add their tables as migrations. The base has no domain tables.
+- **`debox.core.config`:**
+  - `Config` is a frozen `kw_only` dataclass base, validated in `__post_init__`; field types
+    are checked against their annotations. A bad value is `INVALID_CONFIG` when the config is
+    made.
+  - `ModuleConfig(Config)` adds `scope: str | None` and `catalog: str | None`.
+  - `ConnectorConfig(Config)` is the base for engine configs.
+- **`debox.core.params`:**
+  - `Params` is a frozen `kw_only` dataclass base.
+  - Allowed field types are `str`, `int`, `float`, `bool`, `None`, `Literal`,
+    `Sequence`/`Mapping` of those, and nested `Config`.
+  - Field help lives in `field(metadata={"help": ...})`. Other metadata keys used here:
+    `secret` (never recorded), `complete` (`"profile"`, `"scope"`, `"operation"`: what the
+    shell completes, and `"profile"` is also planned automatically), `params_of` (a dict of
+    another operation's params) and, in kits, `file`.
+  - `parse(cls, raw: Mapping) -> Params` refuses unknown, missing and wrongly typed keys with
+    `INVALID_PARAMS`. It coerces only CLI strings for `int`/`float`/`bool`
+    (`parse(..., from_cli=True)`).
+  - `sanitize` drops secret fields and every bind value before a run is stored.
+- **`debox.core.tenant`:**
+  - `TenantContext(name, root, environment, archived)`, frozen, with `catalog_path(module)`,
+    `files_root`, `temp`.
+  - `TenantCatalog` holds the global list.
+- **`debox.core.ids`:** `new_id() -> str`, a 26-character time-ordered ULID from `os.urandom`
+  and the clock.
+- **Shared helpers** (built in Phase 4, used by storage and runtimes alike): `debox.core.names`
+  (the scope segment rule, `SEGMENT`, `is_reserved`), `debox.core.locks` (`try_lock`,
+  `wait_for`, `LockFolder`, `remove`), `debox.core.paths.path_too_long` and
+  `debox.core.shell.quoted`. Their rules are in "Settled when it was built (Task 14)", "(Task
+  15a)" and "(Task 16b)".
+
+### `debox.contracts`
+
+- **Result contracts:** `ExecutionResult`, `Issue`, `Status`, `ErrorCategory`.
+- **Runtime contracts:** `Ticket` and `RuntimeResult`, schema version 1 (see "Planning a call"
+  and "Results, effects and run history"); the effect record (`module`, `operation`, `params`,
+  `value_file`); the cursor's messages: the next-batch request (`size`, or `close`) and the
+  batch message (`rows`, `value_file`, `done`).
+- **Versioning.** Every contract has a schema version. Readers ignore unknown fields and reject
+  other schema versions. Removing or changing a field needs a new schema version.
+
+## Handlers and the Dispatcher
+
+### Handlers
+
+- **Every call goes through a handler and the Dispatcher** (CLI, notebooks, scripts,
+  sessions). Only unit tests may drive a handler or internals directly.
+- **Lifecycle.** `Handler` (in `debox.runtime`) keeps the lifecycle `on_init` / `on_handle` /
+  `on_shutdown` and the tracked state machine. `on_shutdown` must tolerate a partial init.
+  Nobody calls the hooks but the Dispatcher.
+- **What a handler declares:** a stable `<module>.<operation>` name, `params_cls`,
+  `safety_tier`, `module`, and `runs_in: Literal["main", "runtime"]`, default `"main"`
+  *(call)*. `Dispatcher.register` refuses any other `runs_in` with `INVALID_RUNS_IN`.
+- **A runtime handler may implement `plan(params, planner)`** (see "Planning a call").
+- **Expected failures** raise `HandlerError(category, CODE, message)` with a stable upper-case
+  code and a `hint` that says how to fix it.
+- **Hidden, child-only operations** (internal steps such as `vault.secret` or
+  `storage.temp_create`) are not in the CLI. A top-level call gets `CHILD_ONLY`.
+
+### Modules: `ModuleSpec`
+
+Every module and plugin exports `MODULE = ModuleSpec(...)`, with:
+- `name`, `config_cls` and `handlers`;
+- `owns_scope` and `scope` (its scope's top-level name, by default its name; `notebooks` for
+  `notebook`);
+- `artifact_types`: the artifact types it registers;
+- `connector_configs`: platform → `ConnectorConfig` class. The plugin whose `connector_configs`
+  contains a platform owns that platform's feature;
+- `run_store`: set by the module that keeps run history (`runs`); the session injects it;
+- `executor`: set by the one module that runs runtime operations (`runtimes`). A second module
+  that sets it is refused with `EXECUTOR_EXISTS`.
+
+No module may be named `session` (`MODULE_NAME_RESERVED`).
+
+### The Dispatcher
+
+- It builds `params_cls` from the request before `on_handle`.
+- It refuses S1+ operations when the tenant is archived (`TENANT_ARCHIVED`).
+- It records runs through the injected `RunStore`.
+- **Child dispatch:** `context.dispatch(op, value=None, **params) -> Outcome` runs on the same
+  Dispatcher and tenant, records `parent_run_id`, and sets `request.caller` to the calling
+  handler's `module`. A top-level call has `caller=None`.
+- **Routing.** For a `runtime` operation, it parses the params, runs the preflight checks and
+  records the run as for any call. Then it hands the request to the injected `Executor`
+  instead of calling `on_handle`. The `runtimes` module provides the executor through its
+  `ModuleSpec`, the same way `runs` provides the `RunStore`. The core packages never import a
+  module. A runtime operation dispatched with no executor fails with `NO_EXECUTOR`.
+- **Session calls.** `Dispatcher.session_call` dispatches for the session itself (caller
+  `session`), and `Dispatcher.session_id` names the session (see "Temp scopes").
+- **Cursors.** `Dispatcher.next_batch`, `close_cursor` and `release_cursor` (see "Cursors").
+- **Reserved names.** `Dispatcher.register` refuses a param named like a global CLI flag
+  (`PARAM_NAME_RESERVED`; see "Reading a file (`FileSource`)").
+- **Registered modules.** `dispatcher.modules()` returns the registered specs, which is how
+  storage reads `owns_scope` and vault finds `connector_configs`.
+
+### What runs where
+
+- **Every handler declares `runs_in`.**
+  - An operation runs in main only if it needs nothing beyond main's own dependencies.
+    Examples: catalog operations like `query.save`, `dataset.annotate` and
+    `dataset.contract`.
+  - Everything that touches a driver, a Delta table or a remote system runs in a runtime.
+    Examples: `db.fetch_*`, `dataset.write`/`fetch_*`/`check`, `httpapi.fetch_*`,
+    `files.fetch_*`, every `download`, and `pipeline.run`. "The plugins at a glance" lists
+    them all.
+- **The main notebook** runs in main. `s.db.fetch_all(...)` in a notebook takes the same route
+  as the CLI, and the table comes back to the notebook as Arrow.
+
+## Import boundary
+
+`tests/unit/core/test_architecture.py` runs the checker, `scripts/architecture.py` (run it with
+`uv run python scripts/architecture.py`). It parses every file under `src/debox/` and
+`plugins/*/src/` with `ast`, and fails the build in these cases:
+- **A cross-module import:** a module or plugin (any top-level package except `core`,
+  `runtime`, `contracts`, `cli` and `api`) imports debox code other than itself, `debox.core.*`,
+  `debox.runtime` or `debox.contracts`. Another module is reached through child dispatch
+  (`context.dispatch`), never by import.
+- **A driver outside its engine:** a driver package (`oracledb`, `psycopg`, `paramiko`,
+  `exchangelib`, `keyring`, `deltalake`, `duckdb`) imported outside `<module>/types/<engine>/`
+  (in a plugin: `plugins/<name>/src/debox_<name>/types/<engine>/`). `keyring` is allowed only
+  in `vault`, in main. `deltalake` and `duckdb` are allowed only in `dataset` and `pipeline`.
+  Drivers are imported lazily. The main package imports no driver except keyring.
+- **The CLI or facade roots reaching into handlers:** `debox.cli`, `debox.api`,
+  `debox.session` and `debox.modules` may import only each module's and plugin's `cli` and
+  `facade` submodules and `MODULE`.
+
+A plugin's light part (everything outside `types/`) imports with only `debox` installed (see
+"Rules every plugin follows").
+
+## Sessions, tenants and the CLI
+
+### Sessions
+
+- `debox.session(tenant=None, environment=None, **module_configs) -> Session` opens one
+  Dispatcher bound to one `TenantContext` for its whole life.
+  - The tenant comes from the argument, then `DEBOX_TENANT`, then the single tenant if exactly
+    one exists. Otherwise `TENANT_REQUIRED`.
+  - An unknown tenant gives `TENANT_NOT_FOUND`.
+- **Tenant lock per process.**
+  - When `DEBOX_TENANT` is set (by `run.sh` or a launcher), `debox.session()` refuses any other
+    tenant (`TENANT_LOCKED`).
+  - Every path argument (`storage.copy_in` sources, `outside=` files) is refused if it
+    resolves under `DEBOX_HOME/tenants/` outside the session's own tenant
+    (`OTHER_TENANT_PATH`).
+- **Temp scopes.** Every session (a notebook, a script, a CLI command) sweeps its temp scopes
+  when it opens and when it closes (see "Temp scopes").
+- **Module configs travel in the ticket** (see "Planning a call"). Configs are typed and never
+  hold secrets.
+- A session dropped without `close()` is closed for it (see "Settled when it was built (Task
+  15b)").
+
+### Tenants
+
+- `debox tenant create|list|show|archive|unarchive`. These are the only operations without a
+  tenant context, and they own `TenantCatalog`.
+
+### The CLI
+
+- `debox [--tenant T] [--environment E] <module> <operation> [--field value ...]`. Arguments are
+  generated from `params_cls`. `--json` prints the result contract. An operation's dashed name
+  works as well as its own (`fetch-many`, `fetch_many`).
+- **Several values.** Any tuple or list param takes several values (see "Settled when it was
+  built (Task 14)").
+- **Files** can be given as one `dir/name` argument (see "Files: scope, folder and name").
+- **Run scripts.** `run.sh TENANT` / `run.bat TENANT` set `DEBOX_HOME` to the current folder,
+  `DEBOX_TENANT`, and `TEMP`/`TMP`/`TMPDIR` to the tenant's `temp/`, then start the main
+  workspace's Jupyter. They keep using main's environment (the checkout's `.venv` from
+  `uv sync`); runtimes never use it.
+
+## Storage
+
+Storage manages files and folders only, and each folder kind's interface (a project's tasks, a
+runtime's environment). It never reads, converts or reshapes data *(owner)*.
+
+### Scopes and the storage catalog
+
+- **`StorageCatalog` tables:**
+  - `scopes`: name, kind (`folder|project|lake|runtime|store|temp`, fixed at creation), status
+    (`open|done|archived`), alias (lakes), classification
+    (`public|internal|confidential|restricted`), purpose, owner (module name or NULL),
+    created_at and updated_at. A temp scope's row also names the module it was made for and the
+    session that made it;
+  - `trash`: id, scope, relative path, kind, lake_table, deleted_at;
+  - `project_state`: scope, scaffold commit, approved secrets (name → vault profile), last
+    snapshot.
+- **Scope names** are `/`-separated segments matching `^[a-z0-9][a-z0-9_.-]{0,99}$`, at most 8
+  deep. Windows reserved names are refused. Projects, lakes, runtimes and stores are sealed:
+  they hold no child scopes and can't be nested.
+- **Who creates each kind.** The owner creates `folder`, `project` and `lake` scopes. Only the
+  `runtimes` module creates `runtime` and `store` scopes, and only storage creates `temp`
+  scopes; a top-level `storage.create` of either is refused with `KIND_RESERVED` (see
+  "Runtime scopes and the package store" and "Temp scopes").
+
+### Operations
+
+- `create` (with `LakeConfig` / `ProjectConfig` for those kinds), `show` (`--size` reports the
+  scope's bytes), `list`, `mark`, `rename`, `move`, `trash`, `restore`, `gc` (empties the
+  trash);
+- `mkdir`;
+- `write_file` (bytes, or a staged file; see "`storage.write_file`");
+- `write_parquet` (an Arrow table or batches), until the files plugin replaces it with
+  `files.write`;
+- `path` (resolve for reading; `write=True` only for the owner), `search`;
+- `copy_in` (from another scope or an outside path into a scope; see "Files from outside
+  debox");
+- `approve_secrets`, `notebook`, `run` and the Makefile operations (see "Projects");
+- the environment operations (see "Environment operations");
+- the temp scope operations (see "Temp scopes");
+- `doctor` (see "Doctor").
+
+### Module scopes
+
+- Created by storage on a module's first use, with `owner=<module>`.
+- Writes into an owned scope are refused unless `request.caller == owner` (`SCOPE_OWNED`).
+  Reads are open to everyone.
+- Users cannot rename, trash or re-kind module scopes.
+- The vault owns no scope.
+
+### Lakes
+
+- A lake is a scope of kind `lake` with `owner="dataset"`.
+- Every storage write inside it is refused (`LAKE_READ_ONLY`), except trashing or renaming the
+  whole lake, which only the user does.
+- The dataset module writes inside the lake itself, after `storage.path` resolves the folder for
+  it as owner.
+- Storage writes `lake.toml` (alias, classification, purpose) into the lake folder, so the
+  folder makes sense without debox.
+
+### Owner writes, classification and cross-catalog steps *(calls, from the builder check)*
+
+- **Owners write inside their own scope directly.**
+  - **Resolving the path:** storage stays the single gate for creating, locating, moving and
+    trashing scopes. A module gets a writable folder with `storage.path(scope, relative,
+    write=True)`, which storage grants only when `request.caller == owner`. The module then
+    writes its own files there: Delta for `dataset`, run folders and DuckDB `COPY` for
+    `pipeline`, SQL files for `query`.
+  - **Everyone else**, users included, writes only through `storage.write_file` (which
+    `files.write` and every `download` use), and it refuses owned scopes and lakes.
+  - **Removing a table:** `dataset.drop` child-dispatches `storage.trash(lake_table=True)`,
+    which storage allows for the lake's owner.
+- **Classification is enforced, not just stored.**
+  - **Carrying it:** `Outcome.classification` carries the strictest level of the data a call
+    returns: the profile's level for a fetch from a source (part of the `vault.resolve`
+    answer), the scope's or the lake's for internal reads, and `internal` for a file copied in
+    from outside (as `copy_in` rates it).
+  - **Checking it:** `dataset.write`, `files.write`, `storage.write_file` and
+    `storage.copy_in` refuse data stricter than the target scope (`CLASSIFICATION_BLOCKED`).
+  - **Override:** a per-call `allow_classification=<level>` overrides one write. It is
+    recorded in the run and never stored in a saved document.
+- **Steps that touch several catalogs** (for example creating a scope and then registering its
+  artifact):
+  - the owning record is written first and the artifact registered second;
+  - if the second step fails, the handler undoes the first when that is a single local undo
+    (delete the new row and folder);
+  - otherwise the run records the gap as a warning `ARTIFACT_MISSING`, and `artifacts.doctor`
+    re-registers it.
+
+### `storage.write_file`
+
+- It takes bytes, or `staged`: a file inside a temp scope, moved into place with `os.replace`
+  (`NOT_STAGED` for any other path). Large files are never held in memory.
+- `if_exists` is `fail` (`FILE_EXISTS`, listing the files), `overwrite` or `skip`.
+- Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action` (`written`,
+  `overwritten` or `skipped`). A skipped file reports what is on disk.
+
+### Temp scopes *(owner)*
+
+A temp scope is a storage scope of kind `temp` that holds one call's buffers and is thrown away
+after it.
+- **What uses one.** Every runtime call gets one, and an open cursor keeps it. The worker
+  writes the call's output values there as Arrow IPC files. A `download` stages its files
+  there before storage moves them into place. A shortcut (`transfer.fetch_all` on a remote
+  CSV) buffers the whole download there, then reads it with `files.fetch_*`.
+- **Where.** `tenants/<t>/temp/scopes/<id>/` (0700), on the same disk as `files/` (the trash
+  already needs that), so storage moves a staged file into a user scope with `os.replace`. It
+  is a row in `scopes` with kind `temp`, the module it was made for, and the session that made
+  it *(call)*.
+- **Who.** Only storage creates or deletes one, through hidden, child-only operations (a
+  top-level call gets `CHILD_ONLY`). They are S0 (a fetch still runs on an archived tenant) and
+  not recorded in run history (they are part of the call that needs them):
+  - `storage.temp_create(purpose, session)`: dispatched by the executor (as `runtimes`) for
+    each ticket, with its Dispatcher's `session_id`. The scope is named by its id;
+  - `storage.temp_discard(scope)`: only by the module it was made for (`SCOPE_OWNED`
+    otherwise), in the session that made it; a scope that is gone already is no error;
+  - `storage.temp_sweep(session, closing=False)`: dispatched by the session for itself
+    (`Dispatcher.session_call`, caller `session`); a module gets `SESSION_ONLY`, and no
+    module may be named `session` (`MODULE_NAME_RESERVED`).
+
+  A session makes, discards and sweeps its own temp scopes only: a `session` that is not the
+  Dispatcher's `session_id`, or another session's scope, is refused with `SESSION_MISMATCH`.
+  So no session holds another one's lock or removes its scopes while it is open.
+
+  A top-level `storage.create --kind temp` is refused with `KIND_RESERVED`. The worker writes
+  inside its own temp scope only; in main, `storage.copy_in` into it is allowed for the module
+  it was made for (`planner.stage`). The owner can `list` and `show` temp scopes, to look while
+  a call runs, and nothing more (`TEMP_MANAGED`).
+- **When it goes *(owner)*.**
+  - Storage discards it when the fetch is done: the value is released, the cursor is closed,
+    or the call failed.
+  - Every debox session (a notebook, a script, a CLI command) sweeps when it opens and when it
+    closes. It discards its own leftovers, and those of sessions that are gone.
+  - A session counts as gone when it no longer holds its lock file
+    (`temp/sessions/<id>.lock`). So a second notebook that is still open keeps its temp scopes
+    *(call)*. The first temp operation of a session takes its lock, and storage holds it until
+    it shuts down with the session; the OS drops it when the process dies.
+  - A value released while a call runs (the GC can free it anywhere) is discarded at the
+    executor's next step, never in the middle of a call. A session dropped without `close()`
+    leaves its temp scopes to the next session's sweep.
+  - The sweep also removes what no row owns: a folder in `temp/scopes/` without a row (a row
+    is written before its folder and deleted after it) and the `temp/inline/` folder of
+    earlier versions. A link there is removed as a link, never followed.
+  - The executor asks storage for a call's temp scope, as it asks storage for everything else.
+    A crashed session's leftovers go at the next session's sweep.
+- **Windows.** A value file that is still memory-mapped can't be deleted. A failed discard
+  keeps the folder and the row (marked `discard_failed`, with the problem) for the next
+  sweep. `temp_discard` warns `TEMP_BUSY` (a file in it is open), `TEMP_ACCESS_DENIED` (debox
+  may not delete a file in it), `TEMP_BAD_NAME` (a row named the way debox never names one:
+  nothing is deleted for it) or `TEMP_DISCARD_FAILED` (anything else); the call gets a
+  `TEMP_NOT_REMOVED` warning with storage's fix. A session's own sweeps say nothing about what
+  stays (a debug log on `debox.session` has it, and a sweep that fails leaves the session
+  working): `debox doctor` (`storage.doctor`, which exits 5 when it finds anything) lists each
+  one with the fix for its problem (for a busy file: close the session that holds it; the
+  next debox command sweeps it).
+- **What it is not.** Never an artifact, never backed up, never a project. Its contents take
+  the classification of the call that made it, so a shortcut's `files.fetch_*` keeps the
+  source's classification.
+
+## Workspaces
+
+- **Main:** `debox notebook` starts Jupyter in the `notebooks` module scope with
+  `DEBOX_TENANT` and the environment set. `debox` is importable there.
+- **Project:** `debox storage notebook SCOPE` starts Jupyter in the project's own uv
+  environment. Its environment holds only the project's approved secrets: no `DEBOX_*`, and no
+  debox on the path.
+- **Runtime:** a managed environment for execution only, changed only through `runtimes`
+  commands (see "Runtimes").
+- **Data flow:** data goes into a project through `storage.copy_in` or `files.write` (which
+  replaces `storage.write_parquet`). Main reads a project's results through `storage.path` and
+  `storage.list`, or `files.fetch_*` of a file. A project has no route back.
+- **Strict separation *(owner)*.** Environment operations refuse a `project` (`NOT_A_RUNTIME`),
+  and `storage.run`, `storage.notebook`, `storage.approve_secrets` and the Makefile operations
+  refuse a `runtime` (`NOT_A_PROJECT`).
+
+### Project boundary strength *(owner: personal use, hygiene level)*
+
+- **The boundary prevents mistakes, not hostile code.** Project code runs as the same OS user,
+  with a clean environment: no `DEBOX_*`, debox not on its path, and only its approved secrets.
+  It is not sandboxed.
+- **Secrets the project asks for** must be approved before a run (`SECRET_NOT_APPROVED`), and
+  approval is the owner's act. They reach the project as environment variables, and nothing
+  else from debox does.
+- **Approving secrets asks for confirmation** when run from an interactive terminal
+  (`approve_secrets` prompts with the profile names). Non-interactive callers must pass
+  `confirm=True`. The README states that anything able to run debox in main can approve.
+- **Upgrade path:** an OS sandbox or a separate user per project, if debox ever leaves personal
+  use.
+
+## Artifacts (module `artifacts`)
+
+- **`ArtifactCatalog`:**
+  - **`artifacts`:** id (ULID), type, module (owner), name (unique per type), workspace (`main`
+    or a project scope name), description, tags (JSON array), classification, status
+    (`active|archived|superseded`), superseded_by, created_at, updated_at;
+  - **`links`:** id, source_id, type, target, created_at.
+- **Link types** *(call)*: `explains`, `supports`, `references`, `derived_from`, `produced_by`,
+  `depends_on`, `part_of`, `supersedes`, `related_to`.
+  - A target is an artifact id or `run:<run_id>`.
+  - Removing an artifact deletes its outgoing links. Incoming links become broken, and
+    `artifacts.doctor` lists them.
+- **Operations:**
+  - **owner-only** (`request.caller` must equal the artifact's module): `register`, `rename`,
+    `remove`, `set_classification`;
+  - **open:** `get`, `find` (type, name, tags, text), `recent`, `related` (both directions),
+    `tag`, `untag`, `describe`, `set_status` (archive, supersede), `link`, `unlink`, `doctor`.
+- **Types registered by modules:**
+  - `scope`, `project`, `lake` (storage);
+  - `lake_table` (dataset);
+  - `query` (query);
+  - `pipeline` (pipeline);
+  - `profile` (vault);
+  - `notebook` (notebook);
+  - `runtime` (runtimes).
+- A runtime may register an artifact only as a deferred write, with the id main allocates
+  (`planner.defer(..., allocate=...)`).
+
+## Runs (module `runs`)
+
+- **`RunCatalog`** holds, for each run: id, operation, module, tenant, environment,
+  parent_run_id, caller, status, started_at, finished_at, sanitized params, the result
+  contract, and `artifacts` (the ids the operation touched).
+- The Dispatcher writes through the `RunStore` protocol that `runs` implements, injected when
+  the session is built.
+- **Params are sanitized** before storing: secret fields and every bind value are dropped.
+- **History keys.** A handler names report keys that run history keeps (`history_keys`). A
+  runtime call also keeps `runtime`, `installed` and `ticket_id`, never the ticket.
+- **Operations:** `runs.list`, `runs.show`, `runs.recent`. `runs.list --where KEY=VALUE`
+  filters on a key run history keeps, compared as text; `true` or `false` (any case) match a
+  yes/no value, which SQLite would otherwise read as 1 or 0.
+- A call stopped with Ctrl-C is recorded as `cancelled`. A pipeline's dry run is labelled
+  `dry_run` and never counted as a real run (see "Execution").
+
+## Runtimes
+
+A runtime-bound call goes: main plans it, storage gives it a temp scope, the runtimes module
+picks or builds a runtime, storage starts a worker there, main sends one ticket, the worker
+runs the call and sends one result, and main applies the result's effects through the normal
+gates.
+
+### Approaches considered (how a runtime gets what it needs)
+
+- **A. The runtime calls back to main** for each secret, path or registration, and main checks
+  each request. Flexible, but it needs a two-way channel, and main must keep serving while the
+  runtime works.
+- **B. A one-way ticket.** Main's runtime manager resolves everything through the normal gates
+  before the call, and passes it down once over the worker's stdin. The runtime returns a
+  result and a list of effects, which main applies through the normal gates. *Chosen by the
+  owner.* Cost: everything must be known before the run. Anything else fails with
+  `NOT_GRANTED`.
+- **C. The runtime opens the catalogs itself,** limited by a permission list. The simplest to
+  build, but the limits are enforced only by the runtime's own code, and the catalogs get
+  written from many processes.
+
+### Planning a call: features and the ticket
+
+Before a runtime operation runs, main **plans** it. Planning runs in main, uses only the
+plugin's light part, and goes through the normal gates.
+
+- **The `plan(params, planner)` hook.** Each runtime handler may implement it *(call)*. The
+  planner offers:
+  - `planner.feature("db[oracle]")`: a feature the call needs;
+  - `planner.profile(name)`: runs `vault.resolve` and `vault.secret` now, adds the profile's
+    engine feature (from the plugin's `connector_configs`), and keeps both answers;
+  - `planner.ask(operation, **params)`: runs a main-side read now, as the plugin's module (so
+    owner checks still apply), and keeps the answer. Examples: `storage.path(lake, table,
+    write=True)` as dataset, or `dataset.contract_rules(table)`. It runs the operation while
+    planning, in a dry run and explain too, so it takes read-only (S0) operations only; a
+    write is planned with `defer`. The answer is a JSON value: it crosses to the runtime as
+    JSON;
+  - `planner.child(operation, **params)`: the call may run this runtime operation inside the
+    runtime. It plans that operation too, recursively. Example: `db.fetch_all(to=...)` plans
+    `dataset.write`;
+  - `planner.defer(operation, allocate=(), path_under=None, **params)`: the call may ask main
+    to run this main-side write after it finishes. `allocate` names params of the deferred
+    operation that main fills now, each with a new id, for ids the runtime needs back (an
+    artifact id, for example). `defer` returns them, in a dry run too (where nothing is
+    recorded). The runtime leaves those params out: its stand-in answers with main's ids, and
+    main applies the write with them, replacing any value the runtime passed. Each `defer`
+    grants one write (see "Child calls inside a runtime");
+  - `planner.stage(path)`, `planner.fetch_targets(params)` and
+    `planner.download_targets(params, classification=...)`: see "Shared params and planning";
+  - `planner.use_runtime(name, *, made_for=None)`: names the runtime the call must run in (a
+    pipeline's own, or one its document names; see "Each pipeline's own runtime").
+- **Defaults without a hook.** A field whose metadata has `complete="profile"` is planned with
+  `planner.profile` automatically, and the plugin's base `run` feature is always added. A
+  `dry_run=True` call is planned with no write answers and no deferred writes, so it cannot
+  write by construction.
+- **Explain mode.** `Planner.for_explain` plans like a dry run: a write ask is refused, no
+  grant is deferred, and no secret is fetched. `profile` still resolves the profile.
+- **Planner errors.** Each one has a hint that says how to fix it:
+  - `NOT_EXECUTOR`: a module other than the executor's called `dispatch_for`;
+  - `EXECUTOR_EXISTS`: a second module tried to provide the executor;
+  - `NOT_A_RUNTIME_OPERATION`: `child` was given an operation that runs in main;
+  - `PLAN_WRITE_IN_DRY_RUN`: `ask` was given `write=True` in a dry run or explain;
+  - `ASK_NOT_READ_ONLY`: `ask` was given an operation whose safety tier is not S0. The hint
+    says to plan it with `defer`. (`profile` fetches `vault.secret` itself, whatever its
+    tier.);
+  - `NOT_JSON`: an `ask` answer holds a value JSON cannot carry. The message names its type,
+    never the value;
+  - `PROFILE_PLATFORM_UNOWNED`: the profile's platform is not in any plugin's
+    `connector_configs`. It is raised before the secret is fetched;
+  - `PLAN_CYCLE`: `child` calls loop back to an operation already being planned;
+  - `NOT_A_MAIN_OPERATION`: `ask` or `defer` was given an operation that runs in a runtime
+    (a runtime could never be granted it: use `child`);
+  - `PATH_UNDER_NOT_SUPPORTED`: `defer` was given `path_under=` for an operation other than
+    `storage.write_file`, the only one a folder grant can match;
+  - `INVALID_ALLOCATE`: `defer(allocate=...)` named a param the deferred operation does not
+    have (the hint suggests a close name and lists its params), or one the call also gives;
+  - `STAGE_WITHOUT_TEMP`: `planner.stage` was called on a call that has no temp scope;
+  - `NO_EXECUTOR`: `planner.stage` was called and no module provides an executor, so there is
+    no temp scope to stage into. A runtime operation dispatched with no executor fails with
+    it too;
+  - `NEEDS_DATASET`: `planner.fetch_targets` was given `to=` and no `dataset.write` is
+    registered;
+  - `INVALID_PARAMS`: `defer` was given a `path_under`, or `planner.download_targets` a
+    `to_dir`, that no folder grant can match (`..`, a backslash, a drive or a leading `/`), or
+    `download_targets` an unknown `{placeholder}`;
+  - `INVALID_NAME`: a folder name in `path_under` or `to_dir` that `safe_name` would change
+    (characters Windows forbids, a dot or a space at the end). Folder names are never
+    rewritten silently;
+  - `SCOPE_NOT_FOUND`: `planner.download_targets` was given a `to_scope` that does not exist
+    (the hint adds `debox storage create`).
+
+  The same child planned twice by siblings is fine. A profile planned twice is fetched once.
+- **The ticket** (`debox.contracts.Ticket`, schema version 1) holds:
+  - `ticket_id` (a ULID);
+  - the debox version and the plugin versions main runs: each `debox-<name>` distribution the
+    ticket's calls name (the modules the worker loads), so `RUNTIME_STALE` covers plugins;
+  - the tenant name and environment (no paths to the tenant's catalogs);
+  - the runtime the call runs in (`Ticket.runtime`), so the worker's hints name it;
+  - the run id, the operation and its full params, binds included (the ticket is never
+    stored). A top-level call's internal fields are left out: only a calling module can set
+    them;
+  - `caller`: the module that called the operation in main, or none for a top-level call.
+    The runtime parses the params with it, as main did, and the handler sees it as
+    `request.caller`;
+  - `features`;
+  - the session's configs for the plugin modules its operations use;
+  - `answers`: (module, operation, params) → the report main got, with secrets included;
+  - `children`: the runtime operations allowed, with their params;
+  - `deferred`: the main-side writes allowed, with their params and allocated ids;
+  - `temp`: the path of the call's temp scope, which storage created for this ticket;
+  - `value_in`: the path of an input value file, if the call has a value. It must name a
+    file inside `temp` (`VALUE_NOT_IN_TEMP`);
+  - `planned_at`: when main planned the call, ISO 8601 with main's own UTC offset (never
+    converted to UTC). Every request in the runtime carries it with the plan's run id
+    (`request.planned`), so the runtime fills `{run_id}`, `{date}` and `{time}` with main's
+    values (`planned_dir`, `planned_name`), even after midnight or in another time zone.
+
+### Choosing a runtime
+
+`runtimes.select(features)` is internal, part of the executor *(owner's order; call on the
+details)*. A pipeline run skips it and uses its pipeline's own runtime (see "Each pipeline's own
+runtime"). For every other call:
+1. **Use a runtime that has every feature already.** It must be ready, not expired, and match
+   main's debox version. Runtimes made by hand count like any other *(call)*; pipeline
+   runtimes never do. Prefer `default`, then the one with the fewest extra features, then the
+   most recently used.
+2. **Otherwise, add the missing features to `default`** (`storage.env_add`).
+3. **If uv cannot resolve them together** (`ENV_CONFLICT`), create a runtime named
+   `auto-<8 hex of the sorted features>` with exactly these features, and use it.
+4. **If the packages cannot be found** (offline, missing from the store), fail with
+   `PACKAGES_UNAVAILABLE`. A new runtime would not help. The hint names `debox runtimes fetch`
+   and the proxy and index variables uv reads.
+
+More rules:
+- **`default` is created on the first runtime call,** with nothing but debox *(call)*.
+- **A runtime is never changed while a call runs in it.** A change waits for running calls to
+  end, then fails with `RUNTIME_BUSY` after `RuntimesConfig.busy_wait_s`. On Windows, a
+  driver library in use cannot be replaced.
+- **A version mismatch means a rebuild.** A runtime whose debox or plugin versions differ from
+  main's is synced before use (`RUNTIME_STALE` is handled, not shown, unless the sync fails).
+- **First installs say what they do.** Progress goes to stderr, for example
+  `runtime default: installing db[oracle] (first use)`. The result reports `runtime` and
+  `installed`.
+
+How this is built (locks, `ensure_runtime`, rebuilds, the auto flags, progress lines) is in
+"Settled when it was built (Task 15a)".
+
+### Runtime scopes and the package store
+
+Storage has two sealed scope kinds, **`runtime`** and **`store`**, owned by `runtimes` *(call on
+the names)*.
+- **Layout.** The module scope is `runtimes/`. Runtimes are `runtimes/<name>`, and the
+  tenant's one store is `runtimes/store`.
+- **Who creates them.** Only the `runtimes` module, through `storage.create`. A top-level
+  `storage.create --kind runtime` is refused with `KIND_RESERVED` and the hint
+  `debox runtimes create NAME`.
+- **Who writes in them.** Only storage's own environment operations, never the owner through
+  `storage.path(write=True)` (`ENV_MANAGED`), and never the owner directly. Users can `show`
+  and `list` them. Only `runtimes.remove` (through `storage.trash` as owner) deletes one.
+- **Strict separation from projects *(owner)*.** Environment operations refuse a `project`
+  (`NOT_A_RUNTIME`), and the project operations refuse a `runtime` (`NOT_A_PROJECT`).
+
+A runtime scope holds:
+- `runtime.toml`, its definition:
+  - `features`: the plugins and kits it can run (`db[oracle]`, `toolkit[fixedwidth]`);
+  - `packages`: plain libraries added by hand (`requests`). They mark nothing as runnable;
+  - `expires_after_days` (none by default) and when it was last built;
+  - Python `3.12`, and the debox source it was built from (the checkout), and each plugin's
+    `pyproject.toml` hash (`plugin_hashes`);
+- a generated `pyproject.toml` (`package = false`) and `uv.lock`. It locks for this system
+  only (`[tool.uv] environments`: main's `sys_platform`, `platform_machine` and
+  `implementation_name`), because the store holds only this system's wheels: a package only
+  another system needs (`tzdata ; sys_platform == 'win32'` on Linux) is never fetched;
+- `.venv/`.
+
+`runtime.toml` is the whole definition: reset deletes everything else and rebuilds from it.
+
+The store holds:
+- a flat `wheels/` folder that uv reads as `--find-links`, with each wheel checked against its
+  hash. The wheels keep their own file names;
+- `store.toml`, listing which runtime uses which wheel (for gc). It records each wheel's
+  SHA-256, size, whether it belongs to the build backend, its users and when it was last
+  fetched (`fetched_at`). A runtime uses the wheels its `uv.lock` installs plus the build
+  backend's wheels its own fetch needed. Each successful `env_add`, `env_remove`, `env_sync` and
+  `env_reset` sets them from the lock and that fetch (`env_remove` without one keeps the build
+  wheels the runtime had); `env_fetch(runtime=...)` adds the runtime to what it fetched for it.
+  A recorded wheel is used only while its recorded hash is one the requirement allows;
+  otherwise it is fetched again;
+- `.uv-cache/`, the uv cache, so no tenant installs from another tenant's cache.
+
+### Environment operations
+
+Storage operations for runtimes. All are hidden, all are callable only with
+`caller == "runtimes"` (`SCOPE_OWNED` otherwise), and all are recorded in run history. One
+exception: storage itself may call `env_fetch`, as the child run its own `env_add`,
+`env_remove`, `env_sync`, `env_reset` and `env_test` make to fetch what they need.
+
+| Operation | What it does |
+|---|---|
+| `storage.env_fetch(store, features, packages=(), runtime=None, refresh=False)` | **The only operation that downloads packages for runtimes.** It resolves the features against the pins (see "Pins") with `uv pip compile --generate-hashes`, and downloads the wheels into the store. It resolves from the store first, so a store that holds everything needs no network; `refresh=True` asks the index first, for newer releases of packages without an exact `==` version (`env_reset` sets it, and so does `env_add` when it adds such a package). That includes the build backend's wheels (hatchling, and `editables`, which hatchling's editable builds ask for), which offline editable installs need. It ports `debox_kit/runtimes.py`'s wheel fetch. It does not import the toolkit. With `runtime`, `store.toml` lists that runtime as a user of what it fetched. Operations still reach their own external systems (a database, an API, an SFTP server) from a runtime: that is what they are for. |
+| `storage.env_add(scope, features=(), packages=(), expires_after_days=None)` / `env_remove(scope, features=(), packages=())` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. A plugin is one requirement with all its extras, as uv merges them; removing some of its extras rewrites the project and syncs, and so does removing anything from a stale runtime (see "Stale runtimes"), since `uv remove` would keep the old checkout's project. `env_add` with nothing new builds a runtime whose venv is gone (a reset that failed mid-sync). `expires_after_days` sets the expiry (1 or more days), `0` clears it and `None` (the default) keeps it; a negative one is `INVALID_PARAMS`. A package is a plain requirement: a path, a URL or an option (a token starting with `-`) is `INVALID_PARAMS`. |
+| `storage.env_sync(scope)` | `uv sync` offline from the store. |
+| `storage.env_reset(scope, dry_run=False)` | Checks `runtime.toml` and fetches what it needs first, then deletes `.venv`, `pyproject.toml` and `uv.lock` and rebuilds from `runtime.toml`. A failed check or fetch deletes nothing. A file it can't delete leaves the runtime half-deleted until a reset succeeds: a busy one (`RESOURCE_BUSY`) says to close the session or notebook kernel using the runtime, then reset it again; anything else is `RESET_FAILED`. |
+| `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. It reports what is stale (see "Stale runtimes") with a `RUNTIME_STALE` warning. A Python whose path is too long to start is `PATH_TOO_LONG`. |
+| `storage.env_status(scope)` | What `runtimes show` reads, from the runtime's files alone (no process starts): `runtime.toml`'s definition, whether the venv is built, what makes it stale (`envdef.drift`), the versions its `uv.lock` installs (without the runtime's own project), `not_pinned`: the packages added by hand that the generated project's `constraint-dependencies` (the workspace lock's pins) don't name and that name no one exact version (`requests==2.32.3` is pinned), and `pin_now`: each of those as the exact spec of the version installed now, extras and marker kept (`envdef.pin_at`), which `runtimes doctor` offers as its fix. A lock it can't read warns `LOCK_UNREADABLE` (the hint names `debox runtimes reset NAME`). |
+| `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`), with the lock's pytest in a `uv run --with` overlay, so pytest is never installed in the runtime. A stale runtime is refused (`RUNTIME_STALE`, the hint names `debox runtimes reset NAME`). When the store lacks pytest and it can't be fetched, the hint says to run the tests once while online, which fetches it. On a failure, `TESTS_FAILED` says where pytest's output is: above, in a terminal; otherwise (a notebook) its redacted end is kept in the tenant's `temp/envs/` and named in the hint. |
+| `storage.env_gc_store(dry_run=False, gone=(), keep_days=30)` | Deletes the store's wheels that no runtime that exists uses (`store.toml`'s users are read against the runtime scopes there are), and wheel files `store.toml` does not record (a fetch that died), once they were fetched `keep_days` or more days ago (`runtimes gc` passes `keep_unused_days`). The age counts from `store.toml`'s `fetched_at`, the last fetch that needed the wheel; a file it does not record counts from the file's time; a record with no time (written before it was kept) counts as fetched now, and a real run records now for it. The report lists what goes (`wheels`: size, `age_days`, reason) and what stays (`kept`, with why); `gone`, for a dry run only, counts runtime scopes as removed already (what `runtimes gc --dry-run` would remove first). A wheel that can't be deleted keeps its record (`WHEEL_NOT_REMOVED`). `runtimes gc` calls it. |
+| `storage.env_spawn(scope, argv, temp)` | Starts the runtime's Python, isolated (`-I`: nothing in the temp folder shadows the venv's modules), with a clean environment, and returns its handle as the in-process value. `temp` is the call's temp scope, made for the runtimes module in this session; if its folder is gone the call fails with `TEMP_SCOPE_GONE` (run it again), not as a broken runtime. |
+
+`storage.trash` of a runtime scope also drops the runtime from `store.toml`'s users and deletes
+its `env_test` logs (see "Settled when it was built (Task 16a)").
+
+#### Stale runtimes
+
+A runtime is stale when it was built from another checkout (`source` in `runtime.toml`) or
+when one of its plugins' `pyproject.toml` has another SHA-256 than `plugin_hashes` records (its
+dependencies may have changed). `envdef.drift` is the one check: `env_check` reports it (with
+the debox and plugin versions the self-test finds), `env_remove` rebuilds a stale runtime
+instead of changing it in place, and `env_test` refuses one. A stale runtime is rebuilt or
+synced before its next use.
+
+#### The store's users
+
+After an install, storage records the wheels the runtime's lock installs as used by it, under
+the store's lock. When another process holds the store, the install still succeeds with a
+`STORE_USERS_STALE` warning: the fetch already listed the runtime as a user of what it needed,
+and the next env operation on it records the rest. `storage.trash` of a runtime (its owner's
+`runtimes remove`) drops it from every wheel's users and deletes its `env_test` logs.
+
+#### uv reads no config file
+
+Every uv run storage makes sets `UV_NO_CONFIG=1`: a user's `uv.toml` (prereleases,
+`resolution = "lowest"`, `exclude-newer`, an index) would move a runtime away from the lock. A
+project's own `[tool.uv]` still applies (checked with uv 0.13: `package = false`,
+`environments`, constraints and sources in the runtime's project, the workspace's sources and
+conflicts in `uv export --frozen`).
+
+#### Where debox comes from
+
+Runtimes install `debox` and its plugins from the checkout main runs from, as editable path
+installs *(call)*. Code changes reach runtimes without a rebuild. A change to a plugin's
+dependencies (its `pyproject.toml` hash) triggers a sync. A runtime installs `debox` without
+main's own extras. A kit's script is loaded from the checkout too, so `toolkit[<kit>]` installs
+only the kit's dependencies.
+
+#### Pins *(owner: A)*
+
+Runtimes install exactly the versions in the repository's `uv.lock`, which CI tests. The
+workspace lock covers every plugin extra and every kit's dependencies (see "Toolkit and kits").
+- Extras that can't be installed together are declared in `[tool.uv] conflicts`. CI then
+  installs them in groups instead of `--all-extras`, and those groups are the only reason an
+  `auto-*` runtime is ever created.
+- The package store can always be refilled identically, offline machines included.
+- When debox and a plugin both pin a version, the pin applies where either applies
+  (`(m1) or (m2)`; no marker at all when one has none).
+- A plain library added by hand (`--package`) is not in the lock. It is resolved within the
+  lock's versions where they overlap, and `runtimes show` marks it "not pinned".
+
+
+#### Network settings
+
+uv reads the proxy and index variables already in `ENV_ALLOW` (`HTTPS_PROXY`, `UV_INDEX_URL`,
+`SSL_CERT_FILE`, ...) from main's environment *(call)*. An employer tenant sets them in the
+shell or script that starts debox for that tenant. No new setting is stored. Their values never
+reach an error, a report or run history: uv's output is redacted first, including the URL of a
+`name=URL` index entry (`UV_INDEX`), where a token may sit in the path. `NO_PROXY` names hosts
+and is not redacted.
+
+### The worker: running one ticket
+
+`python -m debox.worker` is part of the main package, so every runtime has it.
+- **Start.** `storage.env_spawn` starts it with a clean environment: the `ENV_ALLOW` system
+  variables, `TEMP`/`TMP`/`TMPDIR` set to the ticket's temp scope, and no `DEBOX_*`.
+- **The channel** (`debox.runtime.channel`). Main and the worker exchange length-prefixed
+  frames on the worker's stdin and stdout: `DBX`, one kind byte (`T` ticket, `Q` request, `B`
+  batch, `R` result), the payload's length (4 bytes, big-endian, at most 64 MiB), then the
+  contract's JSON. A larger payload is refused both ways, when it is written and when it is
+  read (`FRAME_TOO_LARGE`). The worker checks its result before it sends it: one over the
+  limit goes back as a failed result carrying `FRAME_TOO_LARGE`, without its report, value
+  and child runs, and with its effects unless even they are over the limit (the error then
+  says they were dropped). Bytes that are not a frame are `CHANNEL_CORRUPT`. Values never
+  travel in frames: they are Arrow IPC files in the temp scope (`debox.runtime.values`). Main's
+  end is `WorkerChannel(process)`: `send_ticket`, `request` and `receive`.
+- **Keeping the protocol channel clean.** First, it takes its own copies of stdin and stdout
+  for the channel. Then it points file descriptor 0 at the null device, and descriptor 1 (and
+  `sys.stdout`) at stderr, so a driver, a plugin or a process it starts that prints or reads
+  cannot touch the channel. That output reaches the owner: main copies the worker's stderr to
+  its own (a terminal, or a notebook cell's output).
+- **Reading the ticket.** It reads exactly one ticket frame and closes stdin, unless the call
+  opens a cursor, which reads its requests there (see "Cursors"). It checks the schema version
+  (`TICKET_VERSION`), then that it has main's debox version and every plugin version the
+  ticket names (`RUNTIME_STALE`). A plugin the ticket names that is not installed here at
+  all is left to the next step, which says `PLUGIN_NOT_INSTALLED`: installing it is the fix,
+  not a rebuild.
+- **Its Dispatcher.** It builds a Dispatcher for the ticket's tenant name with:
+  - the modules the ticket names: its operation, children, answers and deferred writes. A
+    managing module comes from `debox.modules`; a plugin `<name>` is imported as
+    `debox_<name>` and its `MODULE` read. A module that is neither is `PLUGIN_NOT_INSTALLED`
+    (the hint names `debox runtimes install`); a plugin that fails to import, or whose
+    `MODULE` is not its spec, is `PLUGIN_BROKEN`;
+  - **ticket-backed stand-ins** for every main-side operation (see the next section);
+  - a buffering `RunStore` whose records go back in the result.
+- **Running.** It dispatches the ticket's operation with its params and the input value. It
+  writes output values as Arrow IPC files in the ticket's temp scope (`VALUE_NOT_ARROW` for
+  anything else, `VALUE_NOT_WRITTEN` when the folder is gone or full; the call fails, its
+  effects still go back), and the result envelope to the saved stdout. Then it exits 0,
+  unless the call opened a cursor (see "Cursors").
+- **A refused ticket still gets a result.** A wrong version, a missing plugin or any other
+  refusal comes back as a failed result for that ticket, so main learns why. Only a stream
+  that never carries a whole ticket ends without one: exit 2, the reason on stderr, and
+  `RUNTIME_CRASHED` in main.
+- **`--self-test`** imports debox, every installed plugin (a `debox-<name>` distribution that
+  needs debox) and the packages they need that are installed here, and prints a JSON object
+  (`debox`, `python`, `packages`: name to version, `failed`: name to the error's type). The
+  JSON goes to the saved stdout, as a call's result does: what an import prints goes to
+  stderr. It exits 1 if anything fails to import. `storage.env_check` runs it.
+
+### Child calls inside a runtime
+
+Plugin code is unchanged: it calls `context.dispatch(...)` as it does in main. Inside a
+runtime, the worker's Dispatcher handles each child call one of three ways:
+1. **A runtime operation listed in `children`:** it runs in the runtime. Examples:
+   `dataset.write` called by `db.fetch_all(to=...)`, and a shortcut's `download` and
+   `files.fetch_*`.
+2. **A main-side read listed in `answers`:** it gets the stored report. Examples:
+   `vault.resolve`, `vault.secret`, `storage.path` and `dataset.contract_rules`. The runtime
+   machinery treats every answer as the answered operation's report and never looks inside it.
+3. **A main-side write listed in `deferred`:** it is recorded as an effect and returns at once
+   with `{"deferred": true}` plus the allocated id. Examples: `artifacts.register`, and
+   `storage.write_file` for a file a `download` staged in the temp scope.
+
+Anything else is refused with `NOT_GRANTED`. The hint names the operation, and says which
+plugin's `plan()` must declare it. Matching is exact on (module, operation, params), with one
+exception: a deferred write may grant a folder (`path_under=`) instead of one path. Then an
+operation whose file names are only known at run time (downloads, attachments, a kit's
+outputs) can write any file under that folder, once per file.
+
+How matching works:
+- Calls are compared as `call_of(caller, operation, parsed params)`, so a param left out at
+  run time matches its default in the plan.
+- A folder grant matches only `storage.write_file`. Its `path` must name a file inside the
+  folder: relative, no `..`, no drive. A path with a backslash never matches: Windows reads it
+  as a separator, but POSIX storage writes it into one file name beside the folder. A
+  `staged` or `from_file` must be a file staged inside the ticket's own temp scope. Every
+  other param must match the plan. A folder grant's one write per file counts names that
+  differ only in case once on Windows and macOS (`same_name_key`).
+- **Each deferred grant allows one write.** A second write that matches only a used grant is
+  `NOT_GRANTED`, and the hint says the grant was already used: plan one `defer` per write. A
+  folder grant allows one write per file path, so a download that writes `a.csv` twice is
+  refused the second time. Two identical `defer` calls are two grants, so the call may make
+  that write twice: each `defer` counts. Main checks the effects against the ticket the same
+  way when it applies them, so an effect without a free grant is never applied.
+- **Allocated params are main's.** A deferred write matches with the grant's allocated ids
+  filled in, so the runtime leaves those params out; a value it passes is replaced with
+  main's id.
+- An operation the runtime has no handler for is `NOT_GRANTED` too, never
+  `UNKNOWN_OPERATION`.
+- A deferred write cannot carry an in-process value (`VALUE_NOT_DEFERRABLE`): the runtime
+  stages the data in its temp scope and passes `staged`.
+- Stand-ins are not recorded in the runtime's run history. Main records the real calls: the
+  questions when it plans, and the writes when it applies them.
+
+### Results, effects and run history
+
+The result envelope (`debox.contracts.RuntimeResult`, schema version 1) holds:
+- `ticket_id`;
+- the outcome (status, report, warnings, errors, metrics, classification, artifacts);
+- the output value's file, if any;
+- the child runs' records, already sanitized in the runtime with `core.params.sanitize`;
+- `effects`, in order.
+
+The report and every other value in the envelope are JSON values. A report that holds a value
+JSON cannot carry (a datetime, a Decimal) fails the call with `NOT_JSON`: the message names
+"the report of <operation>" and the value's type, never the value. The envelope still carries
+the effects and the child runs, since the runtime already accepted those writes, so main
+applies and records them as for any failed call.
+
+When the worker exits, main:
+1. **Checks the envelope.** It accepts exactly one envelope per ticket, only from the process
+   it started for it. Anything else is refused with `TICKET_MISMATCH`: a result for another
+   ticket, or anything the worker sends after its result.
+2. **Applies the effects in order,** each as a child dispatch from the effect's module, through
+   the normal gates, and only those the ticket allowed. A failed effect makes the call
+   PARTIAL, with the effect's error. The effects after it are not applied, since they may
+   depend on it; an `EFFECTS_SKIPPED` warning says how many. A call that failed still gets
+   the effects it asked for before it failed: the runtime recorded them, so main applies them,
+   and the call stays FAILED with its own error first. The applied effects' reports go
+   in the call's report as `effects`, in order. When any of them is a `storage.write_file`,
+   the report also gets `files` (`download_report`): one row per file written, with
+   `source`, `to_scope`, `to_dir`, `to_name`, `size`, `sha256` and `action`. So every call
+   that writes files lists them, whichever module made it. The existing `ARTIFACT_MISSING` /
+   `artifacts.doctor` path covers a registration that failed after a Delta commit.
+3. **Records the child runs** under the parent run, with `caller` and `parent_run_id`, as if
+   they had run in main.
+4. **Returns the outcome.** The value is read from its Arrow IPC file (memory-mapped). Storage
+   discards the call's temp scope when the value is released, or at the latest when the
+   session ends.
+
+Failures:
+- **A worker that dies** (crash, killed, non-zero exit without an envelope) fails the call with
+  `RUNTIME_CRASHED`, the exit code, and the hint
+  `debox runtimes check NAME, then debox runtimes reset NAME`.
+- **Ctrl-C in main** kills the worker, and the run is recorded as cancelled.
+- **A temp scope that cannot be removed** (on Windows, a file still open in it) is a
+  `TEMP_NOT_REMOVED` warning, naming the folder to delete. The call keeps its result.
+
+Run history keeps `runtime` and `ticket_id` (in `history_keys`), never the ticket.
+
+### Cursors (`fetch_many`)
+
+`fetch_many` works like a DB-API cursor *(owner)*: each call returns the next batch. So a
+cursor must keep its place between calls, and it does so in the worker *(call)*:
+- **Opening.** `fetch_many` is planned and ticketed like any call. The worker runs it up to
+  the first batch, sends that batch, and waits. It keeps the connection and the source's
+  position. Each batch frame names an Arrow file in the call's temp folder that holds its
+  rows. The worker serves requests until the source runs out, a `close` request arrives, or
+  its stdin ends (main went away): it then closes the cursor, sends the final result and
+  exits. It reads every request through the buffered stream that read the ticket. A batch
+  that cannot be sent (over the frame limit, or its file not written) closes the cursor and
+  fails the call, keeping its effects.
+- **The next batch.** The cursor's id is the `fetch_many` run's id. `cur.fetch_many()` calls
+  `Dispatcher.next_batch(<id>, size)`, and `cur.close()` calls `Dispatcher.close_cursor(<id>)`.
+  The Dispatcher hands both to the executor, which asks the open worker for the next batch
+  over its stdin. Nothing is planned and no ticket is made. The request carries only a size,
+  so it grants nothing: children, answers and deferred writes are still only the ticket's.
+  `cur.fetch_one()` and `cur.fetch_all()` work the same way. An id with no open cursor is
+  refused with `CURSOR_NOT_FOUND`; a size under 1 with `INVALID_PARAMS`, and the cursor stays
+  open.
+- **Batches.** Each batch comes back as an Arrow IPC file in the temp scope, with a short batch
+  message (rows, done). The batch in which the source runs out is the last one: it says
+  `done`, and the cursor closes with it. After that, like a DB-API cursor, fetches return an
+  empty table with the columns; after `close()` they raise `CURSOR_CLOSED`. The final
+  envelope, with the effects and the child runs, comes when the cursor closes, and main
+  applies it then.
+- **Closing.** The cursor closes when:
+  - the source runs out;
+  - `close()` is called, or the cursor object is garbage-collected (closed at the
+    session's next call, or when it ends);
+  - no request comes for `RuntimesConfig.cursor_idle_s` (600 seconds);
+  - the session ends.
+
+  Then the worker sends the final envelope and exits, and storage discards the temp scope.
+  Closing twice, or after the cursor ran out, does nothing. If the source fails in a batch,
+  the cursor closes as FAILED, and the effects deferred until then are still applied. A later
+  batch that asks for a call the ticket did not grant fails the same way, with
+  `NOT_GRANTED`. A source whose own cleanup fails is a `SOURCE_NOT_CLOSED` warning (its type
+  only): the rows already read are complete. An open cursor object keeps its session alive.
+- **One thread per cursor.** A `Cursor` takes no lock. Two threads using one cursor race: a
+  `close()` in one can run while the other's batch is being read, and the cursor's
+  `to_arrow()`, rows and batches can mix steps from both. Use each cursor from one thread, or
+  hold a lock around every call on it.
+- **Run history.** A cursor is one run. It is recorded when it opens and finished when it
+  closes, with rows and batches in its metrics. Next-batch requests are not separate runs.
+  Ctrl-C during a batch records the run as cancelled and drops its effects.
+- **A runtime with an open cursor is busy.** It is not changed until the cursor closes
+  (`RUNTIME_BUSY` after `busy_wait_s`).
+- **The trade-off.** Secrets stay in the worker's memory while the cursor is open, not for one
+  call only.
+- **`fetch_one` and `fetch_all` open no cursor.** The worker stops after the first row, or
+  after everything, and exits.
+- **The CLI** can't keep a cursor past one command (see "The fetch verbs work like a DB-API
+  cursor").
+
+### Single use, spelled out
+
+- **The ticket never touches disk.** It exists only in main's memory and on the worker's
+  stdin. It is never logged, never stored, and never put in errors or results.
+- **One worker process per ticket.** The worker reads the ticket once, runs one call (or
+  serves one cursor) and exits.
+- **Main accepts one final envelope per ticket, only from that process.** A cursor's batch
+  messages come before it and grant nothing. Answers match exactly. Anything not in the ticket
+  is `NOT_GRANTED`.
+- **Secrets live only in the worker's memory, for one call or one open cursor.** The worker's
+  errors go through the same rules as main's: no secrets, connection strings or bound values.
+
+### The `runtimes` module (main)
+
+#### Config, catalog and artifacts
+
+`RuntimesConfig(ModuleConfig)`: `default="default"`, `auto_install=True`,
+`auto_create=True`, `busy_wait_s=60`, `cursor_idle_s=600`, `keep_unused_days=30`,
+`expire_after_days=None` *(call; the owner: no expiry by default; 0 means none too)*. With
+`auto_install` or `auto_create` off, the call fails with `FEATURE_MISSING` and a hint naming
+the exact `runtimes install` command. `busy_wait_s` and `cursor_idle_s` must be above 0 and at
+most `threading.TIMEOUT_MAX` (the longest wait a thread can be given); anything else is
+`INVALID_CONFIG` when the config is made, with that range in its hint.
+
+`RuntimeCatalog` (`catalogs/runtimes.sqlite`) has a `runtimes` table: name, scope, status
+(`building|ready|broken|expired`), how it was made (`auto`, `manual` or `pipeline`, with the
+pipeline's name), features and packages (JSON), debox version, built_at, expires_at,
+created_at, last_used_at and last_error_code.
+
+Runtimes are registered as artifacts of type `runtime`.
+
+#### Expiry *(owner)*
+
+A runtime's expiry comes from `runtimes create --expires-after DAYS`, or else
+`expire_after_days`; none by default. `runtimes install NAME --expires-after DAYS` sets it
+later, and `0` means it never expires (at create too). It counts from the last build, so a
+reset starts it again.
+- **Past it, the runtime is never selected.** Its status becomes `expired`, and a call that
+  needs its features installs them elsewhere, as if it didn't exist.
+- **`default` and pipeline runtimes are rebuilt instead** (`env_reset`) before their next
+  use. Progress says why.
+- **`runtimes gc` removes the other expired runtimes** (with `--dry-run`), like unused `auto-*`
+  ones. `debox doctor` lists them before that.
+- With pins from the lock (option A), a rebuild gets newer versions only after the lock
+  changes. Expiry matters most for libraries added by hand, which are not pinned.
+
+#### Made by hand *(owner)*
+
+`runtimes create NAME`, then `runtimes install NAME ...`:
+- a feature (`db[oracle]`) or a kit (`--kit fixedwidth`) is looked up in the plugin catalog,
+  its requirements are installed through storage, and the runtime is marked as able to run
+  it;
+- a plain library (`--package requests`) is installed and marks nothing.
+
+Everything goes through storage's environment operations, like an automatic install.
+
+#### Operations
+
+| Operation | Tier | What it does |
+|---|---|---|
+| `runtimes.list` | S0 | name, features, status, size (`storage.show --size`: human, and bytes in `--json`), last used |
+| `runtimes.show NAME` | S0 | `runtime.toml`, installed packages and versions, recent runs (the last 10 whose history records `runtime=NAME`, through `runs.list --where`) |
+| `runtimes.plugins` | S0 | the processor catalog: plugins and kits, their features, one-line help |
+| `runtimes.explain OPERATION [--param value ...]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
+| `runtimes.create NAME [--features ...] [--expires-after DAYS]` | S1 | a new runtime, made by hand |
+| `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...] [--expires-after DAYS]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth`; `--expires-after` sets the expiry (`0`: none) |
+| `runtimes.uninstall NAME [FEATURES...] [--kit ...] [--package ...]` | S1 | |
+| `runtimes.reset NAME [--dry-run]` | S1 | delete and rebuild from `runtime.toml`; the expiry starts again |
+| `runtimes.check NAME` / `runtimes.test NAME PLUGIN` | S0 / S1 | `storage.env_check` / `env_test`, under a use lock |
+| `runtimes.fetch [FEATURES...] [--kit ...] [--package ...]` | S1 | fill the store ahead of time, for example before going offline |
+| `runtimes.remove NAME [--dry-run]` | S2 | trash a runtime (`debox storage gc` frees the disk). `default` can only be reset (`DEFAULT_RESET_ONLY`). |
+| `runtimes.gc [--dry-run]` | S1 | remove expired runtimes (except `default` and pipeline runtimes, which are rebuilt), `auto-*` runtimes unused for `keep_unused_days`, runtimes of pipelines that no longer exist, runtimes a stopped remove left marked (`REMOVING`), and store wheels no runtime uses |
+| `runtimes.doctor` | S0 | stale, broken, expired, unused or half-removed (`REMOVING`) runtimes, unpinned packages, store size, each with its fix |
+
+QoL: names complete in the shell, `@last` works, and `debox doctor` includes
+`runtimes.doctor`.
+
+#### Settled when it was built (Task 14)
+
+The `runtimes` module's catalog, config, plugin catalog and runtimes made by hand.
+
+- **Several values.** The generic CLI takes several values for any tuple or list param: a
+  positional one takes one word each (`nargs="*"`), a flag is repeated (`action="append"`), and
+  one JSON list still works. So `debox runtimes install default db[oracle] dataset --kit
+  fixedwidth`, and `create NAME --features F --features G`. In Python the fields take a list or
+  a tuple, never one string.
+- **Name.** NAME is the last segment of the scope `runtimes/NAME`, so `create` checks it against
+  storage's segment rule (`debox.core.names`: `SEGMENT`, `is_reserved`) and refuses `store`
+  before anything is made (`INVALID_NAME`, with a name to try).
+- **Order.** `create` checks the name, the expiry and the features first, then makes
+  `runtimes/store` through `storage.create` if `storage.show` says it is missing (a store made
+  meanwhile by another create, `SCOPE_EXISTS`, is fine), then `runtimes/NAME`, then the catalog
+  row (`building`), then the `runtime` artifact, then `env_add`. The artifact comes before
+  `env_add` (not after), so a runtime kept broken is still an artifact and `@last` finds it. An
+  active `runtime` artifact of this module with that name but no row (left behind) is archived,
+  with an `ARTIFACT_REPLACED` warning; likewise a `runtimes/NAME` runtime scope with no row (a
+  create stopped before its row was written) is taken over, with a `RUNTIME_ADOPTED` warning,
+  instead of failing with `SCOPE_EXISTS`. A runtime left with no artifact (its `create` failed
+  to register one) gets it at its next change; when that fails too, `ARTIFACT_MISSING` warns.
+- **Status.** A runtime is `building` while storage changes it, and its row is read back from
+  `storage.env_status` after each change. When storage refuses before it changes anything
+  (`ENV_CONFLICT`, `PACKAGES_UNAVAILABLE`, `INVALID_PARAMS`, `FEATURE_UNKNOWN`,
+  `NOT_IN_RUNTIME`), a runtime keeps its status; any other failure marks it `broken`, a run
+  stopped outright (Ctrl-C) too. Either way `last_error_code` records the code: the error's,
+  `UNEXPECTED_ERROR` for a bug (as its run records it) or `INTERRUPTED`. When the change worked
+  but the read-back failed, the runtime is `ready` with the features and packages the change
+  reported, and a `RUNTIME_UNREAD` warning says why. A failed `create` keeps the runtime
+  (broken); its hint names the `runtimes install` command that finishes it, and says when the
+  expiry it asked for was not set (`runtimes install NAME --expires-after DAYS` sets it). The
+  runtime's change lock (Task 15a, below) goes around this one place where a runtime changes.
+- **Kits.** A kit's feature is `toolkit[<kit>]`. Until the checkout has the toolkit plugin,
+  installing one is `KIT_NOT_READY` (the hint says how to run the kit on its own).
+- **A broken plugin or kit.** One whose `pyproject.toml` can't be read or has no `[tool.debox]`
+  / `[tool.kit]` table is left out of the catalog with a `BAD_PROCESSOR` warning (`plugins`,
+  `create` and `install` pass it on); only installing that one fails, with `BAD_PROCESSOR`.
+- **`show`** reads `storage.env_status` (no process starts). When storage can't answer, it
+  shows the catalog row as a `PARTIAL` result with storage's error as the warning.
+
+#### Settled when it was built (Task 15a)
+
+Choosing a runtime and making it ready; 15b runs the call.
+
+- **Locks.** A shared lock built from exclusive OS locks (`debox.core.locks.try_lock`, moved
+  out of storage so storage and runtimes both use it; the OS drops it when a process dies).
+  Runtime NAME's lock folder is `tenants/<t>/temp/runtimes/NAME/`: the module's own, in the
+  tenant's temp folder like storage's `temp/sessions/`, never in a runtime or store scope,
+  where storage alone writes. A lock makes what is missing of it, the tenant's `temp/` too
+  (at 0700), but nothing above `temp/` (`LockFolder` carries that bound). A change holds
+  `change.lock` from start to end. A use lock takes it for a moment, locks its own
+  `use-<ulid>.lock`, then releases it, so no call starts while a change waits or runs. Before a
+  change touches the runtime it waits until no `use-*` file is held, removing the ones nobody
+  holds (their process died). Windows locks per handle and POSIX `flock` per open file
+  description, so the locks hold between threads of one process too (an `fcntl` record lock
+  would not; checked on Linux). A use lock is released once: `release()`, the end of a `with`
+  block, or garbage collection (`weakref.finalize`), so a call can hand it to the cursor it
+  opens. Both waits (for another change, then for the calls and cursors using it, in this
+  process too) end at `busy_wait_s` with `RUNTIME_BUSY`, whose message says whether a change or
+  calls (how many) hold it and whose hint says what to close. Each wait says on stderr when it
+  starts (`runtime NAME: waiting for 1 call or open cursor using it to end (up to 60 s)`, `...
+  waiting for another command changing it (up to 60 s)`). A folder that can't be written is
+  `RUNTIME_LOCK_FAILED`, naming it; one whose path is too long is `PATH_TOO_LONG`
+  (`debox.core.paths.path_too_long`, shared with storage). The retry loop is
+  `debox.core.locks.wait_for`, which storage's session and store locks use too.
+- **`ensure_runtime(context, features, *, runtime=None, made_for=None) -> Ready`**
+  (`ensure.py`), which the executor calls with the module's context; `Ready` holds the row,
+  the use lock, what was installed and the warnings. Ready rows past their expiry are marked
+  `expired` first (only while their expiry is the one read, so a runtime another process
+  rebuilt meanwhile stays ready). Then: the plan's runtime, else `select`, else `default`.
+  With `made_for` the plan's runtime is a pipeline's own: made with exactly its features,
+  and filled when a revision needs more; features a revision drops stay installed for now,
+  and the pipeline phase's revision step removes them (`env_remove`), as "Each pipeline's
+  own runtime" says.
+  Without `made_for` it must exist (`RUNTIME_NOT_FOUND`, checked before its lock is taken,
+  so a typo leaves no lock folder) and have every feature, else `FEATURE_MISSING` with
+  nothing installed. The runtime's change lock is taken, the runtime
+  looked at again under it (a selected one that changed meanwhile gives way to `default`),
+  calls waited for only when something must change, so a call that waited for another's
+  build changes nothing, then the lock is turned into the call's use lock with no change in
+  between. `ENV_CONFLICT` on `default` makes `auto-<hash>` in one build with exactly the
+  features; on any other runtime it is the call's error. Each change drains first, so its
+  progress line comes after any wait.
+- **Rebuild and sync,** for any runtime `ensure` uses, each one change with a line on stderr.
+  Rebuilt (`env_reset`): a row still `building` once its lock is free (its builder died; it
+  is marked broken, `INTERRUPTED`, first), a `broken` one, one past its expiry, one built from
+  another checkout (`env_status`'s `source` drift). Synced (`env_sync`): one built for another
+  debox version, whose plugins' `pyproject.toml` changed, or whose venv is gone. A selected
+  runtime is never expired (it is not chosen); an expired `auto-*` runtime needed again after
+  an `ENV_CONFLICT` is rebuilt like `default`, rather than failing. A broken runtime that was
+  never built, whose first build storage refused before it changed anything (KEEPS: an
+  `auto-*` whose features clash among themselves, a store empty while offline), is not
+  rebuilt: the next call runs that `env_add` again (`building it, as its first build was
+  refused (CODE)`, or `installing F`), so a clash stays a broken runtime, never a ready empty
+  one.
+- **Auto flags.** `auto_install` governs installing into `default`, `auto_create` making
+  `default` or an `auto-*` runtime. With `auto_install` off, a `default` the first call makes
+  holds debox alone and that call fails, so what `default` holds never depends on which call
+  came first. An `auto-*` runtime is made for its features and gets them; a pipeline's own
+  runtime is made and filled on its run whatever the flags say (it is built for the pipeline,
+  and a hand-made one would be a manual runtime that `select` picks). `FEATURE_MISSING`
+  (category NOT_FOUND) says which flag stopped it, then gives the command, which the CLI
+  parses as it is: `debox runtimes install NAME F...` or `debox runtimes create NAME
+  --features F ...`.
+- **Progress** (stderr, also in a notebook): `runtime NAME: creating it with debox only
+  (first runtime call)` / `... for F, which runtime default can't take (ENV_CONFLICT)` /
+  `... for pipeline:P`, `installing F (first use)`, `rebuilding it, as <why>`, `syncing it, as
+  <why>`, and the waits above, each before the step it waits for. A runtime handed to a call
+  gets `last_used_at`.
+- **Expiry after create.** `runtimes install NAME [--expires-after DAYS]`, passed on to
+  `env_add(expires_after_days=...)`: `None` keeps it, `0` clears it (storage used to refuse 0),
+  1 or more sets it. One typed `int | None` was chosen over a separate `runtimes expire`
+  operation (a handler and a CLI verb for one field) and over a `clear_expiry` flag (two
+  params for one value). `create --expires-after 0` overrides the config: no expiry. The
+  config's `expire_after_days = 0` means the same (no expiry), as on the command line.
+
+#### Settled when it was built (Task 15b)
+
+Running a call in a worker; cursors are 15c.
+
+- **`RuntimeExecutor(context)`** (`executor.py`, `ModuleSpec.executor` of the runtimes
+  module) runs a call: `storage.temp_create`, the plan, `ensure_runtime`, `storage.env_spawn`
+  of `python -m debox.worker`, one ticket out and one result in over `WorkerChannel`,
+  `apply_result`, then the value read from its file. `Ready.lock` is released in a `finally`.
+  The ticket names the runtime the call runs in (`Ticket.runtime`), so the worker's hints name
+  it. The executor reports how it ran the call in `Outcome.execution`: `runtime`,
+  `installed` (comma separated, ending "and N more" past the 200 characters history keeps)
+  and `ticket_id`, failed calls too once the runtime was chosen (`EXECUTOR_HISTORY_KEYS`).
+  The Dispatcher adds them to the report only under keys the handler's report does not use,
+  and keeps the executor's values in run history on top of the handler's own keys. `wrap`
+  and `plain` leave out the keys the executor added when they choose a report's shape
+  (`DispatchResult.executor_keys`, since 15c), so a listing stays `Rows` and a table. The
+  inline executor sets none: there is no runtime to name, and plugin tests compare reports
+  whole. A value main cannot read back (outside the temp scope, not Arrow)
+  fails the call on top of what was applied, whose effects and files stay in the report. A
+  call that opened a cursor was refused (`CURSOR_NOT_READY`) until 15c built cursors.
+- **Shared with the inline executor** (`debox.runtime.calls`): the plan and ticket, the
+  NOT_JSON check, and `TempScopes`, which holds a call's temp scope for the call and for the
+  value read from it (a holds count, a finalizer on the value, a queue for values released
+  inside a call drained at the next step, TEMP_NOT_REMOVED when it stays). Every read of a
+  value file named by a runtime goes through `value_path`, which refuses a NUL byte with a
+  plain check before it resolves the path.
+- **The tickets name main's plugin versions:** each `debox-<name>` distribution the ticket's
+  calls name (the modules the worker loads), so `RUNTIME_STALE` covers plugins.
+- **The worker's process** (`storage.procs`). Windows: a venv's `python.exe` is a launcher
+  that starts the base interpreter, so the process starts suspended, joins a job object of
+  its own (`KILL_ON_JOB_CLOSE`) and is then resumed: `kill()` ends the job, the real Python
+  and whatever it started included, and nothing outlives the job's handle. Chosen over
+  killing the process tree (a pid can be reused between finding and killing it, and a child
+  started in between is missed) and over starting the base interpreter `pyvenv.cfg` names
+  (that relies on the launcher's undocumented set-up). It runs in a new process group
+  without a console window. POSIX: a new session; `kill()` signals the group while the
+  process is not yet reaped. Either way Ctrl-C in main's console reaches main only.
+- **stderr** is a pipe that main copies to its own `sys.stderr` as it comes, decoded as UTF-8
+  (the worker writes UTF-8 whatever the console's code page): a terminal, or in a notebook the
+  cell's output. `RUNTIME_CRASHED`'s hint says the worker's words are above.
+- **Bounds and stops.** After its result the worker has `EXIT_WAIT_S` (30 s) to end its output
+  and exit; otherwise it is killed and its result still applied, with a `WORKER_NOT_EXITED`
+  warning. The result is complete and checked (its ticket, nothing after it), and what the
+  runtime did for it is done. This rests on two rules: a runtime's durable writes are
+  registered in main (they are effects in its result, which main applies and records), and
+  running a call again must not write twice what a result already applied. Dropping the
+  result would break both: its writes would go unregistered, and the call run again for them
+  would write them twice. A worker whose output ended without a result gets as long before
+  it is killed. A channel failure (`CHANNEL_CORRUPT`, `TICKET_MISMATCH`, `FRAME_TOO_LARGE`)
+  kills and reaps the worker, and a batch frame for a ticket that opens no cursor is
+  `TICKET_MISMATCH`. Every path after the spawn kills the worker (harmless once it exited),
+  reaps it, and closes main's ends of its pipes once no helper thread reads them. The channel
+  decides for stdout (`close_pipes`): its drain may still read it when something outside the
+  worker holds the pipe open, and then it stays open, since closing a stream another thread
+  reads waits for that read.
+- **What a call started, by OS.** Windows: it ends with the call on every path, after a
+  normal exit too: the kill ends the worker's job, and a job whose handle goes (collected, or
+  main dies) ends what it holds. POSIX: main signals the worker's process group only while
+  the worker has not been reaped (after that its group id may belong to another process), so
+  a kill during the call (a timeout, a channel failure, Ctrl-C) ends what the worker started,
+  but a process the worker leaves running after a normal exit keeps running, as does one
+  that started a session of its own. No plugin starts processes: Task 16b checked by
+  searching `plugins/` for `subprocess`, `Popen`, `os.spawn*`, `os.fork`, `os.exec*`,
+  `os.system`, `os.popen` and `multiprocessing`, and found none (`echo` is the only plugin).
+  So there is no `starts_processes` flag and no `waitid` path. Ending a group after a normal
+  exit needs the leader kept unreaped until then (`os.waitid` with `WNOWAIT`), and macOS has
+  no `os.waitid`: the first plugin that starts processes owns that change, in its own task
+  (the plan's rule under Task 16).
+- **Ctrl-C.** Main exchanges frames on a helper thread and waits in 0.1 s steps (a blocking
+  pipe read cannot be interrupted on Windows): KeyboardInterrupt kills the worker, the run is
+  recorded `cancelled`, the temp scope discarded, the runtime released, and it is raised on.
+  Accepted gap: a Ctrl-C from the moment `env_spawn` has started the process (its child run
+  included) until `Worker` (`process.py`) holds it leaves the process to its collection.
+  That limits itself: collecting the process object closes main's ends of its pipes, the
+  worker reads no ticket and exits with code 2, and on Windows the job handle's finalizer
+  ends the job.
+- **`DEBOX_DEBUG`** cannot reach the worker through its environment (no `DEBOX_*` there, and
+  `env_spawn` keeps it that way): main passes `--debug`, and the worker prints where a bug
+  happened, file and line only.
+- **A session dropped without `close()`** closes when it is dropped: it holds its facades
+  weakly (they hold it), so it is in no reference cycle. One a user's own cycle keeps alive is
+  closed by `close_dropped`: at once outside any call, else at the next top-level dispatch or
+  at exit, never inside another session's call when the cyclic GC runs there.
+- **`Grants.use`** holds a lock from looking a grant up to marking it used, so two threads in
+  a runtime never take one grant twice.
+- **The drift check runs before the change lock** (it ran under it in 15a). `ensure` looks
+  at a ready, unexpired runtime with `storage.env_status` before it takes the lock; a look
+  that finds no drift stands under the lock while the runtime's row (status, build time,
+  debox version, features, packages) is the same, so calls with nothing to change never queue
+  on the lock just to look. A look that finds drift, or a row that changed meanwhile, is
+  looked at again under the lock. Chosen over a cache per runtime, which would have to notice
+  changes to the checkout's `pyproject.toml` files that the look reads anyway.
+
+#### Settled when it was built (Task 15c)
+
+Cursors in a runtime.
+
+- **An open cursor holds its worker, its runtime and its temp scope** until it closes. A cursor
+  call runs as any call does up to the worker's first message, and a cursor ticket's first
+  message may be its result: the worker refused the ticket (`RUNTIME_STALE`, say), or the
+  source failed or was empty before its first batch. That result is applied and no cursor
+  stays open. A first batch that says `done` closes the cursor at once. `next_batch` is one
+  request and one answer on the same channel; an answer that is the result (the batch could
+  not be sent) closes the cursor. Every close receives the final result (asked for with a
+  close, unless the last batch came), stops the worker, releases `Ready.lock`, applies the
+  result in main and lets go of the temp scope. A runtime with an open cursor is busy:
+  `RUNTIME_BUSY`'s hint says to close its open cursors, and the change goes through after.
+- **Bounds.** A batch has none: a slow query is not a fault, and Ctrl-C works at once. A
+  close has none either, as a one-shot call's result has none: a user's `close()`, the
+  safe-point close of a dropped cursor, the result after a `done` batch and
+  `Dispatcher.close()` all wait for the worker's answer (in short steps, so Ctrl-C works), so
+  a slow source cleanup keeps its effects. Only the idle watch's close is bounded, because it
+  must free the runtime: it has the exit wait (`EXIT_WAIT_S`, 30 s), and a worker that does
+  not answer in time is killed and the cursor fails with `CURSOR_NOT_CLOSED`, its effects
+  dropped (the rows already fetched are complete). An answer that arrived while it was being
+  killed still counts: only its exit was slow. (15c first bounded every close; the review's
+  ruling kept the bound for the idle close only.)
+- **Failures.** A batch file name main can't take (`value_path`: `..`, an absolute path, a NUL)
+  closes the cursor FAILED with `VALUE_NOT_IN_TEMP`; main still asks for the result, so its
+  effects apply. A worker that dies is `RUNTIME_CRASHED`, whose hint says where its stderr
+  went; the cursor closes FAILED with its lock and scope freed and nothing applied. Ctrl-C
+  during a step kills the worker, frees the runtime, discards the scope and drops the cursor
+  without its effects; the run is `cancelled`. Main tries for a cursor's lock between short
+  sleeps, so Ctrl-C is felt while the idle watch holds it: the run is `cancelled`, and the
+  cursor is left to the watch, which stops its worker, and to the executor's `close()`. A
+  wait for a lock, even a short one, cannot be interrupted on Windows: Ctrl-C is raised as the
+  wait returns, so a wait that got the lock would leave it held with nobody to let it go. A
+  try does not wait, and Ctrl-C lands in the sleep between tries, the lock not taken. (15c
+  first waited in short timed waits; round 2 of its review found that window.) The executor's
+  `close()` abandons what main's Dispatcher left open (it closes its cursors first) and
+  neither raises nor hangs: an abandon that fails is logged by its type, and a cursor whose
+  lock is still held after `JOIN_S` (5 s; its worker is already killed) is dropped without
+  it, with a warning.
+- **Batch files are removed once released; batches do not hold the scope.** A batch's table
+  (`TempScopes.batch`) gets a finalizer that only queues its file, removed at the executor's
+  next step, so a long cursor keeps about two files on disk: the batch in use and the one
+  just released. The scope goes when the cursor closes, even under a batch table still
+  mapped. If the OS refuses that (Windows may, for a mapped file; the machine it was built on
+  did not), it is `TEMP_NOT_REMOVED`, left for the session's sweep, never an error. Chosen
+  over batches holding the scope as a call's value does: the scope would outlive the cursor
+  for as long as the user keeps its last batch, and a close could never say it was clean.
+- **The idle watch.** One thread per open cursor, which sleeps until the cursor's deadline:
+  its last request plus `cursor_idle_s`. A step moves the deadline when it starts and when it
+  ends, so a long batch is not idle time; a wake that finds the deadline moved sleeps again,
+  which does what a generation number would. Chosen over a `threading.Timer` per request (a
+  thread started and cancelled on every batch). The watch ends when the cursor ends, however
+  it ends (an event set by every close and drop). When it wakes with no request since, its
+  thread does the worker side of the close: the close request, the final result within the
+  exit wait, the worker stopped and `Ready.lock` released, so the runtime is free and the
+  secrets are gone at once. It keeps the result on the cursor's record and puts the cursor's
+  id, with why it ended, on the Dispatcher's release queue (`release_cursor(cursor_id,
+  reason)`). The main side (apply the result, let go of the scope, finish the run with a
+  `CURSOR_IDLE_CLOSED` warning) happens at the next safe point through the normal
+  `close_cursor`, which takes the kept result instead of talking to the worker. Nothing on
+  the watch's thread touches a catalog, applies an effect or records a run. One lock per
+  cursor orders the two: a wake during a step does nothing (it waits for the lock in one short
+  step only; the step moves the deadline), and a step that finds the worker side closed fails
+  with the reason and leaves the close to the queue. It queues the cursor again, which does
+  no harm (closing a cursor no longer open does nothing), in case the watch's entry was
+  drained before the Dispatcher held the cursor.
+- **How the executor reaches the release queue.** It keeps one bound method,
+  `context.dispatcher.release_cursor`, taken when it is built: it already holds its module's
+  context, so nothing new is imported and the executor factory's signature stays as it is.
+  `release_cursor` only puts on a thread-safe queue. Rejected: a callback passed through the
+  factory (a signature change for one queue), and the watch calling `close_cursor` itself
+  (it would apply effects and record a run on its own thread, inside whatever call main is
+  in).
+- **An idled id says so.** The Dispatcher remembers the reason of each cursor it closed from
+  the queue (the newest 256) and answers a later step on that id with it: `CURSOR_NOT_FOUND`,
+  "cursor <id> was closed: it got no request for 600 s", with a hint that names
+  `cursor_idle_s` and `debox runs show <id>`. The code stays `CURSOR_NOT_FOUND`, so
+  `Cursor.close()` still treats the cursor as gone. The general `CURSOR_NOT_FOUND` hint names
+  the idle close too.
+- **A report's shape comes from the handler's own keys.** The Dispatcher records the report
+  keys the executor added (`DispatchResult.executor_keys`, in process only, never
+  serialized), and `wrap` and `plain` leave out exactly those. A handler whose own report has
+  a `runtime` key keeps one shape inline and in a runtime.
+- **The echo source plans its `register`** as a deferred effect, so a cursor's registration is
+  applied when the cursor closes, as a real source's deferred write would be.
+
+#### Settled when it was built (Task 16a)
+
+Maintenance operations, list size, recent runs, completion.
+
+- **Where.** `reset`, `check`, `test`, `fetch`, `remove` and `gc` are `maintenance.py`,
+  registered in `MODULE` with the others. `change` and `remove` share one way into a runtime
+  under its change lock (`RuntimeChanges.drained`: drain, then read the row again).
+- **Storage operations added or extended.**
+  - `storage.trash` of a runtime scope (only its owner, the runtimes module, may trash one)
+    also drops the runtime from `store.toml`'s users, under the store's lock, and deletes its
+    `env_test` logs, `temp/envs/test-<runtime>-*.log`. Trash was extended rather than
+    `env_remove`, because a removed runtime has no environment left to change, and the trash
+    is the one step every removal takes. It runs after the scope is in the trash, so a busy
+    store, a `store.toml` that can't be written (an `OSError`: a reader has it open, a full
+    disk) or a store folder that is a link out of the tenant (`STORE_USERS_STALE`), or a log
+    that can't go (`TEST_LOG_LEFT`), is a warning, never a failed trash. The store is found as
+    the env operations find it (`scopes.gate` with `env_write`), never by its bare folder.
+    Runtime and plugin names may hold a `-`, so a log that may be a longer runtime's
+    (`test-dev-x-echo.log` while `dev-x` exists) stays when `dev` goes. The dry run says how
+    many wheels name the runtime and which logs would go.
+  - `storage.env_gc_store` (new, above) deletes the wheels no runtime uses. It goes by the
+    runtime scopes that exist, not by `store.toml` alone, so a user a busy store left there
+    does not keep a wheel. Ruling (fix round 1): a wheel gets a grace period, so what
+    `runtimes fetch` fetched ahead (offline prep) and the pytest wheels `runtimes test`
+    fetched survive a gc soon after. Its age counts from when storage last fetched it:
+    `store.toml` records `fetched_at` (storage owns that file and its readers ignore unknown
+    fields), set by every fetch that needs the wheel, present or downloaded, so fetching it
+    again re-arms it. A wheel with no recorded time counts as fetched now, so the first gc
+    after the upgrade keeps it, and records now for it.
+  - `storage.show --size` reports a scope's bytes (`fsutil.tree_size`: links and junctions
+    counted as themselves, never followed; the trash uses it too). `runs.list --where
+    KEY=VALUE` filters on a key run history keeps, compared as text; `true` or `false` (any
+    case) match a yes/no value, which SQLite would otherwise read as 1 or 0.
+- **How store users are dropped.** Storage does it, inside the trash of the runtime's scope:
+  the runtimes module never reads or writes `store.toml`.
+- **The order of a remove.** `default` is refused first (`DEFAULT_RESET_ONLY`, from the
+  `default` config), then an unknown name (`RUNTIME_NOT_FOUND`, before any lock, so a typo
+  leaves no lock folder). Then, under the change lock: drain (`RUNTIME_BUSY` after
+  `busy_wait_s`; nothing is stopped or killed), the row marked `broken` with the code
+  `REMOVING` (no call picks it, and a remove killed from here on leaves it for the next remove
+  to finish; never `building`, which a call would rebuild), `storage.trash` as owner (store
+  users and test logs with it), the runtime's active artifact (`artifacts.remove`; archived
+  ones stay, as history), and the catalog row last. Storage refusing the trash on purpose (a
+  `DeboxError` that is not `INTERNAL`) puts the row back as it was (storage puts back what it
+  moved). Anything else proves nothing: a bug's `UNEXPECTED_ERROR`, Ctrl-C, or any failure
+  once the scope is in the trash leaves the row as marked (`broken`, `REMOVING`; the
+  failure's code is the remove's error and its run's), and its hint says to run the remove
+  again, which finds the scope in the trash already (`SCOPE_NOT_FOUND` is no error then) and
+  finishes. A marked row is the remove's alone (fix round 2): rebuilding it would fail once
+  its folder is in the trash, and overwrite the mark, or bring back a runtime its owner asked
+  to remove. So `ensure` (the plan's runtime, a pipeline's own, an `auto-*` target after
+  `ENV_CONFLICT`: before the change lock and again under it), `check` and `test` (before the
+  use lock and again under it), every change (`RuntimeChanges.change`: `reset`, `install`,
+  `uninstall`) and `create` refuse it with `RUNTIME_BEING_REMOVED` ("runtime X is being
+  removed, or a remove of it stopped part-way", hint "If a remove is running, wait for it;
+  otherwise finish it: debox runtimes remove X", which adds that gc finishes it too)
+  and leave the row as it is. A runtime
+  `select` chose that was marked since gives way to `default`, as one that no longer fits
+  does. Last, with the change lock released, the lock folder goes
+  (`locks.remove`: it takes the change lock again and deletes the files nobody holds); one
+  another process holds stays, with the reason in the report's `note` and logged on
+  `debox.runtimes.maintenance`, and `gc` deletes it later (it deletes every lock folder whose
+  runtime has no row). Deleting `change.lock` let two
+  processes lock two files at one path on POSIX, so `debox.core.locks.try_lock` now refuses a
+  lock on a file that was removed between its open and its lock, and a lock whose folder a
+  remove deleted makes it again.
+- **The disk.** A removed runtime's files stay in the tenant's trash until `debox storage gc`
+  empties it; `remove`'s and `gc`'s reports say so (`note`), with the size.
+- **No restore.** `storage.trash` returns a `restore` command, but `debox storage restore`
+  refuses a runtime's scope for anyone but the runtimes module (`SCOPE_OWNED`), and no runtimes
+  operation restores one, so `remove`'s report leaves the command out. Its `note` says how to
+  make the runtime again instead: `debox runtimes create NAME --features F ...
+  [--expires-after DAYS]`, then `debox runtimes install NAME --package P ...` for its
+  packages. The days (fix round 2) are the ones it was made with: its expiry counts from its
+  build, so they are the gap between `built_at` and `expires_at`, which the row keeps; a row
+  with no build time gives the days it had left, rounded up, and none left gives no flag. The
+  note says which. That build installs from the
+  store and records the runtime as its wheels' user again (`env_add`'s fetch).
+- **gc.** It removes, each with its reason: expired runtimes (not `default` or pipeline ones,
+  which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
+  creation) is `keep_unused_days` or more ago, pipeline runtimes whose `made_for`
+  (`pipeline:<name>`) `artifacts.get` no longer finds, runtimes a remove that stopped left
+  marked (`REMOVING`, reason "a remove that did not finish"; ruling, fix round 2: someone
+  asked to remove them, so gc finishes the job through the same code, whether their folder
+  is in the trash already or not; `default` is never marked, as `remove` refuses it before
+  anything), then the wheels no runtime uses whose
+  last fetch is `keep_unused_days` old (the younger ones are listed under `kept`). An
+  archived pipeline keeps its runtime: it can be restored, and gc must not break the restore
+  (`artifacts.get` still finds it). A lookup that fails any other way keeps the runtime, with
+  a warning carrying the lookup's code and hint, and the result is PARTIAL. Each
+  runtime goes through `remove`'s code and is looked at again as soon as gc holds its change
+  lock, before it waits for the calls using it, so one a call took (or a reset rebuilt) since
+  gc listed it stays at once, with no wait; it is looked at once more after the wait. One that
+  another process removed meanwhile is gone, as gc wanted: no warning. A runtime it can't
+  remove (busy first of all) is a warning naming it, and gc goes on; the result is then
+  PARTIAL. Each busy runtime waits
+  `busy_wait_s`. The dry run locks nothing and lists runtimes and wheels in one table (`kind`,
+  `name`, `reason`, `bytes`; a wheel's reason says its age); its store part counts the
+  runtimes it would remove as gone.
+- **check and test** hold a use lock, as a call does, so no change runs while the self-test or
+  the tests use the runtime. They read the row again under the lock: a runtime removed between
+  the first read and the lock is `RUNTIME_NOT_FOUND` with close names, not storage's error, and
+  the lock folder the lock made again is deleted at once (`locks.remove`; not making it at all
+  would need a lock that never makes its folder, for this one race). A check that does not
+  pass is PARTIAL, with storage's warnings (or `CHECK_FAILED` when storage gave none).
+- **fetch** makes the store if it is missing and checks the features against the catalog
+  first (`FEATURE_UNKNOWN` fetches nothing). It records no runtime as a user, so `gc` deletes
+  what was fetched ahead once that fetch is `keep_unused_days` old, unless a runtime installed
+  it meanwhile; the report says so.
+- **list size** costs one `storage.show --size` per runtime, which walks its folder (about
+  0.2 s for 13,000 files on the Windows machine it was built on). uv installs files as hard
+  links to the store's cache where it can, and the walk counts a file once per runtime that
+  links it, so `list`'s, `remove`'s and `gc`'s bytes can overstate what `debox storage gc`
+  frees; the README says so. A runtime storage can't
+  measure has no size, with `SIZE_UNKNOWN`.
+- **Completion** reads the `runtime` artifacts (`artifacts.find`), not `runtimes.list`, so a
+  Tab press never walks the runtimes' folders; a runtime whose artifact is missing
+  (`ARTIFACT_MISSING`) does not complete until its next change registers one. `@last` already
+  worked for the `runtime` type.
+
+#### Settled when it was built (Task 16b)
+
+`explain`, `doctor`, the POSIX check and the end-to-end test.
+
+- **explain plans as the executor does.** `explain_plan` (`debox.runtime.calls`) finds the
+  handler (`UNKNOWN_OPERATION` with a close name), parses the params as a top-level call
+  would (its own `INVALID_PARAMS`, never a value), and runs `Planner.for_explain` as the
+  plugin. Only the executor's module may call it (`NOT_EXECUTOR`, like `dispatch_for`):
+  planning asks main's questions in the plugin's name. A main-side operation gets no plan:
+  explain says it runs in main, and nothing more.
+- **The explain planner names what it leaves out.** It fetches no secret and grants no write,
+  and now records both, by name: `Plan.would_ask` (the `vault.secret` answers) and
+  `Plan.would_defer` (the writes, `download_targets`' folder write included).
+  `Plan.profiles` names the profiles planned. None of them reaches a ticket; a plan that may
+  run leaves the two empty. A call that is a dry run itself (`dry_run=True` in its params) is
+  never granted a write, so explaining it names none: `explain_plan` passes the call's
+  `dry_run` to `Planner.for_explain`, and `defer` records `would_defer` only when it is false
+  (a child planned for it is the same).
+- **The runtime is foreseen, not ensured.** `ensure.foresee` runs `ensure_runtime`'s rules
+  (choice, `default`, `auto_create`, `auto_install`, a named or pipeline runtime, `REMOVING`,
+  rebuild and sync) without taking a step: it reads the catalog and the chosen runtime's
+  `env_status`, marks nothing (not an expiry, not a lost build) and takes no lock. `would` is
+  one sentence: `create runtime default with debox only (first runtime call); then install
+  echo into it`, `sync runtime default first, as plugins/echo/pyproject.toml changed; then
+  install ... into it`, `use runtime dev`, or `stop: CODE: message` with that error as a
+  warning (its hint is the fix) on a successful explain. `on_conflict` names the `auto-*`
+  runtime an `ENV_CONFLICT` in `default` would make, only when `default` would install. What
+  it says can change before the call runs (the note says so).
+- **The CLI takes the operation's own flags** (`debox runtimes explain echo.register --name
+  x`), as the operations table says. Explain's `params` field carries the field metadata
+  `params_of` (`"operation"`), the one thing `debox.cli` reads for it: the words after
+  OPERATION go to OPERATION's own generated parser (`_add_field` over its params class), so they take its
+  flags, its types (a list as a repeated flag) and its help (`debox runtimes explain
+  OPERATION --help`); the global flags among them stay global. What its own command refuses
+  is refused with the same message and hint, as OPERATION's own `INVALID_PARAMS`: a flag
+  with no value, a flag it does not know (only the first unknown `--flag` is named, with the
+  close one: `--expires_after`: "Did you mean `--expires-after`?"; any other word may be a
+  value, so it is counted, never shown), a positional field given as a flag. The CLI then
+  types them as the call would (`parse(..., from_cli=True)`). `@last` in them resolves as in
+  OPERATION's own call: `Session._shortcuts` goes into a `params_of` field's dict with the
+  named operation's fields (the CLI and the Python API alike). A required param it lacks is
+  asked for in a terminal. Plain words need no quotes, so one line runs in bash, cmd.exe and
+  PowerShell 5.1. `--params JSON` stays the fallback (as Task 14 kept JSON next to the
+  portable forms), before or after OPERATION but not with its flags (`INVALID_ARGS`). The Python API takes the dict:
+  `runtimes.explain(operation, params={...})`. Completion offers OPERATION's flags after it.
+- **Names, never values.** `params` is a secret field, so run history keeps it redacted;
+  the history keys are `operation` and `runs_in` (not `runtime`, which would put explains
+  among `runtimes show`'s recent runs). Scopes are the values of the grants' params
+  that complete as `scope`; `reads` are the answered and would-be-answered operations,
+  `children` and `writes` the rest. The answers' reports (a profile's settings) never reach
+  the result. Operation names complete in the shell (`complete="operation"`, no `@last`).
+- **doctor reports each runtime's first problem**, in the order a call or gc meets it, with a
+  command that fixes it: half-removed (`REMOVING`: `remove NAME`, or `gc`); expired (`default`
+  and pipeline runtimes: `reset NAME`, which their next use does anyway; others: `gc
+  --dry-run`, then `gc`, or `reset NAME` to keep it); unused (what `gc` would remove, with its
+  reason: `gc`); broken (`reset NAME`); then, for a ready runtime, its `env_status`: stale
+  (`reset NAME`; its next use syncs or rebuilds it first anyway, as there is no `runtimes
+  sync`) and unpinned packages. A `building` row is no finding: a change runs, or the next
+  call or change finishes it. gc's rules are one class (`GcRules`) and the stale reasons one
+  function (`ensure.behind`), so doctor says what gc and a call would do in the same words.
+- **The store's size** is always in the report (`store_bytes`, `store_size`; none before the
+  first runtime), and a finding (`STORE_LARGE`) only past 2 GiB, so a healthy store does not
+  make `debox doctor` exit 5. A runtime doctor can't check (storage refused `env_status`) is a
+  finding with storage's code and hint; the doctor itself succeeds. So is each warning
+  `env_status` gives (`LOCK_UNREADABLE` for an unreadable `uv.lock` or `pyproject.toml`, fixed
+  by `reset NAME`). Every finding, the store's included (`runtime` null), is in `findings`,
+  and `found` counts them, so `--json` readers see what `debox doctor` prints. When the pins
+  can't be read (`pins_read` false) every package looks loose, so doctor gives no unpinned
+  finding: storage's warning says what to fix. When `uv.lock` names no installed version the
+  unpinned fix asks for one (`NAME==VERSION`). It changes nothing and takes no lock, so it may
+  read a runtime a step behind a change that runs; the next doctor sees it.
+- **Unpinned packages get a fix that clears them.** `storage.env_status` no longer counts a
+  package given one exact version as not pinned (it cannot drift), and gives `pin_now`, so the
+  fix is `debox runtimes install NAME --package "requests==2.32.3"` with the versions installed
+  now (`runtimes show` marks such a package pinned). Before the change the fix could never
+  clear the finding.
+- **Fix lines quote with one helper** (`debox.core.shell.quoted`, used by doctor, a remove's
+  `note` and storage's `PACKAGES_UNAVAILABLE` hint). Double quotes when nothing in the value
+  expands there (no `"`, `$`, `` ` ``, `\`, `%`, or `!` other than `!=`): that one form pastes
+  into bash, zsh, cmd.exe and PowerShell, and a marker's single quotes
+  (`requests==2.32.3; python_version >= '3.12'`) stay inside it. Otherwise single quotes
+  (POSIX shells and PowerShell; not cmd.exe, nor PowerShell 5.1 around a double quote), or
+  POSIX quoting when the value holds both. No form works in every shell for a value with a
+  double quote in it; the README says so next to the fix lines.
+- **What a worker leaves running (POSIX).** The search found no plugin that starts processes
+  (see "What a call started, by OS"): nothing was added for it. The rule stays in the plan for
+  the plugin that first does.
+- **The end-to-end test** (`tests/e2e/test_runtime_e2e.py`, marker `e2e`) shares one home and
+  one runtime per module: its module fixture (`world`) sets its own home and makes every call
+  while it is set up. Every test still gets the root conftest's per-test home, so an e2e test
+  that does not ask for `world` can never reach the real DEBOX_HOME (a test checks it).
+  `runtimes fetch echo` is the only network step. Then `UV_OFFLINE=1` is set, as asked,
+  though storage's `ENV_ALLOW` drops it for uv and its installs are `--offline` from the store
+  anyway; what really shuts the network is every proxy (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, both cases, `NO_PROXY` removed) pointing at a closed port, which uv obeys, so
+  any download fails. `echo.register`, `echo.env` and `echo.token` then run through the real
+  executor, storage, uv and worker. The secret marker travels as `echo.token`'s secret param
+  (a fixture added for it): a profile's secret (`echo.secret`) cannot reach a real runtime
+  yet, as there is no vault module, and the worker refuses a ticket whose answers name a
+  module it does not have (`PLUGIN_NOT_INSTALLED`); revisit with the vault (Phase 5). It takes
+  about 20 s on the Windows machine it was built on: the fetch about 9 s (9 wheels, about 30
+  MB), the first call about 6 s (it builds the venv). CI's e2e job no longer accepts "nothing
+  collected" (exit 5). Locally, the full and affected runs are `-m "not integration and not
+  e2e"`, and `pytest -m e2e` runs on its own.
+
+## Plugins and processors
+
+### Who does what *(owner)*
+
+| Part | Its job | It never |
+|---|---|---|
+| **Processors: modules (plugins) and kits** | Do the work: connect, fetch, download, read files into Arrow, convert and repair files, check data, write lake tables | choose where a file lives, or write into a folder except through storage |
+| **Pipeline** | Helps with data: chains processors in saved, reviewable documents, and shapes the data between steps (SQL, map, trim) | owns files or folders, or reaches a source except through a processor |
+| **Storage** | Manages files and folders: scopes, paths, copying files in, moving, trash, temp scopes, and each folder kind's interface (a project's tasks, like a Makefile; a runtime's environment) | reads, converts or reshapes data |
+| **Runtimes** | Give processors an environment with their dependencies, and a single-use ticket | process data themselves |
+| **Managing modules** (tenants, vault, runs, artifacts, notebook) | Hold the catalogs: who, which secrets, what ran, what exists | process data |
+
+What follows from it *(call)*:
+- **`storage.write_parquet` moves to `files.write`.** Turning Arrow into a Parquet file is
+  processing. Storage keeps `storage.write_file`, which takes bytes or a staged file. The move
+  happens when the files plugin is built; until then the existing operation stays.
+- **Kits never pick paths.** debox gives a kit its input and output paths, and storage moves
+  the outputs into place.
+
+### Rules every plugin follows
+
+#### Layout (the toolkit is the template *(owner)*)
+
+```
+plugins/<name>/
+  pyproject.toml     name "debox-<name>"; base dependency: debox only
+                     [project.optional-dependencies]: `run` (execution dependencies, e.g.
+                     pyarrow, deltalake) and one extra per engine, named after its platform
+                     (`oracle`, `postgres`, `sftp`)
+                     [tool.debox]: title, summary, module, tags, features (extra -> help)
+  README.md          generated above the notes markers, hand-written below (as in the toolkit)
+  src/debox_<name>/
+    __init__.py      MODULE = ModuleSpec(...)
+    configs.py       module config and connector configs (light)
+    params.py        Params classes (light)
+    handlers.py      handlers with `runs_in` and `plan()` (light: no driver at import time)
+    cli.py, facade.py
+    types/<engine>/  driver code, imported lazily inside on_init or on_handle
+  tests/             unit tests with fake drivers, never shipped
+```
+- **The light part** is everything outside `types/`. It imports with only `debox` installed.
+  This is what main installs and imports *(owner: an importable catalog interface plus
+  config)*.
+  - A CI job installs main without any plugin extras, imports every plugin's `MODULE`, and
+    builds the CLI and completion from it (`test_plugins_import_without_drivers`).
+- **The README is generated** from `[tool.debox]` and the `MODULE`'s operations. Its table has
+  a "runs in" column. The generator is ported from `toolkit/template/gen_readmes.py`, and
+  `--check` runs in CI (`uv run python scripts/gen_plugin_readmes.py --check`) *(call)*.
+- **Import rules:** see "Import boundary". `debox.cli`, `debox.api`, `debox.session` and
+  `debox.modules` may import a plugin's `MODULE`, `cli` and `facade`, as they do for modules.
+
+#### Features
+
+- **The base feature `<plugin>` installs the plugin with its `run` extra.** A plugin with no
+  execution dependencies has an empty `run` extra.
+- **An engine feature is `<plugin>[<platform>]`.** A profile's platform names the feature
+  directly. The plugin whose `ModuleSpec.connector_configs` contains that platform owns it, so
+  `planner.profile("erp")` on an `oracle` profile adds `db[oracle]`.
+- **A kit's feature is `toolkit[<kit>]`:** its own dependencies (see "Toolkit and kits").
+- **Dependency bounds.** Every dependency has a lower bound and a cap on the next major (as in
+  the toolkit). The versions runtimes install are the ones in the repository's lock (see
+  "Pins").
+
+#### The same verbs for every module that connects to something *(call)*
+
+db, httpapi, transfer and mail use the same verbs with the same meaning. This carries the
+owner's fetch standard over to the operations that aren't fetches.
+
+| Operation | Runs in | Tier | Gives |
+|---|---|---|---|
+| `connector_schema(platform)` | main, hidden | S0 | the `ConnectorConfig` fields, so `vault.add` and `vault.edit` can check connector values without importing the plugin |
+| `probe(profile)` | runtime | S0 | logs in, runs one trivial call, and says what the login may do. `vault.test` child-dispatches it. |
+| `list(profile, ...)` | runtime | S0 | what exists at the source: tables, remote files, messages (a report) |
+| `show(profile, ...)` | runtime | S0 | one thing in detail: columns, DDL, a file's details (a report) |
+| `fetch_one`, `fetch_many`, `fetch_all` | runtime | S0 | Arrow |
+| `download(..., +FileTarget)` | runtime | S1 | files in a scope |
+
+A module leaves out a verb that makes no sense for it (httpapi has no `list`). It never adds a
+synonym.
+
+#### Calls between processors
+
+- **A runtime operation child-dispatched from main** (for example `vault.test` → `db.probe`,
+  or `query.fetch_all` → `db.fetch_all`) is planned and ticketed exactly like a top-level call.
+- **A child planned inside a runtime call runs in that same runtime,** for example a
+  shortcut's `download` and `files.fetch_*`.
+- **A deferred write may grant a folder** (`path_under=`) instead of one path, so a `download`
+  or a kit, whose file names are known only at run time, can write any file under it, once
+  per file. Every other match is exact, and each exact grant allows one write (see "Child
+  calls inside a runtime").
+
+### The plugin catalog
+
+`runtimes.plugins` lists every plugin and kit with its features and one-line help, from
+`[tool.debox]` (`[tool.kit]` for kits) and the plugin's `MODULE` *(owner: "a catalog interface
+to select which package to install")*.
+
+### The plugins at a glance
+
+| Plugin | Features (dependencies) | Runs in a runtime | Runs in main | Catalog, scope | Artifact types |
+|---|---|---|---|---|---|
+| db | `db` (pyarrow), `db[oracle]` (oracledb), `db[postgres]` (psycopg), `db[sqlite]` (none) | probe, list, show, fetch_*, download | connector_schema | none | none |
+| dataset | `dataset` (pyarrow, deltalake, duckdb) | fetch_*, write, show, history, profile, check, reconcile, inspect_tables | tables, annotate, contract, contract_rules, drop, doctor | DatasetCatalog; lakes | lake_table |
+| files | `files` (pyarrow), `files[excel]` (openpyxl), `files[xml]` (defusedxml) | fetch_* | show, write, pack, unpack | none | none |
+| query | none | none | save, show, list, search, diff, rename, text, fetch_* (its child `db.fetch_*` runs in a runtime) | QueryCatalog; `query` | query |
+| httpapi | `httpapi` (pyarrow) | probe, fetch_*, download | connector_schema | none | none |
+| transfer | `transfer` (none), `transfer[sftp]` (paramiko) | probe, list, download, fetch_* (shortcut) | connector_schema | none | none |
+| mail | `mail` (none), `mail[ews]` (exchangelib) | probe, list, download, fetch_* (shortcut) | connector_schema | none | none |
+| toolkit | `toolkit` (none), `toolkit[<kit>]` (that kit's dependencies) | kits whose dependencies main lacks | list, show, bundle, verify, cache, doctor, and kits whose dependencies main has | `toolkit` | none |
+| backup | none | none | create, list, restore, prune | none | none |
+| lookups | none | none | set, get, list, remove, search | LookupCatalog | none |
+| pipeline | `pipeline` (pyarrow, duckdb, defusedxml) | run, in its own runtime `pipeline-<name>` | save, load, list, show, diff, prepare, record_run, and the direct functions *(owner)* | PipelineCatalog; `pipeline` | pipeline |
+
+Three plugins (query, backup and lookups) have no execution part of their own, so they never
+start a runtime themselves; query's fetches child-dispatch db's, which do. They are still
+plugins, so main's package stays small and every module has the same shape.
+
+## How data moves *(owner)*
+
+### The flows
+
+| Flow | Operations | Takes | Gives |
+|---|---|---|---|
+| **External → Arrow** | `<module>.fetch_one`, `fetch_many`, `fetch_all` | a source: a profile plus a query, an endpoint or a remote file | Arrow in memory, in the caller. The main notebook processes it however it likes. |
+| **External → file** | `<module>.download` | a source, and where to write: a storage scope, a folder, a file name | files in that scope |
+| **Internal file → Arrow** | `files.fetch_*`, `dataset.fetch_*` | a file in a storage scope, or a lake table | Arrow in memory |
+| **Outside file → internal file** | `storage.copy_in` | a path outside debox (a local folder, a network share) and where to put it | the file in a scope (see "Files from outside debox") |
+| **Outside file → Arrow** | `files.fetch_*(outside=...)`, a shortcut | a path outside debox | Arrow in memory. The file is copied into the call's temp scope first. |
+| **Internal file → internal file** | `files.unpack` / `files.pack` natively; a kit for special handling | a file in a scope, and where to write | files in a scope |
+| **Arrow → internal** *(call)* | `files.write` (a file), `dataset.write` (a lake table) | a table, and where to write | a file or a lake table |
+
+- **The rule.** An operation that reads data and returns it as Arrow is a `fetch_*`. An
+  operation that brings files in from a source is a `download`. Nothing else uses those
+  names.
+- **Reports are not data *(call)*.** Listings and descriptions (`list`, `show`, `probe`,
+  `history`) return small reports (`Rows`, `Item`), as `runs.list` does, even though
+  `to_arrow()` works on them. So do checks over data (`dataset.check`, `reconcile`,
+  `profile`), and so does a kit.
+
+### The fetch verbs work like a DB-API cursor *(owner)*
+
+```python
+cur = s.db.fetch_many(profile="erp", sql="select * from orders", size=1000)  # first 1,000
+cur.fetch_many()   # the next 1,000
+cur.fetch_one()    # the next row
+cur.fetch_all()    # everything left
+cur.close()
+```
+
+- **`fetch_all(...)`** returns the whole result. It stops at the module's `max_rows`: the call
+  is then PARTIAL with `TRUNCATED`, and the hint suggests `fetch_many` or `to=`.
+- **`fetch_one(...)`** returns the first row as a one-row table, then closes the source: a
+  database cancels the query, and an API asks for the first page only. With no row it returns
+  an empty table that keeps the columns *(call)*.
+- **`fetch_many(..., size=None)`** opens a cursor and returns its first `size` rows (default:
+  the module's `fetch_size`, 10,000 *(call)*). Each later call on the cursor returns the next
+  `size` rows, until it is empty.
+- **One implementation per module *(call)*.** A module writes one method, `batches(params,
+  context)`, that yields `pyarrow.RecordBatch`es. A shared base in `debox.runtime`
+  (`FetchHandler`) builds the three operations from it. No module writes its own cursor.
+- **The cursor lives in the runtime's worker,** which stays open while the cursor does (see
+  "Cursors (`fetch_many`)").
+- **In the CLI *(call)*,** a cursor can't outlive the command. In a terminal,
+  `debox db fetch-many --size 1000 ...` shows 1,000 rows and asks whether to show more. With
+  `--json`, or outside a terminal, it returns the first batch only.
+
+### Files: scope, folder and name
+
+Every file a processor reads or writes is named the same way: the storage scope, the folder
+inside it, and the file name *(owner: "path, file name and such")*. Two shared params classes
+in `debox.runtime` hold them *(call on the names)*.
+
+#### Reading a file (`FileSource`)
+
+| Param | Default | Meaning |
+|---|---|---|
+| `scope` | required, unless `outside` is given | the storage scope |
+| `dir` | `""` | the folder inside the scope |
+| `name` | required, unless `outside` is given | the file name, or a pattern such as `orders_*.csv` |
+| `outside` | `None` | a path outside debox instead of a scope. The file is copied into the call's temp scope first. |
+| `format` | from the extension | `csv`, `json`, `jsonl`, `parquet`, `xlsx` or `xml` |
+| `columns` | all | the columns to read |
+| `csv`, `excel`, `json`, `xml` | `{}` | that format's options (below) |
+| `add_file_column` | `None` | a column name; each row then records the file it came from |
+
+- **A pattern reads several files as one table,** in name order. Files whose columns differ
+  fail with `SCHEMA_MISMATCH`, naming the first file that differs *(call)*. No match fails
+  with `FILE_NOT_FOUND`, and close names are suggested.
+- **Planning.** A read is planned as `ask storage.path(scope, dir/name)`, or
+  `ask storage.path(scope, dir)` for a pattern. `OTHER_TENANT_PATH` and the scope's rules are
+  checked there.
+- **`outside`** is planned with `planner.stage(path)`: storage copies the file into the call's
+  temp scope (`storage.copy_in`, with its outside-path checks) before the worker starts. It
+  never copies during `runtimes.explain` or a dry run.
+- **In the CLI,** a file can be given as one `dir/name` argument, split at the last `/`
+  *(call)*: `debox files fetch-all landing 2026/12/orders.csv`. The `json` options block is
+  `--json-opts` there, because `--json` is the global flag. Only an option block (a `Config`
+  field) may share a global flag's name (`json`, `tenant`, `environment`, `help`, `version`):
+  `Dispatcher.register` refuses any other param named so with `PARAM_NAME_RESERVED`. An option
+  block's lists arrive from the CLI's JSON as tuples, and the blocks cross to a runtime and
+  back unchanged.
+
+#### Writing files (`FileTarget`)
+
+| Param | Default | Meaning |
+|---|---|---|
+| `to_scope` | required | the storage scope. It must exist; if it doesn't, the hint names `debox storage create`. |
+| `to_dir` | `""` | the folder inside the scope, created if missing |
+| `to_name` | the source's own name | the file name. Required when the source has no name of its own (rows from a database); a terminal prompts for it. |
+| `if_exists` | `"fail"` | `fail` (`FILE_EXISTS`, listing the files), `overwrite`, or `skip` (for a download repeated every day) |
+| `dry_run` | `False` | list what would be written, and write nothing |
+
+- **Names can be templates *(call)*.**
+  - `to_dir` may use `{date}`, `{time}` and `{run_id}`. They are known when the call is
+    planned, so the grant names one exact folder: `to_dir="orders/{date}"`. The plan has one
+    time, main's local time when planning started; the ticket carries it (`planned_at`), and
+    the runtime fills the same folder with `planned_dir`, however long after midnight it
+    runs.
+  - `to_name` may also use the source file's `{name}`, `{stem}` and `{ext}`, known only at run
+    time: `to_name="{stem}_{date}{ext}"`.
+- **Names from outside are untrusted.** A remote file name, an attachment name or a
+  `Content-Disposition` header keeps only its last segment. Characters Windows forbids are
+  replaced. A name that is empty, reserved (`con`, `nul`, ...) or too long is refused with
+  `INVALID_NAME`. Storage checks again that the final path stays inside `to_dir`.
+- **Two files that land on one name** (`Report.csv` and `report.csv` on Windows) are handled by
+  `if_exists`, like any file that already exists.
+- **Every write goes through storage.** The processor writes into the call's temp scope.
+  After the call, storage moves each file into place through a deferred `storage.write_file`
+  with a folder grant (`path_under=to_dir`), one write per file. Temp scopes and `files/`
+  share a disk, so the move is an `os.replace`.
+- **The same checks as a lake write:** the source's classification against the scope's,
+  `if_exists`, and `dry_run`. The write is deferred with the source's classification, so
+  storage's own gate checks it in main when the file is moved (`CLASSIFICATION_BLOCKED`, or
+  the recorded override with `allow_classification`).
+- **The report lists each file:** where it came from; where it went (`to_scope`, `to_dir`,
+  `to_name`); its size and SHA-256; and what happened (`written`, `overwritten` or `skipped`).
+  Main adds them to the report of every call that wrote files through storage, a `download`
+  included, as `files`: rows of `source`, `to_scope`, `to_dir`, `to_name`, `size`, `sha256`
+  and `action`, built by `download_report` from the `storage.write_file` effect reports when
+  it applies them.
+
+#### Format options *(call)*
+
+Each format has a frozen options class in `debox.runtime`, passed per call the way db takes
+`oracle={...}`. At least:
+- `csv`: `delimiter=","`, `quote='"'`, `header=True`, `encoding="utf-8"`, `skip_rows=0`,
+  `null_values=("",)`;
+- `excel`: `sheet=None` (the first), `header_row=1`, `range=None`;
+- `json`: `records=None`, the path to the list of records inside the document;
+- `xml`: `records`, the XPath of the repeating element;
+- `parquet` (writing only): `compression="zstd"`.
+
+An option block that doesn't apply (an `excel` block for a CSV) is refused with
+`INVALID_PARAMS`.
+
+### The download verb
+
+`<module>.download(<the module's source params>, +FileTarget)` brings files in from a source.
+It works like `dataset.write` *(owner)*: storage is the gate, and the module never writes into
+a user scope. Everything under "Writing files (`FileTarget`)" applies.
+
+### Files from outside debox *(owner)*
+
+`storage.copy_in` copies a file or folder from an outside path (a local folder, a network
+share) into a scope. It streams, has a size cap (`StorageConfig.max_unpack_bytes`), and
+refuses paths inside `DEBOX_HOME` or another tenant. The owner decided: copy by default, move
+only when asked, no links.
+- **Copy, by default.** debox then controls the bytes, and the original is untouched.
+  - Big files are made bearable: progress on stderr, `dry_run` shows the size first, and in a
+    terminal it asks before copying more than `StorageConfig.copy_warn_bytes` (1 GiB).
+- **Move, only when asked** (`mode="move"`), for drop folders.
+  - It is instant on the same disk.
+  - Across disks it copies, checks the SHA-256, then deletes the original.
+- **No links.** A linked file would break "storage is the only gate": debox would vouch for
+  bytes anyone can change. On Windows, symlinks need admin rights or Developer Mode, and a
+  hard link shares edits made in place.
+- **For a file too big to copy on every read,** the `outside=` shortcut's hint points to the
+  proper flow: copy it in once with `storage.copy_in`, then read it from the scope as often
+  as needed.
+
+### Shortcuts: the flows, combined *(owner)*
+
+A shortcut does several flows in one call, for convenience. It is planned as those flows, as
+child calls, so each step shows in run history under the shortcut's run, and each step can
+also be called on its own.
+
+| Shortcut | Planned as |
+|---|---|
+| `fetch_*` on a remote file, e.g. `transfer.fetch_all(profile="sftp1", dir="out", name="orders.csv")` | `download` into the call's temp scope, then `files.fetch_*` from it. Storage discards the temp scope when the fetch is done. |
+| `files.fetch_*(outside="C:/exports/orders.csv")` | `storage.copy_in` into the call's temp scope, then the read |
+| `fetch_all(..., to="sales.orders")` on any source | the fetch, then `dataset.write` as a child |
+| `files.fetch_all(scope, dir, name, to=...)` | what the old `dataset.ingest` did |
+| `files.unpack` / `files.pack` | read the archive, write its members (or the archive) through `FileTarget` |
+
+- **Remote files with a shortcut:** `transfer` (a remote file), `mail` (an attachment) and
+  `httpapi` (an endpoint that returns a file, with `format="csv"`, `"xlsx"`, ...).
+- **One file per remote shortcut *(call)*.** If the selection matches more than one file, the
+  call fails with `MULTIPLE_FILES`, listing them. The hint says to `download` them, then read
+  them together with `files.fetch_*` and a name pattern.
+- **A shortcut takes the read options** of `FileSource` (`format`, `columns`, `csv`, `excel`,
+  ...) and passes them to `files.fetch_*`.
+- **The format is known at plan time *(call)*:** from `format=`, or else from the file name's
+  extension. Then the planner can add `files[excel]` for `.xlsx`.
+
+### Shared params and planning (no copies) *(call)*
+
+`debox.runtime` holds the bases every module extends:
+- **A module's source params** name what to read: a profile and a query, an endpoint, a remote
+  file, a scope and a path. `FetchHandler` adds the verb's own params:
+  - `fetch_many`: `size`;
+  - `fetch_all`: `max_rows`, and the lake target `to`, `mode="append"`, `keys=()`;
+  - all three: `allow_classification=None`.
+- **`FileSource`, `FileTarget` and the format options:** see "Files: scope, folder and name".
+- **`FetchConfig`:** `max_rows=1_000_000`, `fetch_size=10_000`. Every fetching module's config
+  extends it.
+- **`planner.fetch_targets(params)`:** `to` → `child("dataset.write", table=to, mode=mode,
+  keys=keys)`. Until the fetch verbs write to the lake, `fetch_all` also refuses `to` at run
+  time (`NEEDS_DATASET`), so it never returns rows it was told to write.
+- **`planner.download_targets(params, classification=...)`:** checks that the scope
+  exists (`ask storage.show`) and that the filled `to_dir` is a folder a grant can match, then
+  `defer("storage.write_file", scope=to_scope, path=to_dir, path_under=to_dir,
+  if_exists=if_exists, classification=<the source's level>,
+  allow_classification=...)`. It returns the filled `to_dir`. `{date}` and `{time}` take the
+  plan's time (`planner.planned_at`; a test patches `planner._local_now`). In the
+  runtime, `planned_dir(params, request)` fills `to_dir` with the plan's run id and time
+  (`request.planned`, from the ticket), so the handler writes under the granted folder,
+  never one filled with the runtime's clock; `planned_name(params, request, source_name)`
+  fills `to_name` the same way, and `planned_path(params, request, source_name)` joins them
+  into the `storage.write_file` path (just the name when `to_dir` is empty). All raise
+  `NOT_PLANNED` outside a planned call. The run-time `storage.write_file` repeats `if_exists`,
+  `classification` and `allow_classification` exactly; only `path` and `staged` (or
+  `from_file`) differ, per file.
+- **`planner.stage(path)`:** copy an outside file into the call's temp scope before the call.
+- **Classification.** A fetch sets `Outcome.classification` from the profile (part of the
+  `vault.resolve` answer), or from the scope or the lake for internal reads. A file copied in
+  from outside is `internal`, as `copy_in` rates it.
+
+## Vault and connectors (module `vault`, main)
+
+- **`VaultCatalog` per tenant.** A profile holds name, platform, non-secret settings, secret
+  references (keyring, namespaced `debox/<tenant>/<profile>`), `environment` (optional),
+  connector config values (validated against the engine's `ConnectorConfig` class),
+  classification and archived_at.
+- **Resolution in a session with environment E** returns profiles tagged E or untagged, and
+  refuses others with `PROFILE_WRONG_ENVIRONMENT`. A session with **no environment resolves
+  only untagged profiles** *(call: running against prod must be a deliberate choice)*.
+- Environment names follow the tenant name rule. There is no fixed list.
+- `VaultConfig.classification_by_environment` defaults to `{prod: confidential, uat: internal,
+  dev: internal}`. A level missing from it defaults to `internal`.
+- **Operations:** `add`, `edit`, `show` (never secrets), `list`, `archive`, `test`, and portable
+  export and import (encrypted).
+- **`vault.resolve` and `vault.secret` stay child-only.** The planner calls them for
+  `planner.profile` (see "Planning a call"). In a runtime they are answered from the ticket.
+  The shape of their answers is vault's contract; the runtime machinery treats every answer as
+  the answered operation's report and never looks inside it.
+- **`vault.test`** child-dispatches `<module>.probe`, which goes to a runtime.
+- **`vault.add` and `vault.edit`** check connector values with `<module>.connector_schema`. The
+  module is found from `connector_configs` in the registered specs (`dispatcher.modules()`,
+  as storage reads `owns_scope`).
+- **Connector configs layer** class defaults < the profile's `connector` values < per call
+  (`oracle={...}`, `postgres={...}`).
+- **Artifacts.** Profiles are artifacts of type `profile`.
+- Until the vault is built (Phase 5), runtime tests use a fake vault module, and a profile's
+  secret cannot reach a real runtime (see "Settled when it was built (Task 16b)", the
+  end-to-end test).
+
+## Dataset (`debox-dataset`)
+
+Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/quality.py`.
+
+### Config, catalog and lakes
+
+- **Config.** `DatasetConfig(FetchConfig)`: `write_batch_rows=100_000`, `sample_rows=20`.
+- **Catalog.** `DatasetCatalog` (`notes`, `contracts`), written only in main.
+- **Lakes** are storage scopes of kind `lake`, owned by `dataset` (see "Lakes").
+- **Facade:** `debox.Datasets`.
+- **CLI.** `debox dataset profile|check|reconcile|annotate|contract ...`. Rules come inline as
+  JSON, or from a TOML file with the `[[rules]]` format (`rules_file`).
+
+### In main
+
+- `tables(lake=None)`: from `artifacts.find(type=lake_table)` and `storage.list(kind=lake)`.
+- `annotate(table, note)`: a note kept with the table, shown by `dataset.show`.
+- `contract(table, rules=None, rules_file=None, clear=False)`: rules stored with the table,
+  shown by `show`, and removed with `clear=True`. Rules are parsed and validated in main. The
+  rule schema is plain Python.
+- `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for.
+- `drop(table)`: `storage.trash(lake_table=True)` as owner, `artifacts.remove`, and the
+  catalog rows (its note and contract). Delta handles live in short-lived workers, so
+  `RESOURCE_BUSY` on Windows becomes rare. It stays mapped.
+- `doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN` for a note or contract
+  whose table is gone. It child-dispatches the hidden runtime operation
+  `dataset.inspect_tables(lake)` for the Delta checks. It is the lake-health check: "check"
+  means quality rules everywhere.
+
+### In a runtime
+
+All plan read paths with `ask storage.path(lake, name)` as dataset.
+
+| Operation | Plans as well | Was |
+|---|---|---|
+| `fetch_*(table=None, sql=None, version=None)` | exactly one of `table` or `sql`. `sql` plans read paths for every lake of the tenant (views over every table, as on main). | `read`, `sql` |
+| `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)`; for a new table, `defer artifacts.register(type=lake_table, name=table, id=<allocated>)` | |
+| `show(table)` | the note and the contract | `describe` |
+| `history(table)`, `profile(table)` | | |
+| `check(table, rules=None, rules_file=None, version=None)` | the rules (inline, or the file read in main) | |
+| `reconcile(left, right, keys, group_by=(), measures=(), exclude=(), float_tolerance=1e-9)` | both tables' read paths | |
+| `inspect_tables(lake)` | hidden; read paths | |
+
+- **`write`** takes a Table or batches, with `mode` `append`, `overwrite` or `merge` (a Delta
+  upsert by `keys`).
+- **`ingest` is gone.** Reading a file into the lake is `files.fetch_all(scope, dir, name,
+  to=table)`, a shortcut over `files.fetch_all` and `dataset.write`.
+- **Classification.** The value's classification is the producer's (a parent's
+  `Outcome.classification`, or `internal` for a top-level value). It is compared with the
+  lake's level, which came from the plan.
+
+### Profile, check and reconcile
+
+They return reports, not data.
+- **`profile(table)`:** a per-column summary (type, nulls, distinct, min, max, ...), from
+  DuckDB `SUMMARIZE` over every row.
+- **`check(table, rules)`:** runs quality rules and returns each rule's verdict with up to 20
+  violating sample rows.
+- **`reconcile(left, right, keys)`:** compares two tables, or two versions of one
+  (`"sales.orders@3"`). It reports rows only in left, rows only in right, and rows whose
+  non-key columns changed, with counts and samples.
+
+### Quality rules
+
+The rules are the old six (`not_null`, `unique`, `accepted_values`, `range`, `relationship`,
+`freshness`) and the old `sql` rule, so old TOML rule files keep working, plus three more:
+`row_count`, `columns` (expected names and types) and `expect` (a boolean expression). Each has
+`level="error"|"warn"`, default `error`. Their semantics are the old code's.
+
+### Contracts
+
+- **Every write to a table checks its contract before committing:** `dataset.write`, a
+  pipeline write, and anything else that writes the table (they all go through
+  `dataset.write`). There is no bypass flag.
+- **The contract is checked in the runtime,** with rules that came from main
+  (`ask dataset.contract_rules`).
+- **Verdicts.** A rule at level `error` refuses the write with `CONTRACT_FAILED` and the
+  findings, and nothing is committed. A rule at level `warn` lets the write through with a
+  `CONTRACT_WARNING`.
+- **How a write is checked.** It evaluates the contract on the table as it would be after the
+  write:
+  - **append:** existing plus new rows;
+  - **overwrite:** the new rows;
+  - **merge:** the merged result.
+
+  It does this for every rule, before committing, in the same sandboxed DuckDB *(call: one
+  meaning for every rule; checking a large table costs a scan per write, which is
+  acceptable)*. A `relationship` rule checks against the other table's current version.
+- `dataset.doctor` reports `CONTRACT_ORPHAN` for an entry whose table is gone, and
+  `dataset.drop` removes the entry.
+
+### SQL
+
+`dataset.fetch_*(sql=...)` runs one `SELECT` only (the old statement-type check) in the old
+DuckDB sandbox: external access off, allowed directories only, no extension autoload. How it
+builds its views over many lakes is left to the builder, as on main.
+
+## Files and fetchers
+
+### files (`debox-files`)
+
+Ported from `git show dc3289409f21:src/debox/modules/files/`.
+- **Config.** `FilesConfig(FetchConfig)`: `max_unpack_bytes=10 * 2**30`, the files module's
+  own guard for unpacking *(call)*. `StorageConfig.max_unpack_bytes` stays as the cap
+  `storage.copy_in` uses; renaming it `max_copy_bytes` is left to the builder.
+- **In a runtime:** `fetch_*(+FileSource)`. Internal or outside file → Arrow.
+  - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` with `files[excel]`; XML
+    with `files[xml]`. The readers are main's old `file.ingest` readers.
+  - It plans the read path as `FileSource` says. Inside a shortcut, the file is in the call's
+    own temp scope, which the ticket already holds.
+  - Why a runtime, even for CSV *(call)*: one route for every format (Excel and XML need
+    packages main never installs), and a shortcut runs it as a child in the runtime it is
+    already in. A notebook reading a CSV pays for a worker start; measure it along with the
+    warm-worker question (see "Left to the builder").
+- **In main:**
+  - `show(scope, dir, name)` (S0): kind, size, members, and a preview for text, CSV, JSON and
+    Parquet (pyarrow is in main). It was `inspect`.
+  - `write(value, format="parquet", csv={}, parquet={}, +FileTarget)` (S1): Arrow → a file.
+    It replaces `storage.write_parquet` *(call: storage only manages files)*. pyarrow is in
+    main, so a notebook's table never travels to a runtime to be saved.
+  - `pack(scope, dir, names, +FileTarget)` (S1). `to_name` is the archive's name.
+  - `unpack(scope, dir, name, to_scope, to_dir="", if_exists="fail", dry_run=False)` (S1):
+    `FileTarget` without `to_name`, because members keep their names. It guards against
+    zip-slip and the size limit, writes each member through `storage.write_file`, and storage
+    refuses lakes.
+- **Large files.** `storage.write_file` accepts a staged file as well as bytes, so large files
+  are never held in memory.
+
+### db (`debox-db`)
+
+Ported from `git show dc3289409f21:src/debox/modules/database/`.
+- **Configs.** `DbConfig(FetchConfig)`. Connector configs:
+  - `OracleConfig(arraysize=10_000, prefetchrows=10_001, fetch_lobs=False,
+    call_timeout_ms=None, number_scale=10)`;
+  - `PostgresConfig(itersize=10_000, statement_timeout_ms=None, number_scale=10)`;
+  - `SqliteConfig()`.
+
+  Precedence: class default < the profile's `connector` values < per call (`oracle={...}`,
+  `postgres={...}`).
+
+| Operation | Runs in | Tier | Plans | Was |
+|---|---|---|---|---|
+| `db.connector_schema(platform)` | main | S0 | none | |
+| `db.probe(profile)` | runtime | S0 | profile | `connection_test`, `permissions` |
+| `db.list(profile, schema=None, pattern=None)` | runtime | S0 | profile | `catalog` |
+| `db.show(profile, object)` | runtime | S0 | profile | `catalog` for one object, and `ddl` as text |
+| `db.fetch_*(profile, sql, binds={}, oracle={}, postgres={})` | runtime | S0 | profile; `fetch_targets` | `extract` |
+| `db.download(profile, sql=None, objects=(), format="parquet", csv={}, parquet={}, +FileTarget)` | runtime | S1 | profile; `download_targets` | `extract` to a file, and `ddl` |
+
+- **`download` formats:**
+  - `parquet` or `csv` for the rows of `sql`. A query has no name of its own, so `to_name` is
+    required (`orders_{date}.parquet`).
+  - `sql` for the DDL of `objects`: one file per object, as the old `ddl` wrote, named
+    `{object}.sql` unless `to_name` says otherwise.
+- **Tiers.** The fetches are S0: they read. Their children carry their own tiers, so an
+  archived tenant still refuses the child `dataset.write`.
+- **Connections.** One connection per call, or per open cursor. The worker exits afterwards,
+  so there is no pool to manage.
+- **Not ported *(call)*:** the old `--reuse` extraction cache. Extracts land in the lake, which
+  keeps versions.
+
+### query (`debox-query`)
+
+Ported from `git show dc3289409f21:src/debox/queries/`.
+- **Runs in main.** It has no execution part of its own.
+- **Config.** `QueriesConfig(max_text_bytes=1_000_000)`. `max_rows` and `fetch_size` are db's,
+  because db does the fetching.
+- **Storage.** `QueryCatalog` indexes revisions, and the SQL files live in the `query` scope
+  (owner).
+- **Operations:**
+  - `save(name, sql, engine, description=None)`, which registers a `query` artifact;
+  - `show`, `list`, `search`, `diff(name, a, b)`, `rename`;
+  - `text(name, rev=None)`: hidden, child-only, for the pipeline planner;
+  - `fetch_*(name, profile, binds={}, rev=None)`, which replaces `run`. It reads the SQL,
+    checks the declared bind names against `binds` exactly, then child-dispatches the same
+    verb on db (`db.fetch_many` for `fetch_many`), which goes to a runtime. It returns db's
+    result: the table, or the cursor.
+
+### lookups (`debox-lookups`)
+
+Ported from `git show dc3289409f21:src/debox/registry/lookups.py`. Small named reference
+values.
+- **Everything runs in main.** `LookupCatalog`.
+- **Operations:** `set`, `get`, `list`, `remove` and `search`. Planners read values with
+  `ask lookups.get(name)`.
+
+### httpapi (`debox-httpapi`)
+
+Ported from `git show dc3289409f21:src/debox/modules/api/`.
+- **Feature.** `httpapi`, with HTTP through the standard library as on main, and pyarrow for
+  the result.
+- **Connector config.** `HttpConfig(timeout_s=30, retries=2, page_size=None)`.
+- **Operations:**
+  - `connector_schema` (main);
+  - `probe(profile)` (runtime);
+  - `fetch_*(profile, path, method="GET", params={}, body=None, paginate=None, format=None)`
+    (runtime). It replaces `fetch`.
+    - JSON is flattened to Arrow as on main, and the request templates are ported.
+      `fetch_many` asks for pages as it needs them, and `fetch_one` asks for the first page
+      only.
+    - With `format=` (`csv`, `xlsx`, `parquet`, ...), the response is a file, and the call is
+      a shortcut: `download` into the temp scope, then `files.fetch_*`. It takes the format's
+      options (`csv={...}`, ...).
+    - It plans the profile and `fetch_targets`. If a template refers to a lookup, it plans
+      `ask lookups.get(name)`.
+  - `download(profile, path, method="GET", params={}, body=None, +FileTarget)` (runtime, S1).
+    `to_name` defaults to the name in `Content-Disposition`, else the URL's last segment.
+
+### transfer (`debox-transfer`)
+
+Ported from `git show dc3289409f21:src/debox/modules/transfer/` (http, sftp).
+- **Features.** `transfer` covers the `http` platform. `transfer[sftp]` adds paramiko.
+- **The `local` platform is gone *(call)*.** Outside files have one route, `storage.copy_in`,
+  which reads local folders and network shares and already checks the path.
+- **Connector configs** as on main (`SftpConfig`, ...).
+- **Operations:**
+  - `connector_schema` (main);
+  - `probe(profile)` (runtime), the old `test`;
+  - `list(profile, dir="", name=None)` (runtime, S0). `name` may be a pattern;
+  - `download(profile, dir="", name, +FileTarget)` (runtime, S1), the old `fetch`. `name` may
+    be a pattern, and `to_name` defaults to each remote file's own name;
+  - `fetch_*(profile, dir="", name, format=None, ...)` (runtime, S0): the shortcut for one
+    remote file, with `FileSource`'s read options.
+
+  The remote side is named like a file in storage, with `dir` and `name`, so the two read
+  alike *(call)*.
+
+### mail (`debox-mail`)
+
+Ported from main's transfer `owa` type (`git show
+dc3289409f21:src/debox/modules/transfer/types/owa.py`).
+- **Features.** `mail` covers OWA over HTTP. `mail[ews]` adds exchangelib (on-premises
+  Exchange).
+- **Operations:**
+  - `connector_schema` (main);
+  - `probe(profile)` (runtime);
+  - `list(profile, folder="Inbox", since=None, query=None)` (runtime): messages, as a report;
+  - `download(profile, messages=(), query=None, attachment=None, +FileTarget)` (runtime, S1):
+    attachments, optionally filtered by the `attachment` name pattern. `to_name` defaults to
+    the attachment's name. It was `fetch`;
+  - `fetch_*(profile, messages=(), query=None, attachment=None, format=None, ...)` (runtime,
+    S0): the shortcut for one attachment, with `FileSource`'s read options.
+
+## Toolkit and kits *(owner)*
+
+A kit is a toolkit item (`toolkit/tools/<name>/` or `toolkit/utils/<name>/`). There are 183
+today: 51 connection tools and 132 utilities. The toolkit is a separate project (`debox-kit`);
+its folder rules are in `toolkit/tools/README.md`. debox reaches the toolkit only through the
+`toolkit.*` handlers and the Dispatcher.
+
+### What stays
+
+- **A kit is still a quick-fix script *(owner)*.** `uv run csvdoctor.py ...` works on any
+  machine, with its `.env`, its command line and its `--json` report, as today.
+- **A kit never imports debox or `debox_kit`.** Its folder keeps exactly the files the toolkit
+  README lists. Everything below lives inside `<name>.py`.
+
+### What each kit adds: an importable interface, like a module *(owner)*
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class Config:          # its settings: what .env holds today (secret fields marked)
+    host: str = ""
+    password: str = field(default="", metadata={"secret": True})
+
+@dataclass(frozen=True, kw_only=True)
+class Params:          # its inputs: what the command line takes today
+    source: Path = field(metadata={"file": "input"})
+    out_dir: Path = field(metadata={"file": "output_dir"})
+    delimiter: str | None = None
+
+def process(config: Config, params: Params) -> dict:
+    """The work only: no .env, no argument parsing, no printing, no choosing paths."""
+```
+
+- **Only the process *(owner: "drop the instant part, keep the process")*.** `process` gets
+  everything as arguments and returns the report. It never reads `.env`, parses arguments,
+  prints, or picks where files go. Whoever calls it decides the paths.
+- **The standalone script becomes a thin shell over it.** The shared block (edited in
+  `template/`, copied by `sync_common.py`) gains `run_standalone(Config, Params, process)`:
+  `.env` → `Config`, the command line → `Params`, local paths as given, then `process`, then
+  the report printed as today. A kit then writes only `Config`, `Params` and `process`.
+- **Files are marked, not handled.** A `Params` field marked `file: input` is a file the kit
+  reads, `file: output` one it writes, and `file: output_dir` a folder it writes into.
+- **The light part.** `[tool.kit]` gains nothing new beyond what the builder needs to map
+  profile fields (see below). A kit imports its drivers lazily (the shared `need()`), so
+  importing its script is cheap.
+
+### How debox runs a kit *(call on the details)*
+
+- **One operation per kit: `toolkit.<kit>`.** For example `debox toolkit csvdoctor ...`, or
+  `s.toolkit.csvdoctor(...)` in a notebook. The `toolkit` plugin builds the handler from the
+  kit's interface:
+  - **params:** the kit's `Params` fields, checked like any debox `Params` (`INVALID_PARAMS`,
+    prompts, completion). Each `file: input` field becomes a `FileSource`, and each output
+    field a `FileTarget`.
+  - **config:** the kit's `Config`, filled from a vault profile (`profile=`) by field name.
+    `[tool.kit]` maps names that differ. Secret fields come from `vault.secret` and are never
+    recorded.
+  - **files:** storage resolves the inputs to read paths and gives the outputs paths in the
+    call's temp scope. After the call, storage moves the outputs into place (`FileTarget`).
+  - **tier:** S0 for a kit with no outputs (a check), S1 otherwise.
+  - **result:** the kit's report, as an `Item`, plus the files written.
+- **Where it runs.**
+  - In main, when every dependency is one main has: the standard library, `requests`,
+    `cryptography`, `defusedxml`, DuckDB and pyarrow.
+  - Otherwise in a runtime with the feature `toolkit[<kit>]`, which installs the kit's
+    dependencies and records that the runtime can run it. It is planned like any call.
+- **The catalog is light *(call)*.** `toolkit.list`, completion and `debox --help` read
+  `[tool.kit]` with `tomllib`. A kit's script is imported only when its operation is planned or
+  called: importing 183 scripts at start-up would be slow.
+- **A kit without the interface yet** is listed, but calling it fails with `KIT_NOT_READY` and
+  a hint to run it standalone (`uv run`). Kits get the interface in batches, the most used
+  first *(call)*. Until the checkout has the toolkit plugin, `runtimes install --kit` is
+  `KIT_NOT_READY` too (see "Settled when it was built (Task 14)").
+- **Pins.** Kits' dependencies are pinned like plugins' (option A): the builder adds them to
+  the locked set CI tests, for example as one dependency group per kit in the workspace.
+
+### The main notebook's kits *(owner)*
+
+- **Main adds `requests` and `cryptography`.** `re` is part of Python already.
+- **Then 76 kits need nothing more:** 61 use only the standard library, 5 use `requests`, 6 use
+  `cryptography` and 4 use DuckDB. The main notebook can call them with no install:
+  `s.toolkit.regextest(...)`, `s.toolkit.netpath(...)`.
+- **The others** (107 of 183) run in a runtime, after
+  `debox runtimes install NAME --kit fixedwidth` or automatically, as any call does.
+
+### Special file handling is a kit *(owner)*
+
+Internal file → internal file is native for archives (`files.unpack`, `files.pack`). Files that
+need special handling go through a kit, which is called like any processor, for example:
+- `csvdoctor`: repairs a broken CSV into clean UTF-8;
+- `filecrypt`: decrypts a file (its passphrase from a vault profile);
+- `fixedwidth`: turns a mainframe extract into CSV or Parquet, using a layout file;
+- `pdftools`: takes the tables out of a PDF;
+- `xmltable`, `jsonflatten`: turn XML or nested JSON into CSV;
+- `splitfile`: splits a big CSV.
+
+`debox toolkit csvdoctor landing in/orders.csv --to-scope clean` reads the input through
+storage, runs the process, and storage puts the repaired file in `clean`.
+
+### The toolkit plugin (`debox-toolkit`)
+
+- **Catalog operations, in main:** `list`, `show`, `bundle`, `verify`, `cache` and `doctor`,
+  ported from the old toolkit operations. `bundle` was `fetch` *(call: "fetch" now means
+  fetch_*)*.
+- **One operation per kit:** `toolkit.<kit>`, in main or in a runtime (see "How debox runs a
+  kit").
+- **Bundles.** `toolkit.bundle` downloads uv, Python and wheels to build zips for other
+  machines. That is its purpose, not a runtime install, so it isn't routed through
+  `storage.env_fetch` *(call)*.
+  - Its cache (`DEBOX_KIT_CACHE`) is `cache/` in the `toolkit` module scope.
+  - Zips go to `dist/` in that scope, or to a user scope through `storage.write_file`.
+  - Both stay under `DEBOX_HOME`.
+
+## Projects
+
+A project is a storage scope of kind `project` (see "Workspaces" and "Project boundary
+strength").
+
+### The project scaffold
+
+`storage.create --kind project` takes `ProjectConfig(python, dependencies, tasks, env, secrets,
+purpose, classification)`. It writes `pyproject.toml` (with `[tool.debox]` tasks, env and
+secrets), `.python-version`, `README.md`, `.gitignore`, `src/<package>/`, `inputs/`,
+`outputs/`, `notebooks/` and `tests/`, then runs `git init` with one first commit. Without git
+installed it fails with `NOT_INSTALLED` and a hint.
+
+**The template *(call on the contents)*** adds, so a project can lint, format, test and use
+git from day one:
+- **In `pyproject.toml`:**
+  - a `dev` dependency group: `ruff>=0.8,<1` and `pytest>=8,<10`;
+  - `[tool.ruff]` with debox's own settings (line length 100, rules `E F I B UP SIM`);
+  - `[tool.pytest.ini_options]` with `testpaths = ["tests"]`;
+  - default tasks under `[tool.debox.tasks]`: `lint = "ruff check ."`,
+    `format = "ruff format ."` and `test = "pytest"`. Tasks the owner passes in
+    `ProjectConfig.tasks` are added next to them, and win on a clash.
+- **`tests/`**, with one passing test for the package, so `test` succeeds from the start.
+
+`uv run` installs the `dev` group the first time a task runs, from the index, as projects
+always do. A project's environment never installs from the package store *(owner: strict
+separation)*.
+
+### Running tasks
+
+`storage.run SCOPE TASK` runs a `[tool.debox.tasks]` entry in the project's environment with
+its approved secrets. It records the exit code and fails with `TASK_FAILED` when the task
+does. Secrets the project asks for must be approved first (`SECRET_NOT_APPROVED`).
+
+### Storage as the Makefile
+
+| Operation | Tier | What it does |
+|---|---|---|
+| `storage.lint SCOPE [ARGS...]` | S0 | runs the project's `lint` task |
+| `storage.format SCOPE [--check]` | S1 | runs the `format` task; `--check` only reports (passes `--check` to the task) |
+| `storage.test SCOPE [ARGS...]` | S0 | runs the `test` task, extra arguments passed on (`-k name`) |
+| `storage.git SCOPE ARGS...` | S1 | runs git in the project's folder: `status`, `diff`, `log`, `add`, `commit`, `switch`, ... |
+| `storage.project_update SCOPE [--dry-run]` | S1 | adds the template's missing parts to an existing project |
+
+- **They are `storage.run` with a fixed task name.** They use the project's clean environment
+  and its approved secrets, record the exit code, and fail with `TASK_FAILED` like
+  `storage.run`.
+- **A missing task** (a project made before the template) fails with `TASK_NOT_FOUND`. The
+  hint shows the line to add, and names `debox storage project_update SCOPE`.
+- **Every one of them refuses a scope that is not a project** (`NOT_A_PROJECT`), a runtime
+  included.
+- **`storage.git`** runs the git on the machine, with debox's safe settings: the repository's
+  hooks and fsmonitor stay off, so a copied-in project can't make debox run a command hidden
+  in `.git/config` *(call)*.
+  - The first argument must be a git command, not an option, so a call can't switch hooks
+    back on with `-c`.
+  - `push` and `pull` use the owner's own git setup (credential helper, SSH keys). debox
+    stores no git credentials.
+  - Without git installed, it fails with `NOT_INSTALLED` and a hint, as project creation does.
+- **`storage.project_update`** adds only what is missing: the `dev` group, the ruff and pytest
+  settings, the default tasks and `tests/`. It never changes a line the project already has,
+  and `--dry-run` lists what it would add. It commits nothing; the owner reviews the change
+  with `storage.git SCOPE diff`.
+
+### Project QoL
+
+- Scope names complete in the shell, `@last` works, and `--json` everywhere.
+- In a terminal, `debox storage run SCOPE` with no task asks which task to run, and lists the
+  default ones.
+- `debox doctor` reports projects whose template is missing parts, with the `project_update`
+  command.
+
+## Pipeline (`debox-pipeline`)
+
+### What a pipeline is
+
+- **Its job: helping with data *(owner)*.** A pipeline chains processors (module operations
+  and kits) in a saved, reviewable document, and shapes the data between steps. It reaches
+  sources and files only through those processors.
+- **A catalog of DAGs, run by hand *(owner)*.** A pipeline is a DAG of steps (handles give
+  fan-in, fan-out and joins). Saved pipelines are kept in the catalog and run when the owner
+  runs them: `debox pipeline run NAME`, or `p.run()` in a notebook. There is no scheduler.
+- **Two faces of one library.** Direct functions in `debox.pipeline`: each takes an Arrow
+  table, or several for `join`/`union`, and returns an Arrow table; check functions return
+  findings instead. Saved pipelines are built from the same steps.
+- **Three ways to build one pipeline**, all saving the same document:
+  ```python
+  Pipeline("orders_daily", [source(...), trim(), map({...}), write("sales.orders")])  # list
+  Pipeline("orders_daily").source(...).trim().map({...}).write("sales.orders")        # chain
+  o = p.source(...); c = p.source(...); p.write(p.join(o, c, on="ID"), "x.y")          # handles
+  ```
+  In the list and chain forms each step takes the previous step's output. Handles allow
+  fan-in, fan-out and joins.
+- **`p.dry_run(rows=1000)`** reads at most `rows` from each source and runs every step. It
+  computes variables and evaluates checks and contracts, and writes nothing. For each step it
+  reports the row count, output columns and types, 5 sample rows, timing, and check or
+  contract findings.
+- **`p.save()`** stores the pipeline in the catalog as an immutable revision.
+  `pipeline.load(name, rev=None)` returns it. `p.run(**vars)` executes it; the CLI is
+  `debox pipeline run NAME [--var k=v] [--dry-run]`. `pipeline.list()` and
+  `pipeline.show(name)` list and show pipelines; `show` renders the step graph as text.
+- **A saved pipeline is self-contained.** It reruns from any notebook or the CLI with only
+  debox, the lakes it names and the vault profiles it names.
+
+### Locality (decided by the owner)
+
+**A pipeline is strictly local.** Only the source steps (`source`, `api`) reach a database or
+other external system, to bring data in, through their processors. Every other step runs in
+the pipeline's own process, in DuckDB or Python, and nothing else leaves the machine.
+- **Slices and variables live only inside the pipeline**, in DuckDB and Python. They never
+  reach a source query.
+- **A source's binds are saved constants or `p.run(...)` overrides**, scalars bound by the
+  driver, never slices.
+- **Narrowing a pull** uses a scalar bind (`updated_at > :since`), and the pipeline filters
+  further locally.
+
+### Approaches considered (what a saved pipeline is)
+
+1. **A declarative document: JSON steps with safe expressions.** *Chosen by the owner*,
+   provided the function coverage is wide. It is truly self-contained, diffable and safe to
+   load, and a dry run can show every step.
+2. **Saved Python (pickles or generated modules).** *Rejected:* it breaks when libraries
+   change, can run anything when loaded, and silently captures notebook state.
+3. **Declarative plus a `python` step naming a function in a project package.** *Deferred:* a
+   possible later addition if the `sql` step proves too narrow. It ties a pipeline to one
+   project's environment.
+
+### The pipeline document
+
+- JSON with `{"schema_version": 1, "name", "description", "vars": {...}, "steps": [{"id",
+  "op", "inputs": [ids], "args": {...}}]}`. Step ids are generated (`s1`, `s2`, ...) unless
+  the user names them. It may name the runtime it runs in (see "Each pipeline's own
+  runtime").
+- The document is validated when saved and when loaded. It must be acyclic, every input must
+  exist, every op must be known, and every expression must compile.
+- **The catalog.** Revision files are `<name>.<rev12>.json` in the `pipeline` scope, written
+  with exclusive create and never changed, where the revision is the sha256 of the canonical
+  JSON. `PipelineCatalog` indexes documents, revisions and the run index. Renaming, archiving
+  and superseding a pipeline go through the artifact registry, as for every other kind.
+- **Source queries.** A `source` step with inline SQL stores the SQL text and its sha256, plus
+  the vault profile name, never credentials. A step that names a saved query gets its SQL at
+  plan time from `ask query.text(name, rev)`, and the SQL goes into the child's params.
+
+### Expressions
+
+- The old DSL (`src/debox/mapping/dsl.py` in the old code) is ported to
+  `debox_pipeline/dsl.py` and keeps its approach: expressions are parsed with `ast`, only
+  allowed nodes and functions pass, and the output is DuckDB SQL. Nothing is ever `eval`'d.
+- Its functions grow from 10 to a wide allow-list covering:
+  - **strings:** trim, upper, lower, pad, replace, regexp extract and replace, split, concat,
+    length, and slice (`slice(col, start, end)`, also on lists);
+  - **numbers:** round, floor, ceil, abs, safe divide, power, sqrt, log, exp;
+  - **dates:** parse, format, truncate, add, diff, extract;
+  - **conditions:** `case`/`when`, `coalesce`, `nullif`, `in`, `between`;
+  - **hashing:** md5, sha256;
+  - **JSON:** `json_get`, `to_json`, `parse_json`;
+  - **lists:** contains, length, distinct, slice.
+- **Variables** are referenced as `:name`. Scalars are bound as DuckDB parameters. Lists and
+  slice tables are Parquet files used as subqueries (see "Execution"). Values are never pasted
+  into SQL. The dry run shows each variable's value, with lists truncated to 20 items and a
+  count.
+
+### Step catalogue
+
+Every step is also a direct function.
+
+| Group | Steps |
+|---|---|
+| Sources | `source(profile, query \| saved_query, binds)` (through `db.fetch_all`), `api(profile, ...)` (through `httpapi.fetch_all`), `file(scope, path, format)`, `lake(table, version=None)` (through `dataset.fetch_all`) |
+| Columns | `select`, `drop`, `rename`, `map`/`add` (expressions), `cast`, `reorder` |
+| Cleaning | `trim` (all text or named columns), `blank_to_null`, `fill_null`, `standardize_case`, `dedupe(keys, keep="first"\|"last", order_by)`, `drop_empty_rows` |
+| Rows | `filter(expr)`, `sort`, `limit`, `top_n(n, by, per=keys)`, `sample` |
+| Combining | `join(left, right, on, how=inner\|left\|full\|anti\|semi)`, `union(by_name=True)`, `lookup(column, table or inline mapping, on_missing=error\|null)` |
+| Shape | `group_by(keys).agg(...)` with `rollup=True` / `cube=True` / `grouping_sets=[...]` and a `level` column, `pivot`, `unpivot`, `explode(list column)` |
+| Analytics | `window` with `row_number`, `rank`, `dense_rank`, `lag`/`lead`, `first`/`last`, cumulative `sum`/`count`/`min`/`max`/`product`, moving average; `ratio_to_total(col, per)`; `pct_change(col, order_by, per)`; geometric mean (`geomean`), compound growth (`cagr`) |
+| JSON | `json_flatten(col, prefix)`, `json_explode(col, path)` |
+| XML | `xml_get(col, path)`, `xml_explode(col, path, fields)`: parsed in Python with `defusedxml`; paths are an XPath subset (element steps, `//`, `@attr`, `text()`) |
+| Escape hatch | `sql("select ... from input")`; inputs are visible as views by step id; only one `SELECT` statement is allowed, using the old statement-type check |
+| Checks | the ten rules (see "Quality rules"), each `level="error"\|"warn"` (an error stops the run) |
+| Slices and variables | `slice(name, from_=step or table, where=expr, columns=[...], offset=, length=, distinct=True)`: an operation that cuts rows and columns out of its input and **stores the result under `name`, not in the step chain**. One column gives a variable: a distinct list (the usual case, for example the customer ids touched today) or a scalar. Later steps use it as `filter("id IN :ids")`, or `:ids` in a `sql` step. A list compiles to a subquery over its Parquet file, and a scalar to a bound parameter. Several columns give a temporary table, visible by `name` to later `sql`, `join` and `lookup` steps for the rest of the run. `var(name, value)` sets a constant. Any variable can be overridden with `p.run(name=value)` |
+| Writes | `write(table, mode=append\|overwrite\|merge, keys=...)` through `dataset.write`; `merge` is a Delta upsert by keys |
+
+### Execution
+
+- A run plans the steps in topological order. DuckDB-only stretches are compiled into SQL over
+  views of their inputs and run in one sandboxed in-memory DuckDB per run. Sources, XML steps
+  and writes run as their own operations through the Dispatcher (sources and writes as the
+  planned children of the run, in the pipeline's runtime).
+- **Nothing is held in memory between steps (decided by the owner).** Every step's output
+  (tables, slices, list variables) is written to a Parquet file in the run's folder,
+  `runs/<run_id>/<step-id>.parquet` in the `pipeline` scope. Memory holds only references:
+  path, schema, row count and classification.
+  - **DuckDB steps** read their inputs with `read_parquet` and write with `COPY ... TO`, so
+    DuckDB streams and spills to its `temp_directory` instead of loading everything. The run
+    folder is added to the sandbox's allowed directories.
+  - **Python steps** (XML) read and write in record batches, through a pyarrow dataset scanner
+    and a Parquet writer, never a whole table.
+  - **Sources** write their Parquet as they stream.
+  - **Writes** read the step's Parquet into `dataset.write`, as a dataset or stream rather
+    than one Arrow table.
+  - **List variables are Parquet files too.** They are used as a subquery, not a bound
+    parameter: `customer_id IN :ids` compiles to `IN (SELECT v FROM read_parquet(<file>))`.
+    Only scalars (constants, `p.run` overrides, one-value slices) are bound as parameters.
+  - **The run folder** is deleted after a successful run. After a failure it is kept for
+    inspection, and the report names the run id. Folders older than `keep_failed_days` (7) are
+    pruned when the next run starts *(call)*. A dry run uses its own run folder, deleted when
+    it ends: it is planned without write access to the `pipeline` scope, so that folder is in
+    the call's temp scope.
+  - **Direct functions** (`pipeline.trim(table)`) still take and return Arrow tables, because
+    the caller passed one in.
+- A run report lists each step's row count, timing and findings, plus each write's table and
+  new Delta version. It is recorded in run history like any operation. Dry runs are labelled
+  `dry_run` and never counted as real runs.
+- **Writes in a run are not atomic across tables.** A failure stops later steps, and the report
+  says which writes committed. *Call: Delta has no multi-table transaction; the report is
+  honest instead.*
+
+### Classification, sources and limits *(calls, from the builder check)*
+
+- **The strictest classification travels with the data.** Every step's output carries the
+  strictest classification of its inputs, including DuckDB, XML, join, union and slice steps.
+  `dataset.write` then refuses a write into a lake below that level. A saved pipeline cannot
+  store `allow_classification`: overriding it needs `p.run(allow_classification=...)` each
+  time, so a saved document never loosens a guard on its own.
+- **File sources are a storage scope plus a relative path** (`file(scope="inputs",
+  path="2026/rates.csv")`), resolved and checked when the step runs. They never depend on the
+  working directory.
+- **A truncated source fails the run** (`SOURCE_TRUNCATED`) unless that step sets `max_rows`
+  itself. Otherwise an overwrite or merge could silently commit partial data. The dry run's
+  own sampling cap is exempt.
+
+### Running a pipeline: `pipeline.run`
+
+`pipeline.run(name, rev=None, vars={}, dry_run=False)` is a runtime operation. Its `plan()`
+walks the saved document, which names everything:
+
+| Step | Plans |
+|---|---|
+| `source(profile, query \| saved_query, binds)` | profile; `child db.fetch_all`. A saved query's SQL comes from `ask query.text(name, rev)` and goes into the child's params. |
+| `api(...)` source | profile; `child httpapi.fetch_all` |
+| lake read | `child dataset.fetch_all` |
+| `write(table, mode)` | `child dataset.write`, without a write answer when `dry_run` |
+| run folder | `ask storage.path(pipeline, runs/<run_id>, write=not dry_run)` as pipeline |
+| lookups in expressions | `ask lookups.get` |
+| bookkeeping | `defer pipeline.record_run(...)`, `defer artifacts.link(type=produced_by, ...)` |
+
+- **Every read and write goes through the `dataset.*` and `storage.*` gates,** as the planned
+  children, answers and deferred writes above.
+- **Its own runtime, one ticket *(owner)*.** The whole pipeline runs in one runtime with one
+  ticket. Anything the document doesn't name is `NOT_GRANTED`: a pipeline can't reach a
+  profile, table or file that isn't in its saved document.
+- **A dry run writes nothing by construction:** it is planned without write answers or
+  deferred writes.
+
+### Each pipeline's own runtime *(owner)*
+
+Each pipeline has its own runtime, named `pipeline-<name>`.
+- **What it holds:** exactly the features its saved document needs. The planner knows them,
+  because the document names every source, profile and step.
+- **Why its own:** a change to `default`, or to another pipeline, never changes what a
+  pipeline runs with. A pipeline keeps the libraries it was built with until its document
+  changes, so a rerun next month uses what the last run used *(call on the reasons)*.
+- **When it is built:** on the first run, or ahead of time with `debox pipeline prepare NAME`
+  *(call)*, so the first run doesn't wait for the install. A dry run uses the same runtime, so
+  it tests what the real run will use.
+- **When it changes:** a new revision that needs other features updates it before the next
+  run (`env_add` / `env_remove`), waiting for running calls as any change does. A revision
+  that needs the same features leaves it alone.
+- **Nothing else uses it.** Selection skips pipeline runtimes, and a pipeline never uses
+  `default`. Two runs of the same pipeline may share it at the same time.
+- **Its features must install together.** There is no `auto-*` fallback, because one pipeline
+  is one ticket in one runtime. With pins from the lock, a clash is known in advance (two
+  features declared in `[tool.uv] conflicts`), so `pipeline.save` refuses it with
+  `ENV_CONFLICT`, naming the features, before anything runs.
+- **The document may name another runtime instead** (`runtime = "erp-legacy"`, one made by
+  hand), as long as it has every feature the plan needs *(call)*.
+- **Expiry and cleanup.** An expired pipeline runtime is rebuilt before the next run, as
+  `default` is, because nothing else may run the pipeline. `runtimes gc` removes the runtime
+  of a pipeline that no longer exists (an archived pipeline keeps its runtime).
+- **Cost.** One environment per pipeline. uv links files from its cache, so each one costs
+  little disk, but the first build of each takes time.
+
+### Direct pipeline functions *(owner)*
+
+Direct functions (`pipeline.trim(table)`, `pipeline.map(table, {...})` and the like) run in the
+main notebook. They only shape data the notebook already holds, with DuckDB, pyarrow and
+defusedxml, all in main (defusedxml is pure Python). No process starts per call. Their DuckDB
+code lives in the plugin's `types/`, imported lazily. Saved pipelines still run in their own
+runtime.
+
+### Config, operations and artifacts
+
+- **Feature.** `pipeline`: pyarrow, duckdb, and defusedxml for the XML steps.
+- **Config.** `PipelineConfig(dry_run_rows=1000, keep_failed_days=7)`.
+- **Storage.** `PipelineCatalog` holds documents, revisions and the run index. The `pipeline`
+  scope holds documents and the `runs/<run_id>/` folders.
+- **Artifacts.** Pipelines are artifacts, and runs link to them with `produced_by`.
+- **In main:**
+  - `save`, which validates the document and its DSL expressions (plain Python);
+  - `load`, `list`, `show` (the step graph as text) and `diff`;
+  - `prepare(name, rev=None, dry_run=False)` (S1): builds or updates the pipeline's own
+    runtime for that revision, through `runtimes` (and so through storage), so the first run
+    doesn't wait for an install. `dry_run` lists what it would install;
+  - `record_run`: hidden, the deferred target that writes the run index;
+  - the direct functions.
+- **In a runtime:** `run`.
+
+## Backup (`debox-backup`)
+
+- **Everything runs in main.**
+- **Config.** `BackupConfig(dir="~/.debox-backups", keep_last=10)`.
+- **Operations:** `create(dry_run=False)`, `list`, `restore(name, dry_run=False)`, and
+  `prune`, which keeps `keep_last`.
+- **What a backup holds.** One tenant folder:
+  - catalogs are copied with SQLite's backup API, which is safe while they are open;
+  - keyring entries are exported encrypted through `vault.export` (child);
+  - runtime scopes, the package store, temp scopes and `temp/` are skipped. They are
+    rebuildable or throwaway, and each `runtime.toml` is kept *(call)*.
+- The old backup operations are the reference for the rest
+  (`git show dc3289409f21:<path>`).
+
+## Quality of life
+
+Every operation meets the QoL baseline of `AGENTS.md`: errors say how to fix them (`hint`,
+close-name suggestions), optional things have defaults, missing params are prompted for in a
+terminal, `--json` everywhere, shell completion, `@last` / `@last-run`, notebook niceties
+(`_repr_html_`, `to_arrow()`, real signatures), `dry_run=True` for multi-item changes, and
+`debox doctor`. Reviews flag missing QoL as a finding. Where this design spells it out:
+- runtimes: progress lines, completion, `@last`, `explain`, and fix lines quoted to paste
+  into the usual shells ("Choosing a runtime", "Settled when it was built (Task 15a)",
+  "(Task 16a)", "(Task 16b)");
+- data: the cursor prompt in the CLI, the `to_name` prompt and the big-copy prompt ("The
+  fetch verbs work like a DB-API cursor", "Writing files (`FileTarget`)", "Files from outside
+  debox");
+- projects: "Project QoL".
+
+## Doctor
+
+`debox doctor` runs the doctors and lists each finding with the command that fixes it. It
+exits 5 when it finds anything.
+- **`storage.doctor`:** temp scopes that could not be removed, each with the fix for its
+  problem (see "Temp scopes").
+- **`runtimes.doctor`:** each runtime's first problem (half-removed, expired, unused, broken,
+  stale, unpinned packages) and the store's size (see "Settled when it was built (Task 16b)").
+- **Projects** whose template is missing parts, with the `project_update` command.
+
+Modules that keep records also have their own doctor operation: `artifacts.doctor` (broken
+links, and missing registrations, which it re-registers), `dataset.doctor` (catalog and
+artifact drift, `CONTRACT_ORPHAN`, the Delta checks) and `toolkit.doctor`.
+
+## Tests
+
+- **Layout.** `tests/unit/<module>/` mirrors `src/debox/<module>/`, and `tests/unit/core/`
+  covers the core packages. Integration tests live in `tests/integration/`, marked
+  `integration` plus the engine marker. A plugin's tests live in `plugins/<name>/tests/`. The
+  end-to-end tests live in `tests/e2e/`, marked `e2e`.
+- **Unit tests need no network, no database and no driver:** they inject fake adapters or fake
+  drivers and use a temporary `DEBOX_HOME` (the root `conftest.py` gives every test one).
+- **Plugins.** A plugin's unit tests run in-process through an **inline executor**: the same
+  planner, ticket, stand-ins and effects, with no process and no uv *(call)*. Tests exercise
+  the ticket path, and still use fake drivers, no network and a temporary `DEBOX_HOME`. The
+  inline executor names no runtime in a report (see "Settled when it was built (Task 15b)").
+- **One end-to-end test** builds a real runtime with uv, offline, from a test plugin with no
+  outside dependencies. It runs a call, and checks the result, the run history, the effects
+  and that no `DEBOX_*` variable reached the worker. It runs in CI (see "Settled when it was
+  built (Task 16b)").
+- **Failure paths:**
+  - a child call not in the ticket gives `NOT_GRANTED`;
+  - a second envelope for a ticket is refused;
+  - a crashed worker gives `RUNTIME_CRASHED`;
+  - a conflict creates an `auto-*` runtime;
+  - offline gives `PACKAGES_UNAVAILABLE`;
+  - a project refuses environment operations, and a runtime refuses project operations;
+  - a cursor's next-batch request can't reach anything the ticket didn't grant;
+  - an idle cursor closes, and its effects are applied;
+  - a session's sweep discards a gone session's temp scopes, and leaves an open session's
+    alone;
+  - no secret appears in output, errors, run history, the envelope or any file in the temp
+    scope.
+- **Projects.**
+  - A new project's `lint`, `format --check` and `test` pass straight away (an integration
+    test that needs uv and the index, marked as such). Unit tests check the generated files.
+  - `project_update` adds what is missing, keeps everything that is there, and writes nothing
+    with `--dry-run`.
+  - `storage.git` refuses an option as the first argument, and runs with hooks off.
+  - Every Makefile operation refuses a scope that is not a project (`NOT_A_PROJECT`), a
+    runtime included.
+- **`scripts/affected_tests.py`** reads `git diff --name-only <base>`:
+  - a file in `src/debox/<module>/` or `tests/unit/<module>/` selects that module's test
+    folder;
+  - `plugins/<name>/...` selects `plugins/<name>/tests`;
+  - a file in `core`, `runtime` or `contracts` selects every unit test and every plugin's
+    tests;
+  - a `runtimes` or `storage` change also selects the end-to-end test;
+  - docs only selects none.
+- **`scripts/architecture.py`** also walks `plugins/*/src/` and checks the plugin rules (see
+  "Import boundary").
+- **CI runs the full suite on every PR**, the end-to-end job included. Locally, run only the
+  affected tests (`-m "not integration and not e2e"`); `pytest -m e2e` runs on its own.
+
+## Build order
+
+The plan in `docs/superpowers/plans/` holds the tasks. Phases 1–3 went through
+`rewrite/foundation`; from Phase 4 on, each phase is PRs into `main`.
+
+1. **Core** *(built)*: catalog, config, params, tenant, ids, runtime (typed params, child
+   dispatch, archived refusal), contracts, tenant catalog and commands, sessions, CLI and
+   facade generation, `affected_tests.py`, and the import-boundary test.
+2. **Storage and workspaces** *(built)*: scopes, module scopes, owner checks, lakes, projects
+   with secret approval, file and Parquet writes, trash, and both Jupyter launchers.
+3. **Runs and artifacts** *(built)*.
+4. **Runtimes** *(built)*: the workspace and plugin layout (the uv workspace, the `plugins/`
+   template, a test plugin, the architecture checker and `affected_tests.py` for plugins, CI,
+   the plugin authoring README); the core (`runs_in`, the `plan()` hook and the planner, the
+   `Ticket` and `RuntimeResult` contracts, the `Executor` protocol in the Dispatcher, the inline
+   executor, and the shared `FetchHandler`, `FileSource`, `FileTarget`, the format options,
+   `FetchConfig` and the planner helpers); the worker (stdin and stdout, the stand-ins,
+   buffered runs, Arrow IPC values and cursors); storage (the `runtime`, `store` and `temp`
+   kinds, the environment operations, the session sweep and the separation from projects);
+   and the `runtimes` module (catalog, selection, auto install and create, runtimes made by
+   hand, expiry, effects, run recording, operations and QoL, and the end-to-end test).
+   `toolkit[<kit>]` features work once the toolkit phase gives kits their interface, and
+   pipeline runtimes once the pipeline phase builds `pipeline.run` and `pipeline.prepare`.
+5. **Vault:** profiles, keyring per tenant, connector configs, environments.
+6. **Dataset plugin:** lake tables, SQL, quality rules, profile, reconcile, notes and
+   contracts.
+7. **Files and fetchers:** files, db, query, lookups, httpapi, transfer, mail.
+8. **Toolkit, kits, projects and backup.**
+9. **Pipeline:** a catalog of DAGs run by hand, each in its own runtime.
+10. **Finish:** README and docs, measurements, and the full review loop.
+
+From Phase 5 on, every module beyond the managing ones is built as a plugin, and each kit's
+interface is built, to the shape of "Plugins and processors" and "Toolkit and kits".
+
+## Decided by the owner
+
+The owner's decisions are marked *(owner)* where they apply. These three were recorded as
+standalone decisions:
+- **Pins: A, the repository's `uv.lock`** (see "Pins"). The alternative, a fresh resolution
+  from the index for each runtime, was turned down: its combinations are untested, and clashes
+  would show up only at install time.
+- **Direct pipeline functions run in the main notebook.** For example `pipeline.trim(table)` or
+  `pipeline.map(table, {...})`. They only shape data the notebook already holds, and they need
+  only DuckDB, pyarrow and defusedxml, so main adds defusedxml (pure Python). No process start
+  per call. Saved pipelines still run in their own runtime.
+- **Outside files: copy by default, move only when asked, no links** (see "Files from outside
+  debox").
+
+## Left to the builder
+
+- Exact `Params` field names beyond those named here. For ported operations, follow the old
+  code.
+- Error codes beyond those named here, and which old error codes are kept. New ones follow the
+  `AGENTS.md` rules.
+- The CLI help layout, and the pipeline's CLI flag spelling.
+- Whether facades are generated or thin hand-written wrappers, checked against `Params` by a
+  test.
+- How much of each module's earlier code and tests is reused as a starting point.
+- Which operations of each plugin run in main, following the rule under "What runs where".
+- Whether a warm worker pool is worth it: measure start-up time first (a cold `db.fetch_all`
+  with pyarrow and the driver imported, and a `files.fetch_all` of a small CSV) and keep the
+  numbers.
+- How `dataset.fetch_*(sql=...)` builds its views over many lakes: as on main.
+- File formats and format options beyond those named.
+- How a kit with several input or output fields names them as debox params, and how
+  `[tool.kit]` maps profile fields to `Config` fields.
+- The order in which kits get the interface (the most used first).
+- Whether to rename `StorageConfig.max_unpack_bytes` to `max_copy_bytes`.
+- The pipeline's exact allow-list spelling, as long as it covers the groups in "Expressions";
+  the report layout; how DuckDB stretches are fused; and whether `Pipeline` steps and direct
+  functions share one implementation (they should).
+- The project template's exact sample test and its file name, and the version bounds of ruff
+  and pytest at build time (lower bound and a cap on the next major, as every dependency).
+
+Decided during the build (these were left to the builder, and are now settled):
+- **The framing on stdin and stdout:** see "The worker: running one ticket", "The channel".
+- **How wheels are named and grouped in the store:** see "Runtime scopes and the package
+  store" (the wheels keep their own file names; `store.toml` records each one).
+- **The lock that keeps a runtime from changing during a call:** see "Settled when it was
+  built (Task 15a)": a gate and one use file per holder, built from exclusive OS locks.
