@@ -34,6 +34,7 @@ TOO_LONG = re.compile(
 UNAVAILABLE = re.compile(
     r"(?i)not found in the provided package locations|not found in the cache|"
     r"not found in the package registry|network was disabled|there is no version of|"
+    r"there are no versions of|"
     r"failed to fetch|failed to download|error sending request|request failed after|"
     r"dns error|tcp connect error|connection refused|timed out|could not connect|"
     r"no matching distribution|could not find a version that satisfies|proxyerror|"

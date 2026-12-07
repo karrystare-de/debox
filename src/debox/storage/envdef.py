@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import difflib
 import os
+import platform
 import re
+import sys
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -290,11 +292,22 @@ def requirements(feats: Mapping[str, Feature], packages: Sequence[str]) -> list[
     return ["debox", *(f.requirement for f in feats.values()), *packages]
 
 
+def this_system() -> str:
+    """The PEP 508 marker of main's Python, which the store's wheels are resolved for (the
+    fetch compiles with `--python sys.executable`)."""
+    return (
+        f"sys_platform == {sys.platform!r} and platform_machine == {platform.machine()!r} "
+        f"and implementation_name == {sys.implementation.name!r}"
+    )
+
+
 def pyproject_text(
     scope: str, ck: Path, deps: Sequence[str], feats: Iterable[Feature], pins: Sequence[str]
 ) -> str:
     """The runtime's generated project: nothing to build itself (`package = false`), debox
-    and its plugins from the checkout, and the lock's versions as constraints."""
+    and its plugins from the checkout, and the lock's versions as constraints. It locks for
+    this system only (`environments`): the store holds this system's wheels, so a package
+    only another system needs (`tzdata ; sys_platform == 'win32'` on Linux) is not there."""
     lines = [
         "# Written by debox from runtime.toml; debox runtimes reset writes it again.",
         "[project]",
@@ -307,6 +320,7 @@ def pyproject_text(
         "",
         "[tool.uv]",
         "package = false",
+        f"environments = [{toml_str(this_system())}]",
         "constraint-dependencies = [",
         *(f"    {toml_str(p)}," for p in pins),
         "]",

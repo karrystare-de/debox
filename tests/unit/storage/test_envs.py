@@ -3,17 +3,21 @@ records every call and answers as uv would, from a tiny index of fake wheels."""
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import errno
 import hashlib
+import inspect
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import tomllib
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -976,3 +980,148 @@ def test_failed_plugin_tests_say_where_their_output_is(d, uv, runs, monkeypatch)
     assert "FAILED test_x.py::test_y" in kept
     seen = kept + repr(res.to_dict()) + e.message + e.hint + "".join(runs.seen)
     assert "s3cret" not in seen and "alice:" not in seen
+
+
+# -- the whole-PR review of 1daf3bf -------------------------------------------------------------
+
+# uv 0.13's words when a lock needs a package the store does not hold for any version
+NO_VERSIONS = """error: No solution found when resolving dependencies
+  cause: Because there are no versions of tzdata{sys_platform == 'win32'} and debox==0.1.0 \
+depends on tzdata{sys_platform == 'win32'}, we can conclude that debox==0.1.0 cannot be used.
+         And because your project depends on debox, we can conclude that your project's \
+requirements are unsatisfiable.
+"""
+THIS_SYSTEM = (
+    f"sys_platform == {sys.platform!r} and platform_machine == {platform.machine()!r} "
+    f"and implementation_name == {sys.implementation.name!r}"
+)
+
+
+def test_generated_project_locks_for_this_system_only(d, uv):
+    """The store holds this system's wheels only (the compile resolves for main's Python),
+    so the runtime's lock may not ask for another system's: `environments` says which."""
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    project = tomllib.loads((root() / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["tool"]["uv"]["environments"] == [THIS_SYSTEM]
+
+
+def test_no_versions_at_all_maps_packages_unavailable():
+    e = uvmod.failure(UvResult(1, NO_VERSIONS), what="sync", runtime="runtimes/default")
+    assert e.code == "PACKAGES_UNAVAILABLE" and "tzdata" in e.message
+
+
+# -- a real uv, offline, against wheels made by hand ----------------------------------------
+
+UV_EXE = shutil.which("uv")
+OTHER_SYSTEM = "win32" if sys.platform == "linux" else "linux"
+WHEEL_TAGS = "Wheel-Version: 1.0\nGenerator: tests\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+
+
+def make_wheel(
+    folder: Path,
+    name: str,
+    version: str,
+    requires: Sequence[str] = (),
+    files: Mapping[str, str] | None = None,
+) -> Path:
+    """A pure-Python wheel written by hand: no build tool, no index."""
+    info = f"{name}-{version}.dist-info"
+    meta = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    meta += "".join(f"Requires-Dist: {r}\n" for r in requires)
+    content = {**(files or {f"{name}/__init__.py": ""}), f"{info}/METADATA": meta}
+    content[f"{info}/WHEEL"] = WHEEL_TAGS
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{name}-{version}-py3-none-any.whl"
+    record = []
+    with zipfile.ZipFile(path, "w") as z:
+        for arc, text in content.items():
+            data = text.encode("utf-8")
+            z.writestr(arc, data)
+            sha = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+            record.append(f"{arc},sha256={sha},{len(data)}")
+        z.writestr(f"{info}/RECORD", "\n".join([*record, f"{info}/RECORD,,"]) + "\n")
+    return path
+
+
+# An in-tree build backend just big enough for an editable install (PEP 517 and PEP 660):
+# the fake checkout's debox builds offline with it, as the real one does with hatchling.
+EDITABLE_HOOKS = r"""
+def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    src = Path(__file__).resolve().parent / "src"
+    pth = {"debox.pth": f"{src}\n"}
+    return make_wheel(Path(wheel_directory), "debox", "0.0.0", ["pkga"], pth).name
+
+
+build_wheel = build_editable
+
+
+def build_sdist(sdist_directory, config_settings=None):
+    raise NotImplementedError("editable installs only")
+"""
+
+
+def fake_checkout(tmp_path: Path) -> tuple[Path, Path]:
+    """A checkout whose debox needs `pkga`, which needs `pkgc`, and `pkgb` on another system
+    only; its uv.lock is made by the real uv from a folder holding all three. Returns the
+    checkout and that folder."""
+    index, ck = tmp_path / "index", tmp_path / "checkout"
+    make_wheel(index, "pkga", "1.0", [f"pkgb ; sys_platform == '{OTHER_SYSTEM}'", "pkgc"])
+    make_wheel(index, "pkgb", "1.0")
+    make_wheel(index, "pkgc", "1.0")
+    (ck / "src").mkdir(parents=True)
+    (ck / "pyproject.toml").write_text(
+        '[project]\nname = "debox"\nversion = "0.0.0"\nrequires-python = ">=3.12,<3.13"\n'
+        'dependencies = ["pkga"]\n\n[build-system]\nrequires = []\n'
+        'build-backend = "backend"\nbackend-path = ["."]\n',
+        encoding="utf-8",
+    )
+    backend = "\n".join(
+        [
+            "from __future__ import annotations\n",
+            "import base64\nimport hashlib\nimport zipfile",
+            "from collections.abc import Mapping, Sequence\nfrom pathlib import Path\n",
+            f"WHEEL_TAGS = {WHEEL_TAGS!r}\n",
+            inspect.getsource(make_wheel),
+            EDITABLE_HOOKS,
+        ]
+    )
+    (ck / "backend.py").write_text(backend, encoding="utf-8")
+    env = {**os.environ, "UV_CACHE_DIR": str(tmp_path / "uv-cache"), "UV_NO_CONFIG": "1"}
+    subprocess.run(
+        [UV_EXE, "lock", "--offline", "--no-index", "--find-links", str(index)]
+        + ["--python", sys.executable, "--no-python-downloads", "--project", str(ck)],
+        cwd=ck,
+        env=env,
+        capture_output=True,
+        check=True,
+        timeout=120,
+    )
+    return ck, index
+
+
+@pytest.mark.skipif(UV_EXE is None, reason="needs uv on PATH")
+def test_runtime_builds_offline_with_real_uv(tmp_path, monkeypatch):
+    """The store holds what the compile resolved for this system (pkga, pkgc), never pkgb,
+    which only another system needs: the runtime still builds, offline."""
+    ck, index = fake_checkout(tmp_path)
+    monkeypatch.setattr(envs, "checkout", lambda start=None: ck)
+    service.create(debox_home(), "acme")
+    disp = Dispatcher(resolve_tenant(debox_home(), "acme"), {}, NullRunStore())
+    disp.register(MODULE)
+    disp.register(maker("runtimes"))
+    try:
+        make_envs(disp)
+        (store_root() / "wheels").mkdir()
+        for name in ("pkga-1.0-py3-none-any.whl", "pkgc-1.0-py3-none-any.whl"):
+            shutil.copy2(index / name, store_root() / "wheels" / name)
+        got = ok(rt(disp, "env_add", scope=DEV))  # never built: built as it is (uv sync)
+        assert got["fetched"] == 0
+        ok(rt(disp, "env_add", scope=DEV, packages=["pkgc==1.0"]))  # uv add
+    finally:
+        disp.close()
+    installed = {p.name for p in root().glob(".venv/**/*.dist-info")}
+    assert {"pkga-1.0.dist-info", "pkgc-1.0.dist-info", "debox-0.0.0.dist-info"} <= installed
+    assert not any(n.startswith("pkgb-") for n in installed)
+    assert read_runtime_toml(root() / "runtime.toml").built_at is not None
+    assert users() == {"pkga-1.0-py3-none-any.whl": [DEV], "pkgc-1.0-py3-none-any.whl": [DEV]}
