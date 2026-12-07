@@ -1029,21 +1029,31 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
 - **The order of a remove.** `default` is refused first (`DEFAULT_RESET_ONLY`, from the
   `default` config), then an unknown name (`RUNTIME_NOT_FOUND`, before any lock, so a typo
   leaves no lock folder). Then, under the change lock: drain (`RUNTIME_BUSY` after
-  `busy_wait_s`; nothing is stopped or killed), `storage.trash` as owner (store users and test
-  logs with it), the runtime's active artifact (`artifacts.remove`; archived ones stay, as
-  history), and the catalog row last. Storage refusing the trash leaves the runtime as it was
-  (storage puts back what it moved); anything that fails after it, or a stop that may have
-  come after it, leaves the row `broken` with the code, and its hint says to run the remove
-  again, which finds the scope in the trash already (`SCOPE_NOT_FOUND` is no error then) and
-  finishes. Last, with the change lock released, the lock folder goes (`locks.remove`: it
-  takes the change lock again and deletes the files nobody holds); one another process holds
-  stays, with the reason logged on `debox.runtimes.maintenance`, and `gc` deletes it later
-  (it deletes every lock folder whose runtime has no row). Deleting `change.lock` let two
+  `busy_wait_s`; nothing is stopped or killed), the row marked `broken` with the code
+  `REMOVING` (no call picks it, and a remove killed from here on leaves it for the next remove
+  to finish; never `building`, which a call would rebuild), `storage.trash` as owner (store
+  users and test logs with it), the runtime's active artifact (`artifacts.remove`; archived
+  ones stay, as history), and the catalog row last. Storage refusing the trash on purpose (a
+  `DeboxError` that is not `INTERNAL`) puts the row back as it was (storage puts back what it
+  moved). Anything else proves nothing: a bug's `UNEXPECTED_ERROR`, Ctrl-C, or any failure
+  once the scope is in the trash leaves the row `broken` with the code, and its hint says to
+  run the remove again, which finds the scope in the trash already (`SCOPE_NOT_FOUND` is no
+  error then) and finishes. Last, with the change lock released, the lock folder goes
+  (`locks.remove`: it takes the change lock again and deletes the files nobody holds); one
+  another process holds stays, with the reason in the report's `note` and logged on
+  `debox.runtimes.maintenance`, and `gc` deletes it later (it deletes every lock folder whose
+  runtime has no row). Deleting `change.lock` let two
   processes lock two files at one path on POSIX, so `debox.core.locks.try_lock` now refuses a
   lock on a file that was removed between its open and its lock, and a lock whose folder a
   remove deleted makes it again.
 - **The disk.** A removed runtime's files stay in the tenant's trash until `debox storage gc`
   empties it; `remove`'s and `gc`'s reports say so (`note`), with the size.
+- **No restore.** `storage.trash` returns a `restore` command, but `debox storage restore`
+  refuses a runtime's scope for anyone but the runtimes module (`SCOPE_OWNED`), and no runtimes
+  operation restores one, so `remove`'s report leaves the command out. Its `note` says how to
+  make the runtime again instead: `debox runtimes create NAME --features F ...`, then
+  `debox runtimes install NAME --package P ...` for its packages. That build installs from the
+  store and records the runtime as its wheels' user again (`env_add`'s fetch).
 - **gc.** It removes, each with its reason: expired runtimes (not `default` or pipeline ones,
   which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
   creation) is `keep_unused_days` or more ago, pipeline runtimes whose `made_for`

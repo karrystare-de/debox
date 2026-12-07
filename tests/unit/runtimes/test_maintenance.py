@@ -5,8 +5,10 @@ the fake one of `runtimes_helpers`, which records every operation."""
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import logging
+import sqlite3
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -493,6 +495,95 @@ def test_a_remove_that_fails_part_way_can_be_run_again(d, storage, monkeypatch):
     assert artifact(d, "dev") is None and row("dev") is None
 
 
+def test_a_trash_that_failed_unexpectedly_leaves_a_runtime_remove_finishes(d, storage):
+    """A bug's error from storage.trash (UNEXPECTED_ERROR: an OSError after the scope moved)
+    proves nothing was refused: the runtime is broken, so no call picks it, and the hint
+    says to run the remove again, which finishes it."""
+    ok(d.dispatch("runtimes.create", name="dev"))
+
+    def moved_then_failed():
+        del storage.scopes[DEV]
+        storage.trashed.append(DEV)
+        raise PermissionError(errno.EACCES, "store.toml is open")
+
+    storage.hooks["storage.trash"] = moved_then_failed
+    e = err(d.dispatch("runtimes.remove", name="dev"), "UNEXPECTED_ERROR")
+    assert "debox runtimes remove dev" in e.hint
+    assert (row("dev").status, row("dev").last_error_code) == ("broken", "UNEXPECTED_ERROR")
+    assert artifact(d, "dev") is not None
+    del storage.hooks["storage.trash"]
+    got = ok(d.dispatch("runtimes.remove", name="dev"))
+    assert got["trash_id"] is None and "already" in got["note"]
+    assert row("dev") is None and artifact(d, "dev") is None
+
+
+def test_a_runtime_is_marked_before_its_trash_so_a_remove_that_stops_is_finished(
+    d, storage, monkeypatch
+):
+    """The row is broken before its folder goes: a remove killed between the trash and the
+    row's delete leaves a runtime no call picks, which the next remove finishes."""
+    ok(d.dispatch("runtimes.create", name="dev"))
+    seen = []
+    storage.hooks["storage.trash"] = lambda: seen.append(
+        (row("dev").status, row("dev").last_error_code)
+    )
+    real_delete = RuntimeCatalog.delete
+
+    def locked(self, name):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(RuntimeCatalog, "delete", locked)
+    err(d.dispatch("runtimes.remove", name="dev"), "UNEXPECTED_ERROR")  # a bug's own hint
+    assert seen == [("broken", "REMOVING")]  # a process killed from here on leaves this
+    assert storage.trashed == [DEV]
+    assert (row("dev").status, row("dev").last_error_code) == ("broken", "UNEXPECTED_ERROR")
+    monkeypatch.setattr(RuntimeCatalog, "delete", real_delete)
+    del storage.hooks["storage.trash"]
+    got = ok(d.dispatch("runtimes.remove", name="dev"))
+    assert "already" in got["note"] and row("dev") is None
+
+
+def test_a_refused_remove_puts_the_runtime_back_as_it_was(d, storage):
+    ok(d.dispatch("runtimes.create", name="dev"))
+    set_row("dev", status="expired", expires_at=ago(1), last_error_code="RUNTIME_UNREAD")
+    storage.fail["storage.trash"] = failure("SCOPE_BUSY", ErrorCategory.CONFLICT)
+    err(d.dispatch("runtimes.remove", name="dev"), "SCOPE_BUSY")
+    assert (row("dev").status, row("dev").last_error_code) == ("expired", "RUNTIME_UNREAD")
+    assert storage.trashed == [] and artifact(d, "dev") is not None
+
+
+def test_a_remove_interrupted_before_the_trash_marks_the_runtime_and_reraises(d, storage):
+    ok(d.dispatch("runtimes.create", name="dev"))
+
+    def ctrl_c():
+        raise KeyboardInterrupt
+
+    storage.hooks["storage.trash"] = ctrl_c
+    with pytest.raises(KeyboardInterrupt):
+        d.dispatch("runtimes.remove", name="dev")
+    assert (row("dev").status, row("dev").last_error_code) == ("broken", "INTERRUPTED")
+    del storage.hooks["storage.trash"]
+    ok(d.dispatch("runtimes.remove", name="dev"))
+    assert row("dev") is None
+
+
+def test_the_remove_report_says_how_to_have_the_runtime_again(d, storage):
+    """storage restore refuses a runtime's scope (SCOPE_OWNED: only the runtimes module
+    writes there), so the report offers no restore command: it says how to make the runtime
+    again, with its features and packages."""
+    ok(d.dispatch("runtimes.create", name="dev", features=["db", "dataset"]))
+    ok(d.dispatch("runtimes.install", name="dev", package=["requests>=2.31"]))
+    got = ok(d.dispatch("runtimes.remove", name="dev"))
+    assert "restore" not in got
+    assert (
+        "debox runtimes create dev --features dataset --features db; then debox runtimes "
+        "install dev --package 'requests>=2.31'"
+    ) in got["note"]
+    ok(d.dispatch("runtimes.create", name="bare"))
+    note = ok(d.dispatch("runtimes.remove", name="bare"))["note"]
+    assert "debox runtimes create bare" in note and "install" not in note
+
+
 def test_remove_leaves_a_lock_folder_someone_holds_and_says_why(d, storage, caplog):
     ok(d.dispatch("runtimes.create", name="dev"))
     held = []
@@ -508,6 +599,7 @@ def test_remove_leaves_a_lock_folder_someone_holds_and_says_why(d, storage, capl
         assert folder.is_dir() and (folder / "use-other.lock").exists()
         (said,) = [r for r in caplog.records if "lock folder" in r.getMessage()]
         assert "dev" in said.getMessage() and "use-other.lock" in said.getMessage()
+        assert "use-other.lock" in got["note"] and "runtimes gc" in got["note"]
     finally:
         core_locks.unlock(held[0])
     # the next gc deletes it

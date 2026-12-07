@@ -45,6 +45,9 @@ log = logging.getLogger(__name__)
 Keep = Callable[[RuntimeRow], bool]  # a runtime that must stay, seen under its change lock
 
 GC_NOTE = "debox storage gc empties the tenant's trash and frees the disk"
+# The code a runtime's row records while it is removed: broken, so no call picks it, and a
+# remove that is killed part-way leaves it so, for the next remove to finish.
+REMOVING = "REMOVING"
 
 
 # -- params -----------------------------------------------------------------------------------
@@ -214,32 +217,38 @@ class _Removing(_Maintenance):
         self, cat: RuntimeCatalog, name: str, *, unless: Keep | None = None
     ) -> tuple[dict[str, Any], tuple[Issue, ...]]:
         """Remove runtime `name` under its change lock, once no call or cursor uses it
-        (RUNTIME_BUSY after `busy_wait_s`; nothing is stopped or killed): its scope goes to
-        the trash through storage, which also drops it from store.toml's users and clears its
-        test logs; then its artifact; then its row, last, so a remove that stops part-way
-        leaves a runtime that remove finds and finishes. Its lock folder goes once the lock is
-        released. An empty report when `unless(row)`, asked under the lock, keeps it."""
+        (RUNTIME_BUSY after `busy_wait_s`; nothing is stopped or killed). Its row is marked
+        first (broken, REMOVING), so no call picks it; then its scope goes to the trash
+        through storage, which also drops it from store.toml's users and clears its test
+        logs; then its artifact; then its row, last. A remove that stops part-way, even
+        killed, leaves a runtime that remove finds and finishes. Its lock folder goes once
+        the lock is released. An empty report when `unless(row)`, asked under the lock,
+        keeps it."""
         trashed: dict[str, Any] | None = None
         with self.change_lock(name) as lock:
             row = self.drained(cat, name, lock)
             if unless is not None and unless(row):
                 return {}, ()
+            cat.update(name, status="broken", last_error_code=REMOVING)
             try:
                 trashed, warnings = self.trash(row)
                 artifact_id = self.artifact_of(name)
                 if artifact_id is not None:
                     self.context.dispatch("artifacts.remove", id=artifact_id)
+                cat.delete(name)
             except BaseException as exc:
-                _stopped(cat, name, exc, trashed=trashed is not None)
+                _stopped(cat, row, exc, trashed=trashed is not None)
                 raise
-            cat.delete(name)
-        self.drop_lock_folder(locks.folder(cast(TenantContext, self.context.tenant), name))
+        stays = self.drop_lock_folder(locks.folder(cast(TenantContext, self.context.tenant), name))
         size = trashed.get("bytes", 0)
         if trashed:
             note = f"its files ({human_size(size)}) are in the tenant's trash: {GC_NOTE}"
         else:
             note = "its folder was in the tenant's trash already (a remove that stopped): "
             note += GC_NOTE
+        note += f". To have it again, make it anew: {_again(row)}"
+        if stays is not None:
+            note += f". Its lock folder stays ({stays}); the next debox runtimes gc deletes it"
         report = {
             "name": name,
             "scope": row.scope,
@@ -288,12 +297,13 @@ class _Removing(_Maintenance):
         return got.report["id"] if mine else None
 
     @staticmethod
-    def drop_lock_folder(where: locks.LockFolder) -> None:
+    def drop_lock_folder(where: locks.LockFolder) -> str | None:
         """Delete a lock folder whose runtime is gone; one another process holds stays (the
-        next runtimes gc tries again), and the reason is logged."""
+        next runtimes gc tries again), and the reason is logged and returned."""
         why = locks.remove(where)
         if why is not None:
             log.info("runtime %s: its lock folder %s stays: %s", where.name, where.path, why)
+        return why
 
 
 class Remove(_Removing):
@@ -319,18 +329,40 @@ class Remove(_Removing):
         return {"name": row.name, "scope": row.scope, "dry_run": True, **seen, "note": note}
 
 
-def _stopped(cat: RuntimeCatalog, name: str, exc: BaseException, *, trashed: bool) -> None:
-    """A remove that failed. Storage refused the trash (it puts back what it moved): the
-    runtime is as it was. Anything else may have left it without its folder: it is broken,
-    so no call picks it, and the hint says to run the remove again."""
-    if not trashed and isinstance(exc, DeboxError):
+def _stopped(cat: RuntimeCatalog, row: RuntimeRow, exc: BaseException, *, trashed: bool) -> None:
+    """A remove of runtime `row` (its row before the remove) that failed. Storage refused the
+    trash on purpose (it puts back what it moved): the runtime is put back as it was. Anything
+    else proves nothing: a bug's error (UNEXPECTED_ERROR, an INTERNAL one) or Ctrl-C may come
+    after its folder moved, and so may any failure once it is in the trash. It stays broken,
+    so no call picks it, with the code, and the hint says to run the remove again."""
+    if not trashed and _refused(exc):
+        cat.update(row.name, status=row.status, last_error_code=row.last_error_code)
         return
-    cat.update(name, status="broken", last_error_code=failure_code(exc))
+    cat.update(row.name, status="broken", last_error_code=failure_code(exc))
     if isinstance(exc, DeboxError):
         exc.hint = (
-            f"{exc.hint or ''} Runtime {name} may be in the trash already; once that is "
-            f"fixed, finish removing it: debox runtimes remove {name}"
+            f"{exc.hint or ''} Runtime {row.name} may be in the trash already; once that is "
+            f"fixed, finish removing it: debox runtimes remove {row.name}"
         ).strip()
+
+
+def _refused(exc: BaseException) -> bool:
+    """Whether storage refused on purpose: a DeboxError it raised, which changed nothing. A
+    bug's error is INTERNAL (the dispatcher's UNEXPECTED_ERROR)."""
+    return isinstance(exc, DeboxError) and exc.category is not ErrorCategory.INTERNAL
+
+
+def _again(row: RuntimeRow) -> str:
+    """The commands that make runtime `row` again, with its features and packages: a
+    removed runtime's scope is the runtimes module's, so storage restore refuses it."""
+    make = " ".join(
+        [f"debox runtimes create {row.name}", *(f"--features {f}" for f in row.features)]
+    )
+    if not row.packages:
+        return make
+    return f"{make}; then debox runtimes install {row.name} " + " ".join(
+        f"--package '{p}'" for p in row.packages
+    )
 
 
 def _default_only(name: str) -> DeboxError:

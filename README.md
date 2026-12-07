@@ -396,13 +396,21 @@ uv run debox runtimes gc
   and packages (`--package`) need, so installing them later needs no network. No runtime uses
   those wheels yet, so `runtimes gc` deletes them: install them before the next gc.
 - `remove` waits like a change (`RUNTIME_BUSY` after `busy_wait_s`: close the cursor or
-  notebook using it; nothing is killed), then moves the runtime's folder to the tenant's
-  trash, removes its artifact and, last, its record. The package store stops listing it as a
-  user, and its test logs go. Its disk is freed only by `debox storage gc` (trash older than
-  `trash_days`; `--older-than 0m` empties it now). `default` can only be reset
-  (`DEFAULT_RESET_ONLY`). A remove that stopped after its folder went to the trash leaves the
-  runtime `broken`: run it again to finish. Its lock folder goes too; one another process
-  holds stays, and the next gc deletes it.
+  notebook using it; nothing is killed), marks the runtime `broken` (`REMOVING`) so no call
+  picks it, then moves its folder to the tenant's trash, removes its artifact and, last, its
+  record. The package store stops listing it as a user, and its test logs go. Its disk is
+  freed only by `debox storage gc` (trash older than `trash_days`; `--older-than 0m` empties
+  it now). `default` can only be reset (`DEFAULT_RESET_ONLY`). When storage refuses the trash,
+  the runtime is put back as it was; a remove that stopped any other way (an unexpected
+  error, Ctrl-C, a killed process) leaves it `broken`: run it again to finish. Its lock folder
+  goes too; one another process holds stays, the report's `note` says why, and the next gc
+  deletes it.
+- A removed runtime is not restored: `debox storage restore` refuses its folder
+  (`SCOPE_OWNED`: only the runtimes module writes there), and the trash only keeps the files
+  until `storage gc`. Make it again instead; the report's `note` gives the commands, e.g.
+  `debox runtimes create dev --features db --features dataset`, then `debox runtimes install
+  dev --package 'requests>=2.31'` for its packages. The build installs from the package store
+  (offline while its wheels are still there) and lists the runtime as their user again.
 - `gc` removes expired runtimes (but `default` and pipeline runtimes, which are rebuilt
   instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
   that are gone, and the package store's wheels no runtime uses. It removes each runtime as
