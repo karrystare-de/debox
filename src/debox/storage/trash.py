@@ -421,7 +421,7 @@ def _conflict(tid: str, what: str, free: list[str]) -> DeboxError:
 
 
 def _gone(cat: Cat, tid: str, scope: str, code: str, what: str, kind: str | None) -> DeboxError:
-    sql = "SELECT name FROM scopes" + (" WHERE kind = ?" if kind else "")
+    sql = "SELECT name FROM scopes WHERE " + ("kind = ?" if kind else "kind != 'temp'")
     names = [r["name"] for r in cat.rows(sql, (kind,) if kind else ())]
     near = difflib.get_close_matches(scope, names, n=1)
     return _err(

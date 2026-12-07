@@ -35,7 +35,9 @@ def _report(operation: str, values: Mapping[str, str], **params: Any) -> Mapping
     tenant, without recording it or sweeping temp scopes (a Tab press is not the time for
     that; the next real command sweeps): {} if it fails."""
     try:
-        with Session(resolve_tenant(debox_home(), values.get("--tenant")), record=False, sweep=False) as s:
+        with Session(
+            resolve_tenant(debox_home(), values.get("--tenant")), record=False, sweep=False
+        ) as s:
             res = s.dispatch(operation, **params)
     except DeboxError:
         return {}
@@ -53,8 +55,11 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
     "active-tenants": lambda values, prefix: sorted(
         n for n, st in tenant_statuses(debox_home()).items() if st == "active"
     ),
+    # Temp scopes are debox's own (a ULID per runtime call): never offered. Runtimes and the
+    # store are offered even for write params: `complete` names one type for every scope
+    # param, so telling a write param apart needs a new type (and `@last` support).
     "scope": lambda values, prefix: [
-        r["name"] for r in _report("storage.list", values).get("scopes", [])
+        r["name"] for r in _report("storage.list", values).get("scopes", []) if r["kind"] != "temp"
     ],
     "scope_path": lambda values, prefix: (
         _scope_paths(values, prefix) if values.get("scope") else []

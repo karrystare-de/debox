@@ -33,7 +33,7 @@ from debox.core.ids import new_id
 from debox.core.params import Params
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
-from debox.session import Session, _report, operations
+from debox.session import NAMES, Session, _report, operations
 from debox.storage import temp
 from debox.storage.catalog import StorageCatalog
 from debox.storage.scopes import try_lock
@@ -814,3 +814,21 @@ def test_completion_does_not_sweep(make_d):
     with session_with_probe() as real:  # the next real command sweeps it
         assert not Path(left["path"]).exists()
         assert temp_rows(real) == []
+
+
+def test_temp_ids_are_not_completed_or_suggested(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    made = make(d)
+    other = Path(make(d)["scope"])
+    typo = made["scope"][:-1] + ("0" if made["scope"][-1] != "0" else "1")
+    assert made["scope"] in temp_rows(d)
+    # completion offers real scopes only
+    assert NAMES["scope"]({}, "") == ["work"]
+    # a near miss of a real name or of a temp id never suggests a temp id
+    near_temp = d.dispatch("storage.show", scope=typo)
+    assert near_temp.errors[0].code == "SCOPE_NOT_FOUND"
+    assert (
+        made["scope"] not in near_temp.errors[0].hint and str(other) not in near_temp.errors[0].hint
+    )
+    only_temp = d.dispatch("storage.show", scope="wrk")
+    assert "Did you mean `work`?" in only_temp.errors[0].hint

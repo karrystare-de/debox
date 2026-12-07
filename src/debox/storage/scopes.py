@@ -116,10 +116,16 @@ def _subtree(cat: Cat, name: str) -> list[dict[str, Any]]:
     )
 
 
+def _suggestable(cat: Cat) -> list[str]:
+    """Scope names worth suggesting in a hint: not temp scopes (ids debox makes per call)."""
+    rows = cat.rows("SELECT name FROM scopes WHERE kind != 'temp' ORDER BY name")
+    return [r["name"] for r in rows]
+
+
 def get(cat: Cat, name: str) -> dict[str, Any]:
     row = cat.one("SELECT * FROM scopes WHERE name = ?", (name,))
     if row is None:
-        names = [r["name"] for r in cat.rows("SELECT name FROM scopes ORDER BY name")]
+        names = _suggestable(cat)
         near = difflib.get_close_matches(name, names, n=1)
         raise _err(
             ErrorCategory.NOT_FOUND,
@@ -952,8 +958,7 @@ def relocate(
     }
     notes = []
     if under and under in creates:
-        names = [r["name"] for r in cat.rows("SELECT name FROM scopes ORDER BY name")]
-        near = difflib.get_close_matches(under, names, n=1)
+        near = difflib.get_close_matches(under, _suggestable(cat), n=1)
         notes.append(
             f"{under} did not exist and is created"
             + (f"; Did you mean `{near[0]}`?" if near else "")
