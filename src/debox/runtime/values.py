@@ -59,19 +59,27 @@ def write_value(value: Any, folder: Path) -> str:
 def value_path(temp: Path, name: str) -> Path:
     """The path of the value file `name` in the call's `temp` folder. A name that came over the
     channel is untrusted: only a plain file name that stays inside `temp` is accepted, anything
-    else (a folder, `..`, an absolute or drive path, a backslash, empty) is VALUE_NOT_IN_TEMP."""
+    else (a folder, `..`, an absolute or drive path, a backslash, a NUL byte, empty) is
+    VALUE_NOT_IN_TEMP. The name is checked before anything resolves it: `resolve()` raises a
+    bare ValueError on a NUL byte."""
+    plain = name not in ("", ".", "..") and not _SEPARATORS.intersection(name)
+    if not plain:
+        raise _not_in_temp()
     root = temp.resolve()
     path = (root / name).resolve()
-    plain = name not in ("", ".", "..") and not _SEPARATORS.intersection(name)
-    if not plain or path.parent != root:
-        raise DeboxError(
-            ErrorCategory.PERMISSION,
-            "VALUE_NOT_IN_TEMP",
-            "a value file is not a plain file name inside the call's temp folder",
-            "A runtime reads and writes values only in its own temp folder, by file name. "
-            "This is a debox bug: report it.",
-        )
+    if path.parent != root:  # a link out of the folder
+        raise _not_in_temp()
     return path
+
+
+def _not_in_temp() -> DeboxError:
+    return DeboxError(
+        ErrorCategory.PERMISSION,
+        "VALUE_NOT_IN_TEMP",
+        "a value file is not a plain file name inside the call's temp folder",
+        "A runtime reads and writes values only in its own temp folder, by file name. "
+        "This is a debox bug: report it.",
+    )
 
 
 def _discard(partial: Path) -> None:

@@ -10,13 +10,15 @@ allocated (`allocate=`) are main's: they take the allocated ids, whatever the ru
 
 Deferred grants are single-use: each allows one effect, and a folder grant one per file.
 Two identical defers in a plan are two grants, so they allow two identical writes. `use`
-takes a grant; `find` and `match` only look.
+takes a grant; `find` and `match` only look. `use` holds a lock from its look to its mark,
+so two threads (a plugin dispatching from threads in a runtime) never take one grant twice.
 
 Answers can hold secrets: no `repr` here shows params or reports.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -76,6 +78,7 @@ class Grants:
     named: frozenset[tuple[str, str]] = frozenset()  # (module, operation) of every grant
     planned: Planned | None = None  # how main planned the call: every request carries it
     _used: set[tuple[int, str]] = field(default_factory=set, init=False, compare=False)
+    _taking: threading.Lock = field(default_factory=threading.Lock, init=False, compare=False)
 
     @classmethod
     def from_ticket(cls, ticket: Ticket) -> Grants:
@@ -131,8 +134,9 @@ class Grants:
         """Take the deferred grant that allows this write, so it allows no second one. The
         effect is `{**params, **grant.ids}`: allocated params take main's ids. Raises
         NOT_GRANTED."""
-        slot = self._free(caller, operation, params)
-        self._used.add(slot.mark)
+        with self._taking:  # from the look to the mark: no other thread takes it between
+            slot = self._free(caller, operation, params)
+            self._used.add(slot.mark)
         return slot.grant
 
     def _free(self, caller: str, operation: str, params: Mapping[str, Any]) -> _Slot:

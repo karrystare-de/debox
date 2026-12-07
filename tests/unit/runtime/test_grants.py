@@ -3,6 +3,7 @@ ticket allows; anything else is NOT_GRANTED."""
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 
 import pytest
@@ -265,6 +266,42 @@ def test_each_deferred_grant_allows_one_effect(tmp_path):
     twice.use("echo", "artifacts.register", params)  # the plan deferred it twice
     with pytest.raises(DeboxError):
         twice.use("echo", "artifacts.register", params)
+
+
+def test_a_grant_is_used_by_one_thread_only(tmp_path, monkeypatch):
+    """Two threads take the one grant at once (a plugin dispatching from threads in a
+    runtime): one gets it, the other is refused. Each `use` holds the grants' lock from its
+    look to its mark, so no second thread finds the grant free in between."""
+    import threading
+
+    params = call_of("echo", "artifacts.register", RegisterParams(type="echo", name="a")).params
+    one = DeferredGrant(Call("echo", "artifacts.register", params))
+    grants = Grants.from_ticket(make_ticket("echo.register", {}, tmp_path, deferred=(one,)))
+    meet = threading.Barrier(2, timeout=0.5)  # without the lock, both looks pass here
+    look = Grants._free
+
+    def slow_look(self, *args):
+        slot = look(self, *args)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            meet.wait()
+        return slot
+
+    monkeypatch.setattr(Grants, "_free", slow_look)
+    got: list[str] = []
+
+    def take() -> None:
+        try:
+            grants.use("echo", "artifacts.register", params)
+            got.append("used")
+        except DeboxError as exc:
+            got.append(exc.code)
+
+    threads = [threading.Thread(target=take) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert sorted(got) == ["NOT_GRANTED", "used"]
 
 
 def test_a_folder_grant_allows_one_effect_per_file(tmp_path):
