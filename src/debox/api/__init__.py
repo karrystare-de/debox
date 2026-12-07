@@ -22,6 +22,7 @@ __all__ = [
     "Rows",
     "checked",
     "facade_for",
+    "facade_groups",
     "wrap",
 ]
 
@@ -97,6 +98,11 @@ def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[
     ] + (["    value: the data to write (in-process only)"] if handler.takes_value else [])
     method.__doc__ = head + ("\n\nParameters:\n" + "\n".join(args) if args else "")
     return method
+
+
+def facade_groups(spec: ModuleSpec) -> list[str]:
+    """The command groups a module's facades have (`facade_for` keys), without building them."""
+    return sorted({h.name.partition(".")[0] for h in spec.handlers if not h.hidden})
 
 
 def facade_for(spec: ModuleSpec, run: Callable[..., Any]) -> dict[str, Facade]:

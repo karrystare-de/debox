@@ -8,6 +8,8 @@ from debox.runtime.dispatcher import (
     NullRunStore,
     OperationInfo,
     RunStore,
+    close_dropped,
+    in_call,
     operation_info,
 )
 from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
@@ -84,10 +86,12 @@ __all__ = [
     "XmlOptions",
     "apply_result",
     "call_of",
+    "close_dropped",
     "cursor_not_found",
     "download_report",
     "fill_dir_template",
     "fill_name_template",
+    "in_call",
     "not_granted",
     "opens_cursor",
     "operation_info",

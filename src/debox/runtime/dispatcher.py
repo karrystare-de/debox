@@ -27,10 +27,14 @@
   session itself through `session_call`; a top-level call is refused with CHILD_ONLY.
 - `in_call()` says whether any Dispatcher is running a call on this thread: a finalizer that
   would dispatch (a released value's temp scope) waits for a safe point while it is true.
+- `close_dropped(dispatcher)` closes a Dispatcher whose session was dropped (a finalizer): at
+  once outside any call, else at the next top-level dispatch of any Dispatcher (or when the
+  process exits), never inside another session's call when the cyclic GC runs there.
 """
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import difflib
 import logging
@@ -77,6 +81,38 @@ _IN_CALL: ContextVar[int] = ContextVar("debox-in-call", default=0)
 def in_call() -> bool:
     """Whether a Dispatcher is running a call (or a cursor step) on this thread."""
     return _IN_CALL.get() > 0
+
+
+# dispatchers whose session was dropped in the middle of a call: closing one there would apply
+# its cursors' effects and shut its handlers down inside that call
+_ORPHANS: queue.SimpleQueue[Dispatcher] = queue.SimpleQueue()
+
+
+def close_dropped(dispatcher: Dispatcher) -> None:
+    """Close a Dispatcher whose owner was dropped (call it from a finalizer): now when no call
+    runs on this thread, else at the next top-level dispatch, or when the process exits."""
+    if in_call():
+        _ORPHANS.put(dispatcher)
+    else:
+        _close_quietly(dispatcher)
+
+
+def _close_orphans() -> None:
+    while True:
+        try:
+            dispatcher = _ORPHANS.get_nowait()
+        except queue.Empty:
+            return
+        _close_quietly(dispatcher)
+
+
+def _close_quietly(dispatcher: Dispatcher) -> None:
+    """Close and log what closing reported: nobody is left to return it to."""
+    for issue in dispatcher.close():
+        log.warning("%s: %s", issue.code, issue.message)
+
+
+atexit.register(_close_orphans)
 
 
 class RunStore(Protocol):
@@ -353,6 +389,8 @@ class Dispatcher:
         the context a handler was given) sets one, and nothing public makes a context for
         another module, so a caller cannot be forged from outside a handler."""
         if self._grants is None and not self._runs.get():  # top level: a safe point
+            if not in_call():  # another dispatcher's call is not one
+                _close_orphans()
             self._drain()
         return self._dispatch(operation, value, None, None, from_cli, raw)
 

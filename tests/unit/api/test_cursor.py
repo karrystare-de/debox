@@ -248,6 +248,47 @@ def test_gc_close_waits_for_the_next_top_level_call():
         assert temps_of(s) == []
 
 
+def test_a_dropped_session_closes_when_dropped_not_inside_another_sessions_call():
+    """A session nobody names, dropped with its open cursor, closes right where it is dropped
+    (it is in no reference cycle), never later inside another session's call when the cyclic
+    GC happens to run there (the probe from the PR 4.2 review)."""
+    with inline_session(modules=(TALLY,)) as a:
+        gc.disable()  # only a collection inside a's call could free a cycle
+        try:
+            cur = inline_session(modules=(TALLY,)).tally.fetch_many(n=9, size=2)
+            run_id = cur.run_id
+            del cur  # the cursor and its session go here, outside any call
+            assert NOTES == ["opened 9"] and EVENTS == ["closed"]
+            inside = a.dispatch("tally.collect", run_id=run_id)
+        finally:
+            gc.enable()
+        assert inside.ok, inside.errors
+        assert dict(inside.report) == {"status": "success", "notes": 1}  # nothing new inside
+
+
+def test_a_session_collected_inside_a_call_closes_at_the_next_safe_point():
+    """A session caught in a reference cycle is freed by the cyclic GC, which may run in the
+    middle of another session's call: it is closed at the next top-level call instead."""
+    with inline_session(modules=(TALLY,)) as a:
+        b = inline_session(modules=(TALLY,))
+        cur = b.tally.fetch_many(n=9, size=2)
+        run_id = cur.run_id
+        gc.disable()
+        try:
+            holder: list = [b, cur]
+            holder.append(holder)  # a cycle: only the cyclic GC frees it
+            del b, cur, holder
+            inside = a.dispatch("tally.collect", run_id=run_id)
+        finally:
+            gc.enable()
+        assert inside.ok, inside.errors
+        assert dict(inside.report) == {"status": "running", "notes": 0}  # nothing ran inside
+        assert NOTES == []
+        shown = run_of(a, run_id)  # a's next call closes b first
+        assert shown["status"] == "success"
+        assert NOTES == ["opened 9"] and EVENTS == ["closed"]
+
+
 def test_cursor_keeps_its_session_alive():
     cur = inline_session(modules=(debox_echo.MODULE,)).echo.fetch_many(n=9, size=2)
     gc.collect()  # the session nobody names is not collected while its cursor lives
