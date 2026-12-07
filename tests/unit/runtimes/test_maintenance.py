@@ -692,18 +692,31 @@ def test_check_test_and_changes_by_hand_refuse_a_runtime_whose_remove_stopped(d,
 def test_the_remove_report_says_how_to_have_the_runtime_again(d, storage):
     """storage restore refuses a runtime's scope (SCOPE_OWNED: only the runtimes module
     writes there), so the report offers no restore command: it says how to make the runtime
-    again, with its features and packages."""
-    ok(d.dispatch("runtimes.create", name="dev", features=["db", "dataset"]))
+    again, with its features, its expiry and its packages."""
+    ok(d.dispatch("runtimes.create", name="dev", features=["db", "dataset"], expires_after=7))
     ok(d.dispatch("runtimes.install", name="dev", package=["requests>=2.31"]))
     got = ok(d.dispatch("runtimes.remove", name="dev"))
     assert "restore" not in got
     assert (
-        "debox runtimes create dev --features dataset --features db; then debox runtimes "
-        "install dev --package 'requests>=2.31'"
+        "debox runtimes create dev --features dataset --features db --expires-after 7; then "
+        "debox runtimes install dev --package 'requests>=2.31' (--expires-after 7: the days it "
+        "was made with)"
     ) in got["note"]
     ok(d.dispatch("runtimes.create", name="bare"))
     note = ok(d.dispatch("runtimes.remove", name="bare"))["note"]
     assert "debox runtimes create bare" in note and "install" not in note
+    assert "--expires-after" not in note  # it had none
+    # a row that keeps no build time: the days it had left, rounded up
+    ok(d.dispatch("runtimes.create", name="left"))
+    set_row("left", built_at=None, expires_at=ago(-2.5))
+    note = ok(d.dispatch("runtimes.remove", name="left"))["note"]
+    assert (
+        "debox runtimes create left --expires-after 3 (--expires-after 3: the days it had "
+        "left, rounded up)"
+    ) in note
+    ok(d.dispatch("runtimes.create", name="past"))  # none left: no expiry to give
+    set_row("past", built_at=None, expires_at=ago(1))
+    assert "--expires-after" not in ok(d.dispatch("runtimes.remove", name="past"))["note"]
 
 
 def test_remove_leaves_a_lock_folder_someone_holds_and_says_why(d, storage, caplog):

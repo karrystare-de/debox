@@ -418,25 +418,28 @@ uv run debox runtimes gc
   touches a marked runtime: a call that needs it (the plan's runtime, a pipeline's own, an
   `auto-*` one after `ENV_CONFLICT`), `check`, `test`, `reset`, `install`, `uninstall` and
   `create` refuse it with `RUNTIME_BEING_REMOVED` and leave it as it is. Run `remove` again to
-  finish, or `gc`, which finishes it too. Its lock folder goes too; one another process holds stays, the report's `note` says why, and the next gc
-  deletes it.
+  finish, or `gc`, which finishes it too. Its lock folder goes too; one another process holds
+  stays, the report's `note` says why, and the next gc deletes it.
 - A removed runtime is not restored: `debox storage restore` refuses its folder
   (`SCOPE_OWNED`: only the runtimes module writes there), and the trash only keeps the files
   until `storage gc`. Make it again instead; the report's `note` gives the commands, e.g.
-  `debox runtimes create dev --features db --features dataset`, then `debox runtimes install
-  dev --package 'requests>=2.31'` for its packages. The build installs from the package store
-  (offline while its wheels are still there) and lists the runtime as their user again.
+  `debox runtimes create dev --features db --features dataset --expires-after 7`, then
+  `debox runtimes install dev --package 'requests>=2.31'` for its packages. `--expires-after`
+  comes only for a runtime that had an expiry: the days it was made with, or, when its record
+  has no build time, the days it had left, rounded up (the note says which). The build installs
+  from the package store (offline while its wheels are still there) and lists the runtime as
+  their user again.
 - `gc` removes expired runtimes (but `default` and pipeline runtimes, which are rebuilt
   instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
   that are gone (an archived pipeline keeps its runtime, so it can be restored), the
   runtimes a remove that stopped left marked (`REMOVING`; reason "a remove that did not
-  finish"), and the package store's wheels no runtime uses once their last fetch is `keep_unused_days` old (the
-  younger ones are listed under `kept`, with their age). Its `bytes` add up the runtimes' sizes
-  as `list` measures them, hard links once per runtime, so they can overstate what `debox
-  storage gc` frees. It removes each runtime as
-  `remove` does, looking at it again as soon as it holds it, so one a call took meanwhile
-  stays at once, without waiting for that call. A busy runtime is skipped with a warning
-  naming it (exit 5); the next gc tries again.
+  finish"), and the package store's wheels no runtime uses once their last fetch is
+  `keep_unused_days` old (the younger ones are listed under `kept`, with their age). Its
+  `bytes` add up the runtimes' sizes as `list` measures them, hard links once per runtime, so
+  they can overstate what `debox storage gc` frees. It removes each runtime as `remove` does,
+  looking at it again as soon as it holds it, so one a call took meanwhile stays at once,
+  without waiting for that call. A busy runtime is skipped with a warning naming it (exit 5);
+  the next gc tries again.
 - Runtime names complete in the shell, and `@last` names the runtime last made or changed:
   `debox runtimes check @last`.
 

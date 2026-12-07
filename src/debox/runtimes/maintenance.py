@@ -10,10 +10,11 @@ runtime's files stay in the tenant's trash until `debox storage gc` empties it."
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from debox.contracts import Issue, Status
@@ -259,7 +260,7 @@ class _Removing(_Maintenance):
         else:
             note = "its folder was in the tenant's trash already (a remove that stopped): "
             note += GC_NOTE
-        note += f". To have it again, make it anew: {_again(row)}"
+        note += f". To have it again, make it anew: {_again(row, datetime.now(UTC))}"
         if stays is not None:
             note += f". Its lock folder stays ({stays}); the next debox runtimes gc deletes it"
         report = {
@@ -366,17 +367,36 @@ def _refused(exc: BaseException) -> bool:
     return isinstance(exc, DeboxError) and exc.category is not ErrorCategory.INTERNAL
 
 
-def _again(row: RuntimeRow) -> str:
-    """The commands that make runtime `row` again, with its features and packages: a
-    removed runtime's scope is the runtimes module's, so storage restore refuses it."""
-    make = " ".join(
-        [f"debox runtimes create {row.name}", *(f"--features {f}" for f in row.features)]
-    )
-    if not row.packages:
-        return make
-    return f"{make}; then debox runtimes install {row.name} " + " ".join(
-        f"--package '{p}'" for p in row.packages
-    )
+def _again(row: RuntimeRow, now: datetime) -> str:
+    """The commands that make runtime `row` again, with its features, its expiry and its
+    packages, then which days the expiry is: a removed runtime's scope is the runtimes
+    module's, so storage restore refuses it."""
+    make = [f"debox runtimes create {row.name}", *(f"--features {f}" for f in row.features)]
+    expiry = _expiry_days(row, now)
+    if expiry is not None:
+        make.append(f"--expires-after {expiry[0]}")
+    said = " ".join(make)
+    if row.packages:
+        said += f"; then debox runtimes install {row.name} "
+        said += " ".join(f"--package '{p}'" for p in row.packages)
+    if expiry is not None:
+        said += f" (--expires-after {expiry[0]}: {expiry[1]})"
+    return said
+
+
+def _expiry_days(row: RuntimeRow, now: datetime) -> tuple[int, str] | None:
+    """The days runtime `row` expires after, and which days they are. Its expiry counts from
+    its build, so the days it was made with are the gap between the two; a row that keeps no
+    build time gives the days it had left, rounded up. None: no expiry, or none left."""
+    if row.expires_at is None:
+        return None
+    ends = _aware(row.expires_at)
+    if row.built_at is not None:
+        made = ends - _aware(row.built_at)
+        if made > timedelta(0) and made % timedelta(days=1) == timedelta(0):
+            return made.days, "the days it was made with"
+    left = math.ceil((ends - now) / timedelta(days=1))
+    return (left, "the days it had left, rounded up") if left > 0 else None
 
 
 def _default_only(name: str) -> DeboxError:

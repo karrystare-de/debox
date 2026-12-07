@@ -1068,8 +1068,12 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
 - **No restore.** `storage.trash` returns a `restore` command, but `debox storage restore`
   refuses a runtime's scope for anyone but the runtimes module (`SCOPE_OWNED`), and no runtimes
   operation restores one, so `remove`'s report leaves the command out. Its `note` says how to
-  make the runtime again instead: `debox runtimes create NAME --features F ...`, then
-  `debox runtimes install NAME --package P ...` for its packages. That build installs from the
+  make the runtime again instead: `debox runtimes create NAME --features F ...
+  [--expires-after DAYS]`, then `debox runtimes install NAME --package P ...` for its
+  packages. The days (fix round 2) are the ones it was made with: its expiry counts from its
+  build, so they are the gap between `built_at` and `expires_at`, which the row keeps; a row
+  with no build time gives the days it had left, rounded up, and none left gives no flag. The
+  note says which. That build installs from the
   store and records the runtime as its wheels' user again (`env_add`'s fetch).
 - **gc.** It removes, each with its reason: expired runtimes (not `default` or pipeline ones,
   which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
