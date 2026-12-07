@@ -843,7 +843,9 @@ Modify `src/debox/modules.py`; Test: `tests/unit/runtimes/test_manual.py`,
     - features and packages (JSON), debox_version;
     - built_at, expires_at, created_at, last_used_at;
     - last_error_code.
-  - **`plugin_catalog(checkout: Path, *, internal=False) -> list[ProcessorInfo]`:**
+  - **`plugin_catalog(checkout: Path, *, internal=False) -> Catalog`** (iterates its
+    `ProcessorInfo`s; one whose `pyproject.toml` is broken is left out, in `broken`, and
+    warns `BAD_PROCESSOR`; only installing that one fails):
     - `ProcessorInfo(name, kind: Literal["plugin","kit"], title, summary,
       features: Mapping[str, str], tags)`;
     - plugins come from `plugins/*/pyproject.toml [tool.debox]`, and kits from `toolkit/tools`
@@ -867,8 +869,10 @@ Modify `src/debox/modules.py`; Test: `tests/unit/runtimes/test_manual.py`,
   - `test_install_package_marks_nothing_and_not_pinned`.
   - `test_unknown_feature_hint`.
   - `test_plugins_lists_features_and_kits`.
-  - `test_all_changes_go_through_storage`: `subprocess.Popen` is monkeypatched to raise;
-    the fake storage records every operation.
+  - `test_all_changes_go_through_storage`: `subprocess.Popen`, `os.system` and
+    `os.startfile` are monkeypatched to raise; the fake storage records every operation; the
+    `DEBOX_HOME` tree and the checkout are unchanged apart from the module's own catalogs. A
+    static check: `debox.runtimes` imports no `subprocess`, `shutil` or `os.system`.
 - [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q`, then commit
   `Add the runtimes module: catalog and runtimes made by hand`.
 
@@ -923,6 +927,11 @@ that runs `TicketRun` on a thread over OS pipes.
   - **Ctrl-C** kills the worker, records the run as cancelled and discards the temp scope.
   - **Cursors:** a cursor that gets no request for `cursor_idle_s` is closed by a timer, and
     its effects are applied.
+  - **Expiry after create:** a later command must be able to set (or clear) a runtime's
+    expiry. A failed `runtimes create` keeps the runtime without the `--expires-after` it
+    asked for (its hint says so), and `runtimes install` passes `expires_after_days=None`
+    (Task 14), so today nothing can set it afterwards. For example
+    `runtimes install NAME --expires-after DAYS`, passed on to `env_add`.
 
 - [ ] Step 1: Write the tests.
   - `test_select_prefers_default_then_fewest_then_recent`.
@@ -943,6 +952,7 @@ that runs `TicketRun` on a thread over OS pipes.
   - `test_idle_cursor_closed_and_effects_applied`.
   - `test_abandoned_cursor_frees_runtime` (Review Focus 3).
   - `test_history_has_runtime_and_ticket_id_not_ticket`.
+  - `test_expiry_set_after_a_failed_create`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
   -q`, then commit `Select, build and run in runtimes through storage`.
 
@@ -965,6 +975,13 @@ that runs `TicketRun` on a thread over OS pipes.
   - `runtimes.doctor`: stale, broken or expired runtimes, unpinned packages, store size,
     unused runtimes, each with its fix. (Failed temp discards are `storage.doctor`'s; `debox
     doctor` would print them twice.)
+  - **`runtimes.list` size:** a `size` column per runtime, the size of its scope
+    `runtimes/<name>` as storage reports it (a scope's size from `storage.show`; add it there
+    if storage does not report one yet). The runtimes module never measures a folder itself.
+  - **`runtimes.show` recent runs:** `recent_runs`, the last 10 runs whose history records
+    `runtime == <name>` (the key Task 15 records), newest first: id, operation, status, when.
+    They come from the run history through the `runs` module (a filter on a history key, added
+    to `runs.list` if it has none), never by reading `runs.sqlite`.
   - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
   - **The end-to-end test:**
     - `runtimes.fetch echo` (the only network step);
@@ -979,6 +996,9 @@ that runs `TicketRun` on a thread over OS pipes.
   - `test_gc_dry_run_lists_expired_auto_and_orphaned_pipeline_runtimes`.
   - `test_doctor_reports_with_fixes`.
   - `test_runtime_names_complete`.
+  - `test_list_shows_each_runtime_size_from_storage`.
+  - `test_show_lists_recent_runs_of_that_runtime_only`: runs recorded with another
+    `runtime`, or none, are left out.
   - The e2e test.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q` and
   `uv run pytest -m e2e`, then commit `Add runtime maintenance, explain, doctor and the e2e
@@ -1517,6 +1537,11 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
   - **The script** loads from the checkout (`toolkit/tools|utils/<kit>/<kit>.py`).
   - **A kit without `process`** gives `KIT_NOT_READY`, with the hint
     `uv run toolkit/tools/<kit>/<kit>.py`.
+- **Kit features in a runtime:** the runtimes catalog offers `toolkit[<kit>]` for every kit
+  (`runtimes install --kit KIT`), but real storage's `features_of` accepts it only when the
+  toolkit plugin declares the extra `<kit>` and the workspace `uv.lock` has it. Give every
+  kit an extra (empty when main already has its dependencies), or `toolkit[<kit>]` stays
+  refused (`FEATURE_UNKNOWN` from storage) for the kits without one.
 
 - [ ] Step 1: Write the tests.
   - `test_catalog_light_no_script_import`: after `toolkit.list` and `debox --help`, no kit
@@ -1530,6 +1555,8 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
   - `test_kit_not_ready_hint`.
   - `test_bundle_replaces_fetch`.
   - `test_kit_extras_in_sync`.
+  - `test_every_kit_feature_is_accepted_by_storage`: storage's `features_of` on the real
+    checkout accepts `toolkit[<kit>]` for every kit `runtimes plugins` lists.
   - `test_lazy_params_loaded_only_for_described_operation`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/toolkit tests/unit -q`, then
   commit `Add the toolkit plugin with one operation per kit`.
