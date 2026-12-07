@@ -67,6 +67,32 @@ def test_create_each_kind(d):
     assert proj["id"] and proj["created_at"] and proj["updated_at"]
 
 
+def test_show_counts_a_scopes_bytes_on_request(d):
+    """`--size` adds `bytes`, the sizes of every file under the scope's folder (child scopes
+    included); without it show walks nothing, as a big scope would take a while."""
+    ok(d.dispatch("storage.create", scope="work/notes"))
+    (files() / "work" / "a.txt").write_bytes(b"12345")
+    (files() / "work" / "sub").mkdir()
+    (files() / "work" / "sub" / "b.bin").write_bytes(b"123")
+    (files() / "work" / "notes" / "c.txt").write_bytes(b"12")
+    assert "bytes" not in ok(d.dispatch("storage.show", scope="work"))
+    assert ok(d.dispatch("storage.show", scope="work", size=True))["bytes"] == 10
+    assert ok(d.dispatch("storage.show", scope="work/notes", size=True))["bytes"] == 2
+    (files() / "work" / "notes" / "c.txt").unlink()
+    (files() / "work" / "notes").rmdir()  # a scope whose folder is gone holds nothing
+    assert ok(d.dispatch("storage.show", scope="work/notes", size=True))["bytes"] == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_show_size_counts_a_link_not_what_it_points_at(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="work"))
+    big = tmp_path / "big"
+    big.mkdir()
+    (big / "x.bin").write_bytes(b"x" * 1000)
+    (files() / "work" / "link").symlink_to(big, target_is_directory=True)
+    assert ok(d.dispatch("storage.show", scope="work", size=True))["bytes"] < 1000
+
+
 def test_create_existing_scope_refused(d):
     ok(d.dispatch("storage.create", scope="work"))
     e = err(d.dispatch("storage.create", scope="work"), "SCOPE_EXISTS")

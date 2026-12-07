@@ -25,6 +25,7 @@ from debox.runtime.files import IfExists
 from debox.storage import envs, projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
+from debox.storage.fsutil import tree_size
 from debox.storage.uv import SubprocessUv, UvRunner
 
 _SCOPE = {"help": "Scope name, e.g. work/2026-q3.", "positional": True, "complete": "scope"}
@@ -40,6 +41,18 @@ Status = Literal["open", "done", "archived"]
 @dataclass(frozen=True, kw_only=True)
 class ScopeParams(Params):
     scope: str = field(metadata=_SCOPE)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ShowParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    size: bool = field(
+        default=False,
+        metadata={
+            "help": "Also count its bytes (every file under its folder, child scopes "
+            "included); it reads the whole folder, so a big scope takes a while."
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -431,9 +444,10 @@ class Create(_Storage):
 
 
 class Show(_Storage):
-    """Show one scope with its folder path and child scopes."""
+    """Show one scope with its folder path and child scopes (--size: and its bytes)."""
 
     name = "storage.show"
+    params_cls = ShowParams
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
@@ -441,6 +455,8 @@ class Show(_Storage):
         report = scopes.show(cat, root, p.scope)
         if report["kind"] == "project":
             report.update(projects.show(cat, scopes.folder(files, p.scope), p.scope))
+        if p.size:
+            report["bytes"] = tree_size(scopes.folder(root, p.scope))
         return report
 
 

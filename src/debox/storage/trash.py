@@ -24,7 +24,7 @@ from debox.core.ids import new_id
 from debox.core.locks import try_lock
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage import projects
-from debox.storage.fsutil import remove_tree
+from debox.storage.fsutil import remove_tree, tree_size
 from debox.storage.scopes import (
     ENV_KINDS,
     ENV_OWNER,
@@ -74,14 +74,6 @@ def trash_root(tenant: TenantContext) -> Path:
 
 def _there(path: Path) -> bool:
     return path.exists() or path.is_symlink()
-
-
-def _size(path: Path) -> int:
-    if not _there(path):
-        return 0
-    if path.is_symlink() or not path.is_dir():
-        return path.lstat().st_size
-    return sum((Path(d) / f).lstat().st_size for d, _, fs in os.walk(path) for f in fs)
 
 
 def _move(src: Path, dst: Path, label: str) -> None:
@@ -299,7 +291,7 @@ def trash(
         )
         report = {"kind": kind, "path": src.relative_to(folder(files, scope)).as_posix()}
         level = scope_level(cat, deepest_scope(cat, name) or scope)
-    report = {"scope": scope, **report, "bytes": _size(src)}
+    report = {"scope": scope, **report, "bytes": tree_size(src)}
     if dry_run:
         return {**report, "dry_run": True}
     tid = new_id()
@@ -672,7 +664,7 @@ def trash_list(cat: Cat, tenant: TenantContext, scope: str | None = None) -> dic
                     "scope": origin.get("scope"),
                     "path": origin.get("path"),
                     "kind": "stranded",
-                    "bytes": _size(s / "data"),
+                    "bytes": tree_size(s / "data"),
                     "level": origin.get("level"),
                     "deleted_at": mtime.isoformat(timespec="seconds"),
                     "age": _age((now - mtime).total_seconds()),
