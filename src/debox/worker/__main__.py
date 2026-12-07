@@ -472,12 +472,16 @@ def _try_import(top: str, name: str, failed: dict[str, str]) -> None:
 
 
 def _import_names() -> dict[str, list[str]]:
-    """Normalized distribution name -> the top-level names it installs."""
+    """Normalized distribution name -> the top-level names to import for it: the one that
+    matches the distribution's name when there is one (duckdb's wheel also ships
+    `adbc_driver_duckdb`, which needs a package duckdb does not require), else all it installs."""
     found: dict[str, list[str]] = {}
     for top, dists in metadata.packages_distributions().items():
         for dist in dists:
             found.setdefault(_normal(dist), []).append(top)
-    return found
+    return {
+        dist: [top for top in tops if _normal(top) == dist] or tops for dist, tops in found.items()
+    }
 
 
 def _requirement(text: str) -> tuple[str, bool]:

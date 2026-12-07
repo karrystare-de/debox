@@ -312,3 +312,47 @@ def test_self_test_prints_versions(tmp_path):
     assert report["packages"]["debox-echo"] == version("debox-echo")
     assert report["packages"]["pyarrow"] == pa.__version__
     assert report["failed"] == {}
+
+
+class _DuckdbFeature:
+    """A plugin distribution whose feature needs duckdb (as dataset and pipeline will)."""
+
+    metadata = {"Name": "debox-echo"}
+    version = "0.1.0"
+    requires = ["debox", "duckdb>=1.1,<3; extra == 'dataset'"]
+
+
+def test_self_test_passes_a_runtime_with_duckdb(monkeypatch):
+    # duckdb's wheel also ships adbc_driver_duckdb, which needs adbc_driver_manager: importing
+    # every top-level name of the distribution failed a runtime that works
+    real = [d for d in worker_main._debox_distributions() if d.metadata["Name"] == "debox"]
+    monkeypatch.setattr(worker_main, "_debox_distributions", lambda: iter([*real, _DuckdbFeature]))
+
+    class Out(io.BytesIO):
+        def close(self) -> None:  # keep the bytes readable
+            pass
+
+    out = Out()
+    assert worker_main._self_test(out) == 0
+    report = json.loads(out.getvalue())
+    assert report["failed"] == {}
+    assert report["packages"]["duckdb"] == version("duckdb")
+
+
+def test_import_name_is_the_one_matching_the_distribution(monkeypatch):
+    monkeypatch.setattr(
+        worker_main.metadata,
+        "packages_distributions",
+        lambda: {
+            "duckdb": ["duckdb"],
+            "adbc_driver_duckdb": ["duckdb"],
+            "yaml": ["PyYAML"],
+            "_yaml": ["PyYAML"],
+            "google": ["protobuf"],
+            "other": ["protobuf"],
+        },
+    )
+    names = worker_main._import_names()
+    assert names["duckdb"] == ["duckdb"]
+    assert sorted(names["pyyaml"]) == ["_yaml", "yaml"]  # no match: all of them
+    assert sorted(names["protobuf"]) == ["google", "other"]
