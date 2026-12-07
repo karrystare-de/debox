@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixtures)
@@ -150,6 +150,7 @@ class LoadParams(Params):
     tables: list[str] = field(metadata={"help": "Tables to load."})
     limit: int = field(default=10, metadata={"help": "Rows per table."})
     token: str = field(default="", metadata={"help": "A token (never shown).", "secret": True})
+    mode: Literal["full", "delta"] = field(default="full", metadata={"help": "How to load."})
 
 
 class Load(Handler):
@@ -434,6 +435,39 @@ def test_explain_in_the_cli_refuses_a_bad_flag_as_the_operation_would(cli):
     (e,) = json.loads(out)["errors"]
     assert e["code"] == "INVALID_PARAMS" and "--help" in e["hint"]
     assert MARKER not in out and home_holds(MARKER) == [] and PLANNED == []
+
+
+@pytest.mark.parametrize(
+    "words, says",
+    [
+        (["fakeload.load", "--tables"], "argument --tables: expected one argument"),
+        (["fakeload.load", "--tables", "a", "--limit", "-x"], "--limit: expected one argument"),
+        (["runtimes.install", "dev", "--package"], "argument --package: expected one argument"),
+        (["runtimes.install", "dev", "--expires-after", "-x"], "expected one argument"),
+        (["runtimes.remove", "dev", "--dry-run=x"], "ignored explicit argument"),
+    ],
+)
+def test_explain_in_the_cli_reports_what_the_operations_parser_refuses(cli, words, says):
+    # the operation's own parser refused them: a rendered error, never a traceback
+    help_ = f"Run: debox runtimes explain {words[0]} --help"
+    code, out, err = cli("runtimes", "explain", *words, "--json")
+    (e,) = json.loads(out)["errors"]
+    assert (code, e["code"]) == (2, "INVALID_PARAMS") and says in e["message"], err
+    assert e["message"].split(": ")[0] in ("LoadParams", "InstallParams", "RemoveParams")
+    assert help_ in e["hint"]
+    code, out, err = cli("runtimes", "explain", *words)
+    assert (code, out) == (2, "") and err.startswith("error INVALID_PARAMS: ") and says in err
+    assert help_ in err and PLANNED == []
+
+
+def test_explain_in_the_cli_refuses_a_bad_choice_as_the_call_would(cli):
+    words = ["runtimes", "explain", "fakeload.load", "--tables", "a", "--mode", "fulll"]
+    code, out, _ = cli(*words, "--json")
+    (e,) = json.loads(out)["errors"]
+    assert (code, e["code"]) == (2, "INVALID_PARAMS")
+    assert e["message"] == "LoadParams: `mode`: expected one of full|delta, got str"
+    code, out, err = cli(*words)
+    assert (code, out) == (2, "") and "`--mode`: expected one of full|delta" in err
 
 
 def test_explain_in_the_cli_takes_its_params_as_json_too(cli):

@@ -288,7 +288,14 @@ def _nested(
     prog = f"debox {args.command} {args.op} {target.name}"
     parser = Parser(prog=prog, description=target.help)
     _fill(parser, target, nested=False)
-    ns, extra = parser.parse_known_args(rest)
+    try:
+        ns, extra = parser.parse_known_args(rest)
+    except ArgError as exc:  # what its own command says for the same words, as its error
+        args.json = args.json or "--json" in rest
+        cls = target.params_cls.__name__
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", f"{cls}: {exc.message}", exc.hint
+        ) from None
     for name in ("tenant", "environment", "json"):
         if name in vars(ns):
             setattr(args, name, getattr(ns, name))
