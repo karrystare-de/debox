@@ -22,15 +22,14 @@ from pathlib import Path
 
 from debox.core.checkout import PYPROJECT, split_feature
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.packages import NAME, normal
 from debox.storage import scopes, wheels
 from debox.storage.configs import toml_str
 from debox.storage.fsutil import replace_file
 
 RUNTIME_TOML = "runtime.toml"
 PYTHON = "3.12"
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 HEAD = re.compile(r"\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\])?")  # a name, its extras
-INSTALL_HINT = "debox runtimes install NAME FEATURE"
 
 
 def invalid(message: str, hint: str) -> DeboxError:
@@ -202,31 +201,9 @@ def _feature(ck: Path, plugin: str, extras: set[str]) -> Feature:
 # -- plain packages -------------------------------------------------------------------------
 
 
-def check_packages(specs: Iterable[str]) -> tuple[str, ...]:
-    """Plain requirements from the index: no paths, URLs or pip options, and not debox."""
-    out = []
-    for raw in specs:
-        spec = " ".join(raw.split())
-        name = NAME.match(spec)
-        option = any(token.startswith("-") for token in spec.split())
-        if name is None or option or any(c in spec for c in "@/\\"):
-            raise invalid(
-                f"{raw!r} is not a package requirement",
-                "Name a package from the index, with an optional version: requests, "
-                "'requests>=2.31'. Paths, URLs and options are not taken.",
-            )
-        if wheels.normal(name[0]) == "debox" or wheels.normal(name[0]).startswith("debox-"):
-            raise invalid(
-                f"{name[0]} is part of debox, not a plain package",
-                f"debox is always installed; a plugin is a feature: {INSTALL_HINT}",
-            )
-        out.append(spec)
-    return tuple(out)
-
-
 def package_name(spec: str) -> str:
     m = NAME.match(spec)
-    return wheels.normal(m[0] if m else spec)
+    return normal(m[0] if m else spec)
 
 
 def pinned(spec: str) -> bool:

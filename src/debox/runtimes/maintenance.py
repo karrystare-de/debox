@@ -19,6 +19,7 @@ from typing import Any, cast
 
 from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.packages import check_packages
 from debox.core.params import Params
 from debox.core.shell import quoted, word
 from debox.core.tenant import TenantContext
@@ -84,6 +85,9 @@ class FetchParams(Params):
     package: Names = field(
         default=(), metadata={"help": "Plain libraries from the index, e.g. 'requests>=2.31'."}
     )
+
+    def __post_init__(self) -> None:
+        check_packages(self.package)  # before the run is recorded: a URL may hold a token
 
 
 @dataclass(frozen=True, kw_only=True)

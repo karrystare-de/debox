@@ -32,6 +32,7 @@ from debox.contracts import Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runs import MODULE as RUNS
+from debox.runs.catalog import RunHistory
 from debox.runtime import Dispatcher, NullRunStore
 from debox.runtime.planner import debox_version
 from debox.runtimes import MODULE as RUNTIMES
@@ -582,3 +583,33 @@ def test_the_fake_env_status_answers_like_the_real_one(storage):
     real, fake = reports
     assert set(fake) == set(real)
     assert {k: type(v) for k, v in fake.items()} == {k: type(v) for k, v in real.items()}
+
+
+@pytest.mark.parametrize("op", ["runtimes.install", "runtimes.fetch"])
+@pytest.mark.parametrize(
+    "spec, says",
+    [
+        ("git+https://u:SECRET-MARKER-9@host/r", "is a URL, a path, an option"),
+        ("--index-url=https://u:SECRET-MARKER-9@host/simple", "is a URL, a path, an option"),
+        ("debox-SECRET-MARKER-9", "is part of debox"),
+    ],
+)
+def test_a_refused_package_spec_leaves_no_trace(make_d, storage, op, spec, says):
+    make_d()  # makes tenant acme
+    tenant = resolve_tenant(debox_home(), "acme")
+    with Dispatcher(tenant, {}, RunHistory(tenant)) as d:  # a store that really records
+        for module in (fake_storage(storage), RUNTIMES, ARTIFACTS, RUNS):
+            d.register(module)
+        ok(d.dispatch("runtimes.create", name="dev"))
+        calls = len(storage.calls)
+        params = {"name": "dev"} if op == "runtimes.install" else {}
+        res = d.dispatch(op, **params, package=["requests", spec])
+    e = err(res, "INVALID_PARAMS")
+    assert says in e.message and "--package #2" in e.message
+    said = json.dumps(res.to_dict(), default=str) + e.message + (e.hint or "")
+    assert "SECRET-MARKER-9" not in said
+    assert len(storage.calls) == calls  # nothing was dispatched to storage
+    catalogs = Path(tenant.root) / "catalogs"
+    stored = b"".join(p.read_bytes() for p in catalogs.glob("runs.sqlite*"))
+    assert b"runtimes.create" in stored  # the run store is in use...
+    assert b"SECRET-MARKER-9" not in stored and b"git+https" not in stored  # ...not for this

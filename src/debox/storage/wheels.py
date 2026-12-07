@@ -26,6 +26,7 @@ from typing import Any
 
 from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.packages import normal
 from debox.core.shell import quoted
 from debox.storage import uv as uvmod
 from debox.storage.configs import toml_str
@@ -50,10 +51,6 @@ PIN = re.compile(r"(?<![<>!~=])==\s*([^\s;,]+)")
 HASH = re.compile(r"--hash=sha256:([0-9a-fA-F]{64})")
 
 PipRun = Callable[[list[str]], UvResult]  # runs `pip <args>` (through `uv tool run`)
-
-
-def normal(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 @dataclass(frozen=True)

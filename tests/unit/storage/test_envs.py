@@ -670,6 +670,15 @@ def test_unknown_feature_is_hinted(d, uv):
     assert uv.calls == []
 
 
+def test_a_refused_package_is_named_by_position_not_value(d, uv):
+    make_envs(d)
+    e = err(
+        rt(d, "env_add", scope=DEV, packages=["ok", "git+https://u:UNKNOWN-S3CRET-7@h/r"]),
+        "INVALID_PARAMS",
+    )
+    assert "#2" in e.message and "UNKNOWN-S3CRET-7" not in e.message + (e.hint or "")
+
+
 def test_uv_config_cannot_come_from_json():
     for value in ("C:/uv.exe", {"run": "x"}):
         with pytest.raises(DeboxError) as caught:

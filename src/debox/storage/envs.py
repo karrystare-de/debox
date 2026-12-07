@@ -25,6 +25,7 @@ from debox.contracts import Issue
 from debox.core.checkout import checkout, feature_text, split_feature
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
+from debox.core.packages import check_packages
 from debox.core.paths import path_too_long
 from debox.core.tenant import TenantContext
 from debox.runtime.planner import debox_version
@@ -37,7 +38,6 @@ from debox.storage.envdef import (
     RUNTIME_TOML,
     Feature,
     RuntimeDef,
-    check_packages,
     drift,
     features_of,
     invalid,

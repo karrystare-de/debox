@@ -16,6 +16,7 @@ from typing import Any, Literal, cast
 
 from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.packages import check_packages
 from debox.core.params import Params
 from debox.core.shell import word
 from debox.core.tenant import TenantContext
@@ -110,6 +111,9 @@ class InstallParams(ChangeParams):
             "expires. Default: keep the expiry it has."
         },
     )
+
+    def __post_init__(self) -> None:
+        check_packages(self.package)  # before the run is recorded: a URL may hold a token
 
 
 @dataclass(frozen=True, kw_only=True)
