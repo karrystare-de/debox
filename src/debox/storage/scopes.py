@@ -146,7 +146,9 @@ def _sealed_ancestor(cat: Cat, name: str) -> None:
                 ErrorCategory.INVALID_INPUT,
                 "INSIDE_PROJECT",
                 f"{sealed} is a {row['kind']}; it holds plain folders, not scopes",
-                f"Pick a place outside {sealed}, or use a plain folder inside it.",
+                f"Pick a place outside {sealed}; an environment is managed by the runtimes module."
+                if row["kind"] in ENV_KINDS
+                else f"Pick a place outside {sealed}, or use a plain folder inside it.",
             )
 
 
@@ -277,19 +279,18 @@ def check_kind_allowed(kind: str, name: str, caller: str | None) -> None:
             + (" (the package store is made with the first runtime)" if kind == "store" else ""),
         )
     parts = name.split("/")
-    ok = (
-        name == STORE_NAME
-        if kind == "store"
-        else len(parts) == 2 and parts[0] == ENV_OWNER and parts[1] != "store"
-    )
+    if kind == "store":
+        ok, shape, extra = name == STORE_NAME, STORE_NAME, ""
+    else:
+        ok = len(parts) == 2 and parts[0] == ENV_OWNER and parts[1] != "store"
+        shape = f"{ENV_OWNER}/NAME"
+        extra = " ('store' is taken by the package store)"
     if not ok:
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "INVALID_NAME",
-            f"a {kind} scope is named {STORE_NAME if kind == 'store' else ENV_OWNER + '/NAME'}, "
-            f"not {name!r}",
-            f"Create it as {STORE_NAME if kind == 'store' else ENV_OWNER + '/NAME'} "
-            "('store' is taken by the package store).",
+            f"a {kind} scope is named {shape}, not {name!r}",
+            f"Create it as {shape}{extra}.",
         )
 
 

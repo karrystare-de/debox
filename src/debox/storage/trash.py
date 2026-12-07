@@ -47,6 +47,7 @@ from debox.storage.scopes import (
     busy_error,
     check_classification,
     check_env_managed,
+    check_kind_allowed,
     check_not_owned,
     check_reserved,
     check_scope,
@@ -143,10 +144,23 @@ def _invalid(message: str, hint: str) -> DeboxError:
     return _err(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
 
+def _owned_whole(row: dict[str, Any]) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "SCOPE_OWNED",
+        f"{row['name']} belongs to the {row['owner']} module",
+        "Module scopes are managed by their module; trash files inside it with that "
+        f"module's operations (debox {row['owner']} --help).",
+    )
+
+
 def _whole(
     cat: Cat, files: Path, scope: str, caller: str | None
 ) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     rows = _subtree(cat, scope)
+    for r in rows[:1]:  # the scope asked for: its own ownership is the clearest answer
+        if r["owner"] and r["kind"] not in ("lake", *ENV_KINDS):
+            raise _owned_whole(r)
     for r in rows:
         if r["kind"] in ENV_KINDS:
             check_env_managed(cat, r["name"], "trashing", allowed=caller == ENV_OWNER)
@@ -524,6 +538,16 @@ def _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved) -> 
     if snap.get("had_folder", True) and not data.is_dir():
         raise _no_data(item["id"])
     rows = [{**r, "name": new + r["name"][len(old) :]} for r in snap["scopes"]]
+    for r in rows:
+        if r["kind"] in ENV_KINDS and caller != ENV_OWNER:
+            raise _err(
+                ErrorCategory.PERMISSION,
+                "KIND_RESERVED",
+                f"{item['id']} holds the {r['kind']} {old}; only the {ENV_OWNER} module "
+                "restores environments",
+                "Make a new one with: debox runtimes create NAME",
+            )
+        check_kind_allowed(r["kind"], r["name"], caller)
     notes = []
     for r in rows:
         alias = r["alias"]
@@ -598,6 +622,7 @@ def _restore_path(cat, tenant, files, item, data, as_, to, allow, caller) -> dic
         rel = f"{rel.rpartition('/')[0]}/{as_}".lstrip("/")
     target, name = _locate(tenant, files, scope, rel)
     if not item["lake_table"]:
+        check_env_managed(cat, name, "restoring a file")
         _check_owner(cat, name, caller, "restore")
     if _there(target):
         stem, suffix = target.stem, target.suffix

@@ -141,18 +141,17 @@ value in `$DEBOX_HOME/state/registry.sqlite`, with history. `get`, `list`, `sear
 `history`, `diff` (two namespaces), `export` and `import` (preview first, `--apply` writes)
 manage them. Lookups never hold secrets.
 
-`debox storage` manages storage scopes: persistent folders under `$DEBOX_HOME/files/` for
-files that tools fetch or write. Scopes nest (`downloads/bank/2026-12`), carry a purpose,
-classification and status (`open`, `done`, `archived`), and support `list`, `show`, `ls`,
-`search` (name, age, size or text), `mkdir`, `move`, `delete` (to a trash), `restore`, `mark`
-(status, or a lake's alias) and `gc`. A scope's kind (`folder`, `project` or `lake`) is set
-when it is created and never changes (`KIND_FIXED`): to make files a project or a lake, create
-one and move them in. Three more kinds are made by debox itself, never with `storage create`
-(`KIND_RESERVED`): `runtime` and `store` (the runtimes' environments and package store, under
-`runtimes/`; you can `list` and `show` them, but only the runtimes operations change them,
-`ENV_MANAGED`) and `temp` (one runtime call's scratch files). `storage run`, `notebook` and
-`approve_secrets` work only on projects (`NOT_A_PROJECT`). In code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the
-scope.
+`debox storage` manages storage scopes: persistent folders under `$DEBOX_HOME/files/` for files that
+tools fetch or write. Scopes nest (`downloads/bank/2026-12`), carry a purpose, classification and
+status (`open`, `done`, `archived`), and support `list`, `show`, `ls`, `search` (name, age, size or
+text), `mkdir`, `move`, `delete` (to a trash), `restore`, `mark` (status, or a lake's alias) and
+`gc`. A scope's kind (`folder`, `project` or `lake`) is set when it is created and never changes
+(`KIND_FIXED`): to make files a project or a lake, create one and move them in. Three more kinds are
+made by debox itself, never with `storage create` (`KIND_RESERVED`): `runtime` and `store` (the
+runtimes' environments and package store, under `runtimes/`; you can `list` and `show` them, but
+only the runtimes operations change them, `ENV_MANAGED`) and `temp` (one runtime call's scratch
+files). `storage run`, `notebook` and `approve_secrets` work only on projects (`NOT_A_PROJECT`). In
+code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the scope.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 

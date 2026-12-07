@@ -269,3 +269,23 @@ def test_tab_offers_last_for_scope_arguments(s, capsys):
     assert main(["_complete", "storage", "show", ""]) == 0
     words = capsys.readouterr().out.split()
     assert "@last" in words and "@last-run" not in words
+
+
+def test_doctor_skips_runtime_store_and_temp_scopes(s):
+    from debox.core.tenant import debox_home, resolve_tenant
+    from debox.storage.catalog import StorageCatalog
+
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme")) as cat:
+        for kind, name in (("runtime", "runtimes/dev"), ("store", "runtimes/store")):
+            cat.execute(
+                "INSERT INTO scopes (id, name, kind, owner, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'runtimes', 'now', 'now')",
+                (kind, name, kind),
+            )
+        cat.execute(
+            "INSERT INTO scopes (id, name, kind, created_at, updated_at) "
+            "VALUES ('t1', 'temp/scopes/t1', 'temp', 'now', 'now')"
+        )
+    got = ok(s.dispatch("artifacts.doctor", repair=True))
+    assert got["missing"] == 0 and got["scopes"] == []
+    assert ok(s.dispatch("artifacts.doctor"))["missing"] == 0

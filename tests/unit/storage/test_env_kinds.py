@@ -115,7 +115,7 @@ def test_only_runtimes_trashes_runtime(d):
     err(d.dispatch("storage.trash", scope="runtimes/dev", path="runtime.toml"), "ENV_MANAGED")
     assert (files() / "runtimes" / "dev" / "runtime.toml").exists()
     # nor the module scope that holds them
-    err(d.dispatch("storage.trash", scope="runtimes"), "ENV_MANAGED")
+    err(d.dispatch("storage.trash", scope="runtimes"), "SCOPE_OWNED")
     got = ok(as_(d, "runtimes", "storage.trash", scope="runtimes/dev"))
     assert got["kind"] == "scope"
     assert not (files() / "runtimes" / "dev").exists()
@@ -144,3 +144,99 @@ def test_migration_keeps_projects_and_widens_kinds(tmp_path):
             )
         cat.execute("UPDATE scopes SET name = 'renamed' WHERE name = 'proj'")  # FK still cascades
         assert cat.one("SELECT 1 FROM project_state WHERE scope = 'renamed'")
+
+
+def test_restore_of_a_runtime_is_refused_for_the_user(d):
+    make_envs(d)
+    (files() / "runtimes" / "dev" / "runtime.toml").write_text("x", encoding="utf-8")
+    ok(d.dispatch("storage.create", scope="work"))
+    tid = ok(as_(d, "runtimes", "storage.trash", scope="runtimes/dev"))["trash_id"]
+    e = err(d.dispatch("storage.restore", trash_id=tid, to="work"), "KIND_RESERVED")
+    assert "runtimes" in e.hint
+    err(d.dispatch("storage.restore", trash_id=tid), "SCOPE_OWNED")
+    assert not (files() / "work" / "dev").exists() and not (files() / "runtimes" / "dev").exists()
+    names = [s["name"] for s in ok(d.dispatch("storage.list"))["scopes"]]
+    assert "work/dev" not in names and "runtimes/dev" not in names
+    # runtimes restores it in place, but not under a name that breaks the rule
+    err(as_(d, "runtimes", "storage.restore", trash_id=tid, to="work"), "INVALID_NAME")
+    ok(as_(d, "runtimes", "storage.restore", trash_id=tid))
+    assert (files() / "runtimes" / "dev" / "runtime.toml").exists()
+
+
+def test_restore_of_a_file_into_a_runtime_is_env_managed(d):
+    make_envs(d)
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    tid = ok(d.dispatch("storage.trash", scope="work", path="a.txt"))["trash_id"]
+    err(d.dispatch("storage.restore", trash_id=tid, to="runtimes/dev"), "ENV_MANAGED")
+    assert not (files() / "runtimes" / "dev" / "a.txt").exists()
+
+
+def test_user_trashing_runtimes_scope_is_scope_owned_either_way(d):
+    ok(as_(d, "runtimes", "storage.ensure_module_scope", module="runtimes"))
+    err(d.dispatch("storage.trash", scope="runtimes"), "SCOPE_OWNED")
+    make_envs(d)
+    e = err(d.dispatch("storage.trash", scope="runtimes"), "SCOPE_OWNED")
+    assert "runtimes" in e.hint
+
+
+def test_wrong_name_hints_fit_the_kind(d):
+    ok(as_(d, "runtimes", "storage.ensure_module_scope", module="runtimes"))
+    e = err(
+        as_(d, "runtimes", "storage.create", scope="runtimes/other", kind="store"), "INVALID_NAME"
+    )
+    assert "runtimes/store" in e.hint and "taken" not in e.hint
+    e = err(
+        as_(d, "runtimes", "storage.create", scope="runtimes/store", kind="runtime"), "INVALID_NAME"
+    )
+    assert "taken by the package store" in e.hint
+    make_envs(d)
+    e = err(as_(d, "runtimes", "storage.create", scope="runtimes/dev/x"), "INSIDE_PROJECT")
+    assert "plain folder" not in e.hint and "environment" in e.hint
+
+
+def test_runtimes_trashes_a_path_inside_a_runtime(d):
+    make_envs(d)
+    (files() / "runtimes" / "dev" / "runtime.toml").write_text("x", encoding="utf-8")
+    ok(as_(d, "runtimes", "storage.trash", scope="runtimes/dev", path="runtime.toml"))
+    assert not (files() / "runtimes" / "dev" / "runtime.toml").exists()
+
+
+def test_write_parquet_into_a_runtime_is_env_managed(d):
+    import pyarrow as pa
+
+    make_envs(d)
+    table = pa.table({"a": [1]})
+    err(
+        d.dispatch("storage.write_parquet", table, scope="runtimes/dev", path="a.parquet"),
+        "ENV_MANAGED",
+    )
+    err(
+        as_(d, "runtimes", "storage.write_parquet", table, scope="runtimes/dev", path="a.parquet"),
+        "ENV_MANAGED",
+    )
+
+
+def test_migration_keeps_a_lake_and_the_trash():
+    import tempfile
+    from pathlib import Path
+
+    from debox.core.catalog import Catalog
+    from debox.storage.catalog import MIGRATIONS
+
+    path = Path(tempfile.mkdtemp()) / "storage.sqlite"
+    with Catalog(path, MIGRATIONS[:3]) as old:
+        old.execute(
+            "INSERT INTO scopes (id, name, kind, status, alias, classification, owner, "
+            "created_at, updated_at) VALUES ('l', 'sales', 'lake', 'done', 'sales_a', "
+            "'restricted', 'dataset', 'c', 'u')"
+        )
+        old.execute(
+            "INSERT INTO trash (id, scope, kind, deleted_at, bytes) "
+            "VALUES ('t', 'sales', 'scope', 'now', 7)"
+        )
+    with Catalog(path, MIGRATIONS) as cat:
+        row = dict(cat.one("SELECT * FROM scopes WHERE name = 'sales'"))
+        assert (row["kind"], row["status"], row["alias"]) == ("lake", "done", "sales_a")
+        assert (row["classification"], row["owner"]) == ("restricted", "dataset")
+        assert cat.one("SELECT bytes FROM trash WHERE id = 't'")["bytes"] == 7

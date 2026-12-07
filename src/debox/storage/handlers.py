@@ -301,6 +301,8 @@ class _Storage(Handler):
             raise
 
     def register(self, cat: StorageCatalog, row: dict[str, Any], done: list[str]) -> None:
+        if row["kind"] not in ARTIFACT_TYPES:
+            return
         op, params = _registration(row)
         try:
             res = self.context.dispatch(op, **params)
@@ -350,6 +352,11 @@ class _Storage(Handler):
             (name, len(name) + 1, name + "/"),
         )
 
+    @staticmethod
+    def registered(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The scopes that have an artifact (runtime, store and temp scopes have none here)."""
+        return [x for x in rows if x["kind"] in ARTIFACT_TYPES]
+
     def ancestors(self, cat: StorageCatalog, name: str) -> list[tuple[str, dict[str, Any]]]:
         """Registration of each parent scope (idempotent: they may exist already)."""
         parts = name.split("/")[:-1]
@@ -389,7 +396,7 @@ class Create(_Storage):
                 reserved=self.reserved(),
                 register=register,
             )
-        if register:
+        if register and p.kind in ARTIFACT_TYPES:
             report["artifact_id"] = scopes.get(cat, p.scope)["id"]
         return report
 
@@ -491,11 +498,11 @@ class Rename(_Storage):
         """The moved scopes' artifacts take the new names; new parents are registered."""
         if report.get("dry_run") or not self.registry():
             return report
-        rows = self.subtree(cat, report["to"])
+        rows = self.registered(self.subtree(cat, report["to"]))
         steps = self.ancestors(cat, report["to"])
         steps += [("artifacts.rename", {"id": x["id"], "name": x["name"]}) for x in rows]
         self.sync(report, steps)
-        return {**report, "artifact_id": rows[0]["id"]}
+        return {**report, **({"artifact_id": rows[0]["id"]} if rows else {})}
 
 
 class Move(Rename):
@@ -723,7 +730,7 @@ class Trash(_Storage):
 
     def run(self, cat, files, p, r):
         whole = p.path is None and not p.dry_run and self.registry()
-        rows = self.subtree(cat, p.scope) if whole else []
+        rows = self.registered(self.subtree(cat, p.scope)) if whole else []
         report = trash.trash(
             cat,
             self.context.tenant,
@@ -763,12 +770,12 @@ class Restore(_Storage):
         )
         if report["kind"] != "scope" or not self.registry():
             return report
-        rows = self.subtree(cat, report["scope"])
+        rows = self.registered(self.subtree(cat, report["scope"]))
         steps = self.ancestors(cat, report["scope"])
         for x in rows:  # renamed first: its old name may belong to a newer scope by now
             steps += [("artifacts.rename", _named(x)), _status(x["id"], "active")]
         self.sync(report, steps)
-        return {**report, "artifact_id": rows[0]["id"]}
+        return {**report, **({"artifact_id": rows[0]["id"]} if rows else {})}
 
 
 class TrashList(_Storage):
@@ -1089,9 +1096,7 @@ ARTIFACT_TYPES = {
     "module": "scope",
     "project": "project",
     "lake": "lake",
-    "runtime": "scope",
-    "store": "scope",
-}  # temp scopes are never artifacts
+}  # runtime scopes are registered by the runtimes module; store and temp are no artifacts
 
 
 def _registration(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
