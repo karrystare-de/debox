@@ -67,6 +67,19 @@ def debox_version() -> str:
         return "0.0.0"
 
 
+def _plugin_versions(*operations: str) -> dict[str, str]:
+    """Main's version of each plugin the ticket's calls name, the modules the worker loads
+    for it: it checks them against its own (RUNTIME_STALE). A module with no `debox-<name>`
+    distribution (a managing module: debox's own version covers it) is left out."""
+    versions: dict[str, str] = {}
+    for name in dict.fromkeys(op.split(".")[0] for op in operations):
+        try:
+            versions[name] = version(f"debox-{name}")
+        except PackageNotFoundError:
+            continue
+    return versions
+
+
 def _local_now() -> datetime:
     """Now, in main's local time zone, with its UTC offset."""
     return datetime.now().astimezone()
@@ -105,7 +118,12 @@ class Plan:
         return Ticket(
             ticket_id=new_id(),
             debox_version=debox_version(),
-            plugin_versions={},  # filled by the runtimes module (Task 14)
+            plugin_versions=_plugin_versions(
+                operation,
+                *(c.operation for c in self.children),
+                *(a.call.operation for a in self.answers),
+                *(d.call.operation for d in self.deferred),
+            ),
             tenant=self.tenant,
             environment=self.environment,
             run_id=self.run_id,

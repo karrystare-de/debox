@@ -366,6 +366,18 @@ def test_ticket_fills_fields_and_hides_secret():
     assert SECRET not in repr(planner(d)) and SECRET not in repr(plan)
 
 
+def test_ticket_names_mains_plugin_versions():
+    """The worker compares them with its own (RUNTIME_STALE), so a plugin changed in main
+    since the runtime was built is caught, not only debox itself."""
+    from importlib import metadata
+
+    d = make()
+    plan = planner(d, temp_scope="t1").plan(Outer, QueryParams())  # a child in module fake
+    t = plan.ticket(operation="echo.say", params={}, configs={}, value_in=None)
+    assert t.children and t.plugin_versions == {"echo": metadata.version("debox-echo")}
+    # a module with no debox-<name> distribution (a managing module, a test's) is not named
+
+
 def test_plan_type_is_exported():
     assert Plan
 
