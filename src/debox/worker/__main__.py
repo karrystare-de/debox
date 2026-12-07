@@ -4,7 +4,9 @@
    null device and descriptor 1 at stderr (`sys.stdout` too). A plugin, a driver or a child
    process that prints or reads cannot touch the channel; what it prints reaches the
    owner's terminal on stderr.
-2. Read exactly one ticket frame. Close stdin, unless the call opens a cursor.
+2. Read exactly one ticket frame. Close stdin, unless the call opens a cursor: then the
+   worker serves it (`_serve_cursor`), sending a batch frame per request until the source
+   ends, main closes it or stdin ends, and then the final result.
 3. Check the ticket's schema version (`TICKET_VERSION`) and that this runtime has main's
    debox and plugin versions (`RUNTIME_STALE`).
 4. Register the modules the ticket names (its operation, children, answers and deferred
@@ -22,6 +24,7 @@ stderr. The ticket is never written anywhere: it lives in this process's memory 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import importlib
 import json
@@ -34,7 +37,16 @@ from importlib import metadata
 from pathlib import Path
 from typing import IO, Any
 
-from debox.contracts import DispatchResult, Effect, Issue, RuntimeResult, Status, Ticket
+from debox.contracts import (
+    BatchMessage,
+    BatchRequest,
+    DispatchResult,
+    Effect,
+    Issue,
+    RuntimeResult,
+    Status,
+    Ticket,
+)
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime import ModuleSpec, TicketRun, opens_cursor
 from debox.runtime.channel import check_frame_size, check_hint, read_frame, write_frame
@@ -62,7 +74,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except DeboxError as exc:
         _say(exc.code, exc.message, exc.hint)
         return EXIT_NO_TICKET
-    result = _answer(raw, channel_in)
+    result = _answer(raw, channel_in, channel_out)
     if result is None:
         return EXIT_NO_TICKET
     try:
@@ -177,11 +189,11 @@ def _say(code: str, message: str, hint: str | None) -> None:
 # -- one ticket ----------------------------------------------------------------------------
 
 
-def _answer(raw: bytes, channel_in: IO[bytes]) -> RuntimeResult | None:
+def _answer(raw: bytes, channel_in: IO[bytes], channel_out: IO[bytes]) -> RuntimeResult | None:
     """The result for the ticket in `raw`: its run's, or a failed one saying why it was
     refused. None when `raw` names no ticket to answer."""
     try:
-        return _run(Ticket.from_bytes(raw), channel_in)
+        return _run(Ticket.from_bytes(raw), channel_in, channel_out)
     except DeboxError as exc:
         issue = Issue.from_error(exc)
     except Exception as exc:  # a bug: its type only, since messages can carry secrets
@@ -189,12 +201,15 @@ def _answer(raw: bytes, channel_in: IO[bytes]) -> RuntimeResult | None:
     return _refusal(raw, issue)
 
 
-def _run(ticket: Ticket, channel_in: IO[bytes]) -> RuntimeResult:
+def _run(ticket: Ticket, channel_in: IO[bytes], channel_out: IO[bytes]) -> RuntimeResult:
     _check_versions(ticket)
     specs = _specs(ticket)
-    if not _opens_cursor(ticket, specs):  # a cursor reads its requests from it (Task 9)
+    cursor = _opens_cursor(ticket, specs)
+    if not cursor:  # a cursor reads its requests from it
         channel_in.close()
     run = TicketRun(ticket, specs, _value_in(ticket))
+    if cursor:
+        return _serve_cursor(run, channel_in, channel_out)
     result = run.result()
     if run.value is None:
         return result
@@ -203,6 +218,57 @@ def _run(ticket: Ticket, channel_in: IO[bytes]) -> RuntimeResult:
     except DeboxError as exc:  # the call ran: its effects and child runs still go back
         return _failed(result, Issue.from_error(exc))
     return dataclasses.replace(result, value_file=name)
+
+
+def _serve_cursor(run: TicketRun, channel_in: IO[bytes], channel_out: IO[bytes]) -> RuntimeResult:
+    """Open the cursor and send its first batch, then answer a request with the next batch
+    until the source runs out, main asks to close, or its stdin ends. The final result is
+    returned (the caller sends it). A batch that cannot be sent ends the cursor and fails
+    the call, keeping its effects."""
+    try:
+        message = run.batch()
+        while True:
+            try:
+                _send_batch(run, message, Path(run.ticket.temp), channel_out)
+            except DeboxError as exc:  # too large, or its value did not write
+                return _failed(run.close(), Issue.from_error(exc))
+            if message.done:
+                break
+            try:
+                request = _next_request(channel_in)
+            except DeboxError as exc:  # bytes that are not a request: nothing more is served
+                return _failed(run.close(), Issue.from_error(exc))
+            if request is None or request.close:
+                break
+            message = run.batch(request.size)  # a request grants nothing: its size only
+        return run.close()
+    except BaseException:  # a bug or a broken channel: the source is still cancelled
+        with contextlib.suppress(Exception):
+            run.close()
+        raise
+
+
+def _send_batch(run: TicketRun, message: BatchMessage, temp: Path, channel_out: IO[bytes]) -> None:
+    """The batch as a frame: its rows are an Arrow file in the temp folder, named in it."""
+    name = write_value(run.value, temp) if run.value is not None else None
+    write_frame(channel_out, "batch", dataclasses.replace(message, value_file=name).to_bytes())
+
+
+def _next_request(channel_in: IO[bytes]) -> BatchRequest | None:
+    """The next request main sent, or None when its end of the channel is closed. It is read
+    from the same buffered stream as the ticket, which may hold bytes read ahead."""
+    try:
+        kind, payload = read_frame(channel_in)
+    except EOFError:
+        return None
+    if kind != "request":
+        raise DeboxError(
+            ErrorCategory.INTERNAL,
+            "CHANNEL_CORRUPT",
+            f"the worker's channel carried a {kind} frame where it expected a request",
+            check_hint(None),
+        )
+    return BatchRequest.from_bytes(payload)
 
 
 def _check_versions(ticket: Ticket) -> None:

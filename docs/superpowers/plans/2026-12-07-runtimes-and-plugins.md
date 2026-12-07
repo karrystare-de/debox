@@ -607,13 +607,13 @@ fake `vault` and a fake `storage` module).
       exits.
   - **The idle timeout is main's job** (Task 15).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_worker_cursor_batches_then_final_envelope`.
   - `test_worker_closes_cursor_on_stdin_eof`.
   - `test_request_grants_nothing`: a request frame with extra fields is read as size only,
     and `echo.rows` can't make a call it didn't plan.
   - `test_fetch_one_worker_exits_without_cursor`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit `Serve cursors from the worker`.
+- [x] Steps 2–5: Fail, implement, pass, and commit `Serve cursors from the worker`.
 - [ ] Step 6: Open **PR 4.3**.
 
 ### PR 4.4: storage for runtimes

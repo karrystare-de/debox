@@ -549,7 +549,12 @@ Run history keeps `runtime` and `ticket_id` (in `history_keys`), never the ticke
 cursor must keep its place between calls, and it does so in the worker *(call)*:
 - **Opening.** `fetch_many` is planned and ticketed like any call. The worker runs it up to
   the first batch, sends that batch, and waits. It keeps the connection and the source's
-  position.
+  position. Each batch frame names an Arrow file in the call's temp folder that holds its
+  rows. The worker serves requests until the source runs out, a `close` request arrives, or
+  its stdin ends (main went away): it then closes the cursor, sends the final result and
+  exits. It reads every request through the buffered stream that read the ticket. A batch
+  that cannot be sent (over the frame limit, or its file not written) closes the cursor and
+  fails the call, keeping its effects.
 - **The next batch.** The cursor's id is the `fetch_many` run's id. `cur.fetch_many()` calls
   `Dispatcher.next_batch(<id>, size)`, and `cur.close()` calls `Dispatcher.close_cursor(<id>)`.
   The Dispatcher hands both to the executor, which asks the open worker for the next batch
