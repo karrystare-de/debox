@@ -454,7 +454,7 @@ class Mark(_Storage):
                 "Pass --status, --alias, --classification or --purpose.",
             )
         report = scopes.mark(cat, files, p.scope, changes, caller=r.caller)
-        if self.registry():
+        if self.registry() and report["kind"] in ARTIFACT_TYPES:
             steps = []
             if "classification" in changes:
                 level = {"id": report["id"], "level": report["classification"]}
@@ -805,9 +805,9 @@ class Gc(_Storage):
         report = trash.gc(cat, self.context.tenant, older, p.dry_run)
         if p.dry_run or not self.registry():
             return report
-        gone = [
-            x for i in report["emptied"] for x in snaps.get(i["trash_id"], {}).get("scopes", [])
-        ]
+        gone = self.registered(
+            [x for i in report["emptied"] for x in snaps.get(i["trash_id"], {}).get("scopes", [])]
+        )
         self.sync(report, [("artifacts.remove", {"id": x["id"]}) for x in gone])
         return report
 
