@@ -101,6 +101,9 @@ class ChangeParams(Params):
         },
     )
 
+    def __post_init__(self) -> None:
+        check_packages(self.package)  # before the run is recorded: a URL may hold a token
+
 
 @dataclass(frozen=True, kw_only=True)
 class InstallParams(ChangeParams):
@@ -111,9 +114,6 @@ class InstallParams(ChangeParams):
             "expires. Default: keep the expiry it has."
         },
     )
-
-    def __post_init__(self) -> None:
-        check_packages(self.package)  # before the run is recorded: a URL may hold a token
 
 
 @dataclass(frozen=True, kw_only=True)

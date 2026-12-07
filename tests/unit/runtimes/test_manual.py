@@ -585,7 +585,7 @@ def test_the_fake_env_status_answers_like_the_real_one(storage):
     assert {k: type(v) for k, v in fake.items()} == {k: type(v) for k, v in real.items()}
 
 
-@pytest.mark.parametrize("op", ["runtimes.install", "runtimes.fetch"])
+@pytest.mark.parametrize("op", ["runtimes.install", "runtimes.uninstall", "runtimes.fetch"])
 @pytest.mark.parametrize(
     "spec, says",
     [
@@ -602,7 +602,7 @@ def test_a_refused_package_spec_leaves_no_trace(make_d, storage, op, spec, says)
             d.register(module)
         ok(d.dispatch("runtimes.create", name="dev"))
         calls = len(storage.calls)
-        params = {"name": "dev"} if op == "runtimes.install" else {}
+        params = {} if op == "runtimes.fetch" else {"name": "dev"}
         res = d.dispatch(op, **params, package=["requests", spec])
     e = err(res, "INVALID_PARAMS")
     assert says in e.message and "--package #2" in e.message
