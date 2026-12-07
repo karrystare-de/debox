@@ -285,8 +285,9 @@ def cursor_not_ready(operation: str) -> DeboxError:
 
 
 def _said_where(exc: DeboxError) -> DeboxError:
-    """RUNTIME_CRASHED, saying where the worker's own words went."""
-    return DeboxError(exc.category, exc.code, exc.message, f"{exc.hint} {_STDERR_NOTE}")
+    """RUNTIME_CRASHED, saying first where the worker's own words went (they may say what
+    broke), then how to fix the runtime."""
+    return DeboxError(exc.category, exc.code, exc.message, f"{_STDERR_NOTE} Then run: {exc.hint}")
 
 
 def _batch_for_one_shot(ticket_id: str, runtime: str) -> DeboxError:

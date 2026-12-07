@@ -329,8 +329,10 @@ def test_crashed_worker_runtime_crashed_hint(d, spawns, capsys):
     res = d.dispatch("echo.say", text="hi")
     e = err(res, "RUNTIME_CRASHED")
     assert "exited with code 3" in e.message
-    assert "debox runtimes check default, then debox runtimes reset default" in e.hint
-    assert "stderr" in e.hint and "notebook" in e.hint  # where the worker's words went
+    assert e.hint == (  # where the worker's words went, then how to fix the runtime
+        "What the worker printed is above, on stderr (in a notebook, in the cell's output). "
+        "Then run: debox runtimes check default, then debox runtimes reset default"
+    )
     assert "worker: something broke" in capsys.readouterr().err  # ...and they did
     assert res.report["runtime"] == "default" and res.report["ticket_id"]
     assert shown(d, res.run_id)["status"] == "failed"

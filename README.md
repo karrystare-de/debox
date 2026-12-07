@@ -308,8 +308,8 @@ none of them: there is no runtime, and a plugin's tests compare its reports whol
 - What the worker and the plugin print goes to stderr, never into the channel, and main copies
   it to its own stderr as it comes: your terminal, or in a notebook the cell's output.
 - A worker that exits without a result is `RUNTIME_CRASHED`: what it printed is above the
-  error, and the hint is `debox runtimes check NAME, then debox runtimes reset NAME`. The run
-  is recorded as failed.
+  error, and the hint says so, then `debox runtimes check NAME, then debox runtimes reset
+  NAME`. The run is recorded as failed.
 - Ctrl-C stops the call at once: the worker is killed, the run recorded as `cancelled`, the
   temp scope removed, the runtime let go, and the KeyboardInterrupt goes on. Ctrl-C reaches
   main only (the worker runs in a process group of its own, with no console window on
