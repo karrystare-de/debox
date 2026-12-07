@@ -189,8 +189,10 @@ the hand-added packages the workspace lock does not pin; a lock it can't read wa
 store's wheels that no runtime that exists uses, and wheel files `store.toml` does not record (a
 fetch that died); `--dry-run` lists them with their size, and `gone` counts runtimes as removed
 already. Trashing a runtime (`storage.trash`, for the runtimes module only: `runtimes remove`) also
-drops it from `store.toml`'s users and clears its `env_test` logs; its disk is freed by `storage
-gc`. A runtime's folder holds `runtime.toml` (its
+drops it from `store.toml`'s users and clears its `env_test` logs; what can't be done then (a busy
+store, a `store.toml` another program has open, a store folder that is a link out of the tenant, a
+log open in an editor) is a warning (`STORE_USERS_STALE`, `TEST_LOG_LEFT`), never a failed trash.
+Its disk is freed by `storage gc`. A runtime's folder holds `runtime.toml` (its
 whole definition: features, packages, expiry, when it was built, Python 3.12, the checkout it
 came from and each plugin's `pyproject.toml` hash), a generated `pyproject.toml` that installs
 `debox` and its plugins as editable path installs from the checkout

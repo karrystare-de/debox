@@ -30,7 +30,7 @@ from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
-from debox.storage import MODULE, envdef, envs, projects, scopes, wheels
+from debox.storage import MODULE, envdef, envgc, envs, projects, scopes, wheels
 from debox.storage import uv as uvmod
 from debox.storage.configs import StorageConfig
 from debox.storage.envdef import RuntimeDef, read_runtime_toml, write_runtime_toml
@@ -1551,6 +1551,80 @@ def test_trashing_a_runtime_while_the_store_is_busy_warns(d, uv, monkeypatch):
     assert w.code == "STORE_USERS_STALE" and "dev" in w.message
     assert "debox runtimes gc" in w.hint
     assert DEV in users()[REQUESTS]  # still named: env_gc_store counts runtimes that exist
+
+
+def test_trashing_a_runtime_when_store_toml_cannot_be_written_warns(d, uv, monkeypatch):
+    """The scope is in the trash before store.toml changes, so a write that fails (Windows:
+    a reader has it open; a full disk) is a warning, never a failed trash."""
+    two_runtimes(d, uv)
+    real = envgc.replace_file
+
+    def refused(path, data):
+        if path.name == wheels.STORE_TOML:
+            raise PermissionError(errno.EACCES, "in use")
+        real(path, data)
+
+    monkeypatch.setattr(envgc, "replace_file", refused)
+    res = rt(d, "trash", scope=DEV)
+    got = ok(res)
+    assert got["trash_id"] and not root().exists()
+    (w,) = res.warnings
+    assert w.code == "STORE_USERS_STALE" and "PermissionError" in w.message
+    assert "debox runtimes gc" in w.hint
+    assert DEV in users()[REQUESTS]
+
+
+def test_a_test_log_that_cannot_be_deleted_is_left_with_a_warning(d, uv, monkeypatch):
+    two_runtimes(d, uv)
+    log = d.tenant.temp / "envs" / "test-dev-echo.log"
+    log.write_text("1 failed\n", encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def busy(self, missing_ok=False):
+        if self.name == log.name:
+            raise PermissionError(errno.EACCES, "in use")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    res = rt(d, "trash", scope=DEV)
+    got = ok(res)
+    assert got["trash_id"] and got["test_logs"] == [] and log.is_file()
+    (w,) = res.warnings
+    assert w.code == "TEST_LOG_LEFT" and log.name in w.message and "PermissionError" in w.message
+    assert "Close the program" in w.hint
+
+
+def link_folder(link: Path, target: Path) -> None:
+    """`link` pointing at folder `target`: a symlink, or on Windows without the privilege
+    to make one a junction; skipped when neither can be made."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except OSError:
+        if sys.platform != "win32":
+            raise
+    import _winapi
+
+    try:
+        _winapi.CreateJunction(str(target), str(link))
+    except OSError as exc:
+        pytest.skip(f"no link can be made here ({exc})")
+
+
+def test_trashing_a_runtime_never_writes_a_store_linked_outside_the_tenant(d, uv, tmp_path):
+    """store.toml is found as the env operations find the store (scopes.gate): a store
+    folder that is a link out of the tenant is refused, with a warning, not written."""
+    two_runtimes(d, uv)
+    elsewhere = tmp_path / "elsewhere"
+    shutil.copytree(store_root(), elsewhere)
+    before = (elsewhere / "store.toml").read_bytes()
+    shutil.rmtree(store_root())
+    link_folder(store_root(), elsewhere)
+    res = rt(d, "trash", scope=DEV)
+    assert ok(res)["trash_id"] and not root().exists()
+    (w,) = res.warnings
+    assert w.code == "STORE_USERS_STALE"
+    assert (elsewhere / "store.toml").read_bytes() == before
 
 
 def test_env_gc_store_removes_the_wheels_no_runtime_uses(d, uv):

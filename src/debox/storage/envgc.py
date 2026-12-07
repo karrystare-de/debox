@@ -17,7 +17,7 @@ from debox.storage import scopes, wheels
 from debox.storage.catalog import StorageCatalog
 from debox.storage.envdef import short
 from debox.storage.fsutil import replace_file
-from debox.storage.scopes import STORE_NAME
+from debox.storage.scopes import ENV_OWNER, STORE_NAME
 
 UNUSED = "no runtime uses it"
 UNRECORDED = "not in store.toml"
@@ -34,10 +34,14 @@ def forget(
     warnings: list[Issue] = []
     named = 0
     if cat.one("SELECT 1 FROM scopes WHERE name = ? AND kind = 'store'", (STORE_NAME,)):
-        try:
-            named = _drop_users(scopes.folder(files, STORE_NAME), set(gone), dry_run)
+        try:  # found as the env operations find it: never through a link out of the tenant
+            store, _ = scopes.gate(cat, tenant, files, STORE_NAME, "", ENV_OWNER, env_write=True)
+            named = _drop_users(store, set(gone), dry_run)
         except DeboxError as exc:
-            warnings.append(_users_left(gone, exc))
+            warnings.append(_users_left(gone, exc.code, exc.message, exc.hint))
+        except OSError as exc:  # Windows: a reader has store.toml open; a full disk
+            why = f"store.toml could not be written ({type(exc).__name__})"
+            warnings.append(_users_left(gone, "", why, None))
     logs = _test_logs(cat, tenant, gone)
     cleared = []
     for log in logs:
@@ -101,16 +105,18 @@ def _drop_users(store: Path, gone: set[str], dry_run: bool) -> int:
     return sum(1 for n in records if records[n] != updated[n])
 
 
-def _users_left(gone: Sequence[str], exc: DeboxError) -> Issue:
+def _users_left(gone: Sequence[str], code: str, why: str, hint: str | None) -> Issue:
+    """STORE_USERS_STALE: the runtimes in `gone` are in the trash, but store.toml still names
+    them, because of `why` (a DeboxError's `code` and `hint`, if it was one)."""
     names = ", ".join(short(s) for s in gone)
-    busy = exc.code == "STORE_BUSY"
+    busy = code == "STORE_BUSY"
     return Issue(
         "STORE_USERS_STALE",
         f"runtime {names} is in the trash, but store.toml still names it as a user of its "
-        + ("wheels: another debox process holds the package store" if busy else exc.message),
+        + ("wheels: another debox process holds the package store" if busy else f"wheels: {why}"),
         "Nothing to fix now: debox runtimes gc counts only the runtimes that exist, so it "
         "still deletes the wheels no other runtime uses."
-        + ("" if busy else f" To fix store.toml: {exc.hint}"),
+        + (f" To fix store.toml: {hint}" if hint and not busy else ""),
     )
 
 

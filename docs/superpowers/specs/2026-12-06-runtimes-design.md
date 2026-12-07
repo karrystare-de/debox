@@ -1012,8 +1012,10 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
     `env_test` logs, `temp/envs/test-<runtime>-*.log`. Trash was extended rather than
     `env_remove`, because a removed runtime has no environment left to change, and the trash
     is the one step every removal takes. It runs after the scope is in the trash, so a busy
-    store (`STORE_USERS_STALE`) or a log that can't go (`TEST_LOG_LEFT`) is a warning, never a
-    failed trash. Runtime and plugin names may hold a `-`, so a log that may be a longer
+    store, a `store.toml` that can't be written (an `OSError`: a reader has it open, a full
+    disk) or a store folder that is a link out of the tenant (`STORE_USERS_STALE`), or a log
+    that can't go (`TEST_LOG_LEFT`), is a warning, never a failed trash. The store is found as
+    the env operations find it (`scopes.gate` with `env_write`), never by its bare folder. Runtime and plugin names may hold a `-`, so a log that may be a longer
     runtime's (`test-dev-x-echo.log` while `dev-x` exists) stays when `dev` goes. The dry run
     says how many wheels name the runtime and which logs would go.
   - `storage.env_gc_store` (new, above) deletes the wheels no runtime uses. It goes by the
