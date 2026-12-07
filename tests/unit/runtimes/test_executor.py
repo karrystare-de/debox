@@ -33,7 +33,7 @@ import debox_echo
 from debox.api import Item, Rows, wrap
 from debox.api.rows import text_table
 from debox.artifacts import MODULE as ARTIFACTS
-from debox.cli.render import plain
+from debox.cli.render import plain, render
 from debox.contracts import (
     BatchMessage,
     DeferredGrant,
@@ -361,17 +361,64 @@ def test_ctrl_c_kills_worker_and_cancels_run(d, spawns):
     after(d)
 
 
-def test_a_report_with_one_list_of_records_keeps_its_shape(d, spawns):
+def test_a_report_with_one_list_of_records_keeps_its_shape(d, spawns, capsys):
     """Where it ran does not turn a listing into an Item, nor a table into `key:` lines."""
     spawns.mode = "rows"
     res = d.dispatch("echo.say", text="hi")
     rows = wrap(res)
     assert isinstance(rows, Rows) and list(rows) == ROWS
     assert rows.result.report["runtime"] == "default"  # still there, for whoever asks
-    assert plain(res.report) == text_table(ROWS)
+    assert plain(res.report, res.executor_keys) == text_table(ROWS)
+    assert render(res, as_json=False, fields=[]) == 0
+    assert capsys.readouterr().out.splitlines() == text_table(ROWS).splitlines()  # the CLI's
     spawns.mode = "serve"
     said = d.dispatch("echo.say", text="hi")  # a report that is not one list stays an Item
-    assert isinstance(wrap(said), Item) and "runtime: default" in plain(said.report)
+    assert isinstance(wrap(said), Item)
+    assert "runtime: default" in plain(said.report, said.executor_keys)
+
+
+def inline_dispatcher(storage, spawns) -> Dispatcher:
+    """A dispatcher for tenant acme whose runtime calls run inline (no worker)."""
+    if not (debox_home() / "tenants" / "acme").exists():
+        service.create(debox_home(), "acme")
+    tenant = resolve_tenant(debox_home(), "acme")
+    disp = Dispatcher(tenant, {}, RUNS.run_store(tenant))
+    inline = ModuleSpec(
+        "runtimes",
+        ModuleConfig,
+        (),
+        executor=lambda ctx: InlineExecutor(ctx, (debox_echo.MODULE,)),
+    )
+    for spec in (executor_storage(storage, spawns), inline, ARTIFACTS, RUNS, debox_echo.MODULE):
+        disp.register(spec)
+    return disp
+
+
+@pytest.mark.parametrize(
+    ("report", "shape"),
+    [({"runtime": ROWS}, Rows), ({"runtime": "theirs", "items": ROWS}, Item)],
+)
+def test_a_handlers_own_runtime_key_gives_one_shape_inline_and_in_a_runtime(
+    d, storage, spawns, monkeypatch, report, shape
+):
+    """The shape comes from what the handler reported, whatever its keys are called: only
+    the keys the executor added are left out of it."""
+    monkeypatch.setattr(
+        echo_handlers.Say, "on_handle", lambda self, request: Outcome(report=dict(report))
+    )
+    in_runtime = d.dispatch("echo.say", text="hi")
+    assert ok(in_runtime)["runtime"] == report["runtime"]  # the handler's own value stays
+    inline = inline_dispatcher(storage, spawns)
+    try:
+        ran_inline = inline.dispatch("echo.say", text="hi")
+    finally:
+        inline.close()
+    assert ok(ran_inline) == report
+    for res in (in_runtime, ran_inline):
+        assert type(wrap(res)) is shape, res.report
+    assert plain(in_runtime.report, in_runtime.executor_keys).startswith(
+        plain(ran_inline.report, ran_inline.executor_keys)
+    )
 
 
 def test_the_handlers_own_keys_are_never_overwritten(d, spawns):

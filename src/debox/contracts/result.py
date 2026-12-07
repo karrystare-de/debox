@@ -36,6 +36,9 @@ class DispatchResult:
     classification: str | None = None
     artifacts: tuple[str, ...] = ()  # ids of the artifacts the run touched
     schema_version: int = RESULT_SCHEMA_VERSION
+    # In-process: the report keys an executor added (how it ran the call), so a report's
+    # shape comes from the handler's own keys. Never persisted or serialized.
+    executor_keys: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
     def __post_init__(self) -> None:  # read-only copies: a result never changes after the fact
         object.__setattr__(self, "report", MappingProxyType(dict(self.report)))

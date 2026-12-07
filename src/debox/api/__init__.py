@@ -28,11 +28,11 @@ __all__ = [
 
 
 def wrap(result: DispatchResult) -> Item | Rows:
-    """A report holding just one list of records becomes Rows; anything else an Item. How
-    an executor ran the call (`EXECUTOR_HISTORY_KEYS`) does not count: it stays in
-    `rows.result.report`."""
+    """A report holding just one list of records becomes Rows; anything else an Item. The
+    keys an executor added to say how it ran the call (`result.executor_keys`) do not
+    count: they stay in `rows.result.report`."""
     report = dict(result.report)
-    shape = shape_of(report)
+    shape = shape_of(report, result.executor_keys)
     if len(shape) == 1:
         (only,) = shape.values()
         if isinstance(only, list) and all(isinstance(r, dict) for r in only):

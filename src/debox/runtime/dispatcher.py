@@ -955,18 +955,18 @@ def _result(
                 ErrorCategory.INTERNAL,
             ),
         )
-    report = o.report
-    if execution:  # never over a key of the handler's own: history has the executor's value
-        report = {**o.report, **{k: v for k, v in execution.items() if k not in o.report}}
+    # never over a key of the handler's own: history has the executor's value
+    added = {k: v for k, v in (execution or {}).items() if k not in o.report}
     return DispatchResult(
         run_id,
         operation,
         o.status,
-        report=report,
+        report={**o.report, **added},
         warnings=o.warnings,
         errors=errors,
         metrics=o.metrics,
         value=o.value,
         classification=o.classification,
         artifacts=o.artifacts,
+        executor_keys=tuple(added),
     )

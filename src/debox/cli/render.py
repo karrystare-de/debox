@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from debox.api.rows import cell, shape_of, text_table
@@ -71,11 +71,12 @@ def issue_lines(kind: str, issue: Issue, fields: list[FieldInfo]) -> list[str]:
     return lines
 
 
-def plain(report: Mapping[str, Any]) -> str:
-    """A report as a table (one list of records) or `key: value` lines. How an executor ran
-    the call (`runtime`, `installed`, `ticket_id`) does not keep a list of records from
-    being a table; `--json` shows it."""
-    shape = shape_of(report)
+def plain(report: Mapping[str, Any], executor_keys: Sequence[str] = ()) -> str:
+    """A report as a table (one list of records) or `key: value` lines. The keys an executor
+    added to say how it ran the call (`executor_keys`: `runtime`, `installed`, `ticket_id`
+    where the handler's report has none of its own) do not keep a list of records from
+    being a table; `--json` shows them."""
+    shape = shape_of(report, executor_keys)
     if len(shape) == 1:
         ((key, only),) = shape.items()
         if isinstance(only, list) and all(isinstance(r, Mapping) for r in only):
@@ -117,7 +118,7 @@ def render(
     if value is not None:
         print(table_text(value))
     elif result.ok and result.report:
-        print(plain(result.report))
+        print(plain(result.report, result.executor_keys))
     return issues(result, fields)
 
 
