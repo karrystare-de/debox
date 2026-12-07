@@ -972,9 +972,16 @@ crashed workers, the Session finalizer carry, and the tests
 `test_crashed_worker_runtime_crashed_hint`, `test_ctrl_c_kills_worker_and_cancels_run`,
 `test_idle_cursor_closed_and_effects_applied`, `test_abandoned_cursor_frees_runtime` and
 `test_history_has_runtime_and_ticket_id_not_ticket` (`test_executor.py`). The boxes above are
-ticked when 15b lands. For Task 16: `reset` and `remove` change a runtime through
-`RuntimeChanges.change`, which takes its change lock, and `remove` also deletes its lock
-folder, `temp/runtimes/NAME/`.
+ticked when 15b lands. Carried from the 15a review into 15b: release `Ready.lock` in a
+`finally` (a cursor's when it closes), never relying on the GC finalizer, because a `Ready` or
+`UseLock` kept alive by IPython's `Out` / `_`, `sys.last_traceback` or a reference cycle blocks
+every change of that runtime; `test_abandoned_cursor_frees_runtime` covers a dropped cursor.
+Also for 15b: `ensure_runtime` dispatches `storage.env_status` on every call while it holds the
+runtime's exclusive gate, so concurrent calls pass that check one at a time. Cache the drift
+check (per runtime, until its `runtime.toml` or the checkout changes) or run it before taking
+the gate and look again under the gate only when it finds drift. For Task 16: `reset` and
+`remove` change a runtime through `RuntimeChanges.change`, which takes its change lock, and
+`remove` also deletes its lock folder, `temp/runtimes/NAME/`.
 
 ### Task 16: Maintenance operations, explain, doctor, QoL and the end-to-end test
 
@@ -1727,6 +1734,10 @@ that order, with these substitutions applied to every one of them.
   - **`pipeline.save`** plans the new revision on `Planner.for_explain` and refuses a clash
     with `ENV_CONFLICT`, naming the features.
   - **Rules:**
+    - a new revision also removes the features the pipeline no longer needs (`env_remove`):
+      `ensure_runtime` (Task 15a) only ever adds to a pipeline's own runtime, so this task's
+      revision step does the removing, and `test_new_revision_updates_runtime_features`
+      covers a dropped feature;
     - an expired pipeline runtime is rebuilt before the next run;
     - two runs of one pipeline share its runtime;
     - `runtimes.gc` removes a pipeline runtime whose pipeline artifact is gone.

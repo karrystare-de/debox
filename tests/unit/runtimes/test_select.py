@@ -22,6 +22,7 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
     ok,
     storage_fixture,
 )
+from tests.unit.runtimes.test_locks import kill, start_holder
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
@@ -217,6 +218,60 @@ def test_conflict_creates_auto_runtime_named_by_hash(d, storage, capsys):
     free(name)
 
 
+def test_a_clash_inside_an_auto_runtime_is_tried_again_not_rebuilt(d, storage, capsys):
+    """Features that clash with default and with each other: their auto runtime is kept
+    broken, never built. The next such call tries the same install again (one env_add),
+    with no rebuild that would leave it ready and empty."""
+    ensure(d, "db[oracle]")
+
+    def conflict():
+        if "db[postgres]" in storage.calls[-1][2]["features"]:
+            raise DeboxError(ErrorCategory.CONFLICT, "ENV_CONFLICT", "clash", "fix ENV_CONFLICT")
+
+    storage.hooks["storage.env_add"] = conflict
+    refused(lambda: ensure(d, "db[postgres]", "dataset"), "ENV_CONFLICT")
+    name = auto_name({"db[postgres]", "dataset"})
+    r = row(name)
+    assert (r.status, r.last_error_code, r.built_at, r.features) == (
+        "broken",
+        "ENV_CONFLICT",
+        None,
+        (),
+    )
+    progress(capsys)
+    calls = len(storage.calls)
+    refused(lambda: ensure(d, "db[postgres]", "dataset"), "ENV_CONFLICT")
+    assert "storage.env_reset" not in storage.ops()[calls:]
+    assert [a for a in adds(storage)[-2:]] == [
+        (DEFAULT, ["dataset", "db[postgres]"]),
+        (f"runtimes/{name}", ["dataset", "db[postgres]"]),
+    ]
+    assert progress(capsys) == [
+        "runtime default: installing dataset, db[postgres] (first use)",
+        f"runtime {name}: installing dataset, db[postgres] (first use)",
+    ]
+    r = row(name)
+    assert (r.status, r.last_error_code, r.features) == ("broken", "ENV_CONFLICT", ())
+
+
+def test_a_refused_first_build_is_built_again_before_use(d, storage, capsys):
+    """default's first build refused before it changed anything (the store was empty while
+    offline): the next call builds it (env_add), not a rebuild, and only then uses it."""
+    storage.fail["storage.env_add"] = DeboxError(
+        ErrorCategory.EXTERNAL, "PACKAGES_UNAVAILABLE", "offline", "debox runtimes fetch"
+    )
+    refused(lambda: ensure(d), "PACKAGES_UNAVAILABLE")
+    assert (row("default").status, row("default").built_at) == ("broken", None)
+    del storage.fail["storage.env_add"]
+    progress(capsys)
+    ready = ensure(d)
+    assert progress(capsys) == [
+        "runtime default: building it, as its first build was refused (PACKAGES_UNAVAILABLE)"
+    ]
+    assert adds(storage)[-1] == (DEFAULT, []) and "storage.env_reset" not in storage.ops()
+    assert (ready.row.status, row("default").status) == ("ready", "ready")
+
+
 def test_packages_unavailable_fails_without_new_runtime(d, storage):
     ensure(d)
     storage.fail["storage.env_add"] = DeboxError(
@@ -236,16 +291,20 @@ def test_packages_unavailable_fails_without_new_runtime(d, storage):
 
 def test_auto_install_off_feature_missing_hint(make_d, storage):
     d = make_d(runtimes=RuntimesConfig(auto_install=False))
-    ensure(d, "db")  # auto_create is on: default is made for the call, with what it needs
-    calls = len(storage.calls)
+    # auto_create is on: the first call makes default, with debox alone, and installs nothing
     e = refused(lambda: ensure(d, "db[oracle]", "dataset"), "FEATURE_MISSING")
     assert "auto_install" in e.hint
-    assert [op for op in storage.ops()[calls:] if op != "storage.env_status"] == []
+    r = row("default")
+    assert (r.status, r.features) == ("ready", ()) and adds(storage) == [(DEFAULT, [])]
     op, params = command(e.hint, ": ")
     assert op == "runtimes.install" and params["name"] == "default"
     assert params["features"] == ("dataset", "db[oracle]")
-    ok(d.dispatch(op, **params))  # the hint's own command makes the call work
+    ok(d.dispatch(op, **params))  # the hint's own command makes the call work: default exists
     assert ensure(d, "db[oracle]", "dataset").installed == ()
+    calls = len(storage.calls)
+    e = refused(lambda: ensure(d, "echo"), "FEATURE_MISSING")  # nor into one that exists
+    assert [op for op in storage.ops()[calls:] if op != "storage.env_status"] == []
+    assert command(e.hint, ": ")[1]["features"] == ("echo",)
 
     # with auto_create off, a runtime that does not exist is not made
     d = make_d(runtimes=RuntimesConfig(auto_create=False, default="main"))
@@ -256,6 +315,13 @@ def test_auto_install_off_feature_missing_hint(make_d, storage):
     assert params["features"] == ("db", "echo")
     ok(d.dispatch(op, **params))
     assert ensure(d, "db", "echo").row.name == "main"
+
+    # a pipeline's own runtime is made and filled on its run, whatever the flags say
+    d = make_d(runtimes=RuntimesConfig(auto_create=False, auto_install=False, default="main"))
+    plan = {"runtime": "pipeline-sales", "made_for": "pipeline:sales"}
+    ready = ensure(d, "dataset", **plan)
+    assert (ready.row.made_by, ready.installed) == ("pipeline", ("dataset",))
+    assert ensure(d, "dataset", "db", **plan).installed == ("db",)  # a revision needs more
 
     # nor is an auto runtime, when the features can't share default
     def conflict():
@@ -336,6 +402,7 @@ def test_dedicated_runtime_created_with_plan_features_only(d, storage, capsys):
     assert (op, params["name"], params["features"]) == ("runtimes.install", "erp", ("dataset",))
     e = refused(lambda: ensure(d, "db", runtime="erq"), "RUNTIME_NOT_FOUND")
     assert "Did you mean erp?" in e.hint
+    assert not locks.folder(tenant(), "erq").path.exists()  # a typo leaves no lock folder
     refused(lambda: ensure(d, "db", runtime="Bad Name"), "INVALID_NAME")
 
 
@@ -413,7 +480,7 @@ def test_interrupted_build_recovered(make_d, storage, capsys):
     assert row("default").status == "ready"
 
 
-def test_busy_runtime_change_times_out(make_d, storage):
+def test_busy_runtime_change_times_out(make_d, storage, capsys):
     d = make_d(runtimes=RuntimesConfig(busy_wait_s=0.3, default="dev"))
     ok(d.dispatch("runtimes.create", name="dev"))
     call = ensure(d, hold=True)  # a call (or an open cursor) runs in dev, the default
@@ -424,6 +491,9 @@ def test_busy_runtime_change_times_out(make_d, storage):
     assert 0.3 <= time.monotonic() - start < 10  # it waited busy_wait_s, not forever
     assert "in use (1 call or open cursor)" in e.message
     assert "a notebook or another debox command using runtime dev" in e.hint
+    assert progress(capsys) == [
+        "runtime dev: waiting for 1 call or open cursor using it to end (up to 0.3 s)"
+    ]
     err(d.dispatch("runtimes.uninstall", name="dev", features=["db"]), "RUNTIME_BUSY")
     # another call that needs what dev lacks waits the same way: never installed under a call
     refused(lambda: ensure(d, "db"), "RUNTIME_BUSY")
@@ -435,6 +505,51 @@ def test_busy_runtime_change_times_out(make_d, storage):
     call.lock.release()
     got = ok(d.dispatch("runtimes.install", name="dev", features=["db"]))
     assert got["features"] == ["db"]
+
+
+def test_waits_are_said_before_the_change(make_d, storage, capsys):
+    d = make_d(runtimes=RuntimesConfig(busy_wait_s=10))
+    call = ensure(d, hold=True)  # a call runs in default
+    progress(capsys)
+    threading.Timer(0.3, call.lock.release).start()  # ...and ends a moment later
+    ensure(d, "db")
+    assert progress(capsys) == [
+        "runtime default: waiting for 1 call or open cursor using it to end (up to 10 s)",
+        "runtime default: installing db (first use)",  # said once it can install
+    ]
+    gate = locks.for_change(locks.folder(tenant(), "default"), wait_s=1)  # another command
+    threading.Timer(0.3, gate.release).start()
+    ensure(d, "dataset")
+    assert progress(capsys) == [
+        "runtime default: waiting for another command changing it (up to 10 s)",
+        "runtime default: installing dataset (first use)",
+    ]
+    use = locks.for_use(locks.folder(tenant(), "default"), wait_s=1)
+    update("default", status="broken", last_error_code="UV_FAILED")
+    threading.Timer(0.3, use.release).start()
+    ensure(d, "dataset")
+    assert progress(capsys) == [
+        "runtime default: waiting for 1 call or open cursor using it to end (up to 10 s)",
+        "runtime default: rebuilding it, as its last change failed (UV_FAILED)",
+    ]
+
+
+def test_a_killed_builder_is_recovered(make_d, storage, capsys, tmp_path):
+    """A process killed while it changed default (its row still building): the OS dropped
+    its lock, so the next call takes over at once and rebuilds it (Review Focus 2)."""
+    d = make_d(runtimes=RuntimesConfig(busy_wait_s=10))
+    ensure(d, "db")
+    builder = start_holder(locks.folder(tenant(), "default"), "change", tmp_path / "ready")
+    update("default", status="building")  # what it was doing when it was killed
+    kill(builder)
+    progress(capsys)
+    start = time.monotonic()
+    ready = ensure(d, "db")
+    assert time.monotonic() - start < 5  # it did not wait out busy_wait_s
+    assert progress(capsys) == [
+        "runtime default: rebuilding it, as an earlier change of it was interrupted"
+    ]
+    assert (ready.row.status, ready.row.name) == ("ready", "default")
 
 
 def test_plugin_pyproject_change_triggers_sync(d, storage, capsys):

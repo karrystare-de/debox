@@ -3,6 +3,7 @@ has it alone. They hold between threads of one process and between processes."""
 
 from __future__ import annotations
 
+import errno
 import gc
 import os
 import stat
@@ -29,7 +30,7 @@ def busy(call) -> DeboxError:
 
 
 def test_uses_share_and_a_change_waits_for_them(tmp_path):
-    where = tmp_path / "default"
+    where = locks.LockFolder(tmp_path, "default")
     first = locks.for_use(where, wait_s=1)
     second = locks.for_use(where, wait_s=1)  # two calls at once share the runtime
     gate = locks.for_change(where, wait_s=0.2)  # no new call starts while a change waits
@@ -47,11 +48,11 @@ def test_uses_share_and_a_change_waits_for_them(tmp_path):
     second.release()
     with locks.for_change(where, wait_s=0.2) as gate:
         gate.drain()
-    assert sorted(p.name for p in where.iterdir()) == ["change.lock"]  # use files went too
+    assert sorted(p.name for p in where.path.iterdir()) == ["change.lock"]  # use files went too
 
 
 def test_a_change_waits_for_a_call_on_another_thread_to_end(tmp_path):
-    where = tmp_path / "default"
+    where = locks.LockFolder(tmp_path, "default")
     held = threading.Event()
 
     def call():
@@ -71,7 +72,7 @@ def test_a_change_waits_for_a_call_on_another_thread_to_end(tmp_path):
 
 
 def test_a_change_is_exclusive_across_threads(tmp_path):
-    where = tmp_path / "default"
+    where = locks.LockFolder(tmp_path, "default")
     got = []
     with locks.for_change(where, wait_s=1):
         other = threading.Thread(target=lambda: got.append(_try(where)))
@@ -80,7 +81,7 @@ def test_a_change_is_exclusive_across_threads(tmp_path):
     assert got == ["RUNTIME_BUSY"]
 
 
-def _try(where: Path) -> str:
+def _try(where: locks.LockFolder) -> str:
     try:
         locks.for_change(where, wait_s=0.1).release()
     except DeboxError as exc:
@@ -89,7 +90,7 @@ def _try(where: Path) -> str:
 
 
 def test_a_use_lock_is_released_once_even_when_dropped(tmp_path):
-    where = tmp_path / "default"
+    where = locks.LockFolder(tmp_path, "default")
     use = locks.for_use(where, wait_s=1)
     path = use.path
     assert path.is_file() and path.name.startswith("use-")
@@ -101,16 +102,16 @@ def test_a_use_lock_is_released_once_even_when_dropped(tmp_path):
 
 
 def test_a_use_left_by_a_process_that_died_is_cleaned_up(tmp_path):
-    where = tmp_path / "default"
-    where.mkdir()
-    (where / "use-01JDEAD.lock").write_bytes(b"")  # its holder is gone: nobody locks it
+    where = locks.LockFolder(tmp_path, "default")
+    where.path.mkdir(parents=True)
+    (where.path / "use-01JDEAD.lock").write_bytes(b"")  # its holder is gone: nobody locks it
     with locks.for_change(where, wait_s=0.2) as gate:
         gate.drain()
-    assert not (where / "use-01JDEAD.lock").exists()
+    assert not (where.path / "use-01JDEAD.lock").exists()
 
 
 def test_downgrade_keeps_the_runtime_held_for_the_call(tmp_path):
-    where = tmp_path / "default"
+    where = locks.LockFolder(tmp_path, "default")
     gate = locks.for_change(where, wait_s=0.2)
     gate.drain()
     use = gate.downgrade()  # built it; now the call runs in it
@@ -124,22 +125,78 @@ def test_downgrade_keeps_the_runtime_held_for_the_call(tmp_path):
 def test_lock_folder_is_the_runtimes_folder_in_the_tenants_temp(tmp_path):
     tenant = TenantContext("acme", tmp_path / "acme", None, False)
     where = locks.folder(tenant, "default")
-    assert where == tmp_path / "acme" / "temp" / "runtimes" / "default"
+    assert where == locks.LockFolder(tenant.temp, "default")
+    assert where.path == tmp_path / "acme" / "temp" / "runtimes" / "default"
     with pytest.raises(ValueError):
         locks.folder(tenant, "../x")
+    # no tenant folder: nothing is made above the tenant's temp folder
+    with pytest.raises(DeboxError) as caught:
+        locks.for_use(where, wait_s=0.1)
+    assert caught.value.code == "RUNTIME_LOCK_FAILED" and not (tmp_path / "acme").exists()
     (tmp_path / "acme").mkdir()
-    locks.for_use(where, wait_s=1).release()  # made with its missing parents...
-    if os.name != "nt":  # ...private, like every tenant folder (temp/ was deleted here)
-        for made in (tenant.temp, where.parent, where):
+    locks.for_use(where, wait_s=1).release()  # temp/ made again (someone deleted it)...
+    if os.name != "nt":  # ...private, like every tenant folder
+        for made in (tenant.temp, where.path.parent, where.path):
             assert stat.S_IMODE(made.stat().st_mode) == 0o700
 
 
 def test_a_lock_that_cannot_be_opened_says_why(tmp_path):
-    where = tmp_path / "default"
-    where.write_bytes(b"")  # a file where the lock folder goes
+    where = locks.LockFolder(tmp_path, "default")
+    where.path.parent.mkdir(parents=True)
+    where.path.write_bytes(b"")  # a file where the lock folder goes
     with pytest.raises(DeboxError) as caught:
         locks.for_use(where, wait_s=0.1)
-    assert caught.value.code == "RUNTIME_LOCK_FAILED" and str(where) in caught.value.hint
+    assert caught.value.code == "RUNTIME_LOCK_FAILED" and str(where.path) in caught.value.hint
+
+
+def _win(code: int) -> OSError:
+    """A Windows error `code`, on any system."""
+    return type("WinError", (FileNotFoundError,), {"winerror": code})(errno.ENOENT, "not found")
+
+
+def test_a_lock_path_too_long_says_path_too_long(tmp_path, monkeypatch):
+    def too_long(path):
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    monkeypatch.setattr(locks, "try_lock", too_long)
+    with pytest.raises(DeboxError) as caught:
+        locks.for_use(locks.LockFolder(tmp_path, "default"), wait_s=0.1)
+    assert caught.value.code == "PATH_TOO_LONG" and "DEBOX_HOME" in caught.value.hint
+
+    def not_found(where):  # what Windows says making a deep folder while long paths are off
+        raise _win(3)
+
+    monkeypatch.setattr(locks, "_make", not_found)
+    deep = locks.LockFolder(tmp_path.joinpath(*["y" * 50] * 6), "default")  # past 260 chars
+    with pytest.raises(DeboxError) as caught:
+        locks.for_change(deep, wait_s=0.1)
+    assert caught.value.code == "PATH_TOO_LONG" and "LongPathsEnabled" in caught.value.hint
+    short = locks.LockFolder(tmp_path, "default")  # a short path really missing: not that
+    with pytest.raises(DeboxError) as caught:
+        locks.for_change(short, wait_s=0.1)
+    assert caught.value.code == "RUNTIME_LOCK_FAILED"
+
+
+def test_waits_say_what_they_wait_for(tmp_path):
+    where = locks.LockFolder(tmp_path, "default")
+    said: list[str] = []
+    use = locks.for_use(where, wait_s=1, say=said.append)
+    assert said == []  # nothing held it: no wait, nothing said
+    gate = locks.for_change(where, wait_s=0.2, say=said.append)
+    busy(gate.drain)
+    busy(gate.drain)  # said once per wait, not once per look
+    assert said == ["waiting for 1 call or open cursor using it to end (up to 0.2 s)"]
+    said.clear()
+    busy(lambda: locks.for_use(where, wait_s=0.2, say=said.append))
+    assert said == ["waiting for another command changing it (up to 0.2 s)"]
+    gate.release()
+    use.release()
+
+
+def test_runtime_locks_wait_with_the_core_poll():
+    from debox.core import locks as core
+
+    assert locks.wait_for is core.wait_for and locks.try_lock is core.try_lock
 
 
 # -- across processes ---------------------------------------------------------------------------
@@ -148,7 +205,8 @@ HOLDER = """
 import sys
 from pathlib import Path
 from debox.runtimes import locks
-where, kind, ready = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+where = locks.LockFolder(Path(sys.argv[1]), sys.argv[2])
+kind, ready = sys.argv[3], Path(sys.argv[4])
 held = locks.for_use(where, wait_s=5) if kind == "use" else locks.for_change(where, wait_s=5)
 ready.write_text("held", encoding="utf-8")
 sys.stdin.read()
@@ -156,20 +214,36 @@ held.release()
 """
 
 
-@contextmanager
-def held_by_another_process(where: Path, kind: str, ready: Path) -> Iterator[None]:
-    """Another process holds a `kind` lock on the runtime at `where` until the block ends."""
+def start_holder(where: locks.LockFolder, kind: str, ready: Path) -> subprocess.Popen:
+    """Another process that holds a `kind` lock on the runtime at `where` until its stdin
+    closes (or it is killed); returned once it holds it."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", HOLDER, str(where), kind, str(ready)],
+        [sys.executable, "-c", HOLDER, str(where.temp), where.name, kind, str(ready)],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
     )
+    deadline = time.monotonic() + 60
+    while not ready.exists():
+        if proc.poll() is not None or time.monotonic() >= deadline:
+            proc.kill()
+            proc.wait(timeout=60)
+            raise AssertionError("the lock holder did not start")
+        time.sleep(0.05)
+    return proc
+
+
+def kill(proc: subprocess.Popen) -> None:
+    """The holder dies at once, without releasing anything (a crash, a killed kernel)."""
+    proc.kill()
+    proc.wait(timeout=60)
+    proc.stdin.close()
+
+
+@contextmanager
+def held_by_another_process(where: locks.LockFolder, kind: str, ready: Path) -> Iterator[None]:
+    """Another process holds a `kind` lock on the runtime at `where` until the block ends."""
+    proc = start_holder(where, kind, ready)
     try:
-        deadline = time.monotonic() + 60
-        while not ready.exists():
-            assert proc.poll() is None, "the lock holder died"
-            assert time.monotonic() < deadline, "the lock holder did not start"
-            time.sleep(0.05)
         yield
     finally:
         proc.stdin.close()
@@ -178,7 +252,7 @@ def held_by_another_process(where: Path, kind: str, ready: Path) -> Iterator[Non
 
 
 def test_locks_hold_across_processes(tmp_path):
-    where = tmp_path / "default"
+    where = locks.LockFolder(tmp_path, "default")
     with held_by_another_process(where, "use", tmp_path / "a"):  # a notebook runs a call
         with locks.for_change(where, wait_s=0.3) as gate:
             busy(gate.drain)
@@ -189,3 +263,18 @@ def test_locks_hold_across_processes(tmp_path):
         busy(lambda: locks.for_use(where, wait_s=0.3))
         busy(lambda: locks.for_change(where, wait_s=0.3))
     locks.for_use(where, wait_s=1).release()
+
+
+def test_a_killed_holder_frees_the_runtime(tmp_path):
+    """The OS drops a killed process's locks: its change no longer blocks anyone, and the use
+    file it leaves is cleaned up by the next change."""
+    where = locks.LockFolder(tmp_path, "default")
+    builder = start_holder(where, "change", tmp_path / "a")
+    busy(lambda: locks.for_use(where, wait_s=0.2))
+    kill(builder)
+    locks.for_use(where, wait_s=5).release()  # free again, without waiting out busy_wait_s
+    call = start_holder(where, "use", tmp_path / "b")
+    kill(call)
+    with locks.for_change(where, wait_s=5) as gate:
+        gate.drain()
+    assert sorted(p.name for p in where.path.iterdir()) == ["change.lock"]

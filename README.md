@@ -248,13 +248,15 @@ it (and says when the expiry it asked for was not set); one stopped before it wa
 taken over by the next `create` of that name (`RUNTIME_ADOPTED`). `create --expires-after DAYS`
 (or the `expire_after_days` config; none by default) sets its expiry, counted from its last
 build; `install NAME --expires-after DAYS` sets it later, with or without features to install,
-and `0` means it never expires (`create --expires-after 0` too, whatever the config says). Each
+and `0` means it never expires (`create --expires-after 0` too, whatever the config says, and
+`expire_after_days = 0` in the config). Each
 runtime is a `runtime` artifact, so `debox runtimes show @last` works; a change registers the
 artifact when a failed `create` could not.
 
-A runtime operation runs in a runtime, which debox chooses and makes ready for the call
-(`runtimes/ensure.py`; the executor that then starts the call there comes with the plan's Task
-15b). It takes one that already has every feature the call needs: ready, not past its expiry,
+Each runtime operation runs in a runtime that debox chooses and makes ready for it, as
+described here (`src/debox/runtimes/ensure.py`). Starting the operation in that runtime is not
+wired up yet: for now debox only makes the runtime ready. It takes one that already has every
+feature the call needs: ready, not past its expiry,
 built for main's debox version and not a pipeline's own; `default` first, then the one with
 the fewest extra features, then the most recently used. Otherwise it installs what is missing
 into `default`, which the first runtime call makes, with debox alone. When uv can't install
@@ -264,33 +266,41 @@ line), for example `auto-3f2a9c1b`; missing packages (`PACKAGES_UNAVAILABLE`) ne
 Before a call uses it, a runtime is rebuilt (`env_reset`) when its last change failed or was
 interrupted, when it is past its expiry, or when it was built from another checkout, and synced
 (`env_sync`) when it was built for another debox version or a plugin's `pyproject.toml`
-changed. Each step says what it does and why, on stderr:
+changed. One whose first build storage refused before changing anything (`ENV_CONFLICT`,
+`PACKAGES_UNAVAILABLE`) is not rebuilt: that build is tried again. Each step says what it does
+and why, on stderr, and so does a wait (see the locks below), before the step it waits for:
 
 ```text
 runtime default: creating it with debox only (first runtime call)
+runtime default: waiting for 1 call or open cursor using it to end (up to 60 s)
 runtime default: installing db[oracle] (first use)
 runtime default: rebuilding it, as it expired on 2026-01-31
 runtime default: syncing it, as plugins/db/pyproject.toml changed
 ```
 
-With the `auto_install` config off a call installs nothing into a runtime that exists, and
-with `auto_create` off it makes no runtime: it fails with `FEATURE_MISSING`, whose hint is the
-command that would (`debox runtimes install default db[oracle]`, or `debox runtimes create
-default --features db[oracle]`). A pipeline's plan names a runtime of its own, made and filled
-with exactly the pipeline's features and never chosen for another call; a plan that names a
-runtime it does not make for itself gets `FEATURE_MISSING` when that runtime lacks a feature.
+With the `auto_install` config off a call installs nothing into `default` (one the call makes
+holds debox alone), and with `auto_create` off it makes neither `default` nor an `auto-*`
+runtime: it fails with `FEATURE_MISSING`, whose hint is the command that would (`debox
+runtimes install default db[oracle]`, or `debox runtimes create default --features
+db[oracle]`). A pipeline's plan names a runtime of its own, made and filled with exactly the
+pipeline's features on its run whatever these flags say, and never chosen for another call; a
+plan that names a runtime it does not make for itself gets `RUNTIME_NOT_FOUND` when it is
+missing and `FEATURE_MISSING` when it lacks a feature.
 
 A runtime never changes while a call runs in it. Each call, and each cursor it leaves open,
 holds a use lock on its runtime; a change (`create`, `install`, `uninstall`, and the builds
 above) holds the runtime's change lock, which lets no new call in and waits for the running
-ones to end. Both wait up to the `busy_wait_s` config (60 s), then fail with `RUNTIME_BUSY`:
-close the notebook or cursor using the runtime, or let its calls end, then run it again. Two
+ones to end. The `busy_wait_s` config (60 s) bounds each wait: for another command changing
+the runtime, then for the calls and open cursors using it, in this process too (a notebook's
+own open cursor counts). After that it fails with `RUNTIME_BUSY`: close the notebook or cursor
+using the runtime, or let its calls end, then run it again. Two
 first calls at once build `default` once: the second waits for the first, then uses what it
 built. The locks are OS locks, which the OS drops when a process dies, in the tenant's
 `temp/runtimes/NAME/` (`change.lock`, and one `use-<id>.lock` per holder, removed when it is
 released); they hold between threads of one process as they do between processes. When the
 lock can't be taken at all (a full disk, a permission), the error is `RUNTIME_LOCK_FAILED`,
-naming that folder.
+naming that folder; one whose path is too long (Windows) is `PATH_TOO_LONG`: enable long paths
+or use a shorter `DEBOX_HOME`.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 

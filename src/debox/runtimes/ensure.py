@@ -11,21 +11,24 @@ executor's step 3). `ensure_runtime` is what the executor calls before it runs a
    - a missing runtime is created (`default` with nothing but debox, `auto-*` with the
      features `default` can't take, a pipeline's own for its pipeline);
    - one left `building` by a process that died, `broken` by a failed change, or past its
-     expiry is rebuilt (`env_reset`), and so is one built from another checkout;
+     expiry is rebuilt (`env_reset`), and so is one built from another checkout; one whose
+     first build storage refused before changing anything is built again (`env_add`);
    - one built for another debox version, or whose plugins' `pyproject.toml` changed, is
      synced (`env_sync`);
    - what it lacks is installed (`env_add`). When uv can't install that next to what
      `default` holds (ENV_CONFLICT), the features get a runtime of their own, `auto-<hash>`;
      PACKAGES_UNAVAILABLE never makes one.
-   With `auto_install` or `auto_create` off it installs or makes nothing itself: the call
-   fails with FEATURE_MISSING and the command that would.
+   Each change first waits for the calls using the runtime to end, saying so on stderr.
+   With `auto_install` off nothing is installed into `default` (a `default` the call makes
+   holds debox alone), with `auto_create` off no `default` or `auto-*` runtime is made: the
+   call fails with FEATURE_MISSING and the command that would. A pipeline's own runtime is
+   made and filled either way.
 4. It turns the change lock into a use lock (no change can slip in between) and returns the
    runtime with it, in `Ready`. The call keeps the lock while it runs, or hands it to the
    cursor it opens; releasing it lets changes in again."""
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -37,11 +40,13 @@ from debox.runtime import HandlerContext
 from debox.runtime.planner import debox_version
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.handlers import (
+    KEEPS,
     RuntimeChanges,
-    _check_name,
-    _install_command,
-    _not_found,
-    _now,
+    check_name,
+    install_command,
+    not_found,
+    progress,
+    timestamp,
 )
 from debox.runtimes.locks import ChangeLock, UseLock
 from debox.runtimes.select import auto_name, expired, features_of, fits, lacking, select, units
@@ -85,10 +90,6 @@ def ensure_runtime(
     return _Ensure(context, features).run(runtime, made_for)
 
 
-def _progress(name: str, what: str) -> None:
-    print(f"runtime {name}: {what}", file=sys.stderr, flush=True)
-
-
 class _Ensure(RuntimeChanges):
     def __init__(self, context: HandlerContext, features: Iterable[str]) -> None:
         self.context = context
@@ -112,7 +113,7 @@ class _Ensure(RuntimeChanges):
         self, cat: RuntimeCatalog, runtime: str | None, made_for: str | None, now: datetime
     ) -> _Target:
         if runtime is not None:
-            _check_name(runtime)
+            check_name(runtime)
             if made_for is None:
                 return _Target(runtime, "named")
             return _Target(runtime, "dedicated", made_for, f"for {made_for}")
@@ -121,7 +122,7 @@ class _Ensure(RuntimeChanges):
         return self.default() if choice.name == default else _Target(choice.name, "selected")
 
     def default(self) -> _Target:
-        _check_name(self.config.default)
+        check_name(self.config.default)
         return _Target(self.config.default, "default", why="with debox only (first runtime call)")
 
     def auto(self, conflicted: str) -> _Target:
@@ -132,6 +133,8 @@ class _Ensure(RuntimeChanges):
     def attempt(self, cat: RuntimeCatalog, target: _Target, now: datetime) -> Ready | _Target:
         """Make `target` ready under its change lock and hold it, or say which runtime to
         try instead."""
+        if target.kind == "named" and cat.get(target.name) is None:
+            raise not_found(cat, target.name)  # before its lock: a typo leaves no lock folder
         gate = self.change_lock(target.name)
         try:
             row = cat.get(target.name)
@@ -151,7 +154,7 @@ class _Ensure(RuntimeChanges):
             gate.release()
             raise
         try:
-            cat.update(target.name, last_used_at=_now())
+            cat.update(target.name, last_used_at=timestamp())
             return Ready(self.row(cat, target.name), use, installed, tuple(self.warnings))
         except BaseException:
             use.release()
@@ -170,12 +173,13 @@ class _Ensure(RuntimeChanges):
         made_with: tuple[str, ...] = ()
         if row is None:
             if target.kind == "named":
-                raise _not_found(cat, target.name)
-            if not self.config.auto_create:
+                raise not_found(cat, target.name)
+            if not self.config.auto_create and target.kind != "dedicated":
                 raise _missing(target, self.needed, exists=False, flag="auto_create")
-            _progress(target.name, f"creating it {target.why}")
+            progress(target.name, f"creating it {target.why}")
             # default starts with debox alone (the spec); the others are made for these
-            # features, in one build, so a clash among them leaves no empty runtime behind
+            # features, in one build: a clash among them leaves it broken and never built,
+            # and the next such call tries that build again (`needs`)
             made_with = () if target.kind == "default" else self.needed
             made_by = "pipeline" if target.kind == "dedicated" else "auto"
             changed, taken = self.make(
@@ -188,15 +192,20 @@ class _Ensure(RuntimeChanges):
                 days=self.expiry_days(None),
             )
             self.warnings += [*taken, *changed.warnings]
-            row, created = changed.row, True
+            row = changed.row
         else:
-            self.may_install(target, lacking(self.needed, row.features), created=False)
+            self.may_install(target, lacking(self.needed, row.features))
             self.renew(cat, row, gate, now)
-            row, created = self.row(cat, row.name), False
+            row = self.row(cat, row.name)
         todo = lacking(self.needed, row.features)
-        if todo:
-            self.may_install(target, todo, created=created)
-            _progress(target.name, f"installing {', '.join(todo)} (first use)")
+        self.may_install(target, todo)
+        if todo or row.status == "broken":  # broken still: a first build storage refused
+            gate.drain()  # said only once the runtime can be changed
+            if todo:
+                progress(target.name, f"installing {', '.join(todo)} (first use)")
+            else:
+                why = f"its first build was refused ({row.last_error_code})"
+                progress(target.name, f"building it, as {why}")
             changed = self.change(
                 cat,
                 row,
@@ -209,36 +218,42 @@ class _Ensure(RuntimeChanges):
             self.warnings += changed.warnings
         return (*made_with, *todo)
 
-    def may_install(self, target: _Target, todo: tuple[str, ...], *, created: bool) -> None:
+    def may_install(self, target: _Target, todo: tuple[str, ...]) -> None:
         """FEATURE_MISSING when the call may not install `todo` itself: into the plan's named
-        runtime, or with auto_install off (a runtime made for the call gets what it needs)."""
+        runtime, or into `default` with auto_install off. `auto-*` and pipeline runtimes are
+        made for their features and get them either way; a selected one lacks nothing."""
         if not todo:
             return
         if target.kind == "named":
             raise _missing(target, todo, exists=True, flag=None)
-        if not created and not self.config.auto_install:
+        if target.kind == "default" and not self.config.auto_install:
             raise _missing(target, todo, exists=True, flag="auto_install")
 
     def renew(self, cat: RuntimeCatalog, row: RuntimeRow, gate: ChangeLock, now: datetime) -> None:
         """Rebuild (`env_reset`) or sync (`env_sync`) the runtime when it needs it."""
         rebuild, sync = self.needs(cat, row, now)
-        if rebuild:
-            _progress(row.name, f"rebuilding it, as {rebuild}")
-            done = self.change(cat, row, "storage.env_reset", lock=gate, dry_run=False)
-        elif sync:
-            _progress(row.name, f"syncing it, as {sync}")
-            done = self.change(cat, row, "storage.env_sync", lock=gate)
-        else:
+        if not (rebuild or sync):
             return
+        gate.drain()  # said only once the runtime can be changed
+        if rebuild:
+            progress(row.name, f"rebuilding it, as {rebuild}")
+            done = self.change(cat, row, "storage.env_reset", lock=gate, dry_run=False)
+        else:
+            progress(row.name, f"syncing it, as {sync}")
+            done = self.change(cat, row, "storage.env_sync", lock=gate)
         self.warnings += done.warnings
 
     def needs(self, cat: RuntimeCatalog, row: RuntimeRow, now: datetime) -> tuple[str, str]:
         """Why the runtime must be rebuilt, else why it must be synced ("" for neither).
         Under the change lock, a row still `building` has lost its builder (its process
-        died): it is marked broken (INTERRUPTED) here, then rebuilt."""
+        died): it is marked broken (INTERRUPTED) here, then rebuilt. A broken one that was
+        never built, whose build storage refused before it changed anything (KEEPS), is not
+        rebuilt: `prepare` runs that build again."""
         if row.status == "building":
             cat.update(row.name, status="broken", last_error_code="INTERRUPTED")
             return "an earlier change of it was interrupted", ""
+        if row.status == "broken" and row.built_at is None and row.last_error_code in KEEPS:
+            return "", ""
         if row.status == "broken":
             return f"its last change failed ({row.last_error_code or 'UNEXPECTED_ERROR'})", ""
         if expired(row, now):
@@ -264,7 +279,7 @@ def _missing(
     said = ", ".join(todo)
     if exists:
         message = f"runtime {target.name} lacks {said}"
-        fix = f"Install {'it' if len(todo) == 1 else 'them'}: {_install_command(target.name, todo)}"
+        fix = f"Install {'it' if len(todo) == 1 else 'them'}: {install_command(target.name, todo)}"
     else:
         message = f"runtime {target.name} does not exist; it would be made {target.why}"
         made = ["debox runtimes create", target.name, *(f"--features {f}" for f in todo)]

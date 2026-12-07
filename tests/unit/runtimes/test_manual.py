@@ -471,6 +471,14 @@ def test_expiry_from_create_or_the_config(make_d, storage):
     got = ok(d.dispatch("runtimes.create", name="kept", expires_after=0))
     assert storage.last("storage.env_add")["expires_after_days"] == 0
     assert got["expires_at"] is None
+    # the config's 0 means the same as the CLI's: no expiry
+    d = make_d(runtimes=RuntimesConfig(expire_after_days=0))
+    got = ok(d.dispatch("runtimes.create", name="never"))
+    assert storage.last("storage.env_add")["expires_after_days"] is None
+    assert got["expires_at"] is None
+    d = make_d(runtimes=RuntimesConfig(expire_after_days=-2))
+    e = err(d.dispatch("runtimes.create", name="neg"), "INVALID_PARAMS")
+    assert "expire_after_days config" in e.hint and "0" in e.hint
 
 
 def test_create_takes_over_what_a_lost_row_left(d, storage):

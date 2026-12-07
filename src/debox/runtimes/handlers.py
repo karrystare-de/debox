@@ -10,6 +10,7 @@ runtime's change lock (`locks`), so none runs while a call or another change use
 from __future__ import annotations
 
 import difflib
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -41,15 +42,23 @@ KEEPS = frozenset(
 Names = tuple[str, ...] | list[str]
 
 
-def _now() -> str:
+def timestamp() -> str:
+    """Now, as the catalog records it."""
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def progress(name: str, what: str) -> None:
+    """One line on stderr saying what is done to runtime `name`, and why, or what it waits
+    for: `runtime default: installing db[oracle] (first use)`."""
+    print(f"runtime {name}: {what}", file=sys.stderr, flush=True)
 
 
 def _invalid(message: str, hint: str) -> DeboxError:
     return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
 
-def _install_command(name: str, features: Sequence[str]) -> str:
+def install_command(name: str, features: Sequence[str]) -> str:
+    """The command that installs `features` into runtime `name`, as the CLI parses it."""
     return " ".join(["debox runtimes install", name, *features])
 
 
@@ -67,7 +76,7 @@ def failure_code(exc: BaseException) -> str:
     return "UNEXPECTED_ERROR" if isinstance(exc, Exception) else "INTERRUPTED"
 
 
-def _not_found(cat: RuntimeCatalog, name: str) -> DeboxError:
+def not_found(cat: RuntimeCatalog, name: str) -> DeboxError:
     near = difflib.get_close_matches(name, [r.name for r in cat.all()], n=1)
     return DeboxError(
         ErrorCategory.NOT_FOUND,
@@ -170,14 +179,17 @@ class RuntimeChanges:
     def row(self, cat: RuntimeCatalog, name: str) -> RuntimeRow:
         row = cat.get(name)
         if row is None:
-            raise _not_found(cat, name)
+            raise not_found(cat, name)
         return row
 
     def change_lock(self, name: str) -> locks.ChangeLock:
         """Runtime `name`'s change lock: no other change and no new call until it is
-        released. Waits up to `busy_wait_s` for another change to end (RUNTIME_BUSY)."""
+        released. Waits up to `busy_wait_s` for another change to end, and later (`drain`)
+        for the calls using it (RUNTIME_BUSY), saying on stderr when a wait starts."""
         where = locks.folder(cast(TenantContext, self.context.tenant), name)
-        return locks.for_change(where, wait_s=self.config.busy_wait_s)
+        return locks.for_change(
+            where, wait_s=self.config.busy_wait_s, say=lambda what: progress(name, what)
+        )
 
     def change(
         self,
@@ -289,16 +301,18 @@ class RuntimeChanges:
         return new, (note,)
 
     def expiry_days(self, given: int | None) -> int | None:
-        """A new runtime's expiry: `given` (0: none), else the expire_after_days config."""
+        """A new runtime's expiry: `given` (0: none), else the expire_after_days config
+        (0 or None: none, as on the command line)."""
         if given is not None:
             return _days(given)
         days = self.config.expire_after_days
-        if days is not None and days < 1:
+        if days is not None and days < 0:
             raise _invalid(
                 f"a runtime expires 1 or more days after its build, not {days}",
-                "Set the expire_after_days config to 1 or more days, or leave it out: no expiry.",
+                "Set the expire_after_days config to 1 or more days, or to 0 (or leave it "
+                "out): no expiry.",
             )
-        return days
+        return days or None
 
     def make(
         self,
@@ -326,7 +340,7 @@ class RuntimeChanges:
             made_by=made_by,
             made_for=made_for,
             debox_version=debox_version(),
-            created_at=_now(),
+            created_at=timestamp(),
         )
         cat.add(row)
         try:
@@ -445,7 +459,7 @@ class Create(_Runtimes):
     history_keys = ("name", "status", "artifact_id")
 
     def run(self, cat, p):
-        _check_name(p.name)
+        check_name(p.name)
         days = self.expiry_days(p.expires_after)
         if cat.get(p.name) is not None:
             raise _exists(p.name)
@@ -483,7 +497,7 @@ def _exists(name: str) -> DeboxError:
 def _finish_hint(hint: str | None, name: str, features: Sequence[str], days: int | None) -> str:
     """A failed create's hint: storage's fix, then the install command that finishes the
     runtime kept broken, with the expiry it asked for (which was not set)."""
-    finish = _install_command(name, features)
+    finish = install_command(name, features)
     if days is not None:
         finish += f" --expires-after {days}"
     note = f" Its expiry ({days} days) was not set." if days else ""
@@ -500,7 +514,7 @@ NAME_RULE = (
 )
 
 
-def _check_name(name: str) -> None:
+def check_name(name: str) -> None:
     """A runtime's name is its scope's last segment, so it follows storage's segment rule;
     checked before anything is made."""
     if SEGMENT.fullmatch(name) and not is_reserved(name) and name != "store":

@@ -684,9 +684,9 @@ cursor must keep its place between calls, and it does so in the worker *(call)*:
 
 `RuntimesConfig(ModuleConfig)`: `default="default"`, `auto_install=True`,
 `auto_create=True`, `busy_wait_s=60`, `cursor_idle_s=600`, `keep_unused_days=30`,
-`expire_after_days=None` *(call; the owner: no expiry by default)*. With `auto_install` or
-`auto_create` off, the call fails with `FEATURE_MISSING` and a hint naming the exact
-`runtimes install` command.
+`expire_after_days=None` *(call; the owner: no expiry by default; 0 means none too)*. With
+`auto_install` or `auto_create` off, the call fails with `FEATURE_MISSING` and a hint naming
+the exact `runtimes install` command.
 
 `RuntimeCatalog` (`catalogs/runtimes.sqlite`) has a `runtimes` table: name, scope, status
 (`building|ready|broken|expired`), how it was made (`auto`, `manual` or `pipeline`, with the
@@ -757,51 +757,72 @@ Settled when it was built (Task 15a: choosing a runtime and making it ready; 15b
   out of storage so storage and runtimes both use it; the OS drops it when a process dies).
   Runtime NAME's lock folder is `tenants/<t>/temp/runtimes/NAME/`: the module's own, in the
   tenant's temp folder like storage's `temp/sessions/`, never in a runtime or store scope,
-  where storage alone writes; missing folders are made at 0700. A change holds `change.lock`
-  from start to end. A use lock takes it for a moment, locks its own `use-<ulid>.lock`, then
-  releases it, so no call starts while a change waits or runs. Before a change touches the
-  runtime it waits until no `use-*` file is held, removing the ones nobody holds (their
-  process died). Windows locks per handle and POSIX `flock` per open file description, so the
-  locks hold between threads of one process too (an `fcntl` record lock would not; checked
-  on Linux). A use lock is released once: `release()`, the end of a `with` block, or garbage
-  collection (`weakref.finalize`), so a call can hand it to the cursor it opens. Both waits
-  end at `busy_wait_s` with `RUNTIME_BUSY`, whose message says whether a change or calls (how
-  many) hold it and whose hint says what to close; a folder that can't be written is
-  `RUNTIME_LOCK_FAILED`, naming it.
+  where storage alone writes. A lock makes what is missing of it, the tenant's `temp/` too
+  (at 0700), but nothing above `temp/` (`LockFolder` carries that bound). A change holds
+  `change.lock` from start to end. A use lock takes it for a moment, locks its own
+  `use-<ulid>.lock`, then releases it, so no call starts while a change waits or runs. Before a
+  change touches the runtime it waits until no `use-*` file is held, removing the ones nobody
+  holds (their process died). Windows locks per handle and POSIX `flock` per open file
+  description, so the locks hold between threads of one process too (an `fcntl` record lock
+  would not; checked on Linux). A use lock is released once: `release()`, the end of a `with`
+  block, or garbage collection (`weakref.finalize`), so a call can hand it to the cursor it
+  opens. Both waits (for another change, then for the calls and cursors using it, in this
+  process too) end at `busy_wait_s` with `RUNTIME_BUSY`, whose message says whether a change or
+  calls (how many) hold it and whose hint says what to close. Each wait says on stderr when it
+  starts (`runtime NAME: waiting for 1 call or open cursor using it to end (up to 60 s)`, `...
+  waiting for another command changing it (up to 60 s)`). A folder that can't be written is
+  `RUNTIME_LOCK_FAILED`, naming it; one whose path is too long is `PATH_TOO_LONG`
+  (`debox.core.paths.path_too_long`, shared with storage). The retry loop is
+  `debox.core.locks.wait_for`, which storage's session and store locks use too.
 - **`ensure_runtime(context, features, *, runtime=None, made_for=None) -> Ready`**
   (`ensure.py`), which the executor calls with the module's context; `Ready` holds the row,
   the use lock, what was installed and the warnings. Ready rows past their expiry are marked
   `expired` first (only while their expiry is the one read, so a runtime another process
-  rebuilt meanwhile stays ready). Then: the plan's runtime (with `made_for`, a pipeline's own: made with
-  exactly its features, filled when a revision needs more; without, it must exist,
-  `RUNTIME_NOT_FOUND`, and have every feature, else `FEATURE_MISSING` with nothing
-  installed), else `select`, else `default`. The runtime's change lock is taken, the runtime
+  rebuilt meanwhile stays ready). Then: the plan's runtime, else `select`, else `default`.
+  With `made_for` the plan's runtime is a pipeline's own: made with exactly its features,
+  and filled when a revision needs more; features a revision drops stay installed for now,
+  and the pipeline phase's revision step removes them (`env_remove`), as "Pipelines" says.
+  Without `made_for` it must exist (`RUNTIME_NOT_FOUND`, checked before its lock is taken,
+  so a typo leaves no lock folder) and have every feature, else `FEATURE_MISSING` with
+  nothing installed. The runtime's change lock is taken, the runtime
   looked at again under it (a selected one that changed meanwhile gives way to `default`),
   calls waited for only when something must change, so a call that waited for another's
   build changes nothing, then the lock is turned into the call's use lock with no change in
   between. `ENV_CONFLICT` on `default` makes `auto-<hash>` in one build with exactly the
-  features; on any other runtime it is the call's error.
+  features; on any other runtime it is the call's error. Each change drains first, so its
+  progress line comes after any wait.
 - **Rebuild and sync,** for any runtime `ensure` uses, each one change with a line on stderr.
   Rebuilt (`env_reset`): a row still `building` once its lock is free (its builder died; it
   is marked broken, `INTERRUPTED`, first), a `broken` one, one past its expiry, one built from
   another checkout (`env_status`'s `source` drift). Synced (`env_sync`): one built for another
   debox version, whose plugins' `pyproject.toml` changed, or whose venv is gone. A selected
   runtime is never expired (it is not chosen); an expired `auto-*` runtime needed again after
-  an `ENV_CONFLICT` is rebuilt like `default`, rather than failing.
-- **Auto flags.** `auto_install` governs installing into a runtime that exists, `auto_create`
-  making one; a runtime a call makes (`auto-*`, a pipeline's) gets the features it is made for
-  either way. `FEATURE_MISSING` (category NOT_FOUND) says which flag stopped it, then gives
-  the command, which the CLI parses as it is: `debox runtimes install NAME F...` or `debox
-  runtimes create NAME --features F ...`.
+  an `ENV_CONFLICT` is rebuilt like `default`, rather than failing. A broken runtime that was
+  never built, whose first build storage refused before it changed anything (KEEPS: an
+  `auto-*` whose features clash among themselves, a store empty while offline), is not
+  rebuilt: the next call runs that `env_add` again (`building it, as its first build was
+  refused (CODE)`, or `installing F`), so a clash stays a broken runtime, never a ready empty
+  one.
+- **Auto flags.** `auto_install` governs installing into `default`, `auto_create` making
+  `default` or an `auto-*` runtime. With `auto_install` off, a `default` the first call makes
+  holds debox alone and that call fails, so what `default` holds never depends on which call
+  came first. An `auto-*` runtime is made for its features and gets them; a pipeline's own
+  runtime is made and filled on its run whatever the flags say (it is built for the pipeline,
+  and a hand-made one would be a manual runtime that `select` picks). `FEATURE_MISSING`
+  (category NOT_FOUND) says which flag stopped it, then gives the command, which the CLI
+  parses as it is: `debox runtimes install NAME F...` or `debox runtimes create NAME
+  --features F ...`.
 - **Progress** (stderr, also in a notebook): `runtime NAME: creating it with debox only
   (first runtime call)` / `... for F, which runtime default can't take (ENV_CONFLICT)` /
   `... for pipeline:P`, `installing F (first use)`, `rebuilding it, as <why>`, `syncing it, as
-  <why>`. A runtime handed to a call gets `last_used_at`.
+  <why>`, and the waits above, each before the step it waits for. A runtime handed to a call
+  gets `last_used_at`.
 - **Expiry after create.** `runtimes install NAME [--expires-after DAYS]`, passed on to
   `env_add(expires_after_days=...)`: `None` keeps it, `0` clears it (storage used to refuse 0),
   1 or more sets it. One typed `int | None` was chosen over a separate `runtimes expire`
   operation (a handler and a CLI verb for one field) and over a `clear_expiry` flag (two
-  params for one value). `create --expires-after 0` overrides the config: no expiry.
+  params for one value). `create --expires-after 0` overrides the config: no expiry. The
+  config's `expire_after_days = 0` means the same (no expiry), as on the command line.
 
 Operations:
 
