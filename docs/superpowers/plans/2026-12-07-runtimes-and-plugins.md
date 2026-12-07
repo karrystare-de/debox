@@ -926,7 +926,8 @@ that runs `TicketRun` on a thread over OS pipes.
     ones, `auto-*` runtimes unused for `keep_unused_days`, pipeline runtimes whose
     `made_for` artifact is gone (`artifacts.get`), and store wheels no runtime uses.
   - `runtimes.doctor`: stale, broken or expired runtimes, unpinned packages, store size,
-    unused runtimes and failed temp discards, each with its fix.
+    unused runtimes, each with its fix. (Failed temp discards are `storage.doctor`'s; `debox
+    doctor` would print them twice.)
   - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
   - **The end-to-end test:**
     - `runtimes.fetch echo` (the only network step);
