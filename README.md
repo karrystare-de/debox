@@ -387,7 +387,7 @@ uv run debox runtimes remove dev            # into the tenant's trash; debox sto
 uv run debox runtimes gc --dry-run          # what gc would remove, each with why and its size
 uv run debox runtimes gc
 uv run debox runtimes doctor                # what is wrong with them, each with the command that fixes it
-uv run debox runtimes explain runtimes.install dev --package requests  # what it would do
+uv run debox runtimes explain runtimes.install dev --package requests  # a main-side call: no runtime, nothing planned (see below)
 ```
 
 - `list`'s `size` is the runtime's folder, its venv included, as `storage.show --size` measures
