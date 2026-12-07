@@ -719,6 +719,8 @@ fake `vault` and a fake `storage` module).
   - `test_report_has_size_and_sha256`.
 - [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Let storage.write_file move staged files and choose if_exists`.
+- [x] Step 6: Open **PR 4.4** (Tasks 10–12). Task 13 is large enough for its own review, so it
+  ships as **PR 4.4b**.
 
 ### Task 13: Environment operations
 
@@ -784,7 +786,7 @@ fake `vault` and a fake `storage` module).
   - `test_runtime_toml_round_trip`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Add storage environment operations for runtimes`.
-- [ ] Step 6: Open **PR 4.4**.
+- [ ] Step 6: Open **PR 4.4b** (Task 13).
 
 ### PR 4.5: the `runtimes` module
 
