@@ -4,8 +4,9 @@ checkout it installs debox and its plugins from, its features and plain packages
 `debox.storage.envs`.
 
 A runtime is `files/runtimes/<name>/`: `runtime.toml` (its whole definition), a generated
-`pyproject.toml` (`package = false`) that installs `debox` (no extras) and its plugins as
-editable path installs from the checkout main runs from, `uv.lock` and `.venv/`."""
+`pyproject.toml` (`package = false`, locked for this system only) that installs `debox` (no
+extras) and its plugins as editable path installs from the checkout main runs from, `uv.lock`
+and `.venv/`. `drift` says whether a runtime still matches the checkout."""
 
 from __future__ import annotations
 

@@ -5,7 +5,7 @@ definition (`runtime.toml`, its features, the generated `pyproject.toml`) is
 and its fetch are `debox.storage.wheels`.
 
 Every install is offline from the store (`--offline --no-index --find-links <store>/wheels`),
-with the store's own uv cache; only `env_fetch` downloads."""
+with the store's own uv cache and no uv config file (`Uv.run`); only `env_fetch` downloads."""
 
 from __future__ import annotations
 

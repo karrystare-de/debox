@@ -166,32 +166,39 @@ stays; the doctor does.
 
 A runtime is built by storage's environment operations, which only the runtimes module may call
 (anyone else gets `SCOPE_OWNED`; a scope that is not a runtime gets `NOT_A_RUNTIME`). The one
-exception is `env_fetch`, which storage's own operations also call, as a child run, to fetch
-what they need. The operations: `storage.env_fetch`, `env_add`, `env_remove`, `env_sync`,
-`env_reset` (`--dry-run` lists what it would delete; it fetches first and deletes nothing when
-that fails), `env_check` (the worker's `--self-test`, compared with main's versions), `env_test`
-(a plugin's tests from the checkout, run in the runtime through a `uv run --with pytest`
-overlay; when they fail, `TESTS_FAILED` says where their output is: above in a terminal, else
-its end is kept in the tenant's `temp/envs/`) and `env_spawn` (starts the runtime's Python
-isolated, `-I`, with a clean environment and `TEMP` in the call's temp scope; a temp folder that
-vanished gives `TEMP_SCOPE_GONE`: run the call again). A runtime's folder holds `runtime.toml`
-(its whole definition: features, packages, expiry, when it was built, Python 3.12, the checkout
-it came from and each plugin's `pyproject.toml` hash), a generated `pyproject.toml` that
-installs `debox` and its plugins as editable path installs from the checkout, `uv.lock` and
-`.venv/`. Only `env_fetch` downloads: it takes the versions from the checkout's `uv.lock` (`uv
-export --frozen`), resolves plain packages within them, adds the build backend (hatchling,
-editables), and keeps a wheel in `runtimes/store/wheels/` only once it matches its hash
-(`HASH_MISMATCH` keeps none). It resolves from the store first, so a full store needs no
-network; `refresh=True` asks the index first for newer releases of packages without an exact
-`==` version (`env_reset` sets it, and so does `env_add` when it adds such a package).
-`runtimes/store/store.toml` lists each wheel's hash and the runtimes that use it: the wheels
-their `uv.lock` installs and the build backend's wheels their fetch needed. Everything else
-installs offline from the store (`--offline --no-index --find-links`), with the store's own uv
-cache. uv's failures say what to do: `ENV_CONFLICT` (features that can't share a runtime),
-`PACKAGES_UNAVAILABLE` (offline or not in the store: `debox runtimes fetch FEATURES`, behind a
-proxy set `HTTPS_PROXY` / `UV_INDEX_URL`), `PATH_TOO_LONG` (Windows: enable long paths or use a
-shorter `DEBOX_HOME`), else `UV_FAILED`. Errors and run history never show a proxy's or index's
-password: uv's output is redacted first.
+exception is `env_fetch`, which storage's own operations also call, as a child run, to fetch what
+they need. The operations: `storage.env_fetch`, `env_add`, `env_remove`, `env_sync`, `env_reset`
+(`--dry-run` lists what it would delete; it fetches first and deletes nothing when that fails; a
+`.venv` still in use gives `RESOURCE_BUSY`: close the session or notebook kernel using the runtime,
+then reset it again, as it is half-deleted until then), `env_check` (the worker's `--self-test`,
+compared with main's versions and the checkout), `env_test` (a plugin's tests from the checkout, run
+in the runtime through a `uv run --with pytest` overlay; when they fail, `TESTS_FAILED` says where
+their output is: above in a terminal, else its end is kept in the tenant's `temp/envs/`) and
+`env_spawn` (starts the runtime's Python isolated, `-I`, with a clean environment and `TEMP` in the
+call's temp scope; a temp folder that vanished gives `TEMP_SCOPE_GONE`: run the call again). A
+runtime's folder holds `runtime.toml` (its whole definition: features, packages, expiry, when it was
+built, Python 3.12, the checkout it came from and each plugin's `pyproject.toml` hash), a generated
+`pyproject.toml` that installs `debox` and its plugins as editable path installs from the checkout
+and locks for this system only (`[tool.uv] environments`, as the store holds this system's wheels),
+`uv.lock` and `.venv/`. A runtime built from another checkout, or whose plugins' `pyproject.toml`
+changed, is stale: `env_check` reports it (`RUNTIME_STALE`), `env_remove` rebuilds it rather than
+change it in place, and `env_test` refuses it until it is reset. Only `env_fetch` downloads: it
+takes the versions from the checkout's `uv.lock` (`uv export --frozen`), resolves plain packages
+within them, adds the build backend (hatchling, editables), and keeps a wheel in
+`runtimes/store/wheels/` only once it matches its hash (`HASH_MISMATCH` keeps none). It resolves
+from the store first, so a full store needs no network; `refresh=True` asks the index first for
+newer releases of packages without an exact `==` version (`env_reset` sets it, and so does `env_add`
+when it adds such a package). `runtimes/store/store.toml` lists each wheel's hash and the runtimes
+that use it: the wheels their `uv.lock` installs and the build backend's wheels their fetch needed
+(when another process holds the store after an install, `STORE_USERS_STALE` warns and the next env
+operation records them). Everything else installs offline from the store (`--offline --no-index
+--find-links`), with the store's own uv cache. uv reads no config file (`UV_NO_CONFIG=1`): your own
+`uv.toml` never moves a runtime away from the lock. uv's failures say what to do: `ENV_CONFLICT`
+(features that can't share a runtime), `PACKAGES_UNAVAILABLE` (offline or not in the store: `debox
+runtimes fetch FEATURES`, behind a proxy set `HTTPS_PROXY` / `UV_INDEX_URL`), `PATH_TOO_LONG`
+(Windows: enable long paths or use a shorter `DEBOX_HOME`), else `UV_FAILED`. Errors and run history
+never show a proxy's or index's password or token: uv's output is redacted first (a `name=URL`
+index's URL too).
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 

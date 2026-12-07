@@ -757,19 +757,29 @@ fake `vault` and a fake `storage` module).
       - downloads the missing wheels into `wheels/`, checking each hash;
       - includes the build backend (hatchling, editables);
       - records the users in `store.toml` (`runtime`, when given) and reports the build
-        backend's wheels it needed (`build_wheels`).
+        backend's wheels it needed (`build_wheels`);
+      - merges the markers of a version debox and a plugin both pin (`(m1) or (m2)`).
     - **`storage.env_add(scope, features=(), packages=(), expires_after_days=None)` and
       `env_remove(scope, features=(), packages=())`:**
       - update `runtime.toml` and the generated `pyproject.toml` (debox and plugins as
-        editable path installs from the checkout);
+        editable path installs from the checkout, locked for this system only:
+        `[tool.uv] environments` from main's `sys_platform`, `platform_machine` and
+        `implementation_name`);
+      - `env_remove` rebuilds a stale runtime (`envdef.drift`: another `source`, or other
+        `plugin_hashes`) instead of running `uv remove`; `env_add` with nothing new builds a
+        runtime whose venv is gone;
       - `env_add` fetches what's missing first, as a child call;
       - `env_add` refuses `expires_after_days` below 1 (`INVALID_PARAMS`);
       - run `uv add` or `uv remove` with `--offline --no-index --find-links <store>/wheels`;
-      - set `UV_CACHE_DIR=<store>/.uv-cache`.
+      - set `UV_CACHE_DIR=<store>/.uv-cache`, and `UV_NO_CONFIG=1` (every uv run storage
+        makes: no user `uv.toml`);
+      - a store another process holds after the install is a `STORE_USERS_STALE` warning.
     - **`storage.env_sync(scope)`, `storage.env_reset(scope, dry_run=False)`** (checks and
-      fetches first, then keeps only `runtime.toml` and rebuilds), **`storage.env_check(scope)`**
-      (the worker's `--self-test`), **`storage.env_test(scope, plugin)`** (`pytest -m "not
-      integration"` on the plugin's tests from the checkout).
+      fetches first, then keeps only `runtime.toml` and rebuilds; a busy file is
+      `RESOURCE_BUSY` with the runtime's own hint), **`storage.env_check(scope)`** (the worker's
+      `--self-test`; stale versions, `source` and `plugin_hashes` give `RUNTIME_STALE`),
+      **`storage.env_test(scope, plugin)`** (`pytest -m "not integration"` on the plugin's tests
+      from the checkout; a stale runtime is refused with `RUNTIME_STALE`).
     - **`storage.env_spawn(scope, argv, temp) -> value: subprocess.Popen`:**
       - `temp` is the call's temp scope (`storage.temp_create` for the runtimes module, this
         session);
@@ -804,6 +814,12 @@ fake `vault` and a fake `storage` module).
   build-wheel users from the runtime's own fetch, recorded hashes checked, `env_reset`
   fetches before it deletes, `TEMP_SCOPE_GONE`, `TESTS_FAILED` names where the output is,
   `envdef.py` split out, and tests for the untested failure paths.
+- [x] Final review fixes (review of 1daf3bf): `environments` in the generated project (and uv's
+  "there are no versions of" maps to `PACKAGES_UNAVAILABLE`), with a hermetic real-uv test;
+  one staleness check (`envdef.drift`) for `env_check`, `env_remove` and `env_test`; merged
+  markers; `STORE_USERS_STALE` for a busy store after an install; `UV_NO_CONFIG=1`; redaction
+  of `name=URL` indexes (not `NO_PROXY`); options refused in packages; `PATH_TOO_LONG` from
+  `env_check`; the busy-`.venv` hint of `env_reset`; the pytest hint of `env_test`.
 - [ ] Step 6: Open **PR 4.4b** (Task 13).
 
 ### PR 4.5: the `runtimes` module
