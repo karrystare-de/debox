@@ -155,9 +155,8 @@ class FakeProcess:
         """A result whose value file is outside the call's temp scope, after the effects
         its ticket allowed (one each)."""
         ticket = self._ticket()
-        result = _result(ticket, value_file="../out.arrow")
-        effects = tuple(_effect(grant) for grant in ticket.deferred)
-        write_frame(self._out, "result", dataclasses.replace(result, effects=effects).to_bytes())
+        result = _with_effects(_result(ticket, value_file="../out.arrow"), ticket)
+        write_frame(self._out, "result", result.to_bytes())
         return 0
 
     def _rows(self) -> int:
@@ -209,6 +208,16 @@ class FakeProcess:
         read_frame(self._in)
         return self._until_killed()
 
+    def _cursor_slow_close(self) -> int:
+        """Takes `arg` seconds to close its source, then answers the close with its result
+        and the effects its ticket allows (unless it is killed first)."""
+        ticket = self._first_batch()
+        read_frame(self._in)
+        if self.killed.wait(float(self.arg or 0)):
+            return -9
+        write_frame(self._out, "result", _with_effects(_result(ticket), ticket).to_bytes())
+        return 0
+
 
 ROWS = [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
 OWN_KEYS = {"text": "hi", "runtime": "theirs", "installed": 7, "ticket_id": None}
@@ -220,6 +229,12 @@ def _effect(grant: DeferredGrant) -> Effect:
     if grant.path_under is not None:
         params["path"] = f"{grant.path_under}/a.csv"
     return Effect(grant.call.module, grant.call.operation, params)
+
+
+def _with_effects(result: RuntimeResult, ticket: Ticket) -> RuntimeResult:
+    """`result` asking main for one effect under each deferred grant of its ticket."""
+    effects = tuple(_effect(grant) for grant in ticket.deferred)
+    return dataclasses.replace(result, effects=effects)
 
 
 def _result(

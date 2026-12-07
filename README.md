@@ -336,9 +336,11 @@ none of them: there is no runtime, and a plugin's tests compare its reports whol
   (`CURSOR_NOT_FOUND`, "it got no request for 600 s"). To keep cursors open longer, raise
   `cursor_idle_s` in the runtimes config.
 - Ctrl-C during a batch kills the worker and drops the cursor without its writes (the run is
-  `cancelled`). A worker that dies mid-cursor fails it (`RUNTIME_CRASHED`). One that does not
-  answer a close within 30 s is killed (`CURSOR_NOT_CLOSED`): the rows you fetched are
-  complete, but what it would have written is not done.
+  `cancelled`). A worker that dies mid-cursor fails it (`RUNTIME_CRASHED`). `cur.close()`
+  waits for the source to close, however long that takes, as a one-shot call does; only the
+  idle close gives the worker 30 s to answer, and one that does not is killed
+  (`CURSOR_NOT_CLOSED`): the rows you fetched are complete, but what it would have written is
+  not done.
 
 A runtime never changes while a call runs in it. Each call, and each cursor it leaves open,
 holds a use lock on its runtime; a change (`create`, `install`, `uninstall`, and the builds

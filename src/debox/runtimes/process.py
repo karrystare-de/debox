@@ -3,9 +3,10 @@ stderr copied to main's `sys.stderr` as it comes, and a `stop` that leaves nothi
 
 `Worker` sends the ticket and the cursor's requests and receives the worker's messages on a
 helper thread, while main's thread waits in short steps (`POLL_S`): a blocking pipe read
-cannot be interrupted by Ctrl-C on Windows, a short wait can. A wait may have a limit: past
-it the worker is killed (`final`, CURSOR_NOT_CLOSED). A worker that exits without a result is
-RUNTIME_CRASHED, whose hint says first where its stderr went.
+cannot be interrupted by Ctrl-C on Windows, a short wait can. A cursor's final result may be
+waited for with a limit (the idle close's): past it the worker is killed (`final`,
+CURSOR_NOT_CLOSED). A worker that exits without a result is RUNTIME_CRASHED, whose hint says
+first where its stderr went.
 """
 
 from __future__ import annotations
@@ -74,10 +75,10 @@ class Worker:
 
         return self._exchange(exchange)
 
-    def final(self, *, ask: bool, limit: float) -> RuntimeResult:
+    def final(self, *, ask: bool, limit: float | None = None) -> RuntimeResult:
         """The cursor's final result: asked for with a close (`ask`), or the one that follows
-        its last batch. A worker that does not answer within `limit` seconds is killed
-        (CURSOR_NOT_CLOSED)."""
+        its last batch. Waited for as a one-shot call's result is, unless `limit` is given: a
+        worker that does not answer within `limit` seconds is killed (CURSOR_NOT_CLOSED)."""
 
         def answer() -> BatchMessage | RuntimeResult:
             if ask:
@@ -87,7 +88,7 @@ class Worker:
         try:
             got = self._exchange(answer, limit)
         except _NoAnswer:
-            raise _not_closed(self.runtime, limit) from None
+            raise _not_closed(self.runtime, limit or 0) from None
         if isinstance(got, BatchMessage):  # a close is answered with the result only
             raise _batch_after_close(self.runtime)
         return got
@@ -216,8 +217,8 @@ def _not_closed(runtime: str, limit: float) -> DeboxError:
     return DeboxError(
         ErrorCategory.EXTERNAL,
         "CURSOR_NOT_CLOSED",
-        f"the runtime's worker did not answer its cursor's close within {limit:g} s, so main "
-        "stopped it",
+        f"the runtime's worker did not answer the idle close of its cursor within {limit:g} s, "
+        "so main stopped it",
         "The batches already fetched are complete, but what the cursor would have written "
         "was not done: run the call again for that. If it repeats, the source's close hangs: "
         f"{check_hint(runtime)}",

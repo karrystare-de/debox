@@ -923,11 +923,16 @@ Settled when it was built (Task 15c: cursors in a runtime):
   close, unless the last batch came), stops the worker, releases `Ready.lock`, applies the
   result in main and lets go of the temp scope. A runtime with an open cursor is busy:
   `RUNTIME_BUSY`'s hint says to close its open cursors, and the change goes through after.
-- **Bounds.** A batch has none: a slow query is not a fault, and Ctrl-C works at once. A close
-  has the exit wait (`EXIT_WAIT_S`, 30 s): a worker that does not answer it in time is
-  killed, and the cursor fails with `CURSOR_NOT_CLOSED`, its effects dropped (the rows
-  already fetched are complete). An answer that arrived while it was being killed still
-  counts: only its exit was slow.
+- **Bounds.** A batch has none: a slow query is not a fault, and Ctrl-C works at once. A
+  close has none either, as a one-shot call's result has none: a user's `close()`, the
+  safe-point close of a dropped cursor, the result after a `done` batch and
+  `Dispatcher.close()` all wait for the worker's answer (in short steps, so Ctrl-C works), so
+  a slow source cleanup keeps its effects. Only the idle watch's close is bounded, because it
+  must free the runtime: it has the exit wait (`EXIT_WAIT_S`, 30 s), and a worker that does
+  not answer in time is killed and the cursor fails with `CURSOR_NOT_CLOSED`, its effects
+  dropped (the rows already fetched are complete). An answer that arrived while it was being
+  killed still counts: only its exit was slow. (15c first bounded every close; the review's
+  ruling kept the bound for the idle close only.)
 - **Failures.** A batch file name main can't take (`value_path`: `..`, an absolute path, a NUL)
   closes the cursor FAILED with `VALUE_NOT_IN_TEMP`; main still asks for the result, so its
   effects apply. A worker that dies is `RUNTIME_CRASHED`, whose hint says where its stderr

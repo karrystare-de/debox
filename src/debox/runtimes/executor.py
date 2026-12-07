@@ -41,8 +41,11 @@ the cursor closes (a runtime with an open cursor is busy):
 - `next_batch` sends a request and gets the next batch back. The batch the source runs out in
   closes the cursor, and so does a request answered with the result (its batch could not be
   sent).
-- `close_cursor` sends a close and gets the final result within the exit wait (`EXIT_WAIT_S`):
-  a worker that does not answer in time is killed, its effects dropped (CURSOR_NOT_CLOSED).
+- `close_cursor` sends a close and waits for the final result as a one-shot call waits for
+  its result (Ctrl-C works), so a slow source cleanup keeps its effects. Only the idle
+  watch's close is bounded, by the exit wait (`EXIT_WAIT_S`), because it must free the
+  runtime: a worker that does not answer it in time is killed, its effects dropped
+  (CURSOR_NOT_CLOSED).
 - Every close applies the final result here, stops the worker, frees the runtime and lets go
   of the temp scope.
 - A batch is read through `value_path`: a file name that is not a plain name inside the
@@ -61,16 +64,17 @@ The idle watch. Each open cursor has one thread that sleeps until its deadline: 
 request plus `cursor_idle_s` (the runtimes config). A step moves the deadline when it starts
 and when it ends, so a long batch is not idle time. When the watch wakes and no request came
 since, it closes the worker side: it sends the close, receives the final result within the
-exit wait, stops the worker and frees the runtime, so the runtime is free and the secrets are
-gone at once. It keeps that result on the cursor's record and hands the cursor to main's
-Dispatcher with why it ended (`release_cursor`, the one thing of the Dispatcher's the
-executor keeps). The Dispatcher closes it at its next safe point through `close_cursor`,
-which applies the kept result instead of talking to the worker, lets go of the temp scope and
-finishes the run (with a CURSOR_IDLE_CLOSED warning). Nothing on the watch's thread touches a
-catalog, applies an effect or records a run. One lock per cursor orders the two threads: a
-wake during a step does nothing (it does not wait for the lock; the step moves the
-deadline), and a step that finds the worker side closed by the watch says why and leaves the
-close to the release queue. The watch ends when the cursor ends, however it ends.
+exit wait (the one bounded close), stops the worker and frees the runtime, so the runtime is
+free and the secrets are gone at once. It keeps that result on the cursor's record and hands
+the cursor to main's Dispatcher with why it ended (`release_cursor`, the one thing of the
+Dispatcher's the executor keeps). The Dispatcher closes it at its next safe point through
+`close_cursor`, which applies the kept result instead of talking to the worker, lets go of
+the temp scope and finishes the run (with a CURSOR_IDLE_CLOSED warning). Nothing on the
+watch's thread touches a catalog, applies an effect or records a run. One lock per cursor
+orders the two threads: a wake during a step does nothing (it does not wait for the lock;
+the step moves the deadline), and a step that finds the worker side closed by the watch says
+why and leaves the close to the release queue. The watch ends when the cursor ends, however
+it ends.
 """
 
 from __future__ import annotations
@@ -313,12 +317,15 @@ class RuntimeExecutor:
         closed = self._close_worker(record, ask=False)
         return dataclasses.replace(self._end(record, closed), value=table)
 
-    def _close_worker(self, record: _OpenCursor, *, ask: bool) -> RuntimeResult | Issue:
+    def _close_worker(
+        self, record: _OpenCursor, *, ask: bool, bounded: bool = False
+    ) -> RuntimeResult | Issue:
         """The worker side of a close: ask the cursor to close (unless its last batch came),
-        receive its final result within the exit wait, then stop the worker and free the
-        runtime. The result, or why there is none."""
+        receive its final result (`bounded`, the idle close: within the exit wait), then stop
+        the worker and free the runtime. The result, or why there is none."""
         try:
-            return record.worker.final(ask=ask, limit=worker_channel.EXIT_WAIT_S)
+            limit = worker_channel.EXIT_WAIT_S if bounded else None  # the idle close only
+            return record.worker.final(ask=ask, limit=limit)
         except DeboxError as exc:
             return Issue.from_error(exc)
         finally:
@@ -416,7 +423,7 @@ class RuntimeExecutor:
             if self._idle_left(record) > 0:
                 return False  # a request came since: a stale wake
             try:
-                record.kept = self._close_worker(record, ask=True)
+                record.kept = self._close_worker(record, ask=True, bounded=True)
             except Exception as exc:  # a boundary: this thread has nobody to raise to
                 record.kept = unexpected(exc, record.operation, record.cursor_id)
         finally:

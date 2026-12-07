@@ -511,6 +511,39 @@ def test_a_step_that_finds_its_cursor_idled_leaves_it_to_the_release_queue(d, sp
     after(d)
 
 
+@pytest.mark.parametrize("how", ["close", "session"])
+def test_a_slow_close_is_waited_for_and_keeps_its_effects(make_exec_d, spawns, monkeypatch, how):
+    """Only the idle watch's close is bounded (it must free the runtime): a user's close, or
+    a session's, waits for the worker's answer as a one-shot call does."""
+    monkeypatch.setattr(channel_module, "EXIT_WAIT_S", 0.2)
+    spawns.mode, spawns.arg = "cursor-slow-close", "0.8"  # four exit waits
+    d = make_exec_d()
+    cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2, register="early"))["cursor"]
+    if how == "close":
+        ok(d.close_cursor(cursor))
+    else:
+        d.close()
+        d = make_exec_d()
+    assert found(d) == ["early"]
+    assert shown(d, cursor)["status"] == "success"
+    after(d)
+
+
+def test_a_slow_idle_close_is_cut_off_and_drops_its_effects(make_exec_d, spawns, monkeypatch):
+    monkeypatch.setattr(channel_module, "EXIT_WAIT_S", 0.2)
+    spawns.mode, spawns.arg = "cursor-slow-close", "30"
+    d = make_exec_d(runtimes=RuntimesConfig(cursor_idle_s=0.1))
+    released = releases(d, monkeypatch)
+    cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2, register="early"))["cursor"]
+    assert released.wait(10)
+    (proc,) = spawns.started
+    assert proc.gone and proc.poll() == -9  # killed while it was still closing
+    assert found(d) == []  # a safe point: the close applied nothing
+    run = shown(d, cursor)
+    assert [e["code"] for e in run["result"]["errors"]] == ["CURSOR_NOT_CLOSED"]
+    after(d)
+
+
 def test_an_idle_worker_that_does_not_answer_its_close_is_stopped(make_exec_d, spawns, monkeypatch):
     """The idle close's wait for the final result is bounded: a worker that does not answer
     is killed, its effects are dropped, and the run fails saying so."""

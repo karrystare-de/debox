@@ -988,23 +988,23 @@ the change lock. The decisions are in the spec, "Settled when it was built (Task
 *15c landed* (commit `Keep a fetch_many cursor open in its runtime's worker`, after its
 carries): a cursor in a runtime keeps its worker, its `Ready.lock` and its temp scope until it
 closes. `next_batch` is one request and one batch over the same channel, and every close
-applies the final result in main, stops the worker, frees the runtime and lets go of the
-scope. A cursor ticket's first message may be its result (refused, or ended before its first
-batch). Batches are read through `value_path` and do not hold the scope: a released batch's
-file is removed at the next step (`TempScopes.batch`). A worker that dies closes the cursor
-FAILED; Ctrl-C drops it without its effects; the executor's `close()` abandons what is left.
-The idle watch (one thread per open cursor, `cursor_idle_s`) closes the worker side and hands
-the cursor, with why it ended, to the Dispatcher's release queue (`release_cursor(id,
-reason)`), whose next safe point applies the kept result; that id's next step says it idled. A worker that does not
-answer a close within the exit wait is killed (`CURSOR_NOT_CLOSED`). Its tests are
-`test_cursors.py` (with `test_idle_cursor_closed_and_effects_applied` and
-`test_abandoned_cursor_frees_runtime`, and one real `python -m debox.worker` cursor). The
-carries landed with it: a report's shape comes from the handler's own keys
-(`DispatchResult.executor_keys`), the echo source plans its `register` as a deferred effect,
-and `CURSOR_NOT_READY` is gone. The decisions are in the spec, "Settled when it was built
-(Task 15c)". For Task 16:
-`reset` and `remove` change a runtime through `RuntimeChanges.change`, which takes its change
-lock, and `remove` also deletes its lock folder, `temp/runtimes/NAME/`.
+applies the final result in main, stops the worker, frees the runtime and lets go of the scope.
+A cursor ticket's first message may be its result (refused, or ended before its first batch).
+Batches are read through `value_path` and do not hold the scope: a released batch's file is
+removed at the next step (`TempScopes.batch`). A worker that dies closes the cursor FAILED;
+Ctrl-C drops it without its effects; the executor's `close()` abandons what is left. The idle
+watch (one thread per open cursor, `cursor_idle_s`) closes the worker side and hands the
+cursor, with why it ended, to the Dispatcher's release queue (`release_cursor(id, reason)`),
+whose next safe point applies the kept result; that id's next step says it idled. A worker that
+does not answer the idle close within the exit wait is killed (`CURSOR_NOT_CLOSED`); other
+closes wait for its answer. Its tests are `test_cursors.py` (with
+`test_idle_cursor_closed_and_effects_applied` and `test_abandoned_cursor_frees_runtime`, and
+one real `python -m debox.worker` cursor). The carries landed with it: a report's shape comes
+from the handler's own keys (`DispatchResult.executor_keys`), the echo source plans its
+`register` as a deferred effect, and `CURSOR_NOT_READY` is gone. The decisions are in the spec,
+"Settled when it was built (Task 15c)". For Task 16: `reset` and `remove` change a runtime
+through `RuntimeChanges.change`, which takes its change lock, and `remove` also deletes its
+lock folder, `temp/runtimes/NAME/`.
 
 ### Task 16: Maintenance operations, explain, doctor, QoL and the end-to-end test
 
