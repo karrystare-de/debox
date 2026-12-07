@@ -10,6 +10,8 @@ import contextlib
 import io
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 from importlib.metadata import version
@@ -26,6 +28,7 @@ from tests.unit.worker.worker_helpers import (
     make_ticket,
 )
 
+from debox.cli.main import PREFIX, build_parser
 from debox.contracts import (
     Answer,
     BatchRequest,
@@ -36,10 +39,12 @@ from debox.contracts import (
     Status,
 )
 from debox.core.errors import DeboxError
+from debox.core.params import parse
 from debox.runtime import channel as channel_module
 from debox.runtime.channel import WorkerChannel, write_frame
 from debox.runtime.planner import debox_version
 from debox.runtime.values import read_value
+from debox.session import operations
 from debox.worker import __main__ as worker_main
 
 
@@ -102,6 +107,19 @@ def test_worker_missing_plugin_version_hints_the_install_command(tmp_path):
     (error,) = errors_of(result)
     assert error["code"] == "RUNTIME_STALE" and "debox-nope none" in error["message"]
     assert "debox runtimes install default nope" in error["hint"]  # not a reset
+    p = install_command(error["hint"])
+    assert (p.name, p.features) == ("default", "nope")
+
+
+def install_command(hint: str):
+    """The params the real CLI reads from the `debox runtimes install ...` command in a
+    hint: the command the hint names must be one the CLI takes as it is written."""
+    m = re.search(r"debox (runtimes install [^.]+)", hint)
+    assert m, hint
+    args, extra = build_parser(operations()).parse_known_args(shlex.split(m[1]))
+    assert not extra and args.info.name == "runtimes.install", (extra, m[1])
+    raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+    return parse(args.info.params_cls, raw, from_cli=True)
 
 
 def test_worker_matches_its_plugin_versions(worker, tmp_path):
@@ -176,10 +194,12 @@ def test_ticket_never_written_to_disk(worker, tmp_path):
 
 
 def test_worker_unknown_plugin_is_a_hinted_error(worker, tmp_path):
-    result = worker.run(make_ticket(tmp_path, operation="nope.say"))
+    result = worker.run(make_ticket(tmp_path, operation="nope.say", runtime="default"))
     (error,) = errors_of(result)
     assert error["code"] == "PLUGIN_NOT_INSTALLED"
     assert "debox-nope" in error["message"] and "debox runtimes install" in error["hint"]
+    p = install_command(error["hint"])  # the runtimes module's own CLI syntax
+    assert (p.name, p.features) == ("default", "nope")
 
 
 def test_worker_reads_value_in_only_from_temp(worker, tmp_path):

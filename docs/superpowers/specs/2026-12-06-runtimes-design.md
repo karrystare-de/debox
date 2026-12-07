@@ -713,6 +713,31 @@ again.
 
 Everything goes through storage's environment operations, like an automatic install.
 
+Settled when it was built (Task 14):
+- **One value or a JSON list.** The generic CLI gives each field one value: a positional takes
+  one word, and a repeated flag keeps its last value. So `FEATURES`, `--kit`, `--package` (and
+  `create --features`) each take one name, or several as a JSON list:
+  `debox runtimes install default '["db[oracle]", "dataset"]' --kit fixedwidth`.
+- **Order.** `create` checks the name, the expiry and the features first, then makes
+  `runtimes/store` through `storage.create` if `storage.show` says it is missing, then
+  `runtimes/NAME`, then the catalog row (`building`), then the `runtime` artifact, then
+  `env_add`. The artifact comes before `env_add` (not after), so a runtime kept broken is still
+  an artifact and `@last` finds it. An active `runtime` artifact of this module with that name
+  but no row (left behind) is archived, with an `ARTIFACT_REPLACED` warning; likewise a
+  `runtimes/NAME` runtime scope with no row (a create stopped before its row was written) is
+  taken over, with a `RUNTIME_ADOPTED` warning, instead of failing with `SCOPE_EXISTS`.
+- **Status.** A runtime is `building` while storage changes it, and its row is read back from
+  `storage.env_status` after each change. When storage refuses before it changes anything
+  (`ENV_CONFLICT`, `PACKAGES_UNAVAILABLE`, `INVALID_PARAMS`, `FEATURE_UNKNOWN`,
+  `NOT_IN_RUNTIME`), a runtime keeps its status; any other failure marks it `broken`. Either
+  way `last_error_code` records the code. A failed `create` keeps the runtime (broken); its hint
+  names the `runtimes install` command that finishes it. A run stopped outright leaves it
+  `building`; the runtime's lock (Task 15) goes around this one place where a runtime changes.
+- **Kits.** A kit's feature is `toolkit[<kit>]`. Until the checkout has the toolkit plugin,
+  installing one is `KIT_NOT_READY` (the hint says how to run the kit on its own).
+- **`show`** reads `storage.env_status` (no process starts). When storage can't answer, it
+  shows the catalog row as a `PARTIAL` result with storage's error as the warning.
+
 Operations:
 
 | Operation | Tier | What it does |
@@ -722,8 +747,8 @@ Operations:
 | `runtimes.plugins` | S0 | the processor catalog: plugins and kits, their features, one-line help |
 | `runtimes.explain OPERATION [--param value ...]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
 | `runtimes.create NAME [--features ...] [--expires-after DAYS]` | S1 | a new runtime, made by hand |
-| `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth` |
-| `runtimes.uninstall NAME [FEATURES...] [--kit ...] [--package ...]` | S1 | |
+| `runtimes.install NAME [FEATURES] [--kit KIT] [--package PKG]` | S1 | e.g. `debox runtimes install default '["db[oracle]", "dataset"]' --kit fixedwidth` (several values as a JSON list) |
+| `runtimes.uninstall NAME [FEATURES] [--kit KIT] [--package PKG]` | S1 | |
 | `runtimes.reset NAME [--dry-run]` | S1 | delete and rebuild from `runtime.toml` |
 | `runtimes.check NAME` / `runtimes.test NAME PLUGIN` | S0 / S1 | `storage.env_check` / `env_test` |
 | `runtimes.fetch FEATURES...` | S1 | fill the store ahead of time, for example before going offline |

@@ -860,7 +860,7 @@ Modify `src/debox/modules.py`; Test: `tests/unit/runtimes/test_manual.py`,
   - **An unknown feature or kit** gives `FEATURE_UNKNOWN` with close names.
   - `ModuleSpec(name="runtimes", owns_scope=True, artifact_types=("runtime",))`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_create_registers_scope_and_artifact`.
   - `test_install_feature_marks_runnable`.
   - `test_install_kit_maps_to_toolkit_feature`.
@@ -869,7 +869,7 @@ Modify `src/debox/modules.py`; Test: `tests/unit/runtimes/test_manual.py`,
   - `test_plugins_lists_features_and_kits`.
   - `test_all_changes_go_through_storage`: `subprocess.Popen` is monkeypatched to raise;
     the fake storage records every operation.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q`, then commit
   `Add the runtimes module: catalog and runtimes made by hand`.
 
 ### Task 15: Selection, auto install, expiry, locks and the runtime executor

@@ -227,7 +227,8 @@ def rs(monkeypatch):
 
     from debox import modules
 
-    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, fake_module("runtimes")))
+    others = tuple(m for m in modules.MODULES if m.name != "runtimes")  # the stand-in's place
+    monkeypatch.setattr(modules, "MODULES", (*others, fake_module("runtimes")))
     with debox.session() as t:
         t.tenant.create(name="acme")
     with debox.session("acme") as session:

@@ -1,0 +1,330 @@
+"""Shared helpers for the runtimes module's tests (imported by name, like storage_helpers):
+a fake storage module whose environment operations record every call and keep each
+runtime's definition in memory, and a fake checkout with plugins and kits."""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from debox.artifacts import MODULE as ARTIFACTS
+from debox.contracts import Status
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.tenant import debox_home, resolve_tenant
+from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
+from debox.runtimes import MODULE as RUNTIMES
+from debox.runtimes import handlers as runtimes_handlers
+from debox.storage import handlers as real
+from debox.storage.configs import StorageConfig
+from debox.tenants import service
+
+BUILT_AT = "2026-12-07T10:00:00+00:00"
+
+
+@dataclass
+class Defined:
+    """A runtime's definition, as runtime.toml would hold it."""
+
+    features: list[str] = field(default_factory=list)
+    packages: list[str] = field(default_factory=list)
+    expires_after_days: int | None = None
+    built_at: str | None = None
+
+
+@dataclass
+class FakeStorage:
+    """What the fake storage module did: every call (operation, caller, params), its scopes
+    (name -> kind) and each runtime's definition. `hooks[op]()` runs first when `op` runs;
+    `fail[op]` is then raised instead of running; `pinned` are the package names the
+    workspace lock pins for a runtime."""
+
+    calls: list[tuple[str, str | None, dict[str, Any]]] = field(default_factory=list)
+    scopes: dict[str, str] = field(default_factory=dict)
+    defs: dict[str, Defined] = field(default_factory=dict)
+    hooks: dict[str, Callable[[], None]] = field(default_factory=dict)
+    fail: dict[str, DeboxError] = field(default_factory=dict)
+    pinned: set[str] = field(default_factory=lambda: {"pyarrow"})
+
+    def ops(self) -> list[str]:
+        return [op for op, _, _ in self.calls]
+
+    def last(self, op: str) -> dict[str, Any]:
+        return [params for name, _, params in self.calls if name == op][-1]
+
+    def runtime(self, scope: str) -> Defined:
+        if self.scopes.get(scope) != "runtime":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT, "NOT_A_RUNTIME", f"{scope} is no runtime", "fix"
+            )
+        return self.defs[scope]
+
+
+def _name(spec: str) -> str:
+    return spec.split("=")[0].split(">")[0].split("<")[0].strip().lower()
+
+
+def fake_storage(state: FakeStorage) -> ModuleSpec:
+    """A `storage` module with the operations the runtimes module calls, taking the real
+    params classes, so a call that real storage would refuse is refused here too."""
+
+    class _Fake(Handler):
+        module = "storage"
+        safety_tier = "S1"
+        hidden = True
+
+        def on_handle(self, request: Request) -> Outcome:
+            state.calls.append((self.name, request.caller, dataclasses.asdict(request.params)))
+            if self.name in state.hooks:
+                state.hooks[self.name]()
+            if self.name in state.fail:
+                raise state.fail[self.name]
+            return Outcome(report=self.run(request.params))
+
+        def run(self, p: Any) -> dict[str, Any]:
+            raise NotImplementedError
+
+    class Ensure(_Fake):
+        name = "storage.ensure_module_scope"
+        params_cls = real.EnsureParams
+
+        def run(self, p):
+            state.scopes.setdefault(p.module, "module")
+            return {"name": p.module, "kind": "module"}
+
+    class Show(_Fake):
+        name = "storage.show"
+        params_cls = real.ScopeParams
+        safety_tier = "S0"
+
+        def run(self, p):
+            if p.scope not in state.scopes:
+                raise DeboxError(
+                    ErrorCategory.NOT_FOUND, "SCOPE_NOT_FOUND", f"no scope {p.scope!r}", "fix"
+                )
+            return {"name": p.scope, "kind": state.scopes[p.scope]}
+
+    class Create(_Fake):
+        name = "storage.create"
+        params_cls = real.CreateParams
+
+        def run(self, p):
+            if p.scope in state.scopes:
+                raise DeboxError(
+                    ErrorCategory.CONFLICT, "SCOPE_EXISTS", f"{p.scope!r} exists", "fix"
+                )
+            parts = p.scope.split("/")
+            if p.kind == "runtime" and (len(parts) != 2 or parts[1] == "store"):
+                raise DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_NAME",
+                    f"a runtime scope is named runtimes/NAME, not {p.scope!r}",
+                    "Create it as runtimes/NAME ('store' is taken by the package store).",
+                )
+            state.scopes[p.scope] = p.kind
+            if p.kind == "runtime":
+                state.defs[p.scope] = Defined()
+            return {"name": p.scope, "kind": p.kind}
+
+    class EnvAdd(_Fake):
+        name = "storage.env_add"
+        params_cls = real.EnvAddParams
+
+        def run(self, p):
+            d = state.runtime(p.scope)
+            added = [f for f in p.features if f not in d.features]
+            added += [s for s in p.packages if s not in d.packages]
+            d.features = sorted({*d.features, *p.features})
+            d.packages = sorted({*d.packages, *p.packages})
+            if p.expires_after_days is not None:
+                d.expires_after_days = p.expires_after_days
+            d.built_at = d.built_at or BUILT_AT
+            return {
+                "scope": p.scope,
+                "features": list(d.features),
+                "packages": list(d.packages),
+                "added": added,
+                "fetched": len(added),
+            }
+
+    class EnvRemove(_Fake):
+        name = "storage.env_remove"
+        params_cls = real.EnvRemoveParams
+
+        def run(self, p):
+            d = state.runtime(p.scope)
+            for what in [*p.features, *p.packages]:
+                if what not in [*d.features, *d.packages]:
+                    raise DeboxError(
+                        ErrorCategory.NOT_FOUND,
+                        "NOT_IN_RUNTIME",
+                        f"{what} is not installed in runtime {p.scope}",
+                        "It has features: ...",
+                    )
+            d.features = [f for f in d.features if f not in p.features]
+            d.packages = [s for s in d.packages if s not in p.packages]
+            return {
+                "scope": p.scope,
+                "features": list(d.features),
+                "packages": list(d.packages),
+                "removed": [*p.features, *p.packages],
+            }
+
+    class EnvStatus(_Fake):
+        name = "storage.env_status"
+        params_cls = real.EnvScopeParams
+        safety_tier = "S0"
+
+        def run(self, p):
+            d = state.runtime(p.scope)
+            installed = {"debox": "0.1.0", **{_name(s): "1.0" for s in d.packages}}
+            return {
+                "scope": p.scope,
+                "features": list(d.features),
+                "packages": list(d.packages),
+                "expires_after_days": d.expires_after_days,
+                "built_at": d.built_at,
+                "python": "3.12",
+                "source": "/src/debox",
+                "built": d.built_at is not None,
+                "stale": {},
+                "installed": installed if d.built_at else {},
+                "not_pinned": [s for s in d.packages if _name(s) not in state.pinned],
+            }
+
+    handlers = (Ensure, Show, Create, EnvAdd, EnvRemove, EnvStatus)
+    return ModuleSpec("storage", StorageConfig, handlers)
+
+
+# -- a checkout with plugins and kits ----------------------------------------------------------
+
+
+def _toml_list(values: list[str]) -> str:
+    return "[" + ", ".join(f'"{v}"' for v in values) + "]"
+
+
+def add_plugin(
+    ck: Path,
+    name: str,
+    *,
+    extras: dict[str, list[str]] | None = None,
+    features: dict[str, str] | None = None,
+    internal: bool = False,
+    tags: tuple[str, ...] = (),
+) -> Path:
+    folder = ck / "plugins" / name
+    folder.mkdir(parents=True)
+    lines = [
+        "[project]",
+        f'name = "debox-{name}"',
+        'version = "0.1.0"',
+        'dependencies = ["debox"]',
+        "",
+        "[project.optional-dependencies]",
+        *(f"{k} = {_toml_list(v)}" for k, v in (extras or {"run": []}).items()),
+        "",
+        "[tool.debox]",
+        *(["internal = true"] if internal else []),
+        f'title = "{name.title()}"',
+        f'summary = "The {name} plugin."',
+        f'module = "{name}"',
+        f"tags = {_toml_list(list(tags))}",
+    ]
+    if features:
+        lines += ["", "[tool.debox.features]", *(f'{k} = "{v}"' for k, v in features.items())]
+    (folder / "pyproject.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return folder
+
+
+def add_kit(ck: Path, where: str, name: str, deps: list[str], *, tags: tuple[str, ...] = ()):
+    folder = ck / "toolkit" / where / name
+    folder.mkdir(parents=True)
+    kind = '\nkind = "utility"\nshape = "check"' if where == "utils" else ""
+    (folder / "pyproject.toml").write_text(
+        f'[project]\nname = "kit-{name}"\nversion = "0.1.0"\ndependencies = {_toml_list(deps)}\n'
+        f'\n[tool.kit]\ntitle = "{name.title()} kit"\nsummary = "What {name} does."\n'
+        f'script = "{name}.py"{kind}\ntags = {_toml_list(list(tags))}\n',
+        encoding="utf-8",
+    )
+    return folder
+
+
+def make_checkout(ck: Path, *, toolkit: bool = True) -> Path:
+    """db (oracle, postgres), dataset, the internal echo and, with `toolkit`, the toolkit
+    plugin; kits activemq (a tool), csvdoctor and fixedwidth (utilities)."""
+    add_plugin(
+        ck,
+        "db",
+        extras={
+            "run": ["pyarrow>=26,<27"],
+            "oracle": ["oracledb>=3,<4"],
+            "postgres": ["psycopg>=3"],
+        },
+        features={"oracle": "Oracle databases (oracledb)", "postgres": "PostgreSQL (psycopg)"},
+        tags=("sql",),
+    )
+    add_plugin(ck, "dataset", extras={"run": ["deltalake>=1,<2"]})
+    add_plugin(ck, "echo", internal=True)
+    if toolkit:
+        add_plugin(ck, "toolkit", features={"run": "The toolkit's catalog."})
+    add_kit(ck, "tools", "activemq", ["stomp-py>=8.1,<10"], tags=("messaging",))
+    add_kit(ck, "utils", "csvdoctor", [])
+    add_kit(ck, "utils", "fixedwidth", ["pyarrow>=26,<27"])
+    (ck / "toolkit" / "tools" / "README.md").write_text("not a kit\n", encoding="utf-8")
+    return ck
+
+
+# -- fixtures -----------------------------------------------------------------------------------
+
+
+def ok(res):
+    assert res.status is Status.SUCCESS, res.errors
+    return res.report
+
+
+def err(res, code):
+    assert res.status is Status.FAILED, res.report
+    assert res.errors[0].code == code, res.errors
+    assert res.errors[0].hint
+    return res.errors[0]
+
+
+@pytest.fixture(name="storage")
+def storage_fixture() -> FakeStorage:
+    return FakeStorage()
+
+
+@pytest.fixture(name="checkout")
+def checkout_fixture(tmp_path, monkeypatch) -> Path:
+    ck = make_checkout(tmp_path / "checkout")
+    monkeypatch.setattr(runtimes_handlers, "checkout", lambda start=None: ck)
+    return ck
+
+
+@pytest.fixture(name="make_d")
+def make_d_fixture(storage, checkout):
+    """make_d(**configs): a dispatcher for tenant acme with the runtimes module, the fake
+    storage and the real artifacts registry."""
+    made = []
+
+    def make(**configs):
+        if not (debox_home() / "tenants" / "acme").exists():
+            service.create(debox_home(), "acme")
+        disp = Dispatcher(resolve_tenant(debox_home(), "acme"), configs, NullRunStore())
+        for spec in (fake_storage(storage), RUNTIMES, ARTIFACTS):
+            disp.register(spec)
+        made.append(disp)
+        return disp
+
+    yield make
+    for disp in made:
+        disp.close()
+
+
+@pytest.fixture(name="d")
+def d_fixture(make_d):
+    return make_d()

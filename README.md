@@ -179,8 +179,8 @@ call's temp scope; a temp folder that vanished gives `TEMP_SCOPE_GONE`: run the 
 `env_status` (what `runtimes show` reads, from the runtime's files alone, with no process started:
 its definition, whether it is built, what makes it stale, the versions its `uv.lock` installs, and
 the hand-added packages the workspace lock does not pin; a lock it can't read warns
-`LOCK_UNREADABLE`). A runtime's folder holds `runtime.toml` (its whole definition: features, packages, expiry, when it was
-built, Python 3.12, the checkout it came from and each plugin's `pyproject.toml` hash), a generated
+`LOCK_UNREADABLE`). A runtime's folder holds `runtime.toml` (its whole definition: features,
+packages, expiry, when it was built, Python 3.12, the checkout it came from and each plugin's `pyproject.toml` hash), a generated
 `pyproject.toml` that installs `debox` and its plugins as editable path installs from the checkout
 and locks for this system only (`[tool.uv] environments`, as the store holds this system's wheels),
 `uv.lock` and `.venv/`. A runtime built from another checkout, or whose plugins' `pyproject.toml`
@@ -202,6 +202,39 @@ runtimes fetch FEATURES`, behind a proxy set `HTTPS_PROXY` / `UV_INDEX_URL`), `P
 (Windows: enable long paths or use a shorter `DEBOX_HOME`), else `UV_FAILED`. Errors and run history
 never show a proxy's or index's password or token: uv's output is redacted first (a `name=URL`
 index's URL too).
+
+`debox runtimes` makes and changes runtimes. It never touches a runtime's folder itself: every
+change is one of storage's environment operations, and the module keeps its own record in
+`catalogs/runtimes.sqlite` (status, how it was made, features, packages, when it was built and
+expires, the last error's code). Runtimes made by hand:
+
+```sh
+uv run debox runtimes plugins             # what a runtime can install: plugins, kits, features
+uv run debox runtimes plugins --kind kit  # only the kits (toolkit/tools, toolkit/utils)
+uv run debox runtimes create dev          # runtimes/dev with debox alone (the store comes first)
+uv run debox runtimes install dev --package requests
+uv run debox runtimes show dev            # definition, installed versions, "not pinned" packages
+uv run debox runtimes list
+uv run debox runtimes uninstall dev --package requests
+```
+
+`install NAME [FEATURES] [--kit KIT] [--package PKG]` (and `uninstall`, `create --features`) take
+one value each, or several as a JSON list: `debox runtimes install dev '["db[oracle]", "dataset"]'`.
+A feature is a plugin, with its extras in brackets (`db[oracle]`); a kit (`--kit fixedwidth`) is the
+toolkit plugin's feature `toolkit[fixedwidth]`, and until the checkout has that plugin it is
+`KIT_NOT_READY` (run the kit on its own: `uv run --project toolkit kit show fixedwidth`). A plain
+library (`--package`) marks nothing as runnable and is not pinned by the lock: `show` marks it "not
+pinned". A name that is not in the catalog is `FEATURE_UNKNOWN`, with the close names (a kit given
+as a feature says `--kit`); `--internal` lists plugins only tests use (echo). An unknown runtime is
+`RUNTIME_NOT_FOUND` (with the close name and the `create` command), a taken name `RUNTIME_EXISTS`.
+A runtime is `building` while storage changes it. When storage refuses before it changes anything
+(`ENV_CONFLICT`, `PACKAGES_UNAVAILABLE`, `INVALID_PARAMS`, `FEATURE_UNKNOWN`, `NOT_IN_RUNTIME`) the
+runtime keeps its status; any other failure marks it `broken`. Either way `list` shows the
+`last_error_code`. A `create` that fails keeps the runtime, broken, and its hint gives the `runtimes
+install` command that finishes it; one stopped before it was recorded is taken over by the next
+`create` of that name (`RUNTIME_ADOPTED`). `create --expires-after DAYS` (or the `expire_after_days`
+config; none by default) sets its expiry, counted from its last build. Each runtime is a `runtime`
+artifact, so `debox runtimes show @last` works.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 
@@ -499,6 +532,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
+| `src/debox/runtimes/` | Runtimes (`runtimes.*`): the processor catalog (`plugins.py`: plugins and kits from the checkout), the runtimes catalog and runtimes made by hand, every change through storage's environment operations |
 | `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |
