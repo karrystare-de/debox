@@ -503,7 +503,7 @@ fake `vault` and a fake `storage` module).
   - **Planner helpers:**
     - `fetch_targets(params)`: when `to` is set, `child("dataset.write", table=to, mode=mode,
       keys=keys)`.
-    - `download_targets(params: FileTarget, *, classification, now=None) -> str`:
+    - `download_targets(params: FileTarget, *, classification) -> str`:
       - `ask("storage.show", scope=to_scope)`; a missing scope gives `SCOPE_NOT_FOUND` with
         the hint `debox storage create`;
       - unless dry run, `defer("storage.write_file", scope=to_scope, path_under=<filled
@@ -546,7 +546,8 @@ fake `vault` and a fake `storage` module).
   - `src/debox/runtime/values.py`;
   - `src/debox/worker/{__init__,__main__}.py`.
 - Modify `plugins/echo`: `echo.say(shout=True)` prints to stdout; `echo.env()` reports the
-  names of its environment variables.
+  names of its environment variables; `echo.stdin()` reports what `input()` and
+  `sys.stdin.read()` return (EOF in a runtime: descriptor 0 is the null device).
 - Test: `tests/unit/worker/test_worker.py`. It spawns `sys.executable -m debox.worker` from
   the dev environment.
 
@@ -572,8 +573,13 @@ fake `vault` and a fake `storage` module).
     - exits 0 once a result is sent;
     - `--self-test` imports every installed feature's drivers and prints the versions (used
       by `storage.env_check`).
+  - **Carried from the PR 4.2 review:** a `{date}` / `{time}` in `to_dir` is filled with the
+    plan's time, not the runtime's clock. The planner fixes one time per plan
+    (`Planner.planned_at`, main's local time with its UTC offset); `Ticket.planned_at` carries
+    it (schema 1, optional); every request in the runtime gets `Request.planned` (the plan's
+    run id and time); `files.planned_dir`, `planned_name` and `planned_path` fill the target as planned.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_worker_runs_echo_and_returns_envelope`.
   - `test_plugin_print_does_not_corrupt_channel`.
   - `test_worker_refuses_other_ticket_version`.
@@ -582,7 +588,8 @@ fake `vault` and a fake `storage` module).
   - `test_exit_without_envelope_is_crash`.
   - `test_ticket_never_written_to_disk`: after a run, no file under `tmp_path` contains the
     ticket's secret marker.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/worker tests/unit/runtime -q`,
+  - The carried fix: `test_a_date_folder_planned_before_midnight_is_granted_after_it`.
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/worker tests/unit/runtime -q`,
   then commit `Add the worker process and its channel`.
 
 ### Task 9: Worker cursors
@@ -600,14 +607,14 @@ fake `vault` and a fake `storage` module).
       exits.
   - **The idle timeout is main's job** (Task 15).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_worker_cursor_batches_then_final_envelope`.
   - `test_worker_closes_cursor_on_stdin_eof`.
   - `test_request_grants_nothing`: a request frame with extra fields is read as size only,
     and `echo.rows` can't make a call it didn't plan.
   - `test_fetch_one_worker_exits_without_cursor`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit `Serve cursors from the worker`.
-- [ ] Step 6: Open **PR 4.3**.
+- [x] Steps 2–5: Fail, implement, pass, and commit `Serve cursors from the worker`.
+- [x] Step 6: Open **PR 4.3**.
 
 ### PR 4.4: storage for runtimes
 

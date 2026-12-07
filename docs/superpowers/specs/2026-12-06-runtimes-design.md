@@ -271,7 +271,12 @@ plugin's light part, and goes through the normal gates.
   - `children`: the runtime operations allowed, with their params;
   - `deferred`: the main-side writes allowed, with their params and allocated ids;
   - `temp`: the path of the call's temp scope, which storage created for this ticket;
-  - `value_in`: the path of an input value file, if the call has a value.
+  - `value_in`: the path of an input value file, if the call has a value. It must name a
+    file inside `temp` (`VALUE_NOT_IN_TEMP`);
+  - `planned_at`: when main planned the call, ISO 8601 with main's own UTC offset (never
+    converted to UTC). Every request in the runtime carries it with the plan's run id
+    (`request.planned`), so the runtime fills `{run_id}`, `{date}` and `{time}` with main's
+    values (`planned_dir`, `planned_name`), even after midnight or in another time zone.
 
 ### Choosing a runtime
 
@@ -408,18 +413,46 @@ New storage operations for runtimes. All are hidden, all are callable only with
 `python -m debox.worker` is part of the main package, so every runtime has it.
 - **Start.** `storage.env_spawn` starts it with a clean environment: the `ENV_ALLOW` system
   variables, `TEMP`/`TMP`/`TMPDIR` set to the ticket's temp scope, and no `DEBOX_*`.
-- **Reading the ticket.** It reads the ticket from stdin until EOF, closes stdin, and checks the
-  schema version (`TICKET_VERSION`) and the debox version (`RUNTIME_STALE`).
-- **Keeping the protocol channel clean.** It moves the real stdout aside for the result, and
-  points file descriptor 1 at stderr, so a driver or plugin that prints cannot corrupt the
-  channel. That output reaches the owner's terminal.
+- **The channel** (`debox.runtime.channel`). Main and the worker exchange length-prefixed
+  frames on the worker's stdin and stdout: `DBX`, one kind byte (`T` ticket, `Q` request, `B`
+  batch, `R` result), the payload's length (4 bytes, big-endian, at most 64 MiB), then the
+  contract's JSON. A larger payload is refused both ways, when it is written and when it is
+  read (`FRAME_TOO_LARGE`). The worker checks its result before it sends it: one over the
+  limit goes back as a failed result carrying `FRAME_TOO_LARGE`, without its report, value
+  and child runs, and with its effects unless even they are over the limit (the error then
+  says they were dropped). Bytes that are not a frame are `CHANNEL_CORRUPT`. Values never travel in frames: they are Arrow IPC files in the temp scope
+  (`debox.runtime.values`). Main's end is `WorkerChannel(process)`: `send_ticket`, `request`
+  and `receive`.
+- **Keeping the protocol channel clean.** First, it takes its own copies of stdin and stdout
+  for the channel. Then it points file descriptor 0 at the null device, and descriptor 1 (and
+  `sys.stdout`) at stderr, so a driver, a plugin or a process it starts that prints or reads
+  cannot touch the channel. That output reaches the owner's terminal.
+- **Reading the ticket.** It reads exactly one ticket frame and closes stdin, unless the call
+  opens a cursor, which reads its requests there (see "Cursors"). It checks the schema version
+  (`TICKET_VERSION`), then that it has main's debox version and every plugin version the
+  ticket names (`RUNTIME_STALE`).
 - **Its Dispatcher.** It builds a Dispatcher for the ticket's tenant name with:
-  - the plugin modules the ticket's operations belong to;
+  - the modules the ticket names: its operation, children, answers and deferred writes. A
+    managing module comes from `debox.modules`; a plugin `<name>` is imported as
+    `debox_<name>` and its `MODULE` read. A module that is neither is `PLUGIN_NOT_INSTALLED`
+    (the hint names `debox runtimes install`); a plugin that fails to import, or whose
+    `MODULE` is not its spec, is `PLUGIN_BROKEN`;
   - **ticket-backed stand-ins** for every main-side operation (see the next section);
   - a buffering `RunStore` whose records go back in the result.
 - **Running.** It dispatches the ticket's operation with its params and the input value. It
-  writes the result envelope to the saved stdout, and output values as Arrow IPC files in the
-  ticket's temp scope. Then it exits, unless the call opened a cursor (see "Cursors").
+  writes output values as Arrow IPC files in the ticket's temp scope (`VALUE_NOT_ARROW` for
+  anything else, `VALUE_NOT_WRITTEN` when the folder is gone or full; the call fails, its
+  effects still go back), and the result envelope to the saved stdout. Then it exits 0,
+  unless the call opened a cursor (see "Cursors").
+- **A refused ticket still gets a result.** A wrong version, a missing plugin or any other
+  refusal comes back as a failed result for that ticket, so main learns why. Only a stream
+  that never carries a whole ticket ends without one: exit 2, the reason on stderr, and
+  `RUNTIME_CRASHED` in main.
+- **`--self-test`** imports debox, every installed plugin (a `debox-<name>` distribution that
+  needs debox) and the packages they need that are installed here, and prints a JSON object
+  (`debox`, `python`, `packages`: name to version, `failed`: name to the error's type). The
+  JSON goes to the saved stdout, as a call's result does: what an import prints goes to
+  stderr. It exits 1 if anything fails to import. `storage.env_check` runs it.
 
 ### Child calls inside a runtime
 
@@ -481,7 +514,8 @@ applies and records them as for any failed call.
 
 When the worker exits, main:
 1. **Checks the envelope.** It accepts exactly one envelope per ticket, only from the process
-   it started for it. Anything else is refused with `TICKET_MISMATCH`.
+   it started for it. Anything else is refused with `TICKET_MISMATCH`: a result for another
+   ticket, or anything the worker sends after its result.
 2. **Applies the effects in order,** each as a child dispatch from the effect's module, through
    the normal gates, and only those the ticket allowed. A failed effect makes the call
    PARTIAL, with the effect's error. The effects after it are not applied, since they may
@@ -515,7 +549,12 @@ Run history keeps `runtime` and `ticket_id` (in `history_keys`), never the ticke
 cursor must keep its place between calls, and it does so in the worker *(call)*:
 - **Opening.** `fetch_many` is planned and ticketed like any call. The worker runs it up to
   the first batch, sends that batch, and waits. It keeps the connection and the source's
-  position.
+  position. Each batch frame names an Arrow file in the call's temp folder that holds its
+  rows. The worker serves requests until the source runs out, a `close` request arrives, or
+  its stdin ends (main went away): it then closes the cursor, sends the final result and
+  exits. It reads every request through the buffered stream that read the ticket. A batch
+  that cannot be sent (over the frame limit, or its file not written) closes the cursor and
+  fails the call, keeping its effects.
 - **The next batch.** The cursor's id is the `fetch_many` run's id. `cur.fetch_many()` calls
   `Dispatcher.next_batch(<id>, size)`, and `cur.close()` calls `Dispatcher.close_cursor(<id>)`.
   The Dispatcher hands both to the executor, which asks the open worker for the next batch
@@ -772,7 +811,8 @@ Operations:
 
 ## Left to the builder
 
-- The exact framing on stdin and stdout (length-prefixed JSON is fine).
+- The exact framing on stdin and stdout (length-prefixed JSON is fine). *Decided:* see "The
+  worker: running one ticket", "The channel".
 - How wheels are named and grouped in the store, beyond the flat `--find-links` folder.
 - The lock that keeps a runtime from changing during a call.
 - Error codes beyond those named here.

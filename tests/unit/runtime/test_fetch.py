@@ -147,13 +147,24 @@ def test_fetch_sizes_must_be_positive(s):
 def test_fetch_verbs_have_real_signatures(s):
     many = s.echo.fetch_many
     sig = inspect.signature(many)
-    assert list(sig.parameters) == ["n", "batch", "size", "allow_classification"]
+    assert list(sig.parameters) == [
+        "n",
+        "batch",
+        "register",
+        "fault",
+        "fault_at",
+        "size",
+        "allow_classification",
+    ]
     assert sig.parameters["batch"].default == 3 and sig.parameters["size"].default is None
     assert sig.return_annotation is Cursor
     assert inspect.signature(s.echo.fetch_all).return_annotation == "pyarrow.Table"
     assert list(inspect.signature(s.echo.fetch_all).parameters) == [
         "n",
         "batch",
+        "register",
+        "fault",
+        "fault_at",
         "max_rows",
         "to",
         "mode",

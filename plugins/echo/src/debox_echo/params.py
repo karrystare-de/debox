@@ -13,6 +13,14 @@ class SayParams(Params):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ShoutParams(SayParams):
+    shout: bool = field(
+        default=False,
+        metadata={"help": "Say it in capitals, and print it to stdout too."},
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
 class ScopeParams(Params):
     scope: str = field(metadata={"help": "A scope to ask main about.", "complete": "scope"})
 
@@ -36,3 +44,17 @@ class ProfileParams(Params):
 class RowsParams(Params):
     n: int = field(metadata={"help": "How many rows: ids 0 to n-1."})
     batch: int = field(default=3, metadata={"help": "Rows per batch the source yields."})
+    register: str = field(
+        default="",
+        metadata={"help": "Register an echo artifact of this name when the source opens."},
+    )
+    fault: str = field(
+        default="",
+        metadata={
+            "help": "Break a later batch: 'sneak' dispatches an operation the plan never "
+            "declared, 'fail' raises a source error."
+        },
+    )
+    fault_at: int = field(
+        default=1, metadata={"help": "Index of the batch (from 0) where `fault` happens."}
+    )

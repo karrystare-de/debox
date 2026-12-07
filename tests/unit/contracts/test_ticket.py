@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import json
 
 import pytest
@@ -174,3 +175,25 @@ def test_schema_versions_are_exported() -> None:
     import debox.contracts as c
 
     assert c.TICKET_SCHEMA_VERSION == 1 and c.RUNTIME_RESULT_SCHEMA_VERSION == 1
+
+
+def test_ticket_carries_the_plan_time_with_mains_offset() -> None:
+    planned = "2020-01-01T23:59:59-05:00"  # 04:59:59 the next day in UTC
+    ticket = dataclasses.replace(make_ticket(), planned_at=planned)
+    again = Ticket.from_bytes(ticket.to_bytes())
+    assert again == ticket and again.planned_at == planned
+    when = again.planned_time()
+    assert when is not None and when.utcoffset() == datetime.timedelta(hours=-5)
+    assert when.strftime("%Y-%m-%d %H:%M:%S") == "2020-01-01 23:59:59"  # main's own date
+    data = _ticket_data()
+    del data["planned_at"]  # not planned (an older main): none
+    assert Ticket.from_bytes(json.dumps(data).encode()).planned_time() is None
+
+
+@pytest.mark.parametrize("bad", [5, "yesterday", "2020-01-01T23:59:59", "2020-13-01T00:00:00Z"])
+def test_ticket_refuses_a_plan_time_without_an_offset(bad: object) -> None:
+    data = _ticket_data()
+    data["planned_at"] = bad
+    with pytest.raises(DeboxError) as err:
+        Ticket.from_bytes(json.dumps(data).encode())
+    assert err.value.code == "INVALID_CONTRACT" and "planned_at" in err.value.message

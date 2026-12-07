@@ -439,7 +439,8 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `plugins/<name>/` | One plugin per folder (`debox-<name>`), a uv workspace member; see [plugins/README.md](plugins/README.md) |
 | `plugins/echo/` | Test fixture plugin that proves runtime routing; never installed for users |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
-| `src/debox/runtime/` | Handler base class (lifecycle and state), the Dispatcher, and the ticket path to runtimes: planner, grants, stand-ins, effects and the inline executor |
+| `src/debox/runtime/` | Handler base class (lifecycle and state), the Dispatcher, and the ticket path to runtimes: planner, grants, stand-ins, effects, the inline executor, the worker channel (`channel`, framed messages over a worker's stdin and stdout) and value files (`values`, Arrow IPC in the call's temp folder) |
+| `src/debox/worker/` | `python -m debox.worker`: runs one ticket inside a runtime and sends its result back over the channel; `--self-test` checks the runtime's packages import |
 | `src/debox/testing.py` | `inline_session()`: a session that runs runtime operations in-process, for plugin tests |
 | `src/debox/handlers/` | Built-in handlers and `build_dispatcher()` registration |
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |

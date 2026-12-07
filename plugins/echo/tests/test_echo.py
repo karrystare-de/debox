@@ -13,11 +13,20 @@ def test_echo_plugin_registers():
     d.register(debox_echo.MODULE)
     ops = {o.name: o for o in d.operations()}
     assert {"echo.say", "echo.ask_path", "echo.register", "echo.sneak", "echo.nested"} <= set(ops)
+    assert "echo.env" in ops
     assert {"echo.fetch_one", "echo.fetch_many", "echo.fetch_all"} <= set(ops)
     assert all(o.runs_in == "runtime" for o in ops.values())
     assert ops["echo.say"].module == "echo"
     assert debox_echo.MODULE.config_cls is FetchConfig  # echo fetches rows (echo.fetch_*)
     assert debox_echo.MODULE.artifact_types == ("echo",)
+
+
+def test_every_operation_has_a_whole_sentence_of_help():
+    # the help is the docstring's first line: a summary over two lines is cut mid-sentence
+    d = Dispatcher(None, {}, NullRunStore())
+    d.register(debox_echo.MODULE)
+    cut = [o.name for o in d.operations() if not o.help.endswith(".")]
+    assert cut == []
 
 
 def test_echo_runs_through_the_ticket_path():
@@ -31,3 +40,19 @@ def test_plugin_tests_get_a_temporary_home(tmp_path):
     # The root conftest.py gives plugin tests the same isolation as tests/.
     assert Path(os.environ["DEBOX_HOME"]).is_relative_to(tmp_path)
     assert "DEBOX_TENANT" not in os.environ
+
+
+def test_say_shout_prints_to_stdout(capfd):
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        assert s.echo.say(text="hi", shout=True)["text"] == "HI"
+        assert s.echo.say(text="hi")["text"] == "hi"
+        assert s.echo.nested(text="yo")["said"] == "yo"  # its child says it plainly
+    out = capfd.readouterr().out
+    assert "echo: HI" in out and "echo (fd 1): HI" in out
+
+
+def test_env_reports_variable_names_never_values():
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        names = s.echo.env()["names"]
+    assert names == sorted(names) and "DEBOX_HOME" in names
+    assert os.environ["DEBOX_HOME"] not in str(names)

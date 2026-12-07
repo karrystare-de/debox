@@ -136,7 +136,10 @@ in `debox.runtime` hold them *(call on the names)*.
 
 - **Names can be templates *(call)*.**
   - `to_dir` may use `{date}`, `{time}` and `{run_id}`. They are known when the call is
-    planned, so the grant names one exact folder: `to_dir="orders/{date}"`.
+    planned, so the grant names one exact folder: `to_dir="orders/{date}"`. The plan has one
+    time, main's local time when planning started; the ticket carries it (`planned_at`), and
+    the runtime fills the same folder with `planned_dir`, however long after midnight it
+    runs.
   - `to_name` may also use the source file's `{name}`, `{stem}` and `{ext}`, known only at run
     time: `to_name="{stem}_{date}{ext}"`.
 - **Names from outside are untrusted.** A remote file name, an attachment name or a
@@ -243,14 +246,20 @@ under "Storage". In short:
 - **`planner.fetch_targets(params)`:** `to` → `child("dataset.write", table=to, mode=mode,
   keys=keys)`. Until the fetch verbs write to the lake, `fetch_all` also refuses `to` at run
   time (`NEEDS_DATASET`), so it never returns rows it was told to write.
-- **`planner.download_targets(params, classification=..., now=None)`:** checks that the scope
+- **`planner.download_targets(params, classification=...)`:** checks that the scope
   exists (`ask storage.show`) and that the filled `to_dir` is a folder a grant can match, then
   `defer("storage.write_file", scope=to_scope, path=to_dir, path_under=to_dir,
   overwrite=if_exists == "overwrite", classification=<the source's level>,
-  allow_classification=...)`. It returns the filled `to_dir`: the runtime writes under that
-  folder, never one filled again (a later `{time}` would name another folder). The run-time
-  `storage.write_file` repeats `overwrite`, `classification` and `allow_classification`
-  exactly; only `path` and `from_file` differ, per file.
+  allow_classification=...)`. It returns the filled `to_dir`. `{date}` and `{time}` take the
+  plan's time (`planner.planned_at`; a test patches `planner._local_now`). In the
+  runtime, `planned_dir(params, request)` fills `to_dir` with the plan's run id and time
+  (`request.planned`, from the ticket), so the handler writes under the granted folder,
+  never one filled with the runtime's clock; `planned_name(params, request, source_name)`
+  fills `to_name` the same way, and `planned_path(params, request, source_name)` joins them
+  into the `storage.write_file` path (just the name when `to_dir` is empty). All raise
+  `NOT_PLANNED` outside a planned call. The
+  run-time `storage.write_file` repeats `overwrite`, `classification` and
+  `allow_classification` exactly; only `path` and `from_file` differ, per file.
 - **`planner.stage(path)`:** copy an outside file into the call's temp scope before the call.
 - **Classification.** A fetch sets `Outcome.classification` from the profile (part of the
   `vault.resolve` answer), or from the scope or the lake for internal reads. A file copied in

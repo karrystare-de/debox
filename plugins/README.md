@@ -56,7 +56,13 @@ help. Never import a driver there.
 Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
 
 - `main`: needs nothing beyond main's own dependencies (catalog operations).
-- `runtime`: touches a driver, a Delta table or a remote system.
+- `runtime`: touches a driver, a Delta table or a remote system. In a runtime:
+  - **a call's value** must be a `pyarrow.Table` or `RecordBatch` (anything else is refused with
+    `VALUE_NOT_ARROW`); put other data in the report;
+  - **stdout goes to stderr and stdin reads EOF:** the channel to main uses the real ones, so
+    a `print()` is safe but never reaches main's output, and `input()` cannot be used;
+  - **a report is at most 64 MiB,** with its effects and child runs (`MAX_FRAME`); a larger one
+    comes back as a failed call with `FRAME_TOO_LARGE`.
 
 `Dispatcher.register` refuses anything else with `INVALID_RUNS_IN`.
 
@@ -117,7 +123,7 @@ An operation that reads a file takes `FileSource` params; one that writes files 
 ```python
 from dataclasses import dataclass
 
-from debox.runtime import FileSource, FileTarget, Handler
+from debox.runtime import FileSource, FileTarget, Handler, planned_name, planned_path
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,6 +160,20 @@ class Get(Handler):
     @classmethod
     def plan(cls, params, planner):
         planner.download_targets(params, classification="internal")  # the source's level
+
+    def on_handle(self, request):
+        p = request.params
+        for remote_name in ...:  # names from outside are untrusted: stage under the safe name
+            staged = self.context.tenant.temp / planned_name(p, request, remote_name)
+            ...  # download into `staged`
+            self.context.dispatch(
+                "storage.write_file",
+                scope=p.to_scope,
+                path=planned_path(p, request, remote_name),  # the folder the plan granted
+                from_file=str(staged),
+                overwrite=p.if_exists == "overwrite",
+                classification="internal",
+            )
 ```
 
 - **Call `FileSource.check()` yourself,** in `plan()` and in the handler: parsing the params
@@ -163,9 +183,18 @@ class Get(Handler):
   dry run or explain) and returns its path inside that scope.
 - **`download_targets(params, classification=...)`** checks that the scope exists and fills
   `to_dir`'s template, then grants `storage.write_file` under that folder, with the source's
-  classification, so storage's own gate runs in main. It returns the filled folder: write
-  under exactly that folder. Never fill `to_dir` again in the runtime: a later `{time}` names
-  another folder, which the grant does not match.
+  classification, so storage's own gate runs in main. `{date}` and `{time}` take the plan's
+  time: main's local time when planning started (`planner.planned_at`), which the ticket
+  carries.
+- **In the runtime, `planned_dir(params, request)` fills `to_dir` exactly as the plan did**
+  (the plan's run id and time, from `request.planned`), and `planned_name(params, request,
+  source_name)` fills `to_name` the same way (default: the source's own name, made safe).
+  `planned_path(params, request, source_name)` joins the two into the `path` to write (just
+  the name when `to_dir` is empty: a leading `/` is refused as absolute).
+  Never fill them with `datetime.now()`: a call planned at 23:59:59 that runs after
+  midnight would name another folder, which the grant does not match (`NOT_GRANTED`). Both
+  raise `NOT_PLANNED` outside a planned call; run the handler through the Dispatcher
+  (`inline_session` in tests).
 - **Each file is one `storage.write_file`** from the runtime, with `path` under that folder
   and `from_file` staged in the call's temp scope. Repeat the planned params exactly:
   `overwrite=if_exists == "overwrite"`, the same `classification` and the same

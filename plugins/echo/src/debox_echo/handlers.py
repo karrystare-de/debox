@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from debox.runtime import FetchHandler, Handler, HandlerContext, Outcome, Request
+from debox.core.errors import ErrorCategory
+from debox.runtime import FetchHandler, Handler, HandlerContext, HandlerError, Outcome, Request
 from debox_echo.params import (
     NameParams,
     OperationParams,
@@ -13,6 +16,7 @@ from debox_echo.params import (
     RowsParams,
     SayParams,
     ScopeParams,
+    ShoutParams,
 )
 
 if TYPE_CHECKING:
@@ -26,13 +30,46 @@ class _Echo(Handler):
 
 
 class Say(_Echo):
-    """Say the text back (a fixture for runtime routing)."""
+    """Say the text back (a fixture for runtime routing; `shout` for printing plugins)."""
 
     name = "echo.say"
-    params_cls = SayParams
+    params_cls = ShoutParams
 
     def on_handle(self, request: Request) -> Outcome:
-        return Outcome(report={"text": request.params.text})
+        text = request.params.text
+        if request.params.shout:
+            text = text.upper()
+            # print() and a raw write to file descriptor 1, as a driver might: in a runtime
+            # neither may reach the worker's channel
+            print(f"echo: {text}", flush=True)
+            os.write(1, f"echo (fd 1): {text}\n".encode())
+        return Outcome(report={"text": text})
+
+
+class Env(_Echo):
+    """List the names of the environment variables the call sees, never their values.
+
+    A fixture for the worker's clean environment.
+    """
+
+    name = "echo.env"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome(report={"names": sorted(os.environ)})
+
+
+class Stdin(_Echo):
+    """Report what input() and sys.stdin.read() return (a fixture for the worker's stdin)."""
+
+    name = "echo.stdin"
+
+    def on_handle(self, request: Request) -> Outcome:
+        # in a runtime both reads end at once (the null device), never on the channel's bytes
+        try:
+            line: str | None = input()
+        except EOFError:
+            line = None
+        return Outcome(report={"input": line, "read": sys.stdin.read()})
 
 
 class AskPath(_Echo):
@@ -121,8 +158,12 @@ class Rows(FetchHandler):
         schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
         self.opened += 1
         try:
+            if params.register:
+                context.dispatch("artifacts.register", type="echo", name=params.register)
             starts = range(0, params.n, params.batch) if params.n else [0]  # no rows: one batch
-            for start in starts:
+            for index, start in enumerate(starts):
+                if index == params.fault_at:
+                    self._fault(params.fault, context)
                 ids = list(range(start, min(start + params.batch, params.n)))
                 self.yielded += 1
                 yield pa.RecordBatch.from_pydict(
@@ -131,8 +172,20 @@ class Rows(FetchHandler):
         finally:  # closing the generator cancels the source: count it
             self.closed += 1
 
+    @staticmethod
+    def _fault(kind: str, context: HandlerContext) -> None:
+        if kind == "sneak":
+            context.dispatch("echo.say", text="sneak")  # a call the plan never declared
+        elif kind == "fail":
+            raise HandlerError(
+                ErrorCategory.EXTERNAL,
+                "ECHO_SOURCE_FAILED",
+                "the echo source failed on purpose",
+                "This is a test fixture: it fails where `fault_at` says.",
+            )
+
     def source_report(self) -> Mapping[str, Any]:
         return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}
 
 
-HANDLERS = (Say, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())
+HANDLERS = (Say, Env, Stdin, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())
