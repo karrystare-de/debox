@@ -689,7 +689,9 @@ cursor must keep its place between calls, and it does so in the worker *(call)*:
 `auto_create=True`, `busy_wait_s=60`, `cursor_idle_s=600`, `keep_unused_days=30`,
 `expire_after_days=None` *(call; the owner: no expiry by default; 0 means none too)*. With
 `auto_install` or `auto_create` off, the call fails with `FEATURE_MISSING` and a hint naming
-the exact `runtimes install` command.
+the exact `runtimes install` command. `busy_wait_s` and `cursor_idle_s` must be above 0 and at
+most `threading.TIMEOUT_MAX` (the longest wait a thread can be given); anything else is
+`INVALID_CONFIG` when the config is made, with that range in its hint.
 
 `RuntimeCatalog` (`catalogs/runtimes.sqlite`) has a `runtimes` table: name, scope, status
 (`building|ready|broken|expired`), how it was made (`auto`, `manual` or `pipeline`, with the

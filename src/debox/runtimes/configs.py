@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
+
+# the waits a thread can be given (`threading.TIMEOUT_MAX`): above 0, and at most this
+WAITS = ("busy_wait_s", "cursor_idle_s")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -25,3 +30,19 @@ class RuntimesConfig(ModuleConfig):
     # days from a runtime's last build to its expiry; None or 0: runtimes never expire
     # (0 as `--expires-after 0` says it on the command line)
     expire_after_days: int | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        for name in WAITS:
+            seconds = getattr(self, name)
+            if not 0 < seconds <= threading.TIMEOUT_MAX:  # NaN is refused too
+                raise _bad_wait(name, seconds)
+
+
+def _bad_wait(name: str, seconds: float) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "INVALID_CONFIG",
+        f"RuntimesConfig.{name} is {seconds!r} seconds, which no wait can be",
+        f"Set {name} to a number of seconds above 0 and at most {threading.TIMEOUT_MAX:g}.",
+    )

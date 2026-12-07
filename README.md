@@ -334,7 +334,8 @@ none of them: there is no runtime, and a plugin's tests compare its reports whol
   once and the runtime is free, and your next debox call applies what it wrote and finishes
   its run, with a `CURSOR_IDLE_CLOSED` warning. The next `cur.fetch_many()` says so
   (`CURSOR_NOT_FOUND`, "it got no request for 600 s"). To keep cursors open longer, raise
-  `cursor_idle_s` in the runtimes config.
+  `cursor_idle_s` in the runtimes config (above 0; at most `threading.TIMEOUT_MAX`, about 49
+  days on Windows, as for `busy_wait_s`).
 - Ctrl-C during a batch kills the worker and drops the cursor without its writes (the run is
   `cancelled`). A worker that dies mid-cursor fails it (`RUNTIME_CRASHED`). `cur.close()`
   waits for the source to close, however long that takes, as a one-shot call does; only the
