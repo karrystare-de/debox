@@ -9,6 +9,12 @@ when the last holder lets go. A value released while a call runs (the GC can fre
 anywhere, even inside a catalog transaction) waits for the executor's next step
 (`TempScopes.drain`). A scope that cannot be removed is a TEMP_NOT_REMOVED warning; storage
 keeps it for the session's sweep.
+
+A cursor's batches (`TempScopes.batch`) do not hold the scope: it goes when the cursor
+closes, even under a batch table still in use (on Windows a mapped file may refuse that: the
+scope is then left for the sweep, TEMP_NOT_REMOVED, never an error). Once a batch's table
+is released its file is removed at the executor's next step, so a long cursor does not fill
+the disk; the finalizer only queues it.
 """
 
 from __future__ import annotations
@@ -52,8 +58,9 @@ class TempScopes:
     def __init__(self, context: HandlerContext) -> None:
         self.context = context
         self._lock = threading.Lock()  # holds: a finalizer may run on any thread
-        # scopes whose last value was released inside a call: let go at the next step
-        self._waiting: queue.SimpleQueue[Temp] = queue.SimpleQueue()
+        # what waits for the next step: scopes whose value was released inside a call (let
+        # go), and the files of released batches (removed)
+        self._waiting: queue.SimpleQueue[Temp | Path] = queue.SimpleQueue()
         self._closed = False
 
     def make(self, request: Request) -> Temp:
@@ -70,6 +77,16 @@ class TempScopes:
         """The table in value file `name` of the scope, as main reads it (memory-mapped). The
         name comes from the runtime: `value_path` keeps it a plain name inside the scope."""
         return None if name is None else read_value(value_path(temp.path, name))
+
+    def batch(self, temp: Temp, name: str | None) -> Any:
+        """A cursor's batch, the table in file `name` of the scope (read as `read` does). It
+        does not hold the scope; once it is released, its file is removed at the next step."""
+        if name is None:
+            return None
+        path = value_path(temp.path, name)
+        table = read_value(path)
+        weakref.finalize(table, _batch_released, weakref.ref(self), path).atexit = False
+        return table
 
     def value_of(self, outcome: Outcome, temp: Temp, name: str | None) -> Outcome:
         """`outcome`, applied already, with the call's value read from file `name` of the
@@ -101,13 +118,17 @@ class TempScopes:
         return self._discard(temp)
 
     def drain(self) -> None:
-        """Let go of the scopes whose value was released inside a call (a safe point)."""
+        """At a safe point (the executor's next step): let go of the scopes whose value was
+        released inside a call, and remove the files of released batches."""
         while True:
             try:
-                temp = self._waiting.get_nowait()
+                waiting = self._waiting.get_nowait()
             except queue.Empty:
                 return
-            logged(self.let_go(temp))
+            if isinstance(waiting, Path):
+                _remove(waiting)
+            else:
+                logged(self.let_go(waiting))
 
     def close(self) -> None:
         """Stop giving scopes back: the session's closing sweep takes what is left."""
@@ -144,6 +165,23 @@ def _released(scopes: weakref.ref[TempScopes], temp: Temp) -> None:
         owner._on_release(temp)
     except Exception as exc:
         log.warning("temp scope %s not given back: %s", temp.scope, type(exc).__name__)
+
+
+def _batch_released(scopes: weakref.ref[TempScopes], path: Path) -> None:
+    """A batch table's finalizer: queue its file for the next step (it can run anywhere, so
+    it touches no file here)."""
+    owner = scopes()
+    if owner is not None:
+        owner._waiting.put(path)
+
+
+def _remove(path: Path) -> None:
+    """A released batch's file. One that stays (a mapped file on Windows) goes with its scope,
+    when the cursor closes or at the sweep: logged, never raised."""
+    try:
+        path.unlink(missing_ok=True)  # the scope may be gone already, the file with it
+    except OSError as exc:
+        log.warning("batch file %s not removed yet: %s", path.name, type(exc).__name__)
 
 
 def plan_call(context: HandlerContext, call: RuntimeCall, temp: Temp) -> Plan:

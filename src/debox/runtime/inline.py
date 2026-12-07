@@ -145,11 +145,12 @@ class InlineExecutor:
     def _batch(self, run: TicketRun, temp: Temp, size: int | None) -> tuple[BatchMessage, Any]:
         """The next batch as a worker sends it (its rows an Arrow file in the temp scope,
         named in the message) and the table main reads back from that file. Batches do not
-        hold the temp scope: it goes when the cursor closes."""
+        hold the temp scope: it goes when the cursor closes; a batch's file goes once its
+        table is released (`TempScopes.batch`)."""
         message = run.batch(size)
         name = None if run.value is None else write_value(run.value, temp.path)
         message = _message(dataclasses.replace(message, value_file=name))
-        return message, self._temps.read(temp, message.value_file)
+        return message, self._temps.batch(temp, message.value_file)
 
     def _close(self, cursor_id: str, failure: Issue | None = None) -> Outcome:
         cursor = self._cursors.pop(cursor_id, None)

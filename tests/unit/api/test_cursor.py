@@ -226,6 +226,33 @@ def temps_of(s) -> list:
     return list(folder.iterdir()) if folder.exists() else []
 
 
+def batch_files(s) -> set[str]:
+    (scope,) = temps_of(s)
+    return {p.name for p in scope.glob("value-*.arrow")}
+
+
+def test_a_released_batch_has_its_file_removed_at_the_next_step():
+    """A long cursor does not fill the disk: once a batch's table is released its file goes,
+    at the cursor's next step (a finalizer only queues it, never removes it there)."""
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        cur = s.echo.fetch_many(n=40, size=2)
+        seen = batch_files(s)
+        assert len(seen) == 1
+        for _ in range(5):
+            cur.fetch_many()  # the cursor lets go of the batch before it
+            gc.collect()
+            files = batch_files(s)
+            assert len(files) == 2, files  # the released one is still there until a step
+            seen |= files
+        assert len(seen) == 6  # one file per batch, each gone a step after its release
+        held = cur.to_arrow()  # a batch still used keeps its file
+        cur.fetch_many()
+        cur.fetch_many()
+        assert ids(held) == [10, 11] and len(batch_files(s)) == 3
+        cur.close()
+        assert temps_of(s) == []
+
+
 def test_gc_close_waits_for_the_next_top_level_call():
     with inline_session(modules=(TALLY,)) as s:
         cur = s.tally.fetch_many(n=9, size=2)
