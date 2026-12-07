@@ -57,7 +57,7 @@ def warned(d, run_id: str) -> list[str]:
 
 def releases(d, monkeypatch) -> threading.Event:
     """An event set each time something hands the Dispatcher a cursor to close (the idle
-    timer does, from its own thread)."""
+    watch does, from its own thread)."""
     released = threading.Event()
     release = d.release_cursor
 
@@ -424,7 +424,7 @@ def test_closing_the_executor_does_not_wait_for_ever_for_a_cursor_lock_nobody_ho
     assert d.next_batch(cursor).status is Status.FAILED  # the cursor is gone
 
 
-# -- the idle timer -------------------------------------------------------------------------------
+# -- the idle watch -------------------------------------------------------------------------------
 
 
 def test_a_cursor_whose_idle_watch_cannot_start_leaves_nothing_running(d, spawns, monkeypatch):
@@ -472,11 +472,11 @@ def test_idle_cursor_closed_and_effects_applied(make_exec_d, spawns, monkeypatch
     released = releases(d, monkeypatch)
     cur = Cursor(d, d.dispatch("echo.fetch_many", n=9, size=2, register="early"))
     cursor = cur.run_id
-    assert released.wait(10)  # no request for cursor_idle_s: the timer closed it
+    assert released.wait(10)  # no request for cursor_idle_s: the idle watch closed it
     (proc,) = spawns.started
     assert proc.gone  # the worker is gone at once (its secrets with it)...
     free("default")  # ...and the runtime is free: a change does not wait for it
-    other = make_exec_d()  # nothing on the timer's thread applied or recorded anything
+    other = make_exec_d()  # nothing on the watch's thread applied or recorded anything
     assert shown(other, cursor)["status"] == "running" and found(other) == []
     assert found(d) == ["early"]  # the next safe point applies its effects
     run = shown(d, cursor)
