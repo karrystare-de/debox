@@ -248,12 +248,19 @@ def test_explain_shows_names_never_values(x, storage):
         history = cat.rows("SELECT * FROM runs")
     assert {r["operation"] for r in history} >= {"runtimes.explain", "vault.resolve"}
     assert MARKER not in json.dumps(history, default=str)  # explain's params are redacted
+    assert home_holds(MARKER) == [] and home_holds("select :x") == []  # nor any other file
     # a bad param is the operation's own error, without its value
     bad = explain(x, "fakedb.query", {**QUERY, "sql": 7, "limt": MARKER})
     e = err(bad, "INVALID_PARAMS")
     assert "QueryParams" in e.message and "`limt`" in e.message and "`sql`" in e.message
     assert MARKER not in f"{e.message} {e.hint}"
     assert FETCHED == []
+    # the failed explain's run holds no value either, and nothing else under DEBOX_HOME does
+    with RunCatalog.for_tenant(tenant()) as cat:
+        (failed,) = cat.rows("SELECT * FROM runs WHERE id = ?", (bad.run_id,))
+    assert failed["operation"] == "runtimes.explain" and failed["status"] == "failed"
+    assert MARKER not in json.dumps(failed, default=str)
+    assert home_holds(MARKER) == [] and home_holds("select :x") == []
 
 
 def artifacts(d) -> list:

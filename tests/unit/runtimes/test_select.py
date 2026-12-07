@@ -31,7 +31,7 @@ from debox.runtime.planner import debox_version
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.configs import RuntimesConfig
-from debox.runtimes.ensure import Ready, ensure_runtime
+from debox.runtimes.ensure import Foreseen, Ready, ensure_runtime, foresee
 from debox.runtimes.select import Choice, auto_name, select
 
 DEFAULT = "runtimes/default"
@@ -644,3 +644,132 @@ def test_expiry_set_after_a_failed_create(d, storage):
     calls = len(storage.calls)
     e = err(d.dispatch("runtimes.install", name="erp", expires_after=-1), "INVALID_PARAMS")
     assert "0" in e.hint and len(storage.calls) == calls
+
+
+# -- foresee (runtimes explain) decides as ensure_runtime does ---------------------------------
+
+VERB = {"rebuild": "rebuilding it", "sync": "syncing it", "build": "building it"}
+
+
+def foreseen_lines(seen: Foreseen) -> list[str]:
+    """The progress lines `ensure_runtime` prints for what `foresee` says it would do."""
+    said = [f"creating it {seen.create}"] if seen.create else []
+    if seen.first is not None:
+        verb, why = seen.first
+        said.append(f"{VERB[verb]}, as {why}")
+    if seen.install:
+        said.append(f"installing {', '.join(seen.install)} (first use)")
+    return [f"runtime {seen.runtime}: {line}" for line in said]
+
+
+def _create(name: str, *features: str, **changes):
+    def setup(d, storage):
+        ok(d.dispatch("runtimes.create", name=name, features=list(features)))
+        if changes:
+            update(name, **changes)
+
+    return setup
+
+
+def _stale(d, storage):
+    _create("default", "db[oracle]")(d, storage)
+    storage.stale[DEFAULT] = {"plugins/db/pyproject.toml": {"runtime": "a" * 12, "main": "b" * 12}}
+
+
+def _conflict(d, storage):
+    _create("default", "db[oracle]")(d, storage)
+
+    def clash():
+        params = storage.calls[-1][2]
+        if params["scope"] == DEFAULT and "db[postgres]" in params["features"]:
+            raise DeboxError(ErrorCategory.CONFLICT, "ENV_CONFLICT", "clash", "fix ENV_CONFLICT")
+
+    storage.hooks["storage.env_add"] = clash
+
+
+def _nothing(d, storage):
+    pass
+
+
+# name: (config, setup, features the call needs, the plan's runtime, what the call does)
+SAME = {
+    "an existing fit": ({}, _create("dev", "db[postgres]", "dataset"), ("dataset",), {}, "use"),
+    "no runtime yet": ({}, _nothing, ("db[oracle]",), {}, "create"),
+    "features missing from default": (
+        {},
+        _create("default", "dataset"),
+        ("db[oracle]",),
+        {},
+        "install",
+    ),
+    "a conflict gives auto-*": ({}, _conflict, ("db[postgres]", "dataset"), {}, "auto-*"),
+    "an expired default": (
+        {},
+        _create("default", "db[oracle]", built_at="2026-01-01T00:00:00+00:00", expires_at=PAST),
+        ("db[oracle]",),
+        {},
+        "rebuild",
+    ),
+    "a stale runtime": ({}, _stale, ("db[oracle]",), {}, "sync"),
+    "being removed": (
+        {},
+        _create("default", "db[oracle]", status="broken", last_error_code="REMOVING"),
+        ("db[oracle]",),
+        {},
+        "RUNTIME_BEING_REMOVED",
+    ),
+    "auto_install off": (
+        {"auto_install": False},
+        _create("default"),
+        ("db[oracle]",),
+        {},
+        "FEATURE_MISSING",
+    ),
+    "auto_create off": ({"auto_create": False}, _nothing, ("db[oracle]",), {}, "FEATURE_MISSING"),
+    "a named runtime that is missing": (
+        {},
+        _nothing,
+        ("db",),
+        {"runtime": "nope"},
+        "RUNTIME_NOT_FOUND",
+    ),
+    "a pipeline's own runtime": (
+        {},
+        _nothing,
+        ("db",),
+        {"runtime": "p1", "made_for": "jobs/p1"},
+        "create",
+    ),
+}
+
+
+def what(seen: Foreseen) -> str:
+    if seen.refused is not None:
+        return seen.refused.code
+    if seen.first is not None:
+        return seen.first[0]
+    return "create" if seen.create else "install" if seen.install else "use"
+
+
+@pytest.mark.parametrize("case", list(SAME))
+def test_foresee_decides_as_ensure_runtime_does(make_d, storage, capsys, case):
+    config, setup, needs, plan, does = SAME[case]
+    d = make_d(runtimes=RuntimesConfig(**config))
+    setup(d, storage)
+    progress(capsys)
+    seen = foresee(d._context_for("runtimes"), needs, **plan)
+    assert progress(capsys) == []  # it says nothing, as it does nothing
+    try:
+        ready = ensure(d, *needs, **plan)
+    except DeboxError as exc:  # the call stops where foresee said it would
+        assert (what(seen), exc.code) == (does, does)
+        return
+    lines, expected = progress(capsys), foreseen_lines(seen)
+    if ready.row.name == seen.conflict:  # default could not take them: the auto-* runtime
+        assert (what(seen), does) == ("install", "auto-*")
+        assert lines[:-1] == expected and ready.installed == tuple(sorted(needs))
+        assert lines[-1].startswith(f"runtime {seen.conflict}: creating it for ")
+        return
+    assert what(seen) == does
+    assert (ready.row.name, lines) == (seen.runtime, expected)
+    assert ready.installed == (*seen.create_with, *seen.install)
