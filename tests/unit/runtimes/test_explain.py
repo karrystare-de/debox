@@ -421,8 +421,8 @@ def test_explain_in_the_cli_refuses_a_bad_flag_as_the_operation_would(cli):
     )
     (e,) = json.loads(out)["errors"]
     assert code != 0 and e["code"] == "INVALID_PARAMS"
-    assert "LoadParams" in e["message"] and "`limt`" in e["message"]
-    assert "Did you mean `limit`?" in e["hint"]
+    assert e["message"] == "LoadParams: unknown flag `--limt` (and 1 word not shown)"
+    assert "Did you mean `--limit`?" in e["hint"]
     # two misspelled flags in a row: the first is named; the second may be its value, so not
     code, out, _ = cli("runtimes", "explain", "fakeload.load", "--tabels", "--limt", "--json")
     (e,) = json.loads(out)["errors"]
@@ -435,6 +435,35 @@ def test_explain_in_the_cli_refuses_a_bad_flag_as_the_operation_would(cli):
     (e,) = json.loads(out)["errors"]
     assert e["code"] == "INVALID_PARAMS" and "--help" in e["hint"]
     assert MARKER not in out and home_holds(MARKER) == [] and PLANNED == []
+
+
+@pytest.mark.parametrize(
+    "words, near",
+    [
+        (["runtimes.install", "dev", "--expires_after", "7"], "--expires-after"),
+        (["runtimes.install", "dev", "--features", "db"], None),
+        (["runtimes.remove", "dev", "--dry_run"], "--dry-run"),
+    ],
+)
+def test_explain_in_the_cli_parses_the_words_as_the_operations_own_command(cli, words, near):
+    # a flag the operation's own command does not know is refused as that command refuses
+    # it, with the close flag; never turned into a field (`--dry_run` is not dry_run=True)
+    group, _, op = words[0].partition(".")
+    _, out, _ = cli(group, op, *words[1:], "--json")
+    (own,) = json.loads(out)["errors"]
+    code, out, err = cli("runtimes", "explain", *words, "--json")
+    (e,) = json.loads(out)["errors"]
+    assert (code, e["code"]) == (2, "INVALID_PARAMS"), err
+    cls = {"runtimes.install": "InstallParams", "runtimes.remove": "RemoveParams"}[words[0]]
+    assert e["message"] == f"{cls}: {own['message']}" and "unknown flag `" in e["message"]
+    if near is not None:
+        assert f"Did you mean `{near}`?" in e["hint"] and f"Did you mean `{near}`?" in own["hint"]
+    assert f"Run: debox runtimes explain {words[0]} --help" in e["hint"]
+
+
+def test_explain_in_the_cli_takes_a_positional_field_positionally(cli):
+    code, out, err = cli("runtimes", "explain", "runtimes.install", "dev", "db", "dataset")
+    assert code == 0 and "runs_in: main" in out, err
 
 
 PASSWORD = "Hunter2pwS3CRET"  # no dash: a flag-looking word keeps its spelling in errors

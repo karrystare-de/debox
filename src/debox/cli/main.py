@@ -311,10 +311,7 @@ def _nested(
         ns, extra = parser.parse_known_args(rest)
     except ArgError as exc:  # what its own command says for the same words, as its error
         args.json = args.json or "--json" in rest
-        cls = target.params_cls.__name__
-        raise DeboxError(
-            ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", f"{cls}: {exc.message}", exc.hint
-        ) from None
+        raise _refused(target, exc.message, exc.hint) from None
     for name in ("tenant", "environment", "json"):
         if name in vars(ns):
             setattr(args, name, getattr(ns, name))
@@ -329,7 +326,15 @@ def _nested(
                 f"or one JSON value with {flag(f)}.",
             )
         return None
-    return _Nested(f, target, given | _unknown_params(extra, target, prog))
+    if extra:  # refused as its own command refuses them: the flag named, never a value
+        raise _refused(target, *_unrecognized(extra, target, target.name, prog))
+    return _Nested(f, target, given)
+
+
+def _refused(target: OperationInfo, message: str, hint: str) -> DeboxError:
+    """What the operation's own command says of its words, as its own INVALID_PARAMS."""
+    cls = target.params_cls.__name__
+    return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", f"{cls}: {message}", hint)
 
 
 def _operation(ops: list[OperationInfo], name: object) -> OperationInfo | None:
@@ -348,26 +353,6 @@ def _take_flag(words: list[str], name: str, raw: dict, key: str) -> list[str]:
         else:
             out.append(w)
     return out
-
-
-def _unknown_params(extra: list[str], target: OperationInfo, prog: str) -> dict[str, Any]:
-    """The first flag the operation does not take, as an unknown param: its own
-    INVALID_PARAMS then names it with the close one (`--limt` -> `limit`). Any other word
-    may be a value (a password), so none is shown: a word after it, a `-x` word and a bare
-    word are refused by their count only."""
-    first = next((w for w in extra if w.startswith("-")), "")
-    if first.startswith("--"):
-        return {first[2:].split("=", 1)[0].replace("-", "_"): True}
-    if extra:
-        cls = target.params_cls.__name__
-        raise DeboxError(
-            ErrorCategory.INVALID_INPUT,
-            "INVALID_PARAMS",
-            f"{cls}: {len(extra)} word(s) that no parameter of {target.name} takes (not "
-            "shown: they may be values)",
-            f"Give each value after its flag (e.g. --name x); its flags: {prog} --help",
-        )
-    return {}
 
 
 def _ask_missing(raw: dict, fields: list[FieldInfo]) -> None:

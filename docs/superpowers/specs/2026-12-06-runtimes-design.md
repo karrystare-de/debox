@@ -1152,16 +1152,19 @@ test):
   (`"operation"`), the one thing `debox.cli` reads for it: the words after OPERATION go to
   OPERATION's own generated parser (`_add_field` over its params class), so they take its
   flags, its types (a list as a repeated flag) and its help (`debox runtimes explain
-  OPERATION --help`); the global flags among them stay global. The CLI types them as the call
-  would (`parse(..., from_cli=True)`), so a bad or misspelled flag is OPERATION's own
-  `INVALID_PARAMS`, with the close name (`--limt`: "Did you mean `--limit`?"), and a stray
-  word is refused by its count, never its value. A required param it lacks is asked for in a
-  terminal. Plain words need no quotes, so one line runs in bash, cmd.exe and PowerShell 5.1.
+  OPERATION --help`); the global flags among them stay global. What its own command refuses
+  is refused with the same message and hint, as OPERATION's own `INVALID_PARAMS`: a flag
+  with no value, a flag it does not know (only the first unknown `--flag` is named, with the
+  close one: `--expires_after`: "Did you mean `--expires-after`?"; any other word may be a
+  value, so it is counted, never shown), a positional field given as a flag. The CLI then
+  types them as the call would (`parse(..., from_cli=True)`). A required param it lacks is
+  asked for in a terminal. Plain words need no quotes, so one line runs in bash, cmd.exe and PowerShell 5.1.
   `--params JSON` stays the fallback (as Task 14 kept JSON next to the portable forms), before
   or after OPERATION but not with its flags (`INVALID_ARGS`). The Python API takes the dict:
   `runtimes.explain(operation, params={...})`. Completion offers OPERATION's flags after it.
-- **Names, never values.** `params` is a secret field, so run history keeps it redacted; the history keys are `operation` and `runs_in` (not `runtime`, which would put
-  explains among `runtimes show`'s recent runs). Scopes are the values of the grants' params
+- **Names, never values.** `params` is a secret field, so run history keeps it redacted;
+  the history keys are `operation` and `runs_in` (not `runtime`, which would put explains
+  among `runtimes show`'s recent runs). Scopes are the values of the grants' params
   that complete as `scope`; `reads` are the answered and would-be-answered operations,
   `children` and `writes` the rest. The answers' reports (a profile's settings) never reach
   the result. Operation names complete in the shell (`complete="operation"`, no `@last`).
