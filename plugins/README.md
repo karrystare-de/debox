@@ -89,7 +89,8 @@ In the runtime, a call gets only what its plan declared. Plugin code still calls
   A name that is not a param of `op`, or one you also pass, is refused (`INVALID_ALLOCATE`).
 - `planner.defer("storage.write_file", scope=..., path=..., path_under="out")`: any file
   under `out/`, for names known only at run time. Stage the file in
-  `self.context.tenant.temp` and pass it as `from_file`. Use `/` in the path: a path with a
+  `self.context.tenant.temp` and pass it as `staged` (main moves it into place; `from_file`
+  copies it). Use `/` in the path: a path with a
   backslash never matches. `path_under` must be a relative folder with `/` between names
   (`INVALID_PARAMS`, or `INVALID_NAME` for a name Windows forbids).
 
@@ -171,8 +172,8 @@ class Get(Handler):
                 "storage.write_file",
                 scope=p.to_scope,
                 path=planned_path(p, request, remote_name),  # the folder the plan granted
-                from_file=str(staged),
-                overwrite=p.if_exists == "overwrite",
+                staged=str(staged),  # main moves it into place
+                if_exists=p.if_exists,
                 classification="internal",
             )
 ```
@@ -197,8 +198,8 @@ class Get(Handler):
   raise `NOT_PLANNED` outside a planned call; run the handler through the Dispatcher
   (`inline_session` in tests).
 - **Each file is one `storage.write_file`** from the runtime, with `path` under that folder
-  and `from_file` staged in the call's temp scope. Repeat the planned params exactly:
-  `overwrite=if_exists == "overwrite"`, the same `classification` and the same
+  and `staged` (or `from_file`) a file in the call's temp scope. Repeat the planned params
+  exactly: `if_exists=if_exists`, the same `classification` and the same
   `allow_classification`. A call that differs is `NOT_GRANTED`.
 - **The call's report gets `files`,** one row per file written (`download_report`), added by
   main when it applies the writes.

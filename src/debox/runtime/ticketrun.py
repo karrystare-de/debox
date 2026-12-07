@@ -272,7 +272,7 @@ class TicketRun:
                 f"{request.operation} was deferred with an in-process value, which main "
                 "cannot receive",
                 "Write the data into the call's temp folder (context.tenant.temp) and pass "
-                "its path as `from_file` instead of a value.",
+                "its path as `staged` (or `from_file`) instead of a value.",
             )
         grant = self._grants.use(call.module, call.operation, call.params)
         params = {**call.params, **grant.ids}  # allocated params carry main's ids

@@ -179,7 +179,7 @@ class ScopeP(Params):
 class WriteP(Params):
     scope: str
     path: str
-    overwrite: bool = False
+    if_exists: str = "fail"
     allow_classification: str | None = None
     classification: str | None = None
     from_file: str | None = None
@@ -321,7 +321,7 @@ def test_download_targets_grant_folder_and_classification(plan_clock):
     json.dumps(dict(show.report))
     ((under, params),) = folder_grants(plan)
     assert under == to_dir
-    assert params["scope"] == "raw" and params["overwrite"] is True
+    assert params["scope"] == "raw" and params["if_exists"] == "overwrite"
     # the grant matches what a runtime later writes inside the folder
     from debox.runtime.grants import Grants
 
@@ -331,7 +331,7 @@ def test_download_targets_grant_folder_and_classification(plan_clock):
     later = {**params, "path": f"{to_dir}/a.csv"}
     assert grants.match("fake", "storage.write_file", later) == "deferred"
     with pytest.raises(DeboxError):
-        grants.match("fake", "storage.write_file", {**later, "overwrite": False})
+        grants.match("fake", "storage.write_file", {**later, "if_exists": "fail"})
 
 
 def test_download_targets_dry_run_defers_nothing():
@@ -445,14 +445,14 @@ def test_ask_stores_answers_as_json():
 # -- download_report ----------------------------------------------------------------------
 
 
-def effect(rel: str, *, scope="raw", overwrote=False, **extra) -> dict:
+def effect(rel: str, *, scope="raw", action="written", **extra) -> dict:
     return {
         "path": f"/files/{scope}/{rel}",
         "scope": scope,
         "rel_path": rel,
-        "bytes": 5,
+        "size": 5,
         "sha256": "ab" * 32,
-        "overwrote": overwrote,
+        "action": action,
         **extra,
     }
 
@@ -463,8 +463,8 @@ def test_download_report_one_row_per_file_in_order():
         report={
             "effects": [
                 effect("orders/2026-12-07/a.csv", source="a.csv"),
-                effect("b.csv", overwrote=True),
-                effect("c.csv", skipped=True),
+                effect("b.csv", action="overwritten"),
+                effect("c.csv", action="skipped"),
                 {"unrelated": True},  # an effect that is not a file
             ]
         },
@@ -503,7 +503,7 @@ def test_download_report_reads_real_storage_write_reports():
         s.dispatch("storage.create", scope="raw").raise_for_error()
         first = s.dispatch("storage.write_file", b"abc", scope="raw", path="in/a.csv")
         again = s.dispatch(
-            "storage.write_file", b"abcd", scope="raw", path="in/a.csv", overwrite=True
+            "storage.write_file", b"abcd", scope="raw", path="in/a.csv", if_exists="overwrite"
         )
     rows = download_report(Outcome(report={"effects": [first.report, again.report]}))
     assert [(r["to_scope"], r["to_dir"], r["to_name"], r["action"]) for r in rows] == [
@@ -539,12 +539,12 @@ def test_to_json_refuses_unknown_types_and_keeps_json_ones():
 
 
 def test_download_report_malformed_effect_is_a_hinted_error():
-    bad = {"rel_path": "a.csv", "scope": "raw"}  # no size, hash or overwrote
+    bad = {"rel_path": "a.csv", "scope": "raw"}  # no size, hash or action
     with pytest.raises(DeboxError) as e:
         download_report(Outcome(report={"effects": [bad]}))
     assert e.value.code == "BAD_EFFECT_REPORT" and e.value.hint
     assert e.value.category is ErrorCategory.INTERNAL
-    assert "bytes" in e.value.message
+    assert "size" in e.value.message
 
 
 def test_file_source_refuses_empty_names_and_dir_with_outside():
@@ -613,6 +613,7 @@ class GetParams(FileTarget):
     allow_classification: Classification | None = None
     plain: bool = False  # write without the level: not the call that was planned
     runtime_clock: bool = False  # fill to_dir with the runtime's own clock: not as planned
+    staged: bool = False  # hand main the file to move (staged=) instead of to copy (from_file=)
 
 
 class Get(Handler):
@@ -649,8 +650,8 @@ class Get(Handler):
                     if p.runtime_clock
                     else planned_path(p, request, name)
                 ),
-                from_file=str(staged),
-                overwrite=p.if_exists == "overwrite",
+                **({"staged": str(staged)} if p.staged else {"from_file": str(staged)}),
+                if_exists=p.if_exists,
                 allow_classification=p.allow_classification,
                 **level,
             )
@@ -862,3 +863,32 @@ def test_file_source_option_blocks_reach_a_runtime_call(s):
     res = s.dispatch("fsrc.read", scope="raw", name="a.xlsx", csv=CsvOptions())
     assert res.status is Status.SUCCESS, res.errors
     assert res.report["options"] == fields_to_json(ExcelOptions())
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_download_report_actions_from_real_writes_overwrites_and_skips(s, staged):
+    folder = Path(s.dispatch("storage.path", scope="pub").report["path"]) / "in"
+    ask = {"to_scope": "pub", "to_dir": "in", "level": "internal", "staged": staged}
+
+    def actions(**more):
+        res = s.dispatch("dlx.download", names=("a.csv", "b.csv"), **ask, **more)
+        return res, [r["action"] for r in res.report.get("files", ())]
+
+    res, got = actions()
+    assert res.status is Status.SUCCESS, res.errors
+    assert got == ["written", "written"]
+    # the default `fail` refuses a file that is there: granted in the runtime, refused by main
+    res, got = actions()
+    assert res.status is Status.PARTIAL and got == []
+    assert {e.code for e in res.errors} == {"FILE_EXISTS"}
+    (folder / "b.csv").unlink()
+    res, got = actions(if_exists="overwrite")
+    assert res.status is Status.SUCCESS, res.errors
+    assert got == ["overwritten", "written"]
+    (folder / "a.csv").write_bytes(b"changed")
+    res, got = actions(if_exists="skip")
+    assert res.status is Status.SUCCESS, res.errors
+    assert got == ["skipped", "skipped"]
+    assert (folder / "a.csv").read_bytes() == b"changed"  # skipped means untouched
+    row = res.report["files"][0]
+    assert row["size"] == len(b"changed") and len(row["sha256"]) == 64

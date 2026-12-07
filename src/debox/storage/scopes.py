@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import hashlib
 import os
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
@@ -552,10 +553,14 @@ def mkdir(files: Path, path: Path) -> dict[str, Any]:
     return {"path": str(path), "created": bool(_mkdirs(files, path))}
 
 
-def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path], None]) -> bool:
-    """Stage `write` in a temp file next to `path`, then os.replace it into place.
-    Returns whether a file was replaced."""
-    if path.is_dir() or (path.exists() and not overwrite):
+def write_atomic(
+    files: Path, path: Path, if_exists: str, write: Callable[[Path], None]
+) -> Literal["written", "overwritten", "skipped"]:
+    """Stage `write` in a temp file next to `path`, then os.replace it into place. An
+    existing file is an error (`fail`), replaced (`overwrite`) or kept, with `write` never
+    called (`skip`); a folder is always an error. On a case-insensitive volume a file whose
+    name differs only in case exists, because the volume says so."""
+    if path.is_dir() or (path.exists() and if_exists == "fail"):
         stem, suffix = path.stem, path.suffix
         free = _free(stem, lambda n: path.with_name(n + suffix).exists())
         names = ", ".join(n + suffix for n in free)
@@ -563,9 +568,16 @@ def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path
             ErrorCategory.CONFLICT,
             "FILE_EXISTS",
             f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
-            ("" if path.is_dir() else "Pass --overwrite (overwrite=True) to replace it, or ")
+            (
+                ""
+                if path.is_dir()
+                else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
+                "--if-exists skip to keep it, or "
+            )
             + f"use a free name: {names}.",
         )
+    if path.exists() and if_exists == "skip":
+        return "skipped"
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
     # for no-overwrite writes if two writers ever share a scope.
     overwrote = path.exists()
@@ -580,7 +592,46 @@ def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path
         if busy := busy_error(exc, path.name):
             raise busy from exc
         raise
-    return overwrote
+    return "overwritten" if overwrote else "written"
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def staged_file(cat: Cat, tenant: TenantContext, staged: str) -> Path:
+    """`staged` as a file inside a temp scope's folder, else NOT_STAGED. Judged on the
+    resolved path (links followed), so no link or `..` leads out of the temp scope."""
+    try:
+        path = Path(staged).resolve()
+        rel = path.relative_to(temp_root(tenant).resolve())
+    except (OSError, ValueError):
+        rel = None
+    row = (
+        rel
+        and len(rel.parts) > 1
+        and cat.one("SELECT name FROM scopes WHERE kind = 'temp' AND name = ?", (rel.parts[0],))
+    )
+    if not row:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            "`staged` is not a file inside a temp scope",
+            "A runtime call stages its files in its temp scope (its `temp` folder); copy "
+            "anything else in with --from-file instead.",
+        )
+    if not path.is_file():
+        raise _err(
+            ErrorCategory.NOT_FOUND,
+            "FILE_NOT_FOUND",
+            "the staged file does not exist",
+            "Stage the file in the call's temp scope before writing it.",
+        )
+    return path
 
 
 def busy_error(exc: BaseException, name: str) -> DeboxError | None:

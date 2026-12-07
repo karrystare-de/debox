@@ -186,7 +186,7 @@ def test_write_file_and_mkdir(d, tmp_path):
     ok(d.dispatch("storage.create", scope="work"))
     got = ok(d.dispatch("storage.write_file", b"hello", scope="work", path="a/b/c.txt"))
     target = files() / "work" / "a" / "b" / "c.txt"
-    assert got["path"] == str(target) and got["bytes"] == 5
+    assert got["path"] == str(target) and got["size"] == 5
     assert target.read_bytes() == b"hello"
     if sys.platform != "win32":
         assert (target.parent.stat().st_mode & 0o777) == 0o700
@@ -212,11 +212,11 @@ def test_overwrite_needs_flag(d):
     ok(d.dispatch("storage.create", scope="work"))
     ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
     e = err(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt"), "FILE_EXISTS")
-    assert "--overwrite" in e.hint and "a-2.txt" in e.hint
+    assert "--if-exists overwrite" in e.hint and "a-2.txt" in e.hint
     table = pa.table({"x": [1]})
     err(d.dispatch("storage.write_parquet", table, scope="work", path="a.txt"), "FILE_EXISTS")
     assert (files() / "work" / "a.txt").read_bytes() == b"one"
-    ok(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", overwrite=True))
+    ok(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", if_exists="overwrite"))
     assert (files() / "work" / "a.txt").read_bytes() == b"two"
     assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt"]  # no temp left
 
@@ -233,7 +233,9 @@ def test_busy_target_is_resource_busy(d, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(os, "replace", busy)
         e = err(
-            d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", overwrite=True),
+            d.dispatch(
+                "storage.write_file", b"two", scope="work", path="a.txt", if_exists="overwrite"
+            ),
             "RESOURCE_BUSY",
         )
         assert "Close" in e.hint
@@ -246,7 +248,7 @@ def test_write_parquet_table_and_batches(d):
     got = ok(d.dispatch("storage.write_parquet", table, scope="work", path="t/one.parquet"))
     target = files() / "work" / "t" / "one.parquet"
     assert got["path"] == str(target) and got["rows"] == 3
-    assert got["bytes"] == target.stat().st_size > 0
+    assert got["size"] == target.stat().st_size > 0
     assert pq.read_table(target).equals(table)
 
     pulled = []
@@ -437,8 +439,10 @@ def test_write_file_reports_where_size_and_hash(d, tmp_path):
     src.write_bytes(b"abc")
     got = ok(d.dispatch("storage.write_file", scope="work", path="a/b.bin", from_file=str(src)))
     assert got["scope"] == "work" and got["rel_path"] == "a/b.bin" and got["source"] == "in.bin"
-    assert got["sha256"] == hashlib.sha256(b"abc").hexdigest() and got["bytes"] == 3
-    got = ok(d.dispatch("storage.write_file", b"zz", scope="work", path="a/b.bin", overwrite=True))
+    assert got["sha256"] == hashlib.sha256(b"abc").hexdigest() and got["size"] == 3
+    got = ok(
+        d.dispatch("storage.write_file", b"zz", scope="work", path="a/b.bin", if_exists="overwrite")
+    )
     assert got["sha256"] == hashlib.sha256(b"zz").hexdigest() and "source" not in got
     table = pa.table({"x": [1]})  # only write_file hashes: others would re-read what they wrote
     assert "sha256" not in ok(d.dispatch("storage.write_parquet", table, scope="work", path="p"))
@@ -454,12 +458,12 @@ def test_from_file_streams_and_reports_overwrite(d, tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "read_bytes", no_read)
     got = ok(d.dispatch("storage.write_file", scope="work", path="a", from_file=str(src)))
-    assert got["overwrote"] is False and got["bytes"] == 3
-    got = ok(d.dispatch("storage.write_file", b"zz", scope="work", path="a", overwrite=True))
-    assert got["overwrote"] is True
+    assert got["action"] == "written" and got["size"] == 3
+    got = ok(d.dispatch("storage.write_file", b"zz", scope="work", path="a", if_exists="overwrite"))
+    assert got["action"] == "overwritten"
     table = pa.table({"x": [1]})
-    assert (
-        ok(d.dispatch("storage.write_parquet", table, scope="work", path="p"))["overwrote"] is False
+    assert ok(d.dispatch("storage.write_parquet", table, scope="work", path="p"))["action"] == (
+        "written"
     )
 
 
@@ -548,3 +552,179 @@ def test_facade_takes_value_for_write_ops():
         ("storage.write_file",),
         {"value": b"x", "scope": "s", "path": "p"},
     )
+
+
+# -- staged files and if_exists (Task 12) ---------------------------------------------------
+
+
+def runtimes_module() -> ModuleSpec:
+    """The executor's stand-in: `runtimes.call` child-dispatches a storage op (`staged` is
+    for modules, not for people) and passes the whole result on, errors included."""
+
+    class Call(Handler):
+        name = "runtimes.call"
+        module = "runtimes"
+        params_cls = CallParams
+        safety_tier = "S1"
+
+        def on_handle(self, request: Request) -> Outcome:
+            p = request.params
+            res = self.context.dispatch(p.op, value=request.value, check=False, **p.args)
+            return Outcome(res.status, res.report, res.warnings, res.errors)
+
+    return ModuleSpec("runtimes", ModuleConfig, (Call,))
+
+
+def write(d, value=None, **args):
+    """`storage.write_file` as a module would call it."""
+    if not any(m.name == "runtimes" for m in d.modules()):
+        d.register(runtimes_module())
+    return d.dispatch("runtimes.call", value=value, op="storage.write_file", args=args)
+
+
+def staged_file(d, content: bytes = b"staged!") -> Path:
+    """A file in a fresh temp scope, as a runtime call leaves it."""
+    if not any(m.name == "runtimes" for m in d.modules()):
+        d.register(runtimes_module())
+    made = ok(
+        d.dispatch(
+            "runtimes.call",
+            op="storage.temp_create",
+            args={"purpose": "echo.say run R1", "session": d.session_id},
+        )
+    )
+    path = Path(made["path"]) / "out.bin"
+    path.write_bytes(content)
+    return path
+
+
+def test_staged_file_moved_into_place(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    src = staged_file(d)
+    got = ok(write(d, scope="work", path="in/a.bin", staged=str(src)))
+    target = files() / "work" / "in" / "a.bin"
+    assert target.read_bytes() == b"staged!" and not src.exists()  # moved, not copied
+    assert got["action"] == "written" and got["source"] == "out.bin"
+    assert sorted(p.name for p in target.parent.iterdir()) == ["a.bin"]  # no temp left
+
+
+def test_staged_outside_temp_refused(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="work"))
+    outside = tmp_path / "x.bin"
+    outside.write_bytes(b"x")
+    inside_files = files() / "work" / "y.bin"
+    inside_files.write_bytes(b"y")
+    for bad in (outside, inside_files, files()):
+        e = err(write(d, scope="work", path="a", staged=str(bad)), "NOT_STAGED")
+        assert "temp scope" in e.hint
+    assert outside.exists() and inside_files.exists() and not (files() / "work" / "a").exists()
+    # the temp root and a path that climbs out of a temp scope are not staged files either
+    src = staged_file(d)
+    for bad in (src.parent.parent, src.parent / ".." / ".." / "x.bin"):
+        err(write(d, scope="work", path="a", staged=str(bad)), "NOT_STAGED")
+    assert src.exists()
+
+
+def test_if_exists_fail_names_file(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
+    e = err(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt"), "FILE_EXISTS")
+    assert "a.txt" in e.message and "--if-exists overwrite" in e.hint
+    err(
+        d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", if_exists="fail"),
+        "FILE_EXISTS",
+    )
+    assert (files() / "work" / "a.txt").read_bytes() == b"one"
+    err(
+        d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", if_exists="maybe"),
+        "INVALID_PARAMS",
+    )
+
+
+def test_if_exists_skip_reports_skipped(d):
+    import hashlib
+
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
+    got = ok(
+        d.dispatch("storage.write_file", b"two!", scope="work", path="a.txt", if_exists="skip")
+    )
+    assert got["action"] == "skipped" and (files() / "work" / "a.txt").read_bytes() == b"one"
+    # the report describes the file that is there, not the one that was refused
+    assert got["size"] == 3 and got["sha256"] == hashlib.sha256(b"one").hexdigest()
+    again = ok(
+        d.dispatch("storage.write_file", b"new", scope="work", path="b.txt", if_exists="skip")
+    )
+    assert again["action"] == "written"
+    (files() / "work" / "dir").mkdir()  # a folder is never skipped over
+    err(
+        d.dispatch("storage.write_file", b"x", scope="work", path="dir", if_exists="skip"),
+        "FILE_EXISTS",
+    )
+
+
+def test_case_collision_counts_as_exists(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    if not case_insensitive(files() / "work"):
+        pytest.skip("needs a case-insensitive file system")
+    ok(d.dispatch("storage.write_file", b"one", scope="work", path="Report.CSV"))
+    e = err(
+        d.dispatch("storage.write_file", b"two", scope="work", path="report.csv"), "FILE_EXISTS"
+    )
+    assert "report.csv" in e.message.lower()
+    got = ok(
+        d.dispatch("storage.write_file", b"two", scope="work", path="report.csv", if_exists="skip")
+    )
+    assert got["action"] == "skipped"
+    got = ok(
+        d.dispatch(
+            "storage.write_file", b"two", scope="work", path="REPORT.csv", if_exists="overwrite"
+        )
+    )
+    assert got["action"] == "overwritten"
+    assert len(list((files() / "work").iterdir())) == 1
+
+
+def test_report_has_size_and_sha256(d):
+    import hashlib
+
+    ok(d.dispatch("storage.create", scope="work"))
+    got = ok(write(d, b"abc", scope="work", path="a"))
+    assert got["path"] == str(files() / "work" / "a") and got["size"] == 3
+    assert got["sha256"] == hashlib.sha256(b"abc").hexdigest() and got["action"] == "written"
+    got = ok(write(d, b"abcd", scope="work", path="a", if_exists="overwrite"))
+    assert got["size"] == 4 and got["action"] == "overwritten"
+    src = staged_file(d, b"xyz")
+    got = ok(write(d, scope="work", path="s", staged=str(src)))
+    assert got["size"] == 3 and got["sha256"] == hashlib.sha256(b"xyz").hexdigest()
+
+
+def test_staged_and_other_sources_conflict(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="work"))
+    src = staged_file(d)
+    other = tmp_path / "o"
+    other.write_bytes(b"o")
+    e = err(
+        write(d, scope="work", path="a", staged=str(src), from_file=str(other)),
+        "INVALID_PARAMS",
+    )
+    assert "staged" in e.message
+    err(
+        write(d, b"v", scope="work", path="a", staged=str(src)),
+        "INVALID_PARAMS",
+    )
+    err(
+        write(d, scope="work", path="a", staged=str(src.parent / "missing")),
+        "FILE_NOT_FOUND",
+    )
+    assert src.exists()
+
+
+def test_staged_skip_and_overwrite(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(write(d, b"one", scope="work", path="a"))
+    src = staged_file(d, b"two!")
+    got = ok(write(d, scope="work", path="a", staged=str(src), if_exists="skip"))
+    assert got["action"] == "skipped" and (files() / "work" / "a").read_bytes() == b"one"
+    got = ok(write(d, scope="work", path="a", staged=str(src), if_exists="overwrite"))
+    assert got["action"] == "overwritten" and (files() / "work" / "a").read_bytes() == b"two!"

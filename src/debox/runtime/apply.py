@@ -94,7 +94,8 @@ def _apply(context: HandlerContext, grants: Grants, effect: Effect) -> DispatchR
             ErrorCategory.INVALID_INPUT,
             "VALUE_NOT_DEFERRABLE",
             f"the {effect.operation} effect carries a value file, which this debox does not apply",
-            "Write the data into the call's temp folder and pass its path as `from_file`.",
+            "Write the data into the call's temp folder and pass its path as `staged` "
+            "(or `from_file`).",
         )
     cls = context.dispatcher.handler_for(effect.operation)
     params = fields_from_json(cls.params_cls, {**effect.params, **grant.ids})

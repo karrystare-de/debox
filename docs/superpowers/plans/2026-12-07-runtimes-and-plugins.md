@@ -710,14 +710,14 @@ fake `vault` and a fake `storage` module).
   - **On Windows and macOS,** an existing name that differs only in case counts as existing.
   - **`if_exists="fail"`** gives `FILE_EXISTS`, naming the file.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_staged_file_moved_into_place`.
   - `test_staged_outside_temp_refused`.
   - `test_if_exists_fail_names_file`.
   - `test_if_exists_skip_reports_skipped`.
   - `test_case_collision_counts_as_exists` (case-insensitive file systems only).
   - `test_report_has_size_and_sha256`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Let storage.write_file move staged files and choose if_exists`.
 
 ### Task 13: Environment operations

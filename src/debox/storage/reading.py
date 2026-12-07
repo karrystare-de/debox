@@ -427,7 +427,7 @@ def copy_in(
                 fo.write(chunk)
 
     if not src.is_dir():
-        write_atomic(root, dest, overwrite, lambda tmp: copy(src, tmp))
+        write_atomic(root, dest, "overwrite" if overwrite else "fail", lambda tmp: copy(src, tmp))
     else:
         made = _mkdirs(root, dest.parent)
         work = _work_dir(tenant, dest.parent)

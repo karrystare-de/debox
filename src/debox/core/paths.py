@@ -5,6 +5,7 @@ and on-disk names, never by spelling: on a case-insensitive volume `.../SCRATCH/
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -34,6 +35,13 @@ def case_insensitive(folder: Path) -> bool:
     existing folder whose name has letters (it looks up the name in the other case)."""
     swapped = folder.parent / folder.name.swapcase()
     return swapped.exists() and _same(swapped, folder)
+
+
+def same_name_key(name: str) -> str:
+    """`name` as the file system compares it where case does not matter (Windows, macOS),
+    else unchanged. A key for "is this the same file" when no volume is at hand to probe,
+    e.g. a grant's one-effect-per-file rule; storage itself asks the volume (`case_insensitive`)."""
+    return name.casefold() if sys.platform in ("win32", "darwin") else name
 
 
 Listing = dict[Path, frozenset[str]]  # per-call cache of folder listings

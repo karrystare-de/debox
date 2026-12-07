@@ -5,6 +5,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import os
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -20,6 +21,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
 from debox.runtime import SESSION_CALLER, Handler, Outcome, Request
+from debox.runtime.files import IfExists
 from debox.storage import projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
@@ -134,7 +136,10 @@ class MkdirParams(Params):
 class WriteParams(Params):
     scope: str = field(metadata=_SCOPE)
     path: str = field(metadata=_PATH)
-    overwrite: bool = field(default=False, metadata={"help": "Replace an existing file."})
+    if_exists: IfExists = field(
+        default="fail",
+        metadata={"help": "What to do with a file that exists: fail, overwrite or skip."},
+    )
     allow_classification: Classification | None = field(
         default=None, metadata={"help": "Write data up to this level into a laxer scope, once."}
     )
@@ -147,6 +152,13 @@ class WriteParams(Params):
 class WriteFileParams(WriteParams):
     from_file: str | None = field(
         default=None, metadata={"help": "Local file whose bytes to write (CLI input)."}
+    )
+    staged: str | None = field(
+        default=None,
+        metadata={
+            "help": "A file in a temp scope, moved into place (a runtime call's output).",
+            "internal": True,
+        },
     )
 
 
@@ -609,9 +621,10 @@ class Mkdir(_Storage):
 
 class _Write(_Storage):
     takes_value = True
+    hashes = False  # whether the report carries the sha256 of the file
 
     def run(self, cat, files, p, r):
-        writer, report = self.prepare(p, r)
+        writer, report = self.prepare(p, r, cat)
         path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
         if path == scopes.folder(files, p.scope):
             raise _invalid(
@@ -620,19 +633,23 @@ class _Write(_Storage):
             )
         level = p.classification or "internal"  # a user's own value counts as internal
         override = scopes.check_classification(cat, name, level, p.allow_classification)
-        overwrote = scopes.write_atomic(files, path, p.overwrite, writer)
+        action = scopes.write_atomic(files, path, p.if_exists, writer)
+        if action == "skipped" and self.hashes:  # say what is there, not what was refused
+            report["sha256"] = scopes.sha256_of(path)
         report.update(
             path=str(path),
             scope=p.scope,
             rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
-            bytes=path.stat().st_size,
-            overwrote=overwrote,
+            size=path.stat().st_size,
+            action=action,
         )
         if override:
             report["classification_override"] = override
         return report
 
-    def prepare(self, p: Any, r: Request) -> tuple[Callable[[Path], None], dict[str, Any]]:
+    def prepare(
+        self, p: Any, r: Request, cat: StorageCatalog
+    ) -> tuple[Callable[[Path], None], dict[str, Any]]:
         raise NotImplementedError
 
 
@@ -641,9 +658,12 @@ class WriteFile(_Write):
 
     name = "storage.write_file"
     params_cls = WriteFileParams
+    hashes = True
 
-    def prepare(self, p, r):
+    def prepare(self, p, r, cat):
         data = r.value
+        if p.staged is not None:
+            return self.move_staged(cat, p, r)
         if data is None and p.from_file:
             src = Path(p.from_file).expanduser()
             t = self.context.tenant
@@ -687,6 +707,23 @@ class WriteFile(_Write):
 
         return write, report
 
+    def move_staged(self, cat, p, r):
+        """Hash `p.staged`, then move it to where write_atomic stages the write (it is
+        replaced into place from there). A file outside every temp scope is NOT_STAGED."""
+        if r.value is not None or p.from_file:
+            raise _invalid(
+                "`staged` cannot be combined with a value or from_file",
+                "Give one source: staged=PATH, from_file=PATH or a value.",
+            )
+        src = scopes.staged_file(cat, self.context.tenant, p.staged)
+        report: dict[str, Any] = {"source": src.name}
+
+        def move(tmp: Path) -> None:
+            report["sha256"] = scopes.sha256_of(src)
+            os.replace(src, tmp)
+
+        return move, report
+
 
 class WriteParquet(_Write):
     """Write an Arrow table or batch stream as Parquet (atomic; streams batches)."""
@@ -694,7 +731,7 @@ class WriteParquet(_Write):
     name = "storage.write_parquet"
     params_cls = WriteParams
 
-    def prepare(self, p, r):
+    def prepare(self, p, r, cat):
         import pyarrow as pa
         import pyarrow.parquet as pq
 

@@ -503,8 +503,13 @@ How matching works:
 - A folder grant matches only `storage.write_file`. Its `path` must name a file inside the
   folder: relative, no `..`, no drive. A path with a backslash never matches: Windows reads it
   as a separator, but POSIX storage writes it into one file name beside the folder. A
-  `from_file` must be a file staged inside the ticket's own temp scope. Every other param must
-  match the plan.
+  `staged` or `from_file` must be a file staged inside the ticket's own temp scope. Every
+  other param must match the plan. A folder grant's one write per file counts names that differ
+  only in case once on Windows and macOS (`same_name_key`).
+- `storage.write_file` takes `staged` (a file inside a temp scope, moved into place with
+  `os.replace`; `NOT_STAGED` for any other path) and `if_exists` (`fail`, `overwrite` or
+  `skip`). Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action`
+  (`written`, `overwritten` or `skipped`); a skipped file reports what is on disk.
 - **Each deferred grant allows one write.** A second write that matches only a used grant is
   `NOT_GRANTED`, and the hint says the grant was already used: plan one `defer` per write. A
   folder grant allows one write per file path, so a download that writes `a.csv` twice is
@@ -517,7 +522,7 @@ How matching works:
 - An operation the runtime has no handler for is `NOT_GRANTED` too, never
   `UNKNOWN_OPERATION`.
 - A deferred write cannot carry an in-process value (`VALUE_NOT_DEFERRABLE`): the runtime
-  stages the data in its temp scope and passes `from_file`.
+  stages the data in its temp scope and passes `staged`.
 - Stand-ins are not recorded in the runtime's run history. Main records the real calls: the
   questions when it plans, and the writes when it applies them.
 
