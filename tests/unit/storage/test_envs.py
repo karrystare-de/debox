@@ -185,7 +185,9 @@ class FakeUv:
             lock += [f'source = {{ registry = "{store.as_posix()}" }}']
             lock += [f'wheels = [{{ path = "{name}" }}]']
         (root / "uv.lock").write_text("\n".join(lock) + "\n", encoding="utf-8")
-        (root / ".venv").mkdir(exist_ok=True)
+        python = envdef.venv_python(root)
+        python.parent.mkdir(parents=True, exist_ok=True)
+        python.touch()
 
     _add = _remove = _sync = _install
 
@@ -880,6 +882,7 @@ def test_env_reset_that_cannot_delete_is_hinted(d, uv, monkeypatch):
     monkeypatch.setattr(envs, "remove_tree", stuck)
     e = err(rt(d, "env_reset", scope=DEV), "RESET_FAILED")
     assert ".venv" in e.message and "debox runtimes reset dev" in e.hint
+    assert "half-deleted" in e.message
 
 
 def test_env_spawn_failures_say_which_fix(d, monkeypatch, tmp_path):
@@ -1222,3 +1225,85 @@ def test_env_test_without_pytest_in_the_store_says_how_to_get_it(d, uv, cmd):
     assert "pytest==" in e.hint and "debox runtimes test dev echo" in e.hint
     assert "online" in e.hint and "HTTPS_PROXY" in e.hint
     assert "runtimes fetch" not in e.hint
+
+
+# -- the minor findings -----------------------------------------------------------------------
+
+
+def test_env_add_rebuilds_a_runtime_whose_venv_is_gone(d, uv):
+    """A reset that failed mid-sync keeps runtime.toml (built_at and all) but no venv: an
+    env_add with nothing new builds it again instead of saying there is nothing to add."""
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    shutil.rmtree(root() / ".venv")
+    (root() / "pyproject.toml").unlink()
+    calls = len(uv.calls)
+    got = ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    assert "note" not in got and "sync" in uv.cmds()[calls:]
+    assert envdef.venv_python(root()).is_file() and (root() / "pyproject.toml").is_file()
+
+
+def test_a_busy_store_after_the_install_only_warns(d, uv, monkeypatch):
+    """The runtime is installed: a store another process holds only delays store.toml's
+    users, which the next environment operation records."""
+    make_envs(d)
+    monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
+    held: list = []
+    uv.hooks["add"] = lambda c: held.append(scopes.try_lock(store_root() / ".store.lock"))
+    try:
+        res = rt(d, "env_add", scope=DEV, features=["echo"])
+    finally:
+        for fh in held:
+            scopes.unlock(fh)
+    ok(res)
+    assert held[0] is not None and [w.code for w in res.warnings] == ["STORE_USERS_STALE"]
+    warning = res.warnings[0]
+    assert "installed" in warning.message and "dev" in warning.message
+    assert "next" in warning.hint
+    assert read_runtime_toml(root() / "runtime.toml").built_at is not None
+    uv.hooks.clear()
+    assert rt(d, "env_sync", scope=DEV).warnings == ()
+
+
+def test_env_check_path_too_long_is_hinted(d, monkeypatch):
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+
+    def too_long(*a, **k):
+        exc = OSError(errno.EINVAL, "The filename or extension is too long")
+        exc.winerror = 206  # what Windows says (CreateProcess), on any system here
+        raise exc
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(envs.subprocess, "run", too_long)
+        e = err(rt(d, "env_check", scope=DEV), "PATH_TOO_LONG")
+    assert "DEBOX_HOME" in e.hint and "long paths" in e.hint
+
+
+@pytest.mark.parametrize(
+    "spec", ["requests --find-links=..", "requests -c constraints.txt", "requests\t--no-index"]
+)
+def test_packages_refuse_options(d, uv, spec):
+    make_envs(d)
+    e = err(rt(d, "env_add", scope=DEV, packages=[spec]), "INVALID_PARAMS")
+    assert "options" in e.hint
+    assert uv.calls == []
+
+
+def test_env_reset_with_a_busy_venv_says_which_runtime_to_free(d, uv, monkeypatch):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    real = envs.remove_tree
+
+    def busy(path: Path, *, strict: bool = False) -> bool:
+        if path.name == ".venv":
+            exc = PermissionError(errno.EACCES, "it is being used by another process")
+            exc.winerror = 32  # a sharing violation, as Windows reports it
+            raise exc
+        return real(path, strict=strict)
+
+    monkeypatch.setattr(envs, "remove_tree", busy)
+    e = err(rt(d, "env_reset", scope=DEV), "RESOURCE_BUSY")
+    assert ".venv" in e.message and "half-deleted" in e.message
+    assert "session" in e.hint and "kernel" in e.hint and "debox runtimes reset dev" in e.hint
+    assert "Excel" not in e.hint  # not storage's hint for a user's file

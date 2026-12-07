@@ -244,7 +244,8 @@ def check_packages(specs: Iterable[str]) -> tuple[str, ...]:
     for raw in specs:
         spec = " ".join(raw.split())
         name = NAME.match(spec)
-        if name is None or any(c in spec for c in "@/\\"):
+        option = any(token.startswith("-") for token in spec.split())
+        if name is None or option or any(c in spec for c in "@/\\"):
             raise invalid(
                 f"{raw!r} is not a package requirement",
                 "Name a package from the index, with an optional version: requests, "

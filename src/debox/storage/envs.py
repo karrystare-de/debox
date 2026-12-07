@@ -218,11 +218,11 @@ class EnvOps:
             "added": [f.text for f in changed] + new_pkgs,
             "fetched": 0,
         }
-        if not report["added"] and old.built_at is not None:
+        if not report["added"] and old.built_at is not None and venv_python(root).is_file():
             if d != old:
                 write_runtime_toml(root / RUNTIME_TOML, d)
             return {**report, "note": "nothing to add: the runtime has these already"}
-        if not report["added"]:  # never built: build it as it is
+        if not report["added"]:  # never built, or its venv is gone: build it as it is
             report["fetched"] = self.rebuild(scope, root, store, d)
             return report
         uv = self.uv(store)
@@ -391,18 +391,32 @@ class EnvOps:
             )
             return
         path = store / wheels.STORE_TOML
-        with wheels.store_lock(store):
-            records = wheels.read_store(path)
 
-            def builds(n: str, w: wheels.StoreWheel) -> bool:
-                return n in build if build is not None else w.build and scope in w.users
+        def builds(n: str, w: wheels.StoreWheel) -> bool:
+            return n in build if build is not None else w.build and scope in w.users
 
-            updated = {
-                n: replace(w, users=_users(w.users, scope, n in names or builds(n, w)))
-                for n, w in records.items()
-            }
-            if updated != records:
-                replace_file(path, wheels.store_text(updated).encode("utf-8"))
+        try:
+            with wheels.store_lock(store):
+                records = wheels.read_store(path)
+                updated = {
+                    n: replace(w, users=_users(w.users, scope, n in names or builds(n, w)))
+                    for n, w in records.items()
+                }
+                if updated != records:
+                    replace_file(path, wheels.store_text(updated).encode("utf-8"))
+        except DeboxError as exc:
+            if exc.code != "STORE_BUSY":
+                raise
+            # the runtime is installed; its fetch listed it as a user of what it needed
+            self.warnings.append(
+                Issue(
+                    "STORE_USERS_STALE",
+                    f"runtime {short(scope)} is installed, but store.toml could not be updated "
+                    "with the wheels it uses: another debox process holds the package store",
+                    "Nothing to fix now: the next install, uninstall or reset of runtime "
+                    f"{short(scope)} records them.",
+                )
+            )
 
     # -- env_check / env_test -------------------------------------------------------------
 
@@ -423,8 +437,11 @@ class EnvOps:
                 timeout=CHECK_TIMEOUT,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise _no_answer(scope, type(exc).__name__, getattr(exc, "stderr", None), env) from None
+        except OSError as exc:
+            too_long = _too_long(scope, exc)
+            raise too_long or _no_answer(scope, type(exc).__name__, None, env) from None
+        except subprocess.TimeoutExpired as exc:
+            raise _no_answer(scope, type(exc).__name__, exc.stderr, env) from None
         try:
             got = json.loads(done.stdout.decode("utf-8", errors="replace"))
         except ValueError:
@@ -571,32 +588,47 @@ def _users(users: Sequence[str], scope: str, uses: bool) -> tuple[str, ...]:
 
 
 def _delete(path: Path, scope: str) -> None:
+    """Delete one of a runtime's files for env_reset. A failure leaves the runtime
+    half-deleted: only a reset that succeeds makes it whole again."""
     try:
         if path.is_dir() and not path.is_symlink():
             remove_tree(path, strict=True)
         else:
             path.unlink(missing_ok=True)
     except OSError as exc:
-        raise scopes.busy_error(exc, path.name) or DeboxError(
+        name = short(scope)
+        if scopes.busy_error(exc, path.name) is not None:
+            code, why = "RESOURCE_BUSY", "is open in another program"
+        else:
+            code, why = "RESET_FAILED", f"could not be deleted ({type(exc).__name__})"
+        raise DeboxError(
             ErrorCategory.RESOURCE,
-            "RESET_FAILED",
-            f"{path.name} in runtime {short(scope)} could not be deleted ({type(exc).__name__})",
-            "Close what uses the runtime (a session, a notebook kernel), then run: debox "
-            f"runtimes reset {short(scope)}",
+            code,
+            f"{path.name} in runtime {name} {why}, so the runtime is half-deleted until it "
+            "is reset",
+            f"Close the session or notebook kernel using runtime {name}, then run: debox "
+            f"runtimes reset {name}",
         ) from None
+
+
+def _too_long(scope: str, exc: OSError) -> DeboxError | None:
+    """PATH_TOO_LONG, when that is why the runtime's Python did not start."""
+    if getattr(exc, "winerror", None) == 206 or exc.errno == errno.ENAMETOOLONG:
+        return DeboxError(
+            ErrorCategory.RESOURCE,
+            "PATH_TOO_LONG",
+            f"runtime {short(scope)}'s Python can't start: its path is too long",
+            uvmod.LONG_HINT,
+        )
+    return None
 
 
 def _not_started(scope: str, temp_name: str, folder: Path, exc: OSError) -> DeboxError:
     """Why the runtime's Python did not start: a path too long, the call's temp folder gone
     (run the call again), or the runtime itself (rebuild it)."""
     name = short(scope)
-    if getattr(exc, "winerror", None) == 206 or exc.errno == errno.ENAMETOOLONG:
-        return DeboxError(
-            ErrorCategory.RESOURCE,
-            "PATH_TOO_LONG",
-            f"runtime {name}'s Python can't start: its path is too long",
-            uvmod.LONG_HINT,
-        )
+    if too_long := _too_long(scope, exc):
+        return too_long
     if not folder.is_dir():
         return DeboxError(
             ErrorCategory.NOT_FOUND,
