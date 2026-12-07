@@ -24,7 +24,10 @@ uv run debox doctor                  # every module's checks with fixes; exits 5
 
 Errors print `error CODE: message` and then `hint: ...` with the fix. In a terminal, missing
 required values are asked for (choices numbered, secrets hidden); a secret flag also takes
-`-` to type it hidden or read one line from stdin. Run-id arguments accept `@last-run`;
+`-` to type it hidden or read one line from stdin. An argument that takes several values
+takes one word each where it is positional (`runtimes install dev db dataset`) and a repeated
+flag otherwise (`--kit a --kit b`); one JSON list (`'["a", "b"]'`) still works too, but not in
+cmd.exe. Run-id arguments accept `@last-run`;
 name arguments accept `@last`: the newest artifact of that type a run touched (for a
 scope argument, the newest scope, project or lake).
 
@@ -179,9 +182,10 @@ call's temp scope; a temp folder that vanished gives `TEMP_SCOPE_GONE`: run the 
 `env_status` (what `runtimes show` reads, from the runtime's files alone, with no process started:
 its definition, whether it is built, what makes it stale, the versions its `uv.lock` installs, and
 the hand-added packages the workspace lock does not pin; a lock it can't read warns
-`LOCK_UNREADABLE`). A runtime's folder holds `runtime.toml` (its whole definition: features,
-packages, expiry, when it was built, Python 3.12, the checkout it came from and each plugin's `pyproject.toml` hash), a generated
-`pyproject.toml` that installs `debox` and its plugins as editable path installs from the checkout
+`LOCK_UNREADABLE`, as does one of another shape). A runtime's folder holds `runtime.toml` (its
+whole definition: features, packages, expiry, when it was built, Python 3.12, the checkout it
+came from and each plugin's `pyproject.toml` hash), a generated `pyproject.toml` that installs
+`debox` and its plugins as editable path installs from the checkout
 and locks for this system only (`[tool.uv] environments`, as the store holds this system's wheels),
 `uv.lock` and `.venv/`. A runtime built from another checkout, or whose plugins' `pyproject.toml`
 changed, is stale: `env_check` reports it (`RUNTIME_STALE`), `env_remove` rebuilds it rather than
@@ -212,29 +216,39 @@ expires, the last error's code). Runtimes made by hand:
 uv run debox runtimes plugins             # what a runtime can install: plugins, kits, features
 uv run debox runtimes plugins --kind kit  # only the kits (toolkit/tools, toolkit/utils)
 uv run debox runtimes create dev          # runtimes/dev with debox alone (the store comes first)
-uv run debox runtimes install dev --package requests
+uv run debox runtimes install dev db[oracle] dataset --kit fixedwidth --package requests
 uv run debox runtimes show dev            # definition, installed versions, "not pinned" packages
 uv run debox runtimes list
 uv run debox runtimes uninstall dev --package requests
 ```
 
-`install NAME [FEATURES] [--kit KIT] [--package PKG]` (and `uninstall`, `create --features`) take
-one value each, or several as a JSON list: `debox runtimes install dev '["db[oracle]", "dataset"]'`.
-A feature is a plugin, with its extras in brackets (`db[oracle]`); a kit (`--kit fixedwidth`) is the
-toolkit plugin's feature `toolkit[fixedwidth]`, and until the checkout has that plugin it is
-`KIT_NOT_READY` (run the kit on its own: `uv run --project toolkit kit show fixedwidth`). A plain
-library (`--package`) marks nothing as runnable and is not pinned by the lock: `show` marks it "not
+`install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...]` (and `uninstall`) take one word
+per feature and a repeated flag per kit or package; `create NAME --features F --features G` takes
+features the same way. NAME is the runtime's folder, `runtimes/NAME`: lower case letters, digits,
+`_`, `.` and `-`, not `store` (the package store's) and no Windows device name (`con`, `nul`...);
+any other is `INVALID_NAME` before anything is made, with a name to try. A feature is a plugin,
+with its extras in brackets (`db[oracle]`); a kit (`--kit fixedwidth`) is the toolkit plugin's
+feature `toolkit[fixedwidth]`, and until the checkout has that plugin it is `KIT_NOT_READY` (run
+the kit on its own: `uv run --project toolkit kit show fixedwidth`). A plain library
+(`--package`) marks nothing as runnable and is not pinned by the lock: `show` marks it "not
 pinned". A name that is not in the catalog is `FEATURE_UNKNOWN`, with the close names (a kit given
-as a feature says `--kit`); `--internal` lists plugins only tests use (echo). An unknown runtime is
-`RUNTIME_NOT_FOUND` (with the close name and the `create` command), a taken name `RUNTIME_EXISTS`.
+as a feature says `--kit`); `--internal` lists plugins only tests use (echo). A plugin or kit whose
+`pyproject.toml` is broken is left out of the catalog with a `BAD_PROCESSOR` warning; only
+installing that one fails. An unknown runtime is `RUNTIME_NOT_FOUND` (with the close name and the
+`create` command), a taken name `RUNTIME_EXISTS`.
+
 A runtime is `building` while storage changes it. When storage refuses before it changes anything
 (`ENV_CONFLICT`, `PACKAGES_UNAVAILABLE`, `INVALID_PARAMS`, `FEATURE_UNKNOWN`, `NOT_IN_RUNTIME`) the
-runtime keeps its status; any other failure marks it `broken`. Either way `list` shows the
-`last_error_code`. A `create` that fails keeps the runtime, broken, and its hint gives the `runtimes
-install` command that finishes it; one stopped before it was recorded is taken over by the next
-`create` of that name (`RUNTIME_ADOPTED`). `create --expires-after DAYS` (or the `expire_after_days`
-config; none by default) sets its expiry, counted from its last build. Each runtime is a `runtime`
-artifact, so `debox runtimes show @last` works.
+runtime keeps its status; any other failure marks it `broken`, a stopped run (Ctrl-C) too. Either
+way `list` shows the `last_error_code` (`INTERRUPTED` for a stopped run). When the change worked
+but reading the runtime back did not, it is `ready` with what the change reported, and a
+`RUNTIME_UNREAD` warning says why its build time and expiry are not up to date. A `create` that
+fails keeps the runtime, broken, and its hint gives the `runtimes install` command that finishes
+it (and says when the expiry it asked for was not set); one stopped before it was recorded is
+taken over by the next `create` of that name (`RUNTIME_ADOPTED`). `create --expires-after DAYS`
+(or the `expire_after_days` config; none by default) sets its expiry, counted from its last
+build. Each runtime is a `runtime` artifact, so `debox runtimes show @last` works; a change
+registers the artifact when a failed `create` could not.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 

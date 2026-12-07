@@ -551,3 +551,65 @@ def test_overwrite_stays_valid_where_it_still_exists(capsys, acme):
     # copy_in still takes --overwrite: no renamed-flag hint, the flag is simply accepted
     code, _, err = run(capsys, "storage", "copy-in", "work", "--overwrite")
     assert "Did you mean" not in err and "unrecognized" not in err
+
+
+# -- list params: a repeated flag, several positional words -----------------------------------
+
+
+def cli_params(*argv):
+    """The operation and params the real CLI reads from `argv` (parsed, not run)."""
+    from debox.cli.main import PREFIX, build_parser
+    from debox.core.params import parse
+    from debox.session import operations
+
+    args, extra = build_parser(operations()).parse_known_args(list(argv))
+    assert not extra, extra
+    raw = {k[len(PREFIX) :]: v for k, v in vars(args).items() if k.startswith(PREFIX)}
+    return args.info.name, parse(args.info.params_cls, raw, from_cli=True)
+
+
+def test_a_list_param_takes_several_values():
+    op, p = cli_params(
+        "runtimes", "install", "default", "db[oracle]", "dataset",
+        "--kit", "fixedwidth", "--kit", "activemq", "--package", "requests",
+    )  # fmt: skip
+    assert op == "runtimes.install"
+    assert p.name == "default" and p.features == ("db[oracle]", "dataset")
+    assert p.kit == ("fixedwidth", "activemq") and p.package == ("requests",)  # none dropped
+    assert cli_params("runtimes", "install", "dev", "--kit", "a", "db")[1].features == ("db",)
+    assert cli_params("runtimes", "install", "dev")[1].features == ()
+
+
+def test_a_json_list_still_gives_several_values():
+    _, p = cli_params("runtimes", "install", "dev", '["db", "dataset"]', "--kit", '["a", "b"]')
+    assert p.features == ("db", "dataset") and p.kit == ("a", "b")
+
+
+def test_other_modules_list_params_take_several_values(echo_plugin):
+    _, p = cli_params(
+        "echo",
+        "fetch-all",
+        "--n",
+        "1",
+        "--to",
+        "t",
+        "--mode",
+        "merge",
+        "--keys",
+        "id",
+        "--keys",
+        "k",
+    )
+    assert p.keys == ("id", "k")
+    _, p = cli_params("artifacts", "tag", "A1", "q3", "finance")
+    assert p.tags == ["q3", "finance"]
+    assert cli_params("artifacts", "tag", "A1", "q3,finance")[1].tags == "q3,finance"  # its own
+    assert cli_params("artifacts", "find", "--tags", "a", "--tags", "b")[1].tags == ["a", "b"]
+
+
+def test_list_params_in_help_and_usage(capsys):
+    with pytest.raises(SystemExit):
+        main(["runtimes", "install", "--help"])
+    out = capsys.readouterr().out
+    assert "[FEATURES ...]" in out and "--kit KIT" in out
+    assert "(default: ())" not in out

@@ -31,7 +31,7 @@ from debox.cli.render import EXIT, exit_code, flag, issue_lines, issues, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.params import FieldInfo, check_cli, describe
+from debox.core.params import FieldInfo, check_cli, describe, list_type
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import OperationInfo
 from debox.runtime.files import split_dir_name
@@ -101,15 +101,22 @@ def _field_help(f: FieldInfo) -> str:
         text += " (secret: pass - to type it hidden)"
     if f.required and not f.positional:
         text += " (required)"
-    elif not f.required and f.default is not None:
+    elif not f.required and f.default not in (None, (), []):  # an empty list says nothing
         text += f" (default: {f.default})"
+    if list_type(f.type) is not None:
+        text += " (several: " + ("one word each)" if f.positional else "repeat the flag)")
     return text.strip()
 
 
 def _add_field(p: argparse.ArgumentParser, f: FieldInfo) -> None:
+    """One argument per field. A list field takes several values: positional words
+    (`nargs="*"`) or a repeated flag (`append`); `params.cli_value` reads them, a single JSON
+    list included."""
     dest, help_ = PREFIX + f.name, _field_help(f)
+    many = list_type(f.type) is not None
     if f.positional:
-        p.add_argument(dest, nargs="?", default=argparse.SUPPRESS, metavar=flag(f), help=help_)
+        nargs = "*" if many else "?"
+        p.add_argument(dest, nargs=nargs, default=argparse.SUPPRESS, metavar=flag(f), help=help_)
     elif is_bool(f):
         p.add_argument(
             flag(f),
@@ -122,7 +129,10 @@ def _add_field(p: argparse.ArgumentParser, f: FieldInfo) -> None:
         meta = (
             "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.rstrip("_").upper()
         )
-        p.add_argument(flag(f), dest=dest, default=argparse.SUPPRESS, metavar=meta, help=help_)
+        action = "append" if many else "store"
+        p.add_argument(
+            flag(f), dest=dest, action=action, default=argparse.SUPPRESS, metavar=meta, help=help_
+        )
 
 
 def build_parser(ops: list[OperationInfo]) -> Parser:

@@ -73,7 +73,8 @@ def test_catalog_of_the_real_checkout():
     plugins = {p.name: p for p in found if p.kind == "plugin"}
     kits = {k.name: k for k in found if k.kind == "kit"}
     assert "echo" not in plugins  # internal
-    assert plugin_catalog(ck, internal=True)[0] == ProcessorInfo(
+    assert found.broken == {}  # the real checkout has no broken pyproject.toml
+    assert plugin_catalog(ck, internal=True).processors[0] == ProcessorInfo(
         name="echo",
         kind="plugin",
         title="Echo",
@@ -102,24 +103,42 @@ def test_folders_that_are_no_processor_are_skipped(tmp_path):
     (ck / "plugins" / "notes").mkdir()  # no pyproject.toml
     names = [p.name for p in plugin_catalog(ck)]
     assert names == ["dataset", "db", "toolkit", "activemq", "csvdoctor", "fixedwidth"]
-    assert plugin_catalog(tmp_path / "empty") == []
+    assert plugin_catalog(tmp_path / "empty").processors == ()
 
 
 @pytest.mark.parametrize(
-    ("where", "text", "why"),
+    ("where", "text", "why", "ask"),
     [
-        ("plugins/broken", "not [ toml", "can't be read"),
-        ("plugins/plain", '[project]\nname = "debox-plain"\n', "no [tool.debox]"),
-        ("toolkit/tools/nokit", '[project]\nname = "kit-nokit"\n', "no [tool.kit]"),
+        ("plugins/broken", "not [ toml", "can't be read", {"features": ["broken"]}),
+        (
+            "plugins/plain",
+            '[project]\nname = "debox-plain"\n',
+            "no [tool.debox]",
+            {"features": ["plain"]},
+        ),
+        (
+            "toolkit/tools/nokit",
+            '[project]\nname = "kit-nokit"\n',
+            "no [tool.kit]",
+            {"kit": ["nokit"]},
+        ),
     ],
 )
-def test_a_broken_processor_says_which_file(d, checkout, where, text, why):
+def test_a_broken_processor_is_skipped_with_a_warning(d, storage, checkout, where, text, why, ask):
+    """One broken pyproject.toml blocks nothing but itself: it is left out with a hinted
+    warning, and only installing that one fails."""
     (checkout / where).mkdir(parents=True)
     (checkout / where / "pyproject.toml").write_text(text, encoding="utf-8")
-    e = err(d.dispatch("runtimes.plugins"), "BAD_PROCESSOR")
-    assert why in e.message and where.split("/")[-1] in e.message
-    assert "plugins/README.md" in e.hint
-    err(d.dispatch("runtimes.create", name="dev"), "BAD_PROCESSOR")
+    res = d.dispatch("runtimes.plugins")
+    assert "db[oracle]" in [r["feature"] for r in ok(res)["features"]]  # the rest is listed
+    (w,) = res.warnings
+    assert w.code == "BAD_PROCESSOR" and why in w.message and where.split("/")[-1] in w.message
+    assert "plugins/README.md" in w.hint
+    res = d.dispatch("runtimes.create", name="dev", features=["db"])
+    assert ok(res)["features"] == ["db"] and [w.code for w in res.warnings] == ["BAD_PROCESSOR"]
+    calls = len(storage.calls)
+    e = err(d.dispatch("runtimes.install", name="dev", **ask), "BAD_PROCESSOR")
+    assert why in e.message and len(storage.calls) == calls
 
 
 def test_kits_need_the_toolkit_plugin(d, storage, tmp_path, monkeypatch):
@@ -128,10 +147,12 @@ def test_kits_need_the_toolkit_plugin(d, storage, tmp_path, monkeypatch):
     assert "toolkit[fixedwidth]" in features(d, kind="kit")  # listed all the same
     ok(d.dispatch("runtimes.create", name="dev"))
     calls = len(storage.calls)
-    e = err(d.dispatch("runtimes.install", name="dev", kit="fixedwidth"), "KIT_NOT_READY")
+    e = err(d.dispatch("runtimes.install", name="dev", kit=["fixedwidth"]), "KIT_NOT_READY")
     assert "uv run --project toolkit kit show fixedwidth" in e.hint
-    err(d.dispatch("runtimes.install", name="dev", features="toolkit[csvdoctor]"), "KIT_NOT_READY")
-    err(d.dispatch("runtimes.create", name="erp", features="toolkit"), "KIT_NOT_READY")
+    err(
+        d.dispatch("runtimes.install", name="dev", features=["toolkit[csvdoctor]"]), "KIT_NOT_READY"
+    )
+    err(d.dispatch("runtimes.create", name="erp", features=["toolkit"]), "KIT_NOT_READY")
     assert len(storage.calls) == calls  # nothing sent to storage
 
 
@@ -153,3 +174,16 @@ def test_wanted_normalizes_checks_and_drops_repeats(tmp_path):
         wanted(cat, ["echo"], [])  # internal plugins only when the catalog has them
     assert caught.value.code == "FEATURE_UNKNOWN"
     assert wanted(plugin_catalog(ck, internal=True), ["echo"], []) == ["echo"]
+
+
+def test_a_broken_toolkit_plugin_is_why_kits_fail(tmp_path):
+    ck = make_checkout(tmp_path)
+    (ck / "plugins" / "toolkit" / "pyproject.toml").write_text("not [ toml", encoding="utf-8")
+    cat = plugin_catalog(ck)
+    assert [w.code for w in cat.warnings()] == ["BAD_PROCESSOR"]
+    assert wanted(cat, ["db"], []) == ["db"]  # the rest still installs
+    for feats, kits in ((["toolkit[fixedwidth]"], []), ([], ["fixedwidth"])):
+        with pytest.raises(DeboxError) as caught:
+            wanted(cat, feats, kits)
+        assert caught.value.code == "BAD_PROCESSOR"  # not KIT_NOT_READY: it is there, broken
+        assert "toolkit" in caught.value.message and "plugins/README.md" in caught.value.hint

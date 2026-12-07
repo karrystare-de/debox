@@ -21,6 +21,7 @@ class P(Params):
     tags: list[str] | None = None
     token: str = field(default="", metadata={"secret": True})
     binds: tuple = ()
+    ids: tuple[int, ...] = ()
     classification: str | None = field(default=None, metadata={"internal": True})
 
 
@@ -108,9 +109,25 @@ def test_literal_named_in_error():
     assert "expected one of a|b" in e.message
 
 
+def test_cli_list_fields_take_several_values():
+    """A repeated flag or several positional words reach a list field as a list of words."""
+    p = parse(P, {"table": "t", "tags": ["x", "y"], "ids": ["1", "2"]}, from_cli=True)
+    assert p.tags == ["x", "y"] and p.ids == (1, 2)  # each word as the item type, in its type
+    assert parse(P, {"table": "t", "binds": ["a"]}, from_cli=True).binds == ("a",)
+    # one value: a plain word is one item; a JSON list or `none` still works as before
+    assert parse(P, {"table": "t", "tags": ["x"]}, from_cli=True).tags == ["x"]
+    assert parse(P, {"table": "t", "tags": "x"}, from_cli=True).tags == ["x"]  # a prompt
+    assert parse(P, {"table": "t", "tags": ['["x", "y"]']}, from_cli=True).tags == ["x", "y"]
+    assert parse(P, {"table": "t", "ids": "[3, 4]"}, from_cli=True).ids == (3, 4)
+    assert parse(P, {"table": "t", "tags": ["none"]}, from_cli=True).tags is None
+    e = err({"table": "t", "ids": ["1", "x"]}, from_cli=True)
+    assert "`ids`" in e.message and "once per value" in e.hint and "JSON" not in e.hint
+    err({"table": "t", "ids": ["1", "2"]})  # words become numbers only from the CLI
+
+
 def test_cli_hints():
-    e = err({"table": "t", "tags": "x"}, from_cli=True)
-    assert "--tags '[" in e.hint
+    e = err({"table": "t", "opts": "x"}, from_cli=True)
+    assert "--opts '{" in e.hint  # a mapping is still given as JSON
     e = err({"table": "t", "dry": "maybe"}, from_cli=True)
     assert "true/false/yes/no/1/0" in e.hint
     e = err({"table": "t", "ratio": "nan"}, from_cli=True)

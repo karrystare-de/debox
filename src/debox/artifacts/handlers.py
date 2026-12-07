@@ -45,7 +45,7 @@ _ID = {
     "positional": True,
     "complete": "artifact",
 }
-_TAGS = {"help": "Tags: comma-separated (a,b) or a JSON list.", "positional": True}
+_TAGS = {"help": "Tags: one word each, comma-separated (a,b) or a JSON list.", "positional": True}
 _REPAIR = "Run: debox artifacts doctor --repair"
 
 

@@ -108,7 +108,7 @@ def test_worker_missing_plugin_version_hints_the_install_command(tmp_path):
     assert error["code"] == "RUNTIME_STALE" and "debox-nope none" in error["message"]
     assert "debox runtimes install default nope" in error["hint"]  # not a reset
     p = install_command(error["hint"])
-    assert (p.name, p.features) == ("default", "nope")
+    assert (p.name, p.features) == ("default", ("nope",))  # one word per feature
 
 
 def install_command(hint: str):
@@ -199,7 +199,7 @@ def test_worker_unknown_plugin_is_a_hinted_error(worker, tmp_path):
     assert error["code"] == "PLUGIN_NOT_INSTALLED"
     assert "debox-nope" in error["message"] and "debox runtimes install" in error["hint"]
     p = install_command(error["hint"])  # the runtimes module's own CLI syntax
-    assert (p.name, p.features) == ("default", "nope")
+    assert (p.name, p.features) == ("default", ("nope",))
 
 
 def test_worker_reads_value_in_only_from_temp(worker, tmp_path):

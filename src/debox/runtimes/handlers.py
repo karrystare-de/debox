@@ -9,7 +9,6 @@ reads back from storage (`storage.env_status`) after each change."""
 from __future__ import annotations
 
 import difflib
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -18,12 +17,13 @@ from typing import Any, Literal, cast
 from debox.contracts import Issue, Status
 from debox.core.checkout import checkout
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.names import SEGMENT, is_reserved, slug
 from debox.core.params import Params
 from debox.runtime import Handler, Outcome, Request
 from debox.runtime.planner import debox_version
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.configs import RuntimesConfig
-from debox.runtimes.plugins import normalized, plugin_catalog, wanted
+from debox.runtimes.plugins import Catalog, normalized, plugin_catalog, wanted
 
 MODULE_NAME = "runtimes"
 STORE = f"{MODULE_NAME}/store"  # the package store every runtime installs from
@@ -34,8 +34,8 @@ KEEPS = frozenset(
     {"ENV_CONFLICT", "PACKAGES_UNAVAILABLE", "INVALID_PARAMS", "FEATURE_UNKNOWN", "NOT_IN_RUNTIME"}
 )
 
-# One name, or several as a JSON list (the CLI passes one string per field).
-Names = tuple[str, ...] | list[str] | str
+# Several names: on the CLI one word each (FEATURES) or a repeated flag (--kit a --kit b).
+Names = tuple[str, ...] | list[str]
 
 
 def _now() -> str:
@@ -46,38 +46,22 @@ def _invalid(message: str, hint: str) -> DeboxError:
     return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
 
-def names(value: Names, what: str) -> list[str]:
-    """`value` as a list: a string is one name, or a JSON list of names (`'["a", "b"]'`)."""
-    if not isinstance(value, str):
-        return list(value)
-    text = value.strip()
-    if not text.startswith("["):
-        return [text] if text else []
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        parsed = None
-    if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
-        raise _invalid(
-            f"`{what}` is neither one name nor a JSON list of names",
-            f'Give one, or several as a JSON list: --{what} \'["a", "b"]\'.',
-        )
-    return parsed
-
-
-def _as_arg(items: Sequence[str]) -> str:
-    """How the CLI takes `items` as one value (see `names`)."""
-    return items[0] if len(items) == 1 else f"'{json.dumps(list(items))}'"
-
-
 def _install_command(name: str, features: Sequence[str]) -> str:
-    return f"debox runtimes install {name}" + (f" {_as_arg(features)}" if features else "")
+    return " ".join(["debox runtimes install", name, *features])
 
 
 def _expiry(built_at: str | None, days: int | None) -> str | None:
     if built_at is None or days is None:
         return None
     return (datetime.fromisoformat(built_at) + timedelta(days=days)).isoformat()
+
+
+def failure_code(exc: BaseException) -> str:
+    """The code a runtime's row records for a change that failed with `exc`: the error's own
+    code, the one its run records for a bug (UNEXPECTED_ERROR), or INTERRUPTED (Ctrl-C)."""
+    if isinstance(exc, DeboxError):
+        return exc.code
+    return "UNEXPECTED_ERROR" if isinstance(exc, Exception) else "INTERRUPTED"
 
 
 def _not_found(cat: RuntimeCatalog, name: str) -> DeboxError:
@@ -94,9 +78,7 @@ def _not_found(cat: RuntimeCatalog, name: str) -> DeboxError:
 # -- params -----------------------------------------------------------------------------------
 
 _RUNTIME = {"help": "The runtime's name.", "positional": True, "complete": ARTIFACT_TYPE}
-_FEATURES_HELP = (
-    "Features to install, e.g. db[oracle] (see debox runtimes plugins); several as a JSON list."
-)
+_FEATURES_HELP = "Features to install, e.g. db[oracle] dataset (see debox runtimes plugins)."
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -149,6 +131,17 @@ class PluginsParams(Params):
 # -- handlers ---------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Changed:
+    """What `change` did: the runtime's row now, the environment operation's report, the
+    warnings to pass on, and the runtime's artifact (None when it could not be registered)."""
+
+    row: RuntimeRow
+    done: dict[str, Any]
+    warnings: tuple[Issue, ...]
+    artifact_id: str | None
+
+
 class _Runtimes(Handler):
     module = MODULE_NAME
 
@@ -171,35 +164,109 @@ class _Runtimes(Handler):
         return row
 
     def change(
-        self, cat: RuntimeCatalog, row: RuntimeRow, op: str, **params: Any
-    ) -> tuple[RuntimeRow, dict[str, Any]]:
+        self,
+        cat: RuntimeCatalog,
+        row: RuntimeRow,
+        op: str,
+        *,
+        artifact_id: str | None = None,
+        **params: Any,
+    ) -> Changed:
         """Run storage's environment operation `op` on runtime `row`, then read what the
-        runtime now holds (`storage.env_status`) into its row. Returns the row and `op`'s
-        report.
+        runtime now holds (`storage.env_status`) into its row, and register its artifact
+        when it has none (a create that failed before it could).
 
-        The row is `building` meanwhile. When it fails, the row keeps its status if storage
-        refused before changing anything (KEEPS), else it is `broken`; either way it records
-        the error's code. A run stopped outright (Ctrl-C) leaves it `building`. Task 15 puts
-        the runtime's lock (RUNTIME_BUSY) around this, the one place a runtime changes."""
+        The row is `building` meanwhile. When `op` fails, however it fails (Ctrl-C too), the
+        row keeps its status if storage refused before changing anything (KEEPS), else it is
+        `broken`; either way it records the code (`failure_code`). When `op` worked but the
+        read-back fails, the runtime is `ready` with what `op` reported, and a RUNTIME_UNREAD
+        warning says why the rest is not up to date. Task 15 puts the runtime's lock
+        (RUNTIME_BUSY) around this, the one place a runtime changes."""
         cat.update(row.name, status="building")
         try:
             done = dict(self.context.dispatch(op, scope=row.scope, **params).report)
-            now = self.context.dispatch("storage.env_status", scope=row.scope).report
-        except DeboxError as exc:
-            kept = exc.code in KEEPS and row.status != "building"
-            cat.update(row.name, status=row.status if kept else "broken", last_error_code=exc.code)
+        except BaseException as exc:
+            code = failure_code(exc)
+            kept = code in KEEPS and row.status != "building"
+            cat.update(row.name, status=row.status if kept else "broken", last_error_code=code)
             raise
         cat.update(
             row.name,
             status="ready",
+            features=done.get("features", row.features),
+            packages=done.get("packages", row.packages),
+            debox_version=debox_version(),
+            last_error_code=None,
+        )
+        warnings = self.read_back(cat, row)
+        if artifact_id is None:
+            artifact_id, more = self.artifact(row.name)
+            warnings += more
+        return Changed(self.row(cat, row.name), done, warnings, artifact_id)
+
+    def read_back(self, cat: RuntimeCatalog, row: RuntimeRow) -> tuple[Issue, ...]:
+        try:
+            now = self.context.dispatch("storage.env_status", scope=row.scope).report
+        except DeboxError as exc:
+            return (
+                Issue(
+                    "RUNTIME_UNREAD",
+                    f"runtime {row.name} was changed, but reading it back failed "
+                    f"({exc.code}: {exc.message}), so its build time and expiry are not up "
+                    "to date",
+                    exc.hint,
+                ),
+            )
+        cat.update(
+            row.name,
             features=now["features"],
             packages=now["packages"],
             built_at=now["built_at"],
             expires_at=_expiry(now["built_at"], now["expires_after_days"]),
-            debox_version=debox_version(),
-            last_error_code=None,
         )
-        return self.row(cat, row.name), done
+        return ()
+
+    def artifact(self, name: str) -> tuple[str | None, tuple[Issue, ...]]:
+        """The runtime's active artifact, registered now when it has none."""
+        got = self.context.dispatch("artifacts.get", check=False, type=ARTIFACT_TYPE, name=name)
+        if got.ok and got.report["module"] == MODULE_NAME and got.report["status"] == "active":
+            return got.report["id"], ()
+        try:
+            return self.register(name)
+        except DeboxError as exc:
+            missing = Issue(
+                "ARTIFACT_MISSING",
+                f"runtime {name} has no artifact, so @last and completion miss it: {exc.message}",
+                exc.hint,
+            )
+            return None, (missing,)
+
+    def register(self, name: str) -> tuple[str, tuple[Issue, ...]]:
+        """Register the runtime's artifact. An active one left by a runtime whose row is gone
+        (the catalog said there is none) is archived first, with a warning."""
+        art = {"type": ARTIFACT_TYPE, "name": name}
+        try:
+            return self.context.dispatch("artifacts.register", **art).report["id"], ()
+        except DeboxError as exc:
+            if exc.code != "ARTIFACT_EXISTS":
+                raise
+            old = self.context.dispatch("artifacts.get", **art).report
+            if old["module"] != MODULE_NAME or old["status"] != "active":
+                raise
+        self.context.dispatch("artifacts.set_status", id=old["id"], status="archived")
+        new = self.context.dispatch("artifacts.register", **art).report["id"]
+        note = Issue(
+            "ARTIFACT_REPLACED",
+            f"the runtime artifact {old['id']} named {name!r} belonged to no runtime, so it "
+            "was archived",
+            f"Nothing to do; it is still there: debox artifacts get {old['id']}",
+        )
+        return new, (note,)
+
+
+def _catalog() -> Catalog:
+    """The checkout's processors, internal ones too: a runtime may install any of them."""
+    return plugin_catalog(checkout(), internal=True)
 
 
 class Plugins(Handler):
@@ -212,6 +279,7 @@ class Plugins(Handler):
 
     def on_handle(self, request: Request) -> Outcome:
         p = request.params
+        found = plugin_catalog(checkout(), internal=p.internal)
         rows = [
             {
                 "feature": feature,
@@ -220,11 +288,11 @@ class Plugins(Handler):
                 "help": help_,
                 "tags": ", ".join(info.tags),
             }
-            for info in plugin_catalog(checkout(), internal=p.internal)
+            for info in found
             if p.kind in (None, info.kind)
             for feature, help_ in info.features.items()
         ]
-        return Outcome(report={"features": rows})
+        return Outcome(report={"features": rows}, warnings=found.warnings())
 
 
 class Create(_Runtimes):
@@ -236,6 +304,7 @@ class Create(_Runtimes):
     history_keys = ("name", "status", "artifact_id")
 
     def run(self, cat, p):
+        _check_name(p.name)
         days = self.expiry_days(p.expires_after)
         if cat.get(p.name) is not None:
             raise DeboxError(
@@ -244,8 +313,8 @@ class Create(_Runtimes):
                 f"runtime {p.name!r} already exists",
                 f"Install into it: debox runtimes install {p.name} FEATURE; or pick another name.",
             )
-        _check_name(p.name)
-        feats = wanted(plugin_catalog(checkout(), internal=True), names(p.features, "features"), ())
+        found = _catalog()
+        feats = wanted(found, list(p.features), ())
         self.context.dispatch("storage.ensure_module_scope", module=MODULE_NAME)
         self.make_store()
         scope = f"{MODULE_NAME}/{p.name}"
@@ -261,20 +330,33 @@ class Create(_Runtimes):
         cat.add(row)
         try:
             # registered first, so a runtime kept broken is still found (and @last works)
-            artifact_id, warnings = self.register(p.name)
-            row, done = self.change(
-                cat, row, "storage.env_add", features=feats, packages=[], expires_after_days=days
+            artifact_id, replaced = self.register(p.name)
+            changed = self.change(
+                cat,
+                row,
+                "storage.env_add",
+                artifact_id=artifact_id,
+                features=feats,
+                packages=[],
+                expires_after_days=days,
             )
-        except DeboxError as exc:
+        except BaseException as exc:  # Ctrl-C too: no row is left building
             if (left := cat.get(p.name)) is not None and left.status == "building":
-                cat.update(p.name, status="broken", last_error_code=exc.code)
-            exc.hint = (
-                f"{exc.hint or ''} Runtime {p.name} is kept, marked broken: once that is "
-                f"fixed, finish it with: {_install_command(p.name, feats)}"
-            ).strip()
+                cat.update(p.name, status="broken", last_error_code=failure_code(exc))
+            if isinstance(exc, DeboxError):
+                exc.hint = (
+                    f"{exc.hint or ''} Runtime {p.name} is kept, marked broken: once that is "
+                    f"fixed, finish it with: {_install_command(p.name, feats)}"
+                    + (f". Its expiry ({days} days) was not set." if days is not None else "")
+                ).strip()
             raise
-        report = {**_summary(row), "artifact_id": artifact_id, "fetched": done.get("fetched", 0)}
-        return Outcome(report=report, warnings=adopted + warnings, artifacts=(artifact_id,))
+        report = {
+            **_summary(changed.row),
+            "artifact_id": artifact_id,
+            "fetched": changed.done.get("fetched", 0),
+        }
+        warnings = found.warnings() + adopted + replaced + changed.warnings
+        return Outcome(report=report, warnings=warnings, artifacts=(artifact_id,))
 
     def expiry_days(self, given: int | None) -> int | None:
         days = given if given is not None else self.config.expire_after_days
@@ -293,7 +375,11 @@ class Create(_Runtimes):
             return
         if seen.errors[0].code != "SCOPE_NOT_FOUND":
             seen.raise_for_error()
-        self.context.dispatch("storage.create", scope=STORE, kind="store")
+        try:
+            self.context.dispatch("storage.create", scope=STORE, kind="store")
+        except DeboxError as exc:
+            if exc.code != "SCOPE_EXISTS":  # else another create made it meanwhile
+                raise
 
     def make_scope(self, scope: str) -> tuple[Issue, ...]:
         """The runtime's scope. One left by a create that stopped before its catalog row was
@@ -317,43 +403,53 @@ class Create(_Runtimes):
             ),
         )
 
-    def register(self, name: str) -> tuple[str, tuple[Issue, ...]]:
-        """The runtime's artifact. An active one left by a runtime whose row is gone (the
-        catalog said there is none) is archived first, with a warning."""
-        art = {"type": ARTIFACT_TYPE, "name": name}
-        try:
-            return self.context.dispatch("artifacts.register", **art).report["id"], ()
-        except DeboxError as exc:
-            if exc.code != "ARTIFACT_EXISTS":
-                raise
-            old = self.context.dispatch("artifacts.get", **art).report
-            if old["module"] != MODULE_NAME or old["status"] != "active":
-                raise
-        self.context.dispatch("artifacts.set_status", id=old["id"], status="archived")
-        new = self.context.dispatch("artifacts.register", **art).report["id"]
-        note = Issue(
-            "ARTIFACT_REPLACED",
-            f"the runtime artifact {old['id']} named {name!r} belonged to no runtime, so it "
-            "was archived",
-            f"Nothing to do; it is still there: debox artifacts get {old['id']}",
-        )
-        return new, (note,)
+
+NAME_RULE = (
+    "NAME is the runtime's folder, runtimes/NAME: up to 100 of a-z, 0-9, '_', '.' and '-', "
+    "starting with a letter or digit; not 'store' (the package store's) and no Windows "
+    "device name (con, nul, aux, com1...)"
+)
 
 
 def _check_name(name: str) -> None:
-    if not name or name == "store" or any(c in name for c in "/\\"):
-        raise DeboxError(
-            ErrorCategory.INVALID_INPUT,
-            "INVALID_NAME",
-            f"{name!r} can't name a runtime",
-            "Give one name without slashes, other than 'store' (the package store's): "
-            "debox runtimes create dev",
-        )
+    """A runtime's name is its scope's last segment, so it follows storage's segment rule;
+    checked before anything is made."""
+    if SEGMENT.fullmatch(name) and not is_reserved(name) and name != "store":
+        return
+    if name.lower() == "store":
+        why = "it is the package store's name"
+    elif is_reserved(name):
+        why = "it is a Windows device name"
+    else:
+        why = "it breaks the rule"
+    fix = slug(name)
+    usable = SEGMENT.fullmatch(fix) and not is_reserved(fix) and fix not in ("store", name)
+    raise DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "INVALID_NAME",
+        f"{name!r} can't name a runtime: {why}",
+        f"{NAME_RULE}; "
+        + (
+            f"try {fix!r}: debox runtimes create {fix}"
+            if usable
+            else "e.g. debox runtimes create dev"
+        ),
+    )
 
 
 def _summary(row: RuntimeRow) -> dict[str, Any]:
     keep = ("name", "scope", "status", "features", "packages", "built_at", "expires_at")
     return {k: v for k, v in row.to_dict().items() if k in keep}
+
+
+def _outcome(changed: Changed, report: dict[str, Any], warnings: tuple[Issue, ...] = ()) -> Outcome:
+    """A change's outcome: the runtime now, `report`, and its artifact (so @last finds it)."""
+    art = changed.artifact_id
+    return Outcome(
+        report={**_summary(changed.row), **report, "artifact_id": art},
+        warnings=warnings + changed.warnings,
+        artifacts=(art,) if art else (),
+    )
 
 
 class Install(_Runtimes):
@@ -366,21 +462,20 @@ class Install(_Runtimes):
 
     def run(self, cat, p):
         row = self.row(cat, p.name)
-        feats = wanted(
-            plugin_catalog(checkout(), internal=True),
-            names(p.features, "features"),
-            names(p.kit, "kit"),
+        found = _catalog()
+        feats = wanted(found, list(p.features), list(p.kit))
+        changed = self.change(
+            cat,
+            row,
+            "storage.env_add",
+            features=feats,
+            packages=list(p.package),
+            expires_after_days=None,
         )
-        pkgs = names(p.package, "package")
-        row, done = self.change(
-            cat, row, "storage.env_add", features=feats, packages=pkgs, expires_after_days=None
-        )
-        report = {
-            **_summary(row),
-            "added": done.get("added", []),
-            "fetched": done.get("fetched", 0),
-        }
-        return report | ({"note": done["note"]} if "note" in done else {})
+        done = changed.done
+        report = {"added": done.get("added", []), "fetched": done.get("fetched", 0)}
+        report |= {"note": done["note"]} if "note" in done else {}
+        return _outcome(changed, report, found.warnings())
 
 
 class Uninstall(_Runtimes):
@@ -393,8 +488,8 @@ class Uninstall(_Runtimes):
 
     def run(self, cat, p):
         row = self.row(cat, p.name)
-        feats = normalized(names(p.features, "features"), names(p.kit, "kit"))
-        pkgs = names(p.package, "package")
+        feats = normalized(list(p.features), list(p.kit))
+        pkgs = list(p.package)
         if not feats and not pkgs:
             raise _invalid(
                 "nothing to uninstall",
@@ -402,8 +497,8 @@ class Uninstall(_Runtimes):
                 "(--kit KIT, --package PKG). See what it holds: "
                 f"debox runtimes show {p.name}",
             )
-        row, done = self.change(cat, row, "storage.env_remove", features=feats, packages=pkgs)
-        return {**_summary(row), "removed": done.get("removed", [])}
+        changed = self.change(cat, row, "storage.env_remove", features=feats, packages=pkgs)
+        return _outcome(changed, {"removed": changed.done.get("removed", [])})
 
 
 class ListRuntimes(_Runtimes):
