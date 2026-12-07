@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import gc
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -191,6 +192,50 @@ def test_waits_say_what_they_wait_for(tmp_path):
     assert said == ["waiting for another command changing it (up to 0.2 s)"]
     gate.release()
     use.release()
+
+
+def test_remove_deletes_the_lock_folder_of_a_runtime_nobody_holds(tmp_path):
+    where = locks.LockFolder(tmp_path, "dev")
+    assert locks.remove(where) is None  # never made: nothing to do
+    locks.for_use(where, wait_s=1).release()
+    (where.path / "use-01JDEAD.lock").write_bytes(b"")  # left by a process that died
+    assert locks.remove(where) is None
+    assert not where.path.exists() and where.path.parent.is_dir()  # temp/runtimes/ stays
+    locks.for_use(where, wait_s=1).release()  # a runtime made again with that name
+
+
+def test_remove_leaves_a_lock_folder_someone_holds(tmp_path):
+    """`runtimes remove` deletes the folder once it released the change lock; one that a
+    process holds again by then (a runtime made anew with that name) stays, and says why."""
+    where = locks.LockFolder(tmp_path, "dev")
+    with locks.for_change(where, wait_s=1):
+        why = locks.remove(where)
+    assert "holds its change lock" in why and (where.path / "change.lock").is_file()
+    use = locks.for_use(where, wait_s=1)
+    why = locks.remove(where)
+    assert use.path.name in why and use.path.is_file()
+    assert locks.for_change(where, wait_s=0.1)  # the change lock was let go again
+    use.release()
+    assert locks.remove(where) is None and not where.path.exists()
+
+
+def test_a_lock_whose_folder_is_removed_meanwhile_makes_it_again(tmp_path, monkeypatch):
+    """A runtime's remove may delete its lock folder between a lock making it and opening
+    its file there: the lock makes it again instead of failing."""
+    where = locks.LockFolder(tmp_path, "dev")
+    real = locks.try_lock
+    gone = []
+
+    def removed_first(path):
+        if not gone:
+            gone.append(path)
+            shutil.rmtree(where.path)  # another process's remove, just then
+        return real(path)
+
+    monkeypatch.setattr(locks, "try_lock", removed_first)
+    with locks.for_change(where, wait_s=1) as gate:
+        gate.drain()
+    assert gone and (where.path / "change.lock").is_file()
 
 
 def test_runtime_locks_wait_with_the_core_poll():

@@ -35,7 +35,22 @@ def try_lock(path: Path) -> Any:
     except OSError:
         fh.close()
         return None
+    if os.name != "nt" and not _still_there(fh, path):
+        fh.close()  # nobody else checks a lock on a file that is gone: let the caller retry
+        return None
     return fh
+
+
+def _still_there(fh: Any, path: Path) -> bool:
+    """Whether `path` is still the file `fh` opened. POSIX lets another process remove it
+    (`drop`), and make a new one, between our open and our lock; Windows refuses to remove
+    a file that is open."""
+    try:
+        now = os.stat(path)
+    except FileNotFoundError:
+        return False
+    mine = os.fstat(fh.fileno())
+    return (now.st_dev, now.st_ino) == (mine.st_dev, mine.st_ino)
 
 
 def unlock(fh: Any) -> None:
@@ -54,7 +69,8 @@ def unlock(fh: Any) -> None:
 
 def drop(fh: Any, path: Path) -> None:
     """Release a lock and remove its file. POSIX removes it while still holding the lock,
-    so no one locks a file that is about to go; Windows cannot remove an open file, so it
+    and a lock someone takes on it afterwards, through a handle opened before, is refused
+    (`try_lock` checks the file is still there); Windows cannot remove an open file, so it
     unlocks first (a file someone opened meanwhile stays, for its next taker to remove)."""
     if os.name != "nt":
         with contextlib.suppress(OSError):

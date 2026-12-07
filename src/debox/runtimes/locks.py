@@ -17,6 +17,7 @@ runtime's scope: storage alone writes there."""
 
 from __future__ import annotations
 
+import contextlib
 import time
 import weakref
 from collections.abc import Callable
@@ -34,6 +35,7 @@ from debox.core.tenant import TenantContext
 FOLDER = "runtimes"  # tenants/<t>/temp/runtimes/<name>/
 GATE = "change.lock"
 USES = "use-*.lock"
+MAKE_TRIES = 3  # a lock makes its folder again this often when a remove deletes it meanwhile
 
 Say = Callable[[str], None]  # told what a wait waits for, when it starts
 
@@ -179,12 +181,50 @@ def _use(where: LockFolder) -> UseLock:
 
 def _lock(where: LockFolder, path: Path) -> Any:
     try:
-        _make(where)
-        return try_lock(path)
+        return _open(where, path)
     except OSError as exc:
         if path_too_long(exc, path):
             raise _too_long(where) from None
         raise _lock_failed(where, type(exc).__name__) from None
+
+
+def _open(where: LockFolder, path: Path) -> Any:
+    """`try_lock(path)`, its folder made first. A runtime's `remove` may delete the folder
+    between the two: then both again, up to MAKE_TRIES times (a path too long to open fails
+    the same way each time)."""
+    for _ in range(MAKE_TRIES - 1):
+        _make(where)
+        with contextlib.suppress(FileNotFoundError):
+            return try_lock(path)
+    _make(where)
+    return try_lock(path)
+
+
+def remove(where: LockFolder) -> str | None:
+    """Delete the lock folder of a runtime that is gone (`runtimes remove`), after its change
+    lock was released: it takes the change lock again, so nobody holds it while its files
+    go. Returns why the folder stays (another process holds a lock in it, or a file there
+    can't be deleted), else None. It never raises: a folder left is harmless, and the next
+    `runtimes gc` tries again."""
+    path = where.path
+    if not path.is_dir():
+        return None
+    try:
+        gate = try_lock(path / GATE)
+        if gate is None:
+            return "another debox process holds its change lock"
+        held = [p.name for p in sorted(path.glob(USES)) if not _free(p)]
+    except OSError as exc:
+        return f"its locks can't be looked at ({type(exc).__name__})"
+    if held:
+        unlock(gate)
+        return f"{held[0]} is held by a call or an open cursor"
+    drop(gate, path / GATE)
+    try:
+        path.rmdir()
+    except OSError as exc:  # Windows: a file someone opened meanwhile can't go
+        return f"it can't be deleted ({type(exc).__name__}): another process has a file in it open"
+    return None
 
 
 def _make(where: LockFolder) -> None:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
+
+import pytest
 
 from debox.core import locks
 
@@ -60,3 +63,29 @@ def test_storage_uses_the_core_locks():
     assert temp.try_lock is locks.try_lock and temp.drop is locks.drop
     assert temp.wait_for is locks.wait_for  # one poll loop for every lock wait
     assert wheels.locks is locks
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX: Windows can't remove an open file")
+@pytest.mark.parametrize("made_again", [True, False])
+def test_a_lock_on_a_file_removed_meanwhile_is_no_lock(tmp_path, monkeypatch, made_again):
+    """Between opening a lock file and locking it, another process may remove it (`drop`,
+    a runtime's lock folder going) and another make it again: a lock on the old file locks
+    nothing anyone else checks, so it is refused and the next try takes the new file."""
+    import fcntl
+
+    path = tmp_path / "a.lock"
+    real = fcntl.flock
+
+    def racing(fh, op):
+        monkeypatch.setattr(fcntl, "flock", real)  # only the first lock races
+        path.unlink()
+        if made_again:
+            path.touch()
+        real(fh, op)
+
+    monkeypatch.setattr(fcntl, "flock", racing)
+    assert locks.try_lock(path) is None
+    fh = locks.try_lock(path)
+    assert fh is not None
+    assert locks.try_lock(path) is None  # and it is a real lock
+    locks.unlock(fh)
