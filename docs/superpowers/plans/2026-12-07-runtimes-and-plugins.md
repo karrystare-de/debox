@@ -820,7 +820,7 @@ fake `vault` and a fake `storage` module).
   markers; `STORE_USERS_STALE` for a busy store after an install; `UV_NO_CONFIG=1`; redaction
   of `name=URL` indexes (not `NO_PROXY`); options refused in packages; `PATH_TOO_LONG` from
   `env_check`; the busy-`.venv` hint of `env_reset`; the pytest hint of `env_test`.
-- [ ] Step 6: Open **PR 4.4b** (Task 13).
+- [x] Step 6: Open **PR 4.4b** (Task 13).
 
 ### PR 4.5: the `runtimes` module
 
