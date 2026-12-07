@@ -41,6 +41,7 @@ from debox.contracts import (
 from debox.core.errors import DeboxError
 from debox.core.params import parse
 from debox.runtime import channel as channel_module
+from debox.runtime import planner as planner_module
 from debox.runtime.channel import WorkerChannel, write_frame
 from debox.runtime.planner import debox_version
 from debox.runtime.values import read_value
@@ -98,14 +99,27 @@ def test_worker_stale_debox_version(tmp_path, changes):
     assert "debox runtimes reset NAME" in error["hint"]
 
 
-def test_worker_missing_plugin_version_hints_the_install_command(tmp_path):
+def test_a_plugin_main_has_and_the_runtime_lacks_is_not_installed(tmp_path, monkeypatch):
+    """Main has debox-nope 1.0.0, so its planner names it in the ticket; the runtime has no
+    such plugin: installing it is the fix, not a rebuild (RUNTIME_STALE)."""
+    found = planner_module.version
+
+    def main_has_nope(dist: str) -> str:
+        return "1.0.0" if dist == "debox-nope" else found(dist)
+
+    monkeypatch.setattr(planner_module, "version", main_has_nope)
+    versions = planner_module._plugin_versions("nope.say")
+    assert versions == {"nope": "1.0.0"}
     w = Worker(tmp_path)
     try:
-        result = w.run(make_ticket(tmp_path, plugin_versions={"nope": "1.0.0"}, runtime="default"))
+        ticket = make_ticket(
+            tmp_path, operation="nope.say", plugin_versions=versions, runtime="default"
+        )
+        result = w.run(ticket)
     finally:
         w.close()
     (error,) = errors_of(result)
-    assert error["code"] == "RUNTIME_STALE" and "debox-nope none" in error["message"]
+    assert error["code"] == "PLUGIN_NOT_INSTALLED" and "debox-nope" in error["message"]
     assert "debox runtimes install default nope" in error["hint"]  # not a reset
     p = install_command(error["hint"])
     assert (p.name, p.features) == ("default", ("nope",))  # one word per feature

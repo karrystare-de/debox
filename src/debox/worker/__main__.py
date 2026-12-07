@@ -311,24 +311,13 @@ def _check_versions(ticket: Ticket) -> None:
         try:
             have = metadata.version(f"debox-{name}")
         except metadata.PackageNotFoundError:
-            have = "none"
+            continue  # not installed here: `_spec` says so (PLUGIN_NOT_INSTALLED), a rebuild won't
         if have != wanted:
-            raise _stale(
-                ticket,
-                f"this runtime has debox-{name} {have}, and main runs {wanted}",
-                missing=name if have == "none" else None,
-            )
+            raise _stale(ticket, f"this runtime has debox-{name} {have}, and main runs {wanted}")
 
 
-def _stale(ticket: Ticket, message: str, *, missing: str | None = None) -> DeboxError:
+def _stale(ticket: Ticket, message: str) -> DeboxError:
     name = ticket.runtime or "NAME"
-    if missing is not None:  # a plugin that is not installed: rebuilding would not add it
-        return DeboxError(
-            ErrorCategory.CONFLICT,
-            "RUNTIME_STALE",
-            message,
-            f"Install the plugin into the runtime: debox runtimes install {name} {missing}",
-        )
     return DeboxError(
         ErrorCategory.CONFLICT,
         "RUNTIME_STALE",

@@ -480,7 +480,9 @@ exception: storage itself may call `env_fetch`, as the child run its own `env_ad
 - **Reading the ticket.** It reads exactly one ticket frame and closes stdin, unless the call
   opens a cursor, which reads its requests there (see "Cursors"). It checks the schema version
   (`TICKET_VERSION`), then that it has main's debox version and every plugin version the
-  ticket names (`RUNTIME_STALE`).
+  ticket names (`RUNTIME_STALE`). A plugin the ticket names that is not installed here at
+  all is left to the next step, which says `PLUGIN_NOT_INSTALLED`: installing it is the fix,
+  not a rebuild.
 - **Its Dispatcher.** It builds a Dispatcher for the ticket's tenant name with:
   - the modules the ticket names: its operation, children, answers and deferred writes. A
     managing module comes from `debox.modules`; a plugin `<name>` is imported as
