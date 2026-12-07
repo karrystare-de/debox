@@ -415,7 +415,7 @@ exception: storage itself may call `env_fetch`, as the child run its own `env_ad
 | `storage.env_sync(scope)` | `uv sync` offline from the store. |
 | `storage.env_reset(scope, dry_run=False)` | Checks `runtime.toml` and fetches what it needs first, then deletes `.venv`, `pyproject.toml` and `uv.lock` and rebuilds from `runtime.toml`. A failed check or fetch deletes nothing. A file it can't delete leaves the runtime half-deleted until a reset succeeds: a busy one (`RESOURCE_BUSY`) says to close the session or notebook kernel using the runtime, then reset it again; anything else is `RESET_FAILED`. |
 | `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. It reports what is stale (see "Stale runtimes") with a `RUNTIME_STALE` warning. A Python whose path is too long to start is `PATH_TOO_LONG`. |
-| `storage.env_status(scope)` | What `runtimes show` reads, from the runtime's files alone (no process starts): `runtime.toml`'s definition, whether the venv is built, what makes it stale (`envdef.drift`), the versions its `uv.lock` installs (without the runtime's own project), and `not_pinned`: the packages added by hand that the generated project's `constraint-dependencies` (the workspace lock's pins) don't name. A lock it can't read warns `LOCK_UNREADABLE` (the hint names `debox runtimes reset NAME`). |
+| `storage.env_status(scope)` | What `runtimes show` reads, from the runtime's files alone (no process starts): `runtime.toml`'s definition, whether the venv is built, what makes it stale (`envdef.drift`), the versions its `uv.lock` installs (without the runtime's own project), `not_pinned`: the packages added by hand that the generated project's `constraint-dependencies` (the workspace lock's pins) don't name and that name no one exact version (`requests==2.32.3` is pinned), and `pin_now`: each of those as the exact spec of the version installed now, extras and marker kept (`envdef.pin_at`), which `runtimes doctor` offers as its fix. A lock it can't read warns `LOCK_UNREADABLE` (the hint names `debox runtimes reset NAME`). |
 | `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`), with the lock's pytest in a `uv run --with` overlay, so pytest is never installed in the runtime. A stale runtime is refused (`RUNTIME_STALE`, the hint names `debox runtimes reset NAME`). When the store lacks pytest and it can't be fetched, the hint says to run the tests once while online, which fetches it. On a failure, `TESTS_FAILED` says where pytest's output is: above, in a terminal; otherwise (a notebook) its redacted end is kept in the tenant's `temp/envs/` and named in the hint. |
 | `storage.env_gc_store(dry_run=False, gone=(), keep_days=30)` | Deletes the store's wheels that no runtime that exists uses (`store.toml`'s users are read against the runtime scopes there are), and wheel files `store.toml` does not record (a fetch that died), once they were fetched `keep_days` or more days ago (`runtimes gc` passes `keep_unused_days`). The age counts from `store.toml`'s `fetched_at`, the last fetch that needed the wheel; a file it does not record counts from the file's time; a record with no time (written before it was kept) counts as fetched now, and a real run records now for it. The report lists what goes (`wheels`: size, `age_days`, reason) and what stays (`kept`, with why); `gone`, for a dry run only, counts runtime scopes as removed already (what `runtimes gc --dry-run` would remove first). A wheel that can't be deleted keeps its record (`WHEEL_NOT_REMOVED`). `runtimes gc` calls it. |
 | `storage.env_spawn(scope, argv, temp)` | Starts the runtime's Python, isolated (`-I`: nothing in the temp folder shadows the venv's modules), with a clean environment, and returns its handle as the in-process value. `temp` is the call's temp scope, made for the runtimes module in this session; if its folder is gone the call fails with `TEMP_SCOPE_GONE` (run it again), not as a broken runtime. |
@@ -889,9 +889,13 @@ Settled when it was built (Task 15b: running a call in a worker; cursors are 15c
   the worker has not been reaped (after that its group id may belong to another process), so
   a kill during the call (a timeout, a channel failure, Ctrl-C) ends what the worker started,
   but a process the worker leaves running after a normal exit keeps running, as does one
-  that started a session of its own. No plugin starts processes today. Ending a group after a
-  normal exit needs the leader kept unreaped until then (`os.waitid` with `WNOWAIT`), and
-  macOS has no `os.waitid`: left until a plugin needs it (plan, Task 16).
+  that started a session of its own. No plugin starts processes: Task 16b checked by
+  searching `plugins/` for `subprocess`, `Popen`, `os.spawn*`, `os.fork`, `os.exec*`,
+  `os.system`, `os.popen` and `multiprocessing`, and found none (`echo` is the only plugin).
+  So there is no `starts_processes` flag and no `waitid` path. Ending a group after a normal
+  exit needs the leader kept unreaped until then (`os.waitid` with `WNOWAIT`), and macOS has
+  no `os.waitid`: the first plugin that starts processes owns that change, in its own task
+  (the plan's rule under Task 16).
 - **Ctrl-C.** Main exchanges frames on a helper thread and waits in 0.1 s steps (a blocking
   pipe read cannot be interrupted on Windows): KeyboardInterrupt kills the worker, the run is
   recorded `cancelled`, the temp scope discarded, the runtime released, and it is raised on.
@@ -1001,8 +1005,8 @@ Settled when it was built (Task 15c: cursors in a runtime):
 - **The echo source plans its `register`** as a deferred effect, so a cursor's registration is
   applied when the cursor closes, as a real source's deferred write would be.
 
-Settled when it was built (Task 16a: maintenance operations, list size, recent runs, completion;
-16b adds `explain`, `doctor` and the end-to-end test):
+Settled when it was built (Task 16a: maintenance operations, list size, recent runs,
+completion):
 - **Where.** `reset`, `check`, `test`, `fetch`, `remove` and `gc` are `maintenance.py`,
   registered in `MODULE` with the others. `change` and `remove` share one way into a runtime
   under its change lock (`RuntimeChanges.drained`: drain, then read the row again).
@@ -1117,6 +1121,77 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
   (`ARTIFACT_MISSING`) does not complete until its next change registers one. `@last` already
   worked for the `runtime` type.
 
+Settled when it was built (Task 16b: `explain`, `doctor`, the POSIX check and the end-to-end
+test):
+- **explain plans as the executor does.** `explain_plan` (`debox.runtime.calls`) finds the
+  handler (`UNKNOWN_OPERATION` with a close name), parses the params as a top-level call
+  would (its own `INVALID_PARAMS`, never a value), and runs `Planner.for_explain` as the
+  plugin. Only the executor's module may call it (`NOT_EXECUTOR`, like `dispatch_for`):
+  planning asks main's questions in the plugin's name. A main-side operation gets no plan:
+  explain says it runs in main, and nothing more.
+- **The explain planner names what it leaves out.** It fetches no secret and grants no write,
+  and now records both, by name: `Plan.would_ask` (the `vault.secret` answers) and
+  `Plan.would_defer` (the writes, `download_targets`' folder write included; a call's own
+  `dry_run=True` still plans none). `Plan.profiles` names the profiles planned. None of them
+  reaches a ticket; a plan that may run leaves the two empty.
+- **The runtime is foreseen, not ensured.** `ensure.foresee` runs `ensure_runtime`'s rules
+  (choice, `default`, `auto_create`, `auto_install`, a named or pipeline runtime, `REMOVING`,
+  rebuild and sync) without taking a step: it reads the catalog and the chosen runtime's
+  `env_status`, marks nothing (not an expiry, not a lost build) and takes no lock. `would` is
+  one sentence: `create runtime default with debox only (first runtime call); then install
+  echo into it`, `sync runtime default first, as plugins/echo/pyproject.toml changed; then
+  install ... into it`, `use runtime dev`, or `stop: CODE: message` with that error as a
+  warning (its hint is the fix) on a successful explain. `on_conflict` names the `auto-*`
+  runtime an `ENV_CONFLICT` in `default` would make, only when `default` would install. What
+  it says can change before the call runs (the note says so).
+- **Names, never values.** The CLI takes the operation's params as one JSON value
+  (`--params '{"name": "x"}'`), not the operation's own flags as the table said
+  (`[--param value ...]`): explain's params class cannot take another operation's flags, and a
+  notebook passes the same dict. `params` is a secret field, so run history keeps it
+  redacted; the history keys are `operation` and `runs_in` (not `runtime`, which would put
+  explains among `runtimes show`'s recent runs). Scopes are the values of the grants' params
+  that complete as `scope`; `reads` are the answered and would-be-answered operations,
+  `children` and `writes` the rest. The answers' reports (a profile's settings) never reach
+  the result. Operation names complete in the shell (`complete="operation"`, no `@last`).
+- **doctor reports each runtime's first problem**, in the order a call or gc meets it, with a
+  command that fixes it: half-removed (`REMOVING`: `remove NAME`, or `gc`); expired (`default`
+  and pipeline runtimes: `reset NAME`, which their next use does anyway; others: `gc
+  --dry-run`, then `gc`, or `reset NAME` to keep it); unused (what `gc` would remove, with its
+  reason: `gc`); broken (`reset NAME`); then, for a ready runtime, its `env_status`: stale
+  (`reset NAME`; its next use syncs or rebuilds it first anyway, as there is no `runtimes
+  sync`) and unpinned packages. A `building` row is no finding: a change runs, or the next
+  call or change finishes it. gc's rules are one class (`GcRules`) and the stale reasons one
+  function (`ensure.behind`), so doctor says what gc and a call would do in the same words.
+- **The store's size** is always in the report (`store_bytes`, `store_size`; none before the
+  first runtime), and a finding (`STORE_LARGE`) only past 2 GiB, so a healthy store does not
+  make `debox doctor` exit 5. A runtime doctor can't check (storage refused `env_status`) is a
+  warning with storage's code and hint; the doctor itself succeeds. It changes nothing and
+  takes no lock, so it may read a runtime a step behind a change that runs; the next doctor
+  sees it.
+- **Unpinned packages get a fix that clears them.** `storage.env_status` no longer counts a
+  package given one exact version as not pinned (it cannot drift), and gives `pin_now`, so the
+  fix is `debox runtimes install NAME --package 'requests==2.32.3'` with the versions installed
+  now (`runtimes show` marks such a package pinned). Before the change the fix could never
+  clear the finding.
+- **What a worker leaves running (POSIX).** The search found no plugin that starts processes
+  (see "What a call started, by OS"): nothing was added for it. The rule stays in the plan for
+  the plugin that first does.
+- **The end-to-end test** (`tests/e2e/test_runtime_e2e.py`, marker `e2e`) shares one home and
+  one runtime per module (`tests/e2e/conftest.py` replaces the root conftest's per-test home).
+  `runtimes fetch echo` is the only network step. Then `UV_OFFLINE=1` is set, as asked,
+  though storage's `ENV_ALLOW` drops it for uv and its installs are `--offline` from the store
+  anyway; what really shuts the network is every proxy (`HTTP_PROXY`, `HTTPS_PROXY`,
+  `ALL_PROXY`, both cases, `NO_PROXY` removed) pointing at a closed port, which uv obeys, so
+  any download fails. `echo.register`, `echo.env` and `echo.token` then run through the real
+  executor, storage, uv and worker. The secret marker travels as `echo.token`'s secret param
+  (a fixture added for it): a profile's secret (`echo.secret`) cannot reach a real runtime
+  yet, as there is no vault module, and the worker refuses a ticket whose answers name a
+  module it does not have (`PLUGIN_NOT_INSTALLED`); revisit with the vault (Phase 5). It takes
+  about 20 s on the Windows machine it was built on: the fetch about 9 s (9 wheels, about 30
+  MB), the first call about 6 s (it builds the venv). CI's e2e job no longer accepts "nothing
+  collected" (exit 5). Locally, the full and affected runs are `-m "not integration and not
+  e2e"`, and `pytest -m e2e` runs on its own.
+
 Operations:
 
 | Operation | Tier | What it does |
@@ -1124,7 +1199,7 @@ Operations:
 | `runtimes.list` | S0 | name, features, status, size (`storage.show --size`: human, and bytes in `--json`), last used |
 | `runtimes.show NAME` | S0 | `runtime.toml`, installed packages and versions, recent runs (the last 10 whose history records `runtime=NAME`, through `runs.list --where`) |
 | `runtimes.plugins` | S0 | the processor catalog: plugins and kits, their features, one-line help |
-| `runtimes.explain OPERATION [--param value ...]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
+| `runtimes.explain OPERATION [--params JSON]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
 | `runtimes.create NAME [--features ...] [--expires-after DAYS]` | S1 | a new runtime, made by hand |
 | `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...] [--expires-after DAYS]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth`; `--expires-after` sets the expiry (`0`: none) |
 | `runtimes.uninstall NAME [FEATURES...] [--kit ...] [--package ...]` | S1 | |
@@ -1133,7 +1208,7 @@ Operations:
 | `runtimes.fetch [FEATURES...] [--kit ...] [--package ...]` | S1 | fill the store ahead of time, for example before going offline |
 | `runtimes.remove NAME [--dry-run]` | S2 | trash a runtime (`debox storage gc` frees the disk). `default` can only be reset (`DEFAULT_RESET_ONLY`). |
 | `runtimes.gc [--dry-run]` | S1 | remove expired runtimes (except `default` and pipeline runtimes, which are rebuilt), `auto-*` runtimes unused for `keep_unused_days`, runtimes of pipelines that no longer exist, runtimes a stopped remove left marked (`REMOVING`), and store wheels no runtime uses |
-| `runtimes.doctor` | S0 | stale, broken or expired runtimes, unpinned packages, store size, unused runtimes, each with its fix |
+| `runtimes.doctor` | S0 | stale, broken, expired, unused or half-removed (`REMOVING`) runtimes, unpinned packages, store size, each with its fix |
 
 - **Artifacts.** Runtimes are registered as artifacts of type `runtime`.
 - **QoL.** Names complete in the shell, `@last` works, and `debox doctor` includes

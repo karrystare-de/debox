@@ -42,10 +42,7 @@ class ExplainParams(Params):
     )
 
 
-MAIN_NOTE = (
-    "{operation} runs in main, in this process: no runtime is made or used for it, and it "
-    "is granted nothing beyond what main's operations may do."
-)
+MAIN_NOTE = "{operation} runs in main, in this process: it uses no runtime, so nothing is planned."
 NOTE = (
     "Planned only: nothing was made, installed, locked or fetched. Names only, never values. "
     "What it would do can change before it runs (another call can install or make a runtime)."

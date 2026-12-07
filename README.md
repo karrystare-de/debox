@@ -246,7 +246,7 @@ with its extras in brackets (`db[oracle]`); a kit (`--kit fixedwidth`) is the to
 feature `toolkit[fixedwidth]`, and until the checkout has that plugin it is `KIT_NOT_READY` (run
 the kit on its own: `uv run --project toolkit kit show fixedwidth`). A plain library
 (`--package`) marks nothing as runnable and is not pinned by the lock: `show` marks it "not
-pinned". A name that is not in the catalog is `FEATURE_UNKNOWN`, with the close names (a kit given
+pinned", unless it names one exact version (`requests==2.32.3`). A name that is not in the catalog is `FEATURE_UNKNOWN`, with the close names (a kit given
 as a feature says `--kit`); `--internal` lists plugins only tests use (echo). A plugin or kit whose
 `pyproject.toml` is broken is left out of the catalog with a `BAD_PROCESSOR` warning; only
 installing that one fails. An unknown runtime is `RUNTIME_NOT_FOUND` (with the close name and the
@@ -384,6 +384,8 @@ uv run debox runtimes remove dev --dry-run  # what would go, and its size
 uv run debox runtimes remove dev            # into the tenant's trash; debox storage gc frees the disk
 uv run debox runtimes gc --dry-run          # what gc would remove, each with why and its size
 uv run debox runtimes gc
+uv run debox runtimes doctor                # what is wrong with them, each with the command that fixes it
+uv run debox runtimes explain runtimes.list # what a call would do, without running it
 ```
 
 - `list`'s `size` is the runtime's folder, its venv included, as `storage.show --size` measures
@@ -443,6 +445,46 @@ uv run debox runtimes gc
   the next gc tries again.
 - Runtime names complete in the shell, and `@last` names the runtime last made or changed:
   `debox runtimes check @last`.
+- `doctor` reports, for each runtime, its first problem and the command that fixes it: one a
+  remove left half done (`RUNTIME_HALF_REMOVED`: `debox runtimes remove NAME`, or `gc`),
+  expired (`RUNTIME_EXPIRED`: `reset NAME` for `default` and pipeline runtimes, which their
+  next use rebuilds anyway; `gc` for the others), unused (`RUNTIME_UNUSED`: what `gc` would
+  remove, with its reason), broken (`RUNTIME_BROKEN`: `reset NAME`), out of date
+  (`RUNTIME_STALE`: `reset NAME`; its next use syncs or rebuilds it first anyway) and packages
+  no lock pins (`RUNTIME_UNPINNED`: `debox runtimes install NAME --package 'requests==2.32.3'`,
+  the versions installed now; a package given one exact version counts as pinned, and `show`
+  marks it so). It also gives the package store's size, a finding (`STORE_LARGE`: `gc
+  --dry-run`, then `gc`) past 2 GiB. It changes nothing and takes no lock. `debox doctor` runs
+  it with the other checks and exits 5 when it finds something. A temp folder a call could not
+  remove is `storage.doctor`'s.
+- `explain OPERATION --params JSON` plans a call as the executor would and works out the
+  runtime it would use by the same rules, without taking a step: nothing is made, installed,
+  rebuilt or locked, no secret is fetched and no write is granted. It names the features, the
+  runtime, what it would install (or where it would stop: `would` starts with `stop:`, and the
+  warning is the error the call would give, with its fix), the `auto-*` runtime an
+  `ENV_CONFLICT` would make instead (`on_conflict`), and the profiles, scopes and operations
+  the call would be allowed. Names only, never values: the params are kept out of its result
+  and of the run history. For the echo test plugin's `echo.register --params '{"name": "x"}'`
+  on a new tenant:
+
+  ```text
+  operation: echo.register
+  runs_in: runtime
+  features: echo
+  runtime: default
+  would: create runtime default with debox only (first runtime call); then install echo into it
+  install: echo
+  on_conflict: auto-092c79e8
+  profiles: none
+  scopes: none
+  reads: none
+  children: none
+  writes: artifacts.register
+  ```
+
+  An operation that runs in main says so (`runs_in: main`); an unknown one suggests the close
+  name (`UNKNOWN_OPERATION`), and bad params are the operation's own `INVALID_PARAMS`, without
+  their values. Operation names complete in the shell.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 
@@ -740,7 +782,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
-| `src/debox/runtimes/` | Runtimes (`runtimes.*`): the processor catalog (`plugins.py`: plugins and kits from the checkout), the runtimes catalog and runtimes made by hand, every change through storage's environment operations; choosing a runtime for a call (`select.py`), making it ready (`ensure.py`) and the runtime locks (`locks.py`) |
+| `src/debox/runtimes/` | Runtimes (`runtimes.*`): the processor catalog (`plugins.py`: plugins and kits from the checkout), the runtimes catalog and runtimes made by hand, every change through storage's environment operations; choosing a runtime for a call (`select.py`), making it ready (`ensure.py`) and the runtime locks (`locks.py`); maintenance (`maintenance.py`), `explain.py` and `doctor.py` |
 | `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`, what a trashed runtime leaves and the store's gc in `envgc.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |
@@ -752,6 +794,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/modules/database/types/postgres/` | PostgreSQL adapter: settings, error diagnosis, connection test, permissions probes, catalog collector and batch reader |
 | `connections/postgres/` | PostgreSQL setup notes, disposable Docker database and fixture SQL |
 | `tests/unit/` | Fast tests with no external services |
+| `tests/e2e/` | End-to-end tests (marker `e2e`): a call through a real runtime; the first run fetches packages |
 | `tests/fixtures/` | Synthetic, version-controlled fixtures |
 | `docs/superpowers/specs/` | Design specs (newest only) |
 | `docs/superpowers/plans/` | Implementation plans (newest only) |

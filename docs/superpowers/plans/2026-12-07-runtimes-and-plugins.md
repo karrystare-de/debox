@@ -1033,17 +1033,18 @@ lock folder, `temp/runtimes/NAME/`.
     They come from the run history through the `runs` module (a filter on a history key, added
     to `runs.list` if it has none), never by reading `runs.sqlite`.
   - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
-  - **Revisit when a plugin starts processes:** on POSIX a process the worker leaves running
-    after a normal exit survives the call (the spec, "What a call started, by OS"). When a
-    plugin starts one, `doctor` or `explain` says so for its operations, or the executor ends
-    the worker's group after a normal exit too, in a way macOS supports (no `os.waitid`).
+  - **Rule for the first plugin that starts processes** (none does: Task 16b searched
+    `plugins/` and found none): on POSIX a process the worker leaves running after a normal
+    exit survives the call (the spec, "What a call started, by OS"). That plugin's own task
+    owns the change: `doctor` or `explain` says so for its operations, or the executor ends the
+    worker's group after a normal exit too, in a way macOS supports (no `os.waitid`).
   - **The end-to-end test:**
     - `runtimes.fetch echo` (the only network step);
     - then, with `UV_OFFLINE=1`, an `echo.register` call through a real runtime;
     - it checks the result, the run history, the applied effect, that `echo.env` sees no
       `DEBOX_*`, and that no file under `DEBOX_HOME` holds the ticket's secret marker.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_explain_shows_names_never_values`.
   - `test_reset_restarts_expiry`.
   - `test_default_cannot_be_removed`.
@@ -1054,7 +1055,7 @@ lock folder, `temp/runtimes/NAME/`.
   - `test_show_lists_recent_runs_of_that_runtime_only`: runs recorded with another
     `runtime`, or none, are left out.
   - The e2e test.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q` and
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes -q` and
   `uv run pytest -m e2e`, then commit `Add runtime maintenance, explain, doctor and the e2e
   test`.
 - [ ] Step 6: Open **PR 4.5**. Update the runtimes spec if the build changed anything it says.
@@ -1078,10 +1079,19 @@ KEY=true|false`, and the shared `runtimes/common.py` and `storage/envgc.py`. Fix
 row marked `REMOVING` is refused by calls, `check`, `test`, changes and `create`
 (`RUNTIME_BEING_REMOVED`), gc finishes it ("a remove that did not finish"), and the remove
 note's commands keep the runtime's expiry (`--expires-after`).
-*16b owes*: `runtimes.explain` (`test_explain_shows_names_never_values`), `runtimes.doctor`
-(`test_doctor_reports_with_fixes`, in `debox doctor`), the POSIX revisit of what a worker leaves
-running, `tests/e2e/test_runtime_e2e.py`, removing the CI `|| [ $? -eq 5 ]`,
-`test_affected_core_change_runs_all`'s `exists=`, and ticking this task's boxes.
+*16b landed*: `runtimes.explain` (`explain.py`: `explain_plan` in `debox.runtime.calls`, the
+explain planner's `Plan.would_ask`, `would_defer` and `profiles`, and `ensure.foresee`, which
+works the runtime out by `ensure_runtime`'s rules without taking a step; `--params JSON`;
+operation names complete), `runtimes.doctor` (`doctor.py`, run by `debox doctor`; gc's rules
+shared as `GcRules`, the stale reasons as `ensure.behind`; storage's `env_status` counts one
+exact version as pinned and gives `pin_now`), the POSIX check (no plugin starts processes, so
+nothing was added; the rule above stays), the `echo.token` fixture (a secret param) and
+`tests/e2e/test_runtime_e2e.py` (about 20 s; `fetch` is its only network step). CI's e2e job
+no longer accepts exit 5, `test_affected_core_change_runs_all` passes `exists=`, and the local
+check lines run `-m "not integration and not e2e"`, with `pytest -m e2e` on its own. Its tests
+are `test_explain.py` (with `test_explain_shows_names_never_values`), `test_doctor.py` (with
+`test_doctor_reports_with_fixes`), the planner's and storage's new cases, and the e2e test.
+The decisions are in the spec, "Settled when it was built (Task 16b)".
 
 ---
 
