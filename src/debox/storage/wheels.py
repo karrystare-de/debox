@@ -94,6 +94,20 @@ def _requirement(text: str) -> Requirement:
     return Requirement(normal(name[0] if name else spec), spec, version, hashes)
 
 
+def either(a: Requirement, b: Requirement) -> Requirement:
+    """One pin from two exports that pin the same version (debox and a plugin): it applies
+    where either applies, with the hashes of both. No marker on one side: none at all."""
+    base, _, mark_a = (s.strip() for s in a.spec.partition(";"))
+    mark_b = b.spec.partition(";")[2].strip()
+    if not mark_a or not mark_b:
+        spec = base
+    elif mark_a == mark_b:
+        spec = a.spec
+    else:
+        spec = f"{base} ; ({mark_a}) or ({mark_b})"
+    return replace(a, spec=spec, hashes=tuple(sorted({*a.hashes, *b.hashes})))
+
+
 def requirements_text(reqs: Iterable[Requirement], *, hashes: bool = True) -> str:
     lines = [
         " \\\n    ".join([r.spec, *(f"--hash=sha256:{h}" for h in r.hashes if hashes)])
@@ -436,8 +450,7 @@ class Fetch:
                 raise self.fail(res, "export")
             for r in read_requirements(out):
                 had = pins.get(r.key)
-                hashes = sorted({*r.hashes, *(had.hashes if had else ())})
-                pins[r.key] = replace(r, hashes=tuple(hashes))
+                pins[r.key] = r if had is None else either(had, r)
         return list(pins.values())
 
     def compile(self, label: str, lines: Sequence[str], *, online_first: bool) -> list[Requirement]:

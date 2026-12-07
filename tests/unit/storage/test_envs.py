@@ -140,9 +140,11 @@ class FakeUv:
 
     def _export(self, c: Call) -> None:
         lines = []
-        for name in self.pins[c.opt("--package")]:
+        for pin in self.pins[c.opt("--package")]:  # a name, with its marker: "x ; marker"
+            name, _, marker = (s.strip() for s in pin.partition(";"))
             version = self.index[name]
-            lines.append(f"{name}=={version} \\\n    --hash=sha256:{digest(name, version)}")
+            spec = f"{name}=={version}" + (f" ; {marker}" if marker else "")
+            lines.append(f"{spec} \\\n    --hash=sha256:{digest(name, version)}")
         Path(c.opt("-o")).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def _pip_compile(self, c: Call) -> UvResult | None:
@@ -1189,6 +1191,26 @@ def test_env_test_refuses_a_stale_runtime(d, uv, how):
     assert "debox runtimes reset dev" in e.hint
     assert (ECHO_TOML if how == "plugin_hashes" else "elsewhere") in e.message
     assert uv.cmds()[calls:] == []  # refused before anything ran
+
+
+def test_two_exports_pinning_one_package_merge_their_markers(d, uv):
+    """debox and a plugin both pin a package: it applies where either export says so."""
+    nt = "hatchling ; os_name == 'nt'"  # the same marker on both sides
+    uv.pins = {
+        "debox": ["pyarrow ; sys_platform == 'win32'", "requests ; python_version >= '3.12'", nt],
+        "debox-echo": ["pyarrow ; sys_platform == 'linux'", "requests", nt],
+    }
+    compiled: list[str] = []
+    uv.hooks["pip compile"] = lambda c: compiled.append(Path(c.args[2]).read_text("utf-8"))
+    make_envs(d)
+    got = ok(rt(d, "env_fetch", store=STORE, features=["echo"]))
+    merged = [
+        "hatchling==1.27.0 ; os_name == 'nt'",
+        "pyarrow==26.0.1 ; (sys_platform == 'win32') or (sys_platform == 'linux')",
+        "requests==2.32.3",  # one side has no marker: it applies everywhere
+    ]
+    assert got["pins"] == merged
+    assert sorted(compiled[0].splitlines()) == merged  # what is resolved for this system
 
 
 @pytest.mark.parametrize("cmd", ["pip compile", "run"])
