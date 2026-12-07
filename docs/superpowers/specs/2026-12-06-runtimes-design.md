@@ -1055,8 +1055,9 @@ completion):
   to remove. So `ensure` (the plan's runtime, a pipeline's own, an `auto-*` target after
   `ENV_CONFLICT`: before the change lock and again under it), `check` and `test` (before the
   use lock and again under it), every change (`RuntimeChanges.change`: `reset`, `install`,
-  `uninstall`) and `create` refuse it with `RUNTIME_BEING_REMOVED` ("runtime X was being
-  removed", hint "Finish it: debox runtimes remove X", which adds that gc finishes it too)
+  `uninstall`) and `create` refuse it with `RUNTIME_BEING_REMOVED` ("runtime X is being
+  removed, or a remove of it stopped part-way", hint "If a remove is running, wait for it;
+  otherwise finish it: debox runtimes remove X", which adds that gc finishes it too)
   and leave the row as it is. A runtime
   `select` chose that was marked since gives way to `default`, as one that no longer fits
   does. Last, with the change lock released, the lock folder goes

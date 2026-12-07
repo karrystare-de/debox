@@ -627,8 +627,11 @@ def stop_a_remove(d, storage, name: str, *, trashed: bool) -> None:
 
 
 def being_removed(e, name: str) -> None:
-    assert (e.code, e.message) == ("RUNTIME_BEING_REMOVED", f"runtime {name} was being removed")
-    assert f"Finish it: debox runtimes remove {name}" in e.hint
+    assert (e.code, e.message) == (
+        "RUNTIME_BEING_REMOVED",
+        f"runtime {name} is being removed, or a remove of it stopped part-way",
+    )
+    assert f"wait for it; otherwise finish it: debox runtimes remove {name}" in e.hint
     assert (row(name).status, row(name).last_error_code) == ("broken", "REMOVING")
 
 

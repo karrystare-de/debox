@@ -87,8 +87,9 @@ def not_being_removed(row: RuntimeRow) -> RuntimeRow:
     raise DeboxError(
         ErrorCategory.CONFLICT,
         "RUNTIME_BEING_REMOVED",
-        f"runtime {row.name} was being removed",
-        f"Finish it: debox runtimes remove {row.name} (debox runtimes gc finishes it too)",
+        f"runtime {row.name} is being removed, or a remove of it stopped part-way",
+        "If a remove is running, wait for it; otherwise finish it: "
+        f"debox runtimes remove {row.name} (debox runtimes gc finishes it too)",
     )
 
 

@@ -117,5 +117,5 @@ def test_debox_doctor_includes_the_runtimes_findings(acme, capsys):
     code, out, _ = run(capsys, "doctor")
     assert code == 5, out  # exits like the other checks when it finds something
     assert "runtimes.doctor: found" in out and "RUNTIME_HALF_REMOVED" in out
-    assert "hint: Finish it: debox runtimes remove dev" in out
+    assert "otherwise finish it: debox runtimes remove dev" in out
     assert "4 checks, 1 with findings" in out

@@ -80,8 +80,11 @@ class Doctor(GcRules, Runtimes):
         """What is wrong with runtime `row`: its first problem, as a call or gc meets it."""
         name = row.name
         if row.last_error_code == REMOVING:  # calls refuse it until a remove finishes it
-            why = "a remove stopped part-way, so calls refuse it"
-            fix = f"Finish it: debox runtimes remove {name} (or: debox runtimes gc)"
+            why = "a remove is running or stopped part-way, so calls refuse it"
+            fix = (
+                "If a remove is running, wait for it; otherwise finish it: "
+                f"debox runtimes remove {name} (or: debox runtimes gc)"
+            )
             return [Finding(name, "RUNTIME_HALF_REMOVED", why, fix)]
         gone = self.why(row, now)  # gc's reason to remove it
         if expired(row, now):
