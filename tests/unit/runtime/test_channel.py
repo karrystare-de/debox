@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import io
 import struct
+import subprocess
+import threading
+import time
 
 import pytest
 
@@ -63,15 +66,49 @@ class Broken(io.RawIOBase):
 
 
 class FakeProcess:
-    def __init__(self, out: bytes = b"", code: int = 0, stdin=None) -> None:
+    """A worker that has exited with `code` (or, with `runs_on`, one that runs on until it is
+    killed), its output `out`."""
+
+    def __init__(self, out: bytes = b"", code: int = 0, stdin=None, runs_on: bool = False):
         self.stdin = Pipe() if stdin is None else stdin
         self.stdout = io.BytesIO(out)
         self.code = code
         self.waited = False
+        self.killed = threading.Event()
+        self.runs_on = runs_on
 
     def wait(self, timeout: float | None = None) -> int:
         self.waited = True
-        return self.code
+        if self.runs_on and not self.killed.wait(timeout):
+            raise subprocess.TimeoutExpired("worker", timeout or 0)
+        return -9 if self.runs_on else self.code
+
+    def poll(self) -> int | None:
+        if self.runs_on and not self.killed.is_set():
+            return None
+        return -9 if self.runs_on else self.code
+
+    def kill(self) -> None:
+        self.killed.set()
+
+
+class Endless(io.RawIOBase):
+    """A stdout that holds its result frame, then neither ends nor sends more until the
+    worker is killed (something the call started keeps the pipe open)."""
+
+    def __init__(self, first: bytes, process: FakeProcess) -> None:
+        self.first = io.BytesIO(first)
+        self.process = process
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        got = self.first.readinto(buffer)
+        if got:
+            return got
+        self.process.killed.wait(30)
+        return 0
 
 
 # -- frames --------------------------------------------------------------------------------
@@ -220,6 +257,62 @@ def test_exit_without_result_is_runtime_crashed():
     assert e.value.code == "RUNTIME_CRASHED"
     assert "exited with code 3" in e.value.message
     assert e.value.hint == CRASH_HINT
+
+
+def test_a_corrupt_frame_kills_the_worker_still_running():
+    process = FakeProcess(b"hello world!", runs_on=True)
+    channel = WorkerChannel(process, exit_wait_s=5)
+    channel.send_ticket(ticket())
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert e.value.code == "CHANNEL_CORRUPT"
+    assert process.killed.is_set() and process.waited  # killed and reaped, not left running
+
+
+def test_a_worker_that_does_not_exit_after_its_result_is_killed():
+    process = FakeProcess(frames(("result", result().to_bytes())), runs_on=True)
+    channel = WorkerChannel(process, runtime="default", exit_wait_s=0.2)
+    channel.send_ticket(ticket())
+    started = time.monotonic()
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert time.monotonic() - started < 5
+    assert e.value.code == "WORKER_NOT_EXITED" and "0.2 s" in e.value.message
+    assert "run the call again" in e.value.hint.lower() and "default" in e.value.hint
+    assert process.killed.is_set()
+
+
+def test_output_that_never_ends_after_the_result_is_bounded():
+    process = FakeProcess(runs_on=True)
+    process.stdout = io.BufferedReader(Endless(frames(("result", result().to_bytes())), process))
+    channel = WorkerChannel(process, exit_wait_s=0.2)
+    channel.send_ticket(ticket())
+    started = time.monotonic()
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert time.monotonic() - started < 5
+    assert e.value.code == "WORKER_NOT_EXITED"
+    assert process.killed.is_set() and process.stdout.closed
+
+
+def test_a_worker_whose_output_ended_but_runs_on_is_killed_as_crashed():
+    process = FakeProcess(runs_on=True)
+    channel = WorkerChannel(process, exit_wait_s=0.2)
+    channel.send_ticket(ticket())
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert e.value.code == "RUNTIME_CRASHED" and process.killed.is_set()
+    assert "exited with code -9" in e.value.message
+
+
+def test_the_exit_wait_defaults_to_the_modules_bound(monkeypatch):
+    monkeypatch.setattr(channel_module, "EXIT_WAIT_S", 0.2)
+    process = FakeProcess(frames(("result", result().to_bytes())), runs_on=True)
+    channel = WorkerChannel(process)
+    channel.send_ticket(ticket())
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert e.value.code == "WORKER_NOT_EXITED"
 
 
 def test_crash_hint_names_the_runtime_when_known():

@@ -15,6 +15,12 @@ one final result and exits. `WorkerChannel` is main's end: it refuses a result f
 ticket or a second one (TICKET_MISMATCH), and a worker that exits or dies before its result
 is RUNTIME_CRASHED. Frames are never logged: a ticket carries secrets.
 
+Main never waits on a worker without a bound. After its result, the worker has `EXIT_WAIT_S`
+to end its output and exit; one that does not is killed and its result dropped
+(WORKER_NOT_EXITED). A worker whose output ended without a result gets as long to exit before
+it is killed. When `receive` fails (a corrupt frame, a mismatch) the worker is killed and
+reaped too: it may still be running.
+
 A payload over `MAX_FRAME` is refused both ways, when it is written and when it is read
 (FRAME_TOO_LARGE; a read one is a corrupt length). The worker checks its result first
 (`check_frame_size`): one over the limit goes back as a failed result carrying that error
@@ -25,6 +31,9 @@ from __future__ import annotations
 
 import contextlib
 import struct
+import subprocess
+import threading
+import time
 from typing import IO, Literal, Protocol
 
 from debox.contracts import BatchMessage, BatchRequest, RuntimeResult, Ticket
@@ -32,6 +41,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 
 FrameKind = Literal["ticket", "request", "batch", "result"]
 MAX_FRAME = 64 * 1024 * 1024  # a report this large belongs in a value file
+EXIT_WAIT_S = 30.0  # how long a worker may take to end its output and exit, once it should
 _DRAIN_CHUNK = 64 * 1024
 _RESULT_HINT = "Return large data as the call's value (an Arrow table), not in its report."
 _TICKET_HINT = (
@@ -73,21 +83,35 @@ def read_frame(stream: IO[bytes], *, runtime: str | None = None) -> tuple[str, b
 
 
 class WorkerProcess(Protocol):
-    """What the channel needs of a worker process (`subprocess.Popen` has it)."""
+    """What the channel needs of a worker process (`subprocess.Popen` has it). `wait` raises
+    `subprocess.TimeoutExpired` when `timeout` passes first; `kill` is harmless once the
+    process has exited."""
 
     stdin: IO[bytes] | None
     stdout: IO[bytes] | None
 
     def wait(self, timeout: float | None = None) -> int: ...
 
+    def poll(self) -> int | None: ...
+
+    def kill(self) -> None: ...
+
 
 class WorkerChannel:
     """Main's end of one worker's channel, for one ticket. `runtime` names the runtime the
-    worker runs in, for the hint when it crashes."""
+    worker runs in, for the hint when it crashes. `exit_wait_s` bounds each wait for the
+    worker to end (default `EXIT_WAIT_S`, read when the wait starts)."""
 
-    def __init__(self, process: WorkerProcess, *, runtime: str | None = None) -> None:
+    def __init__(
+        self,
+        process: WorkerProcess,
+        *,
+        runtime: str | None = None,
+        exit_wait_s: float | None = None,
+    ) -> None:
         self._process = process
         self._runtime = runtime
+        self._exit_wait_s = exit_wait_s
         self._ticket_id: str | None = None
         self._done = False  # the final result arrived: the channel serves nothing more
         self._cursor_done = False  # the cursor's last batch arrived: only its result is left
@@ -139,6 +163,15 @@ class WorkerChannel:
         return self._read()
 
     def _read(self) -> BatchMessage | RuntimeResult:
+        """The next message; on any failure the worker is killed and reaped (it may be
+        running still: a corrupt frame, a mismatch)."""
+        try:
+            return self._next()
+        except DeboxError:
+            self._stop()
+            raise
+
+    def _next(self) -> BatchMessage | RuntimeResult:
         try:
             kind, payload = read_frame(self._stdout(), runtime=self._runtime)
         except EOFError:
@@ -153,19 +186,21 @@ class WorkerChannel:
         try:
             result = RuntimeResult.from_bytes(payload)
         finally:  # reap the worker even when its result is unreadable
-            extra = self._finish()
+            ended = self._finish()
         if result.ticket_id != self._ticket_id:
             raise _mismatch(
                 f"the worker sent a result for ticket {result.ticket_id}, but it was given "
                 f"ticket {self._ticket_id}",
                 self._runtime,
             )
-        if extra:
+        if ended == "more":
             raise _mismatch(
                 f"the worker sent more after its result for ticket {self._ticket_id}; main "
                 "accepts one result per ticket",
                 self._runtime,
             )
+        if ended == "stuck":
+            raise _not_exited(self._ticket_id, self._runtime, self._wait_s())
         return result
 
     def _send(self, kind: FrameKind, payload: bytes) -> None:
@@ -183,29 +218,58 @@ class WorkerChannel:
             raise _no_pipe("stdout")
         return stdout
 
-    def _finish(self) -> bool:
-        """After the result: whether anything followed it, once the worker has exited."""
+    def _finish(self) -> Literal["more", "stuck"] | None:
+        """After the result: end the worker. "more" when anything followed the result,
+        "stuck" when it did not end its output and exit within the wait (it was killed)."""
         stdin = self._process.stdin
         if stdin is not None:  # first: a worker may wait for it to close before it exits
             with contextlib.suppress(OSError):  # already broken: the worker is gone
                 stdin.close()
-        stdout = self._stdout()
-        extra = False
-        while stdout.read(_DRAIN_CHUNK):  # discarded, never held in memory
-            extra = True
-        with contextlib.suppress(OSError):
-            stdout.close()
-        self._process.wait()
-        return extra
+        wait_s = self._wait_s()
+        deadline = time.monotonic() + wait_s
+        drain = _Drain(self._stdout())
+        drain.start()
+        drain.join(wait_s)
+        exited = not drain.is_alive()
+        if exited:
+            try:
+                self._process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                exited = False
+        if not exited:
+            self._stop()  # its output ends with it
+            drain.join(wait_s)
+        if not drain.is_alive():  # never close a stream another thread still reads
+            with contextlib.suppress(OSError):
+                drain.stream.close()
+        if drain.more:
+            return "more"
+        return None if exited else "stuck"
 
     def _crashed(self) -> DeboxError:
-        code = self._process.wait()
+        """Its output ended without a result: it gets the exit wait, then it is killed."""
+        try:
+            code: int | None = self._process.wait(timeout=self._wait_s())
+        except subprocess.TimeoutExpired:
+            code = self._stop()
         return DeboxError(
             ErrorCategory.EXTERNAL,
             "RUNTIME_CRASHED",
             f"the runtime's worker exited with code {code} before it sent a result",
             check_hint(self._runtime),
         )
+
+    def _stop(self) -> int | None:
+        """Kill the worker (harmless once it exited) and reap it within the exit wait; its
+        exit code, or None if even that did not end it."""
+        self._process.kill()
+        try:
+            return self._process.wait(timeout=self._wait_s())
+        except subprocess.TimeoutExpired:
+            return None
+
+    def _wait_s(self) -> float:
+        return EXIT_WAIT_S if self._exit_wait_s is None else self._exit_wait_s
 
     def _check_open(self) -> None:
         if self._done:
@@ -215,6 +279,32 @@ class WorkerChannel:
                 f"the worker for ticket {self._ticket_id} already sent its final result",
                 "A worker serves one ticket and exits after its result: start a new one.",
             )
+
+
+class _Drain(threading.Thread):
+    """Reads a worker's output to its end in chunks, discarded, never held in memory (on a
+    thread, so main waits for it with a bound). `more` when there was any."""
+
+    def __init__(self, stream: IO[bytes]) -> None:
+        super().__init__(name="debox-worker-drain", daemon=True)
+        self.stream = stream
+        self.more = False
+
+    def run(self) -> None:
+        with contextlib.suppress(OSError, ValueError):  # closed under it: the worker is gone
+            while self.stream.read(_DRAIN_CHUNK):
+                self.more = True
+
+
+def _not_exited(ticket_id: str | None, runtime: str | None, wait_s: float) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.EXTERNAL,
+        "WORKER_NOT_EXITED",
+        f"the worker for ticket {ticket_id} sent its result but did not exit within "
+        f"{wait_s:g} s, so main stopped it",
+        "Its result was dropped and nothing it asked for was applied: run the call again. "
+        "If it repeats, something the call starts keeps running after it: " + check_hint(runtime),
+    )
 
 
 def check_hint(runtime: str | None) -> str:
