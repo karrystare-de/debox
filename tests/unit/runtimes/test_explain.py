@@ -506,13 +506,29 @@ def test_explain_in_the_cli_never_names_a_word_after_a_misspelled_flag(cli, word
 
 
 @pytest.mark.parametrize(
+    "words",
+    [
+        ["runtimes.remove", "dev", f"--dry-run={PASSWORD}"],
+        ["runtimes.install", "dev", f"--e={PASSWORD}"],
+    ],
+)
+def test_explain_in_the_cli_never_echoes_a_value_after_an_equals_sign(cli, words):
+    for json_ in ([], ["--json"]):
+        code, out, err = cli("runtimes", "explain", *words, *json_)
+        said = out + err
+        assert code == 2 and PASSWORD.lower() not in said.lower(), said
+        assert ("`--dry-run` takes no value" in said) or ("ambiguous option: --e " in said)
+    assert home_holds(PASSWORD) == []
+
+
+@pytest.mark.parametrize(
     "words, says",
     [
         (["fakeload.load", "--tables"], "argument --tables: expected one argument"),
         (["fakeload.load", "--tables", "a", "--limit", "-x"], "--limit: expected one argument"),
         (["runtimes.install", "dev", "--package"], "argument --package: expected one argument"),
         (["runtimes.install", "dev", "--expires-after", "-x"], "expected one argument"),
-        (["runtimes.remove", "dev", "--dry-run=x"], "ignored explicit argument"),
+        (["runtimes.remove", "dev", "--dry-run=x"], "`--dry-run` takes no value"),
     ],
 )
 def test_explain_in_the_cli_reports_what_the_operations_parser_refuses(cli, words, says):

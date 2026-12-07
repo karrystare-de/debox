@@ -53,10 +53,21 @@ class Parser(argparse.ArgumentParser):
     def error(self, message: str):  # argparse would print usage; we print a fix instead
         hint = f"Run: {self.prog} --help"
         m = re.search(r"invalid choice: '([^']*)' \(choose from (.*)\)", message)
-        if m:
+        if m and not message.startswith("argument -"):  # a sub-command: its name is no value
             near = difflib.get_close_matches(m[1], re.findall(r"[\w.-]+", m[2]), n=1)
             hint = (f"Did you mean `{near[0]}`? " if near else "") + hint
-        raise ArgError(message, hint)
+        raise ArgError(_without_values(message), hint)
+
+
+def _without_values(message: str) -> str:
+    """argparse's message without what the user typed as a flag's value (a password may be
+    there): the text after `=`, and an option's invalid choice. A sub-command's choice stays."""
+    ignored = re.match(r"argument (-[^:]*): ignored explicit argument ", message, re.DOTALL)
+    if ignored:  # `--dry-run/--no-dry-run` -> the long flag, `--dry-run`
+        names = ignored[1].split("/")
+        return f"`{next((n for n in names if n.startswith('--')), names[0])}` takes no value"
+    message = re.sub(r"(ambiguous option: [^=\s]+)=\S*", r"\1", message)
+    return re.sub(r"^(argument -[^:]*: invalid choice):? '[^']*'", r"\1", message)
 
 
 # Flags an operation used to take, with what to pass now: (operation, old flag) -> new flag.

@@ -341,6 +341,8 @@ def test_unknown_flag_suggests_closest(capsys, acme, dummy):
         ["install", "dev", "--pakage", "-UNKNOWN-S3CRET-7"],
         ["install", "dev", "-UNKNOWN-S3CRET-7"],
         ["list", "UNKNOWN-S3CRET-7"],
+        ["remove", "dev", "--dry-run=UNKNOWN-S3CRET-7"],
+        ["create", "dev", "--e=UNKNOWN-S3CRET-7"],
     ],
 )
 def test_unknown_words_are_never_echoed_only_a_flag_is_named(capsys, acme, words):
@@ -352,6 +354,28 @@ def test_unknown_words_are_never_echoed_only_a_flag_is_named(capsys, acme, words
         if "--pakage" in words[2:3] or words[2:3] == ["--pakage=UNKNOWN-S3CRET-7"]:
             assert "`--pakage`" in said and "Did you mean `--package`?" in said
         assert f"debox runtimes {words[0]} --help" in said
+        if "--dry-run=UNKNOWN-S3CRET-7" in words:
+            assert "`--dry-run` takes no value" in said
+        if "--e=UNKNOWN-S3CRET-7" in words:
+            assert "ambiguous option: --e could match" in said
+
+
+def test_an_options_invalid_choice_never_echoes_its_value():
+    # no operation flag has argparse choices today; the parser still holds the line
+    from debox.cli.main import ArgError, Parser
+
+    parser = Parser(prog="debox x")
+    parser.add_argument("--mode", choices=["fast", "slow"])
+    parser.add_argument("word", nargs="?")
+    sub = parser.add_subparsers(dest="cmd")
+    sub.add_parser("create")
+    with pytest.raises(ArgError) as err:
+        parser.parse_args(["--mode", "UNKNOWN-S3CRET-7"])
+    assert "UNKNOWN-S3CRET-7" not in err.value.message + err.value.hint
+    assert "argument --mode: invalid choice" in err.value.message and "fast" in err.value.message
+    with pytest.raises(ArgError) as err:  # a sub-command keeps its name for the close match
+        parser.parse_args(["creat"])
+    assert "Did you mean `create`?" in err.value.hint
 
 
 def test_plain_shows_empty_containers_as_none():
