@@ -54,11 +54,12 @@ the cursor closes (a runtime with an open cursor is busy):
   cursor closes (`TempScopes.batch`).
 - A worker that dies closes the cursor FAILED (RUNTIME_CRASHED, whose hint says where its
   stderr went). Ctrl-C during a step kills the worker, frees the runtime, discards the scope
-  and drops the cursor without its effects; the KeyboardInterrupt goes on. Main waits for a
-  cursor's lock in short steps too (`_taken`), so Ctrl-C is felt while the idle watch holds
-  it.
+  and drops the cursor without its effects; the KeyboardInterrupt goes on. Main tries for a
+  cursor's lock between short sleeps (`_taken`), so Ctrl-C is felt while the idle watch holds
+  it, and never with the lock just taken.
 - `close()` abandons what main's Dispatcher left open (it closes its cursors first): the
-  worker is stopped, the runtime freed, the effects dropped, and nothing raises.
+  worker is stopped, the runtime freed, the effects dropped, and nothing raises or hangs (a
+  cursor's lock is waited for at most `JOIN_S`).
 
 The idle watch. Each open cursor has one thread that sleeps until its deadline: its last
 request plus `cursor_idle_s` (the runtimes config). A step moves the deadline when it starts
@@ -105,6 +106,7 @@ from debox.runtime.dispatcher import unexpected
 from debox.runtime.executor import cursor_not_found
 from debox.runtime.fetch import opens_cursor
 from debox.runtime.ticketrun import fail_result
+from debox.runtimes import process
 from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.ensure import Ready, ensure_runtime
 from debox.runtimes.process import POLL_S, Worker
@@ -274,7 +276,7 @@ class RuntimeExecutor:
         record = self._cursors.get(cursor_id)
         if record is None:
             raise cursor_not_found(cursor_id)
-        with _taken(record.lock):  # in short steps, so Ctrl-C is felt while it waits
+        with _taken(record.lock):  # tried between sleeps, so Ctrl-C is felt while it waits
             if record.ended.is_set():  # closed meanwhile (another step took it, or `close`)
                 raise cursor_not_found(cursor_id)
             record.last_request = time.monotonic()  # a request: the idle deadline moves
@@ -382,11 +384,21 @@ class RuntimeExecutor:
 
     def _abandon(self, record: _OpenCursor) -> None:
         """Drop a cursor main left open. Its worker is killed first, so a step or the idle watch
-        that waits on it ends and lets go of the cursor's lock."""
+        that waits on it ends and lets go of the cursor's lock. The wait for the lock is
+        bounded: a thread that was interrupted holding it never lets it go, and closing must
+        not hang, so past the bound the cursor is dropped without it."""
         try:
             record.worker.channel.stop()
         finally:
-            with _taken(record.lock):
+            limit = process.JOIN_S
+            with _taken(record.lock, limit) as taken:
+                if not taken:
+                    log.warning(
+                        "abandoned cursor %s: its lock was still held after %g s; dropped "
+                        "without it",
+                        record.cursor_id,
+                        limit,
+                    )
                 self._drop(record)
 
     # -- the idle watch ----------------------------------------------------------------
@@ -454,15 +466,21 @@ class RuntimeExecutor:
 
 
 @contextlib.contextmanager
-def _taken(lock: threading.Lock) -> Iterator[None]:
-    """`lock`, waited for in short steps: on Windows main's thread cannot be interrupted by
-    Ctrl-C in a blocking acquire, only between short ones."""
-    while not lock.acquire(timeout=POLL_S):
-        pass
+def _taken(lock: threading.Lock, limit: float | None = None) -> Iterator[bool]:
+    """`lock`, tried between short sleeps; whether it was taken (always, unless `limit`
+    seconds passed first). On Windows Ctrl-C is not felt while main waits for a lock, only as
+    the wait returns: a wait that got the lock would raise with it held and nobody to let it
+    go. A try does not wait, and Ctrl-C is felt in the sleep between tries, the lock not ours."""
+    deadline = None if limit is None else time.monotonic() + limit
+    taken = lock.acquire(blocking=False)
+    while not taken and (deadline is None or time.monotonic() < deadline):
+        time.sleep(POLL_S)
+        taken = lock.acquire(blocking=False)
     try:
-        yield
+        yield taken
     finally:
-        lock.release()
+        if taken:
+            lock.release()
 
 
 def _applied(

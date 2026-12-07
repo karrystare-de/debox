@@ -32,6 +32,7 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
 from debox.api import Cursor, OperationError
 from debox.contracts import Status
 from debox.runtime import channel as channel_module
+from debox.runtimes import process as process_module
 from debox.runtimes.configs import RuntimesConfig
 from debox.storage import procs, scopes
 from debox.worker import __main__ as worker_main
@@ -229,8 +230,9 @@ def test_ctrl_c_during_a_batch_kills_the_worker_and_cancels_the_run(d, spawns):
 
 class InterruptedWait:
     """A cursor's lock that another thread holds, with Ctrl-C pressed while main waits for
-    it. On Windows a wait without a bound cannot be interrupted, so it is refused here (it
-    would hang this test)."""
+    it. On Windows Ctrl-C is raised only as a wait for a lock returns, so a wait that got the
+    lock would raise with the lock held and nobody to let it go: main may only try for it,
+    and any wait is refused here."""
 
     def __init__(self, lock: threading.Lock) -> None:
         self.lock = lock
@@ -239,9 +241,9 @@ class InterruptedWait:
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
         self.waits += 1
         if self.waits > 1:
-            raise KeyboardInterrupt  # Ctrl-C, felt between two short waits
-        if blocking and timeout < 0:
-            raise AssertionError("main waited for the cursor's lock without a bound")
+            raise KeyboardInterrupt  # Ctrl-C, felt between two tries
+        if blocking:
+            raise AssertionError("main waited for the cursor's lock instead of trying for it")
         return self.lock.acquire(blocking, timeout)
 
     def release(self) -> None:
@@ -391,6 +393,35 @@ def test_closing_the_executor_raises_nothing_when_a_worker_will_not_stop(
     record.worker.stop()
     (proc,) = spawns.started
     assert proc.gone  # killed, reaped, and main's ends of its pipes closed
+
+
+def test_closing_the_executor_does_not_wait_for_ever_for_a_cursor_lock_nobody_holds(
+    d, spawns, monkeypatch, caplog
+):
+    """A cursor's lock still held by a thread that is gone (one Ctrl-C hit the instant it
+    got the lock, say) does not hang closing: the wait for it is bounded, and the cursor is
+    dropped without it."""
+    monkeypatch.setattr(process_module, "JOIN_S", 0.2)
+    cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2))["cursor"]
+    record = open_record(d, cursor)
+    gone = threading.Thread(target=record.lock.acquire)
+    gone.start()
+    gone.join(10)
+    assert record.lock.locked()  # and nobody will let it go
+    closing = threading.Thread(target=d._executor.close, daemon=True)
+    closing.start()
+    try:
+        closing.join(10)
+        assert not closing.is_alive()
+    finally:
+        if closing.is_alive():  # hung: let it end, so the session can close after the test
+            record.lock.release()
+            closing.join(10)
+    (proc,) = spawns.started
+    assert proc.gone
+    free("default")
+    assert "still held" in caplog.text and cursor in caplog.text
+    assert d.next_batch(cursor).status is Status.FAILED  # the cursor is gone
 
 
 # -- the idle timer -------------------------------------------------------------------------------
