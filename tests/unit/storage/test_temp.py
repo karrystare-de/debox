@@ -789,3 +789,15 @@ def test_lock_that_cannot_be_opened_is_hinted(d, monkeypatch):
         res = by(d, "runtimes", "storage.temp_create", purpose="p", session=d.session_id)
         e = err(res, "TEMP_LOCK_FAILED")
         assert "PermissionError" in e.message and str(acme()) not in e.message
+
+
+def test_show_has_temp_fields_for_temp_scopes_only(d):
+    ok(d.dispatch("storage.create", scope="work"))
+    folder = ok(d.dispatch("storage.show", scope="work"))
+    temp_only = {"made_for", "session_id", "discard_failed", "discard_problem"}
+    assert not temp_only & set(folder)
+    listed = ok(d.dispatch("storage.list"))["scopes"]
+    assert not any(temp_only & set(r) for r in listed)
+    made = make(d)
+    shown = ok(d.dispatch("storage.show", scope=made["scope"]))
+    assert temp_only <= set(shown)

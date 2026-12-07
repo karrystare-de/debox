@@ -104,7 +104,7 @@ def test_list_and_show_runtime(d):
     assert "runtimes/dev" in names() and "work" in names()
     shown = ok(d.dispatch("storage.show", scope="runtimes/dev"))
     assert shown["kind"] == "runtime" and shown["path"] == str(files() / "runtimes" / "dev")
-    assert shown["made_for"] is None and shown["session_id"] is None
+    assert "made_for" not in shown and "session_id" not in shown  # temp-only fields
     e = err(d.dispatch("storage.show", scope="runtimes/dve"), "SCOPE_NOT_FOUND")
     assert "runtimes/dev" in e.hint
 

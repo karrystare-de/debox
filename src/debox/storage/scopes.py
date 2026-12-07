@@ -209,8 +209,13 @@ def _undo_dirs(made: list[Path]) -> None:
             break
 
 
+TEMP_FIELDS = ("made_for", "session_id", "discard_failed", "discard_problem")
+
+
 def describe(files: Path, row: Mapping[str, Any]) -> dict[str, Any]:
-    return {**row, "path": str(folder(files, row["name"]))}
+    """A scope row for a report, with the temp-only columns kept for temp scopes."""
+    shown = {k: v for k, v in row.items() if row["kind"] == "temp" or k not in TEMP_FIELDS}
+    return {**shown, "path": str(folder(files, row["name"]))}
 
 
 def temp_root(tenant: TenantContext) -> Path:
