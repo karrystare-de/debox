@@ -25,7 +25,7 @@ Names = tuple[str, ...] | list[str]
 
 # The code a runtime's row records while it is removed: broken, so no call picks it. A remove
 # that stops part-way (killed, or failed once its folder may have moved) leaves it so: calls
-# and changes refuse the runtime (`not_being_removed`), and only remove finishes it.
+# and changes refuse the runtime (`not_being_removed`), and only remove (or gc) finishes it.
 REMOVING = "REMOVING"
 
 RUNTIME_ARG = {"help": "The runtime's name.", "positional": True, "complete": ARTIFACT_TYPE}
@@ -88,7 +88,7 @@ def not_being_removed(row: RuntimeRow) -> RuntimeRow:
         ErrorCategory.CONFLICT,
         "RUNTIME_BEING_REMOVED",
         f"runtime {row.name} was being removed",
-        f"Finish it: debox runtimes remove {row.name}",
+        f"Finish it: debox runtimes remove {row.name} (debox runtimes gc finishes it too)",
     )
 
 

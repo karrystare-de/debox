@@ -418,7 +418,7 @@ uv run debox runtimes gc
   touches a marked runtime: a call that needs it (the plan's runtime, a pipeline's own, an
   `auto-*` one after `ENV_CONFLICT`), `check`, `test`, `reset`, `install`, `uninstall` and
   `create` refuse it with `RUNTIME_BEING_REMOVED` and leave it as it is. Run `remove` again to
-  finish. Its lock folder goes too; one another process holds stays, the report's `note` says why, and the next gc
+  finish, or `gc`, which finishes it too. Its lock folder goes too; one another process holds stays, the report's `note` says why, and the next gc
   deletes it.
 - A removed runtime is not restored: `debox storage restore` refuses its folder
   (`SCOPE_OWNED`: only the runtimes module writes there), and the trash only keeps the files
@@ -428,8 +428,9 @@ uv run debox runtimes gc
   (offline while its wheels are still there) and lists the runtime as their user again.
 - `gc` removes expired runtimes (but `default` and pipeline runtimes, which are rebuilt
   instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
-  that are gone (an archived pipeline keeps its runtime, so it can be restored), and the
-  package store's wheels no runtime uses once their last fetch is `keep_unused_days` old (the
+  that are gone (an archived pipeline keeps its runtime, so it can be restored), the
+  runtimes a remove that stopped left marked (`REMOVING`; reason "a remove that did not
+  finish"), and the package store's wheels no runtime uses once their last fetch is `keep_unused_days` old (the
   younger ones are listed under `kept`, with their age). Its `bytes` add up the runtimes' sizes
   as `list` measures them, hard links once per runtime, so they can overstate what `debox
   storage gc` frees. It removes each runtime as

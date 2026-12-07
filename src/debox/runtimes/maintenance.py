@@ -394,9 +394,9 @@ class Gc(_Removing):
     """Remove expired, unused and orphaned runtimes, and the wheels no runtime uses.
 
     Expired: not default or pipeline runtimes, which are rebuilt. Unused: auto-* runtimes
-    unused for keep_unused_days. Orphaned: the runtimes of pipelines that are gone. Wheels:
-    once their last fetch is keep_unused_days old. A busy runtime is skipped, with a
-    warning."""
+    unused for keep_unused_days. Orphaned: the runtimes of pipelines that are gone. It also
+    finishes a remove that stopped part-way. Wheels: once their last fetch is
+    keep_unused_days old. A busy runtime is skipped, with a warning."""
 
     name = "runtimes.gc"
     params_cls = GcParams
@@ -464,7 +464,9 @@ class Gc(_Removing):
         """Why gc removes runtime `row`, or None: it stays. Raises when a pipeline's runtime
         can't be judged (`orphaned`)."""
         if row.name == self.config.default:
-            return None  # rebuilt when it expires, never removed
+            return None  # rebuilt when it expires, never removed (nor marked: remove refuses it)
+        if row.last_error_code == REMOVING:  # someone asked for it: finished as remove would
+            return "a remove that did not finish"
         if row.made_by == "pipeline":
             return self.orphaned(row)  # rebuilt when it expires, as long as its pipeline is
         if expired(row, now):

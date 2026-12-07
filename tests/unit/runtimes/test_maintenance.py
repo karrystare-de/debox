@@ -120,6 +120,8 @@ def test_default_cannot_be_removed(make_d, storage):
         e = err(d.dispatch("runtimes.remove", name="default", dry_run=dry), "DEFAULT_RESET_ONLY")
         assert "debox runtimes reset default" in e.hint
     assert "storage.trash" not in storage.ops() and row("default") is not None
+    # refused before anything: default is never marked (REMOVING), so gc never removes it
+    assert (row("default").status, row("default").last_error_code) == ("ready", None)
     # the config names the default runtime
     other = make_d(runtimes=RuntimesConfig(default="main"))
     ok(other.dispatch("runtimes.create", name="main"))
@@ -848,6 +850,29 @@ def test_gc_keeps_a_runtime_whose_pipeline_it_cannot_look_up_and_warns(d, storag
         assert w.code == "CATALOG_BUSY" and "pipeline-sales" in w.message
         assert "pipeline sales" in w.message and w.hint == "try again"
     assert row("pipeline-sales") is not None and storage.trashed == []
+
+
+def test_gc_finishes_a_remove_that_stopped(d, storage):
+    """A runtime a stopped remove left marked is one someone asked to remove: gc finishes it
+    through remove, whether its folder went to the trash or not; the dry run lists it."""
+    for name in ("dev", "half", "kept"):
+        ok(d.dispatch("runtimes.create", name=name))
+    storage.sizes["runtimes/half"] = 500
+    stop_a_remove(d, storage, "dev", trashed=True)
+    stop_a_remove(d, storage, "half", trashed=False)
+    why = "a remove that did not finish"
+    listed = [
+        {"kind": "runtime", "name": "dev", "reason": why, "bytes": 0},
+        {"kind": "runtime", "name": "half", "reason": why, "bytes": 500},
+    ]
+    dry = ok(d.dispatch("runtimes.gc", dry_run=True))
+    assert [i for i in dry["items"] if i["kind"] == "runtime"] == listed
+    assert row("dev").last_error_code == row("half").last_error_code == "REMOVING"
+    got = ok(d.dispatch("runtimes.gc"))
+    assert [i for i in got["items"] if i["kind"] == "runtime"] == listed
+    assert row("dev") is None and row("half") is None and row("kept").status == "ready"
+    assert storage.trashed == [DEV, "runtimes/half"]
+    assert artifact(d, "dev") is None and artifact(d, "half") is None
 
 
 def test_gc_removes_store_wheels_no_runtime_uses(d, storage):

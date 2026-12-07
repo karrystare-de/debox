@@ -1052,7 +1052,8 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
   `ENV_CONFLICT`: before the change lock and again under it), `check` and `test` (before the
   use lock and again under it), every change (`RuntimeChanges.change`: `reset`, `install`,
   `uninstall`) and `create` refuse it with `RUNTIME_BEING_REMOVED` ("runtime X was being
-  removed", hint "Finish it: debox runtimes remove X") and leave the row as it is. A runtime
+  removed", hint "Finish it: debox runtimes remove X", which adds that gc finishes it too)
+  and leave the row as it is. A runtime
   `select` chose that was marked since gives way to `default`, as one that no longer fits
   does. Last, with the change lock released, the lock folder goes
   (`locks.remove`: it takes the change lock again and deletes the files nobody holds); one
@@ -1073,7 +1074,11 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
 - **gc.** It removes, each with its reason: expired runtimes (not `default` or pipeline ones,
   which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
   creation) is `keep_unused_days` or more ago, pipeline runtimes whose `made_for`
-  (`pipeline:<name>`) `artifacts.get` no longer finds, then the wheels no runtime uses whose
+  (`pipeline:<name>`) `artifacts.get` no longer finds, runtimes a remove that stopped left
+  marked (`REMOVING`, reason "a remove that did not finish"; ruling, fix round 2: someone
+  asked to remove them, so gc finishes the job through the same code, whether their folder
+  is in the trash already or not; `default` is never marked, as `remove` refuses it before
+  anything), then the wheels no runtime uses whose
   last fetch is `keep_unused_days` old (the younger ones are listed under `kept`). An
   archived pipeline keeps its runtime: it can be restored, and gc must not break the restore
   (`artifacts.get` still finds it). A lookup that fails any other way keeps the runtime, with
@@ -1123,7 +1128,7 @@ Operations:
 | `runtimes.check NAME` / `runtimes.test NAME PLUGIN` | S0 / S1 | `storage.env_check` / `env_test`, under a use lock |
 | `runtimes.fetch [FEATURES...] [--kit ...] [--package ...]` | S1 | fill the store ahead of time, for example before going offline |
 | `runtimes.remove NAME [--dry-run]` | S2 | trash a runtime (`debox storage gc` frees the disk). `default` can only be reset (`DEFAULT_RESET_ONLY`). |
-| `runtimes.gc [--dry-run]` | S1 | remove expired runtimes (except `default` and pipeline runtimes, which are rebuilt), `auto-*` runtimes unused for `keep_unused_days`, runtimes of pipelines that no longer exist, and store wheels no runtime uses |
+| `runtimes.gc [--dry-run]` | S1 | remove expired runtimes (except `default` and pipeline runtimes, which are rebuilt), `auto-*` runtimes unused for `keep_unused_days`, runtimes of pipelines that no longer exist, runtimes a stopped remove left marked (`REMOVING`), and store wheels no runtime uses |
 | `runtimes.doctor` | S0 | stale, broken or expired runtimes, unpinned packages, store size, unused runtimes, each with its fix |
 
 - **Artifacts.** Runtimes are registered as artifacts of type `runtime`.
