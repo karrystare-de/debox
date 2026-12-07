@@ -67,3 +67,16 @@ def test_env_reports_variable_names_never_values():
         names = s.echo.env()["names"]
     assert names == sorted(names) and "DEBOX_HOME" in names
     assert os.environ["DEBOX_HOME"] not in str(names)
+
+
+def test_token_reports_its_length_and_no_run_keeps_the_token():
+    """echo.token takes a secret param: it travels in the ticket, and the run history keeps
+    it redacted (the end-to-end test looks for it on disk after a real runtime call)."""
+    marker = "ECHO-T0KEN-MARKER-7"
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        assert s.echo.token(token=marker) == {"length": len(marker)}
+        (run,) = [r for r in s.runs.list(all=True) if r["operation"] == "echo.token"]
+        shown = s.runs.show(run_id=run["run_id"])
+    assert marker not in repr(shown) and marker not in repr(run)
+    home = Path(os.environ["DEBOX_HOME"])
+    assert not [p for p in home.rglob("*") if p.is_file() and marker.encode() in p.read_bytes()]
