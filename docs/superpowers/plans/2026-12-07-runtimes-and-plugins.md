@@ -956,32 +956,47 @@ that runs `TicketRun` on a thread over OS pipes.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
   -q`, then commit `Select, build and run in runtimes through storage`.
 
-**Built in two halves.** *15a landed* (commit `Select and build runtimes through storage`):
+**Built in three parts.** *15a landed* (commit `Select and build runtimes through storage`):
 `select.py`, `locks.py` and `ensure.py`, whose `ensure_runtime(context, features, *,
 runtime=None, made_for=None) -> Ready(row, lock, installed, warnings)` is the executor's step 3,
 returning the runtime held by a use lock (`Ready.lock`, released once); `runtimes install
 --expires-after DAYS` (`env_add` now takes `0` to clear the expiry); and `debox.core.locks`
 (`try_lock`, moved out of storage). It has the first 12 tests above and
 `test_expiry_set_after_a_failed_create` (`test_select.py`), plus `test_locks.py` (threads and
-processes). Its decisions are in the spec, "Settled when it was built (Task 15a)". *15b owes*
-the rest: `executor.py` (`RuntimeExecutor(context)`: the temp scope, the plan,
-`ensure_runtime`, `env_spawn`, the channel, `apply_result`, values and the temp-holding
-finalizer), `__init__`'s `executor=`, the report's `runtime` and `installed` and the
-`history_keys`, Ctrl-C, cursors that keep `Ready.lock` until they close and their idle timer,
-crashed workers, the Session finalizer carry, and the tests
-`test_crashed_worker_runtime_crashed_hint`, `test_ctrl_c_kills_worker_and_cancels_run`,
-`test_idle_cursor_closed_and_effects_applied`, `test_abandoned_cursor_frees_runtime` and
-`test_history_has_runtime_and_ticket_id_not_ticket` (`test_executor.py`). The boxes above are
-ticked when 15b lands. Carried from the 15a review into 15b: release `Ready.lock` in a
-`finally` (a cursor's when it closes), never relying on the GC finalizer, because a `Ready` or
-`UseLock` kept alive by IPython's `Out` / `_`, `sys.last_traceback` or a reference cycle blocks
-every change of that runtime; `test_abandoned_cursor_frees_runtime` covers a dropped cursor.
-Also for 15b: `ensure_runtime` dispatches `storage.env_status` on every call while it holds the
-runtime's exclusive gate, so concurrent calls pass that check one at a time. Cache the drift
-check (per runtime, until its `runtime.toml` or the checkout changes) or run it before taking
-the gate and look again under the gate only when it finds drift. For Task 16: `reset` and
-`remove` change a runtime through `RuntimeChanges.change`, which takes its change lock, and
-`remove` also deletes its lock folder, `temp/runtimes/NAME/`.
+processes). Its decisions are in the spec, "Settled when it was built (Task 15a)".
+
+*15b landed* (commit `Run calls in runtimes through the worker`, after its carries):
+`executor.py` (`RuntimeExecutor(context)`, wired as the runtimes module's `executor=`) runs a
+call that opens no cursor: the temp scope, the plan, `ensure_runtime`, `env_spawn` of the
+worker, one ticket and one result over the channel, `apply_result`, then the value, which
+holds its temp scope (`debox.runtime.calls.TempScopes`, shared with the inline executor).
+`Ready.lock` is released in a `finally`. The report gains `runtime`, `installed` and
+`ticket_id`, and history keeps them for every executed call (`EXECUTOR_HISTORY_KEYS`). A
+crashed worker is `RUNTIME_CRASHED`; Ctrl-C kills the worker and cancels the run. Its tests
+are `test_crashed_worker_runtime_crashed_hint`, `test_ctrl_c_kills_worker_and_cancels_run`
+and `test_history_has_runtime_and_ticket_id_not_ticket` (`test_executor.py`, with a fake
+worker process running the real `serve` loop, and one real `python -m debox.worker`). The
+carries from the earlier reviews landed with it: a Session closes when dropped, never inside
+another call (`close_dropped`); `value_path` refuses NUL; `Grants.use` takes a lock;
+`storage.procs` starts the worker in a job object (Windows) or a session (POSIX) so `kill()`
+reaches the real Python behind a venv launcher; the channel bounds every wait
+(`WORKER_NOT_EXITED`) and kills a worker whose channel fails; the worker loop is
+`serve(channel_in, channel_out)`, its stderr is copied to main's, and `DEBOX_DEBUG` reaches it
+as `--debug`; tickets name main's plugin versions; and `ensure_runtime` checks drift before
+the change lock. The decisions are in the spec, "Settled when it was built (Task 15b)".
+
+*15c owes* cursors in a runtime: a `fetch_many` call is refused with `CURSOR_NOT_READY` until
+then. The seam is `RuntimeExecutor.execute`'s `opens_cursor` branch (refused before anything
+is made) and its `next_batch` and `close_cursor`, which find no cursor open. 15c adds a cursor
+that keeps its worker, its `Ready.lock` and its temp scope until it closes (its `_Worker`
+stays open, requests and batches over the same channel, each batch read through
+`value_path`), batch files removed once their table is released, the idle timer
+(`cursor_idle_s`, closing through the Dispatcher's own release queue, `release_cursor`, which
+is drained at safe points, never from a timer thread inside a call), a note that a cursor ticket's first message may be its result,
+and the tests `test_idle_cursor_closed_and_effects_applied` and
+`test_abandoned_cursor_frees_runtime`. The boxes above are ticked when 15c lands. For Task 16:
+`reset` and `remove` change a runtime through `RuntimeChanges.change`, which takes its change
+lock, and `remove` also deletes its lock folder, `temp/runtimes/NAME/`.
 
 ### Task 16: Maintenance operations, explain, doctor, QoL and the end-to-end test
 

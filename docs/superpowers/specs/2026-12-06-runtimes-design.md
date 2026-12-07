@@ -475,7 +475,8 @@ exception: storage itself may call `env_fetch`, as the child run its own `env_ad
 - **Keeping the protocol channel clean.** First, it takes its own copies of stdin and stdout
   for the channel. Then it points file descriptor 0 at the null device, and descriptor 1 (and
   `sys.stdout`) at stderr, so a driver, a plugin or a process it starts that prints or reads
-  cannot touch the channel. That output reaches the owner's terminal.
+  cannot touch the channel. That output reaches the owner: main copies the worker's stderr to
+  its own (a terminal, or a notebook cell's output).
 - **Reading the ticket.** It reads exactly one ticket frame and closes stdin, unless the call
   opens a cursor, which reads its requests there (see "Cursors"). It checks the schema version
   (`TICKET_VERSION`), then that it has main's debox version and every plugin version the
@@ -823,6 +824,65 @@ Settled when it was built (Task 15a: choosing a runtime and making it ready; 15b
   operation (a handler and a CLI verb for one field) and over a `clear_expiry` flag (two
   params for one value). `create --expires-after 0` overrides the config: no expiry. The
   config's `expire_after_days = 0` means the same (no expiry), as on the command line.
+
+Settled when it was built (Task 15b: running a call in a worker; cursors are 15c):
+- **`RuntimeExecutor(context)`** (`executor.py`, `ModuleSpec.executor` of the runtimes
+  module) runs a call: `storage.temp_create`, the plan, `ensure_runtime`, `storage.env_spawn`
+  of `python -m debox.worker`, one ticket out and one result in over `WorkerChannel`,
+  `apply_result`, then the value read from its file. `Ready.lock` is released in a `finally`.
+  The ticket names the runtime the call runs in (`Ticket.runtime`), so the worker's hints name
+  it. The report gains `runtime`, `installed` (comma separated: history keeps short scalars
+  only) and `ticket_id`, failed calls too once the runtime was chosen; the Dispatcher keeps
+  those three in the history of every call an executor ran (`EXECUTOR_HISTORY_KEYS`), on top
+  of the handler's own keys. A call that opens a cursor fails with `CURSOR_NOT_READY` before
+  anything is made, until 15c.
+- **Shared with the inline executor** (`debox.runtime.calls`): the plan and ticket, the
+  NOT_JSON check, and `TempScopes`, which holds a call's temp scope for the call and for the
+  value read from it (a holds count, a finalizer on the value, a queue for values released
+  inside a call drained at the next step, TEMP_NOT_REMOVED when it stays). Every read of a
+  value file named by a runtime goes through `value_path`, which refuses a NUL byte with a
+  plain check before it resolves the path.
+- **The tickets name main's plugin versions:** each `debox-<name>` distribution the ticket's
+  calls name (the modules the worker loads), so `RUNTIME_STALE` covers plugins.
+- **The worker's process** (`storage.procs`). Windows: a venv's `python.exe` is a launcher
+  that starts the base interpreter, so the process starts suspended, joins a job object of
+  its own (`KILL_ON_JOB_CLOSE`) and is then resumed: `kill()` ends the job, the real Python
+  and whatever it started included, and nothing outlives the job's handle. Chosen over
+  killing the process tree (a pid can be reused between finding and killing it, and a child
+  started in between is missed) and over starting the base interpreter `pyvenv.cfg` names
+  (that relies on the launcher's undocumented set-up). It runs in a new process group
+  without a console window. POSIX: a new session; `kill()` signals the group while the
+  process is not yet reaped. Either way Ctrl-C in main's console reaches main only.
+- **stderr** is a pipe that main copies to its own `sys.stderr` as it comes, decoded as UTF-8
+  (the worker writes UTF-8 whatever the console's code page): a terminal, or in a notebook the
+  cell's output. `RUNTIME_CRASHED`'s hint says the worker's words are above.
+- **Bounds and stops.** After its result the worker has `EXIT_WAIT_S` (30 s) to end its output
+  and exit; otherwise it is killed and the result dropped (`WORKER_NOT_EXITED`: nothing was
+  applied). A worker whose output ended without a result gets as long before it is killed.
+  A channel failure (`CHANNEL_CORRUPT`, `TICKET_MISMATCH`, `FRAME_TOO_LARGE`) kills and reaps
+  the worker, and a batch frame for a ticket that opens no cursor is `TICKET_MISMATCH`. Every
+  path after the spawn kills the worker and what it started (harmless once it exited: what a
+  call started ends with it), reaps it, and closes main's ends of its pipes once no helper
+  thread reads them.
+- **Ctrl-C.** Main exchanges frames on a helper thread and waits in 0.1 s steps (a blocking
+  pipe read cannot be interrupted on Windows): KeyboardInterrupt kills the worker, the run is
+  recorded `cancelled`, the temp scope discarded, the runtime released, and it is raised on.
+- **`DEBOX_DEBUG`** cannot reach the worker through its environment (no `DEBOX_*` there, and
+  `env_spawn` keeps it that way): main passes `--debug`, and the worker prints where a bug
+  happened, file and line only.
+- **A session dropped without `close()`** closes when it is dropped: it holds its facades
+  weakly (they hold it), so it is in no reference cycle. One a user's own cycle keeps alive is
+  closed by `close_dropped`: at once outside any call, else at the next top-level dispatch or
+  at exit, never inside another session's call when the cyclic GC runs there.
+- **`Grants.use`** holds a lock from looking a grant up to marking it used, so two threads in
+  a runtime never take one grant twice.
+- **The drift check runs before the change lock** (it ran under it in 15a). `ensure` looks
+  at a ready, unexpired runtime with `storage.env_status` before it takes the lock; a look
+  that finds no drift stands under the lock while the runtime's row (status, build time,
+  debox version, features, packages) is the same, so calls with nothing to change never queue
+  on the lock just to look. A look that finds drift, or a row that changed meanwhile, is
+  looked at again under the lock. Chosen over a cache per runtime, which would have to notice
+  changes to the checkout's `pyproject.toml` files that the look reads anyway.
 
 Operations:
 

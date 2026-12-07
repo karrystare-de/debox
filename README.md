@@ -178,7 +178,10 @@ compared with main's versions and the checkout), `env_test` (a plugin's tests fr
 in the runtime through a `uv run --with pytest` overlay; when they fail, `TESTS_FAILED` says where
 their output is: above in a terminal, else its end is kept in the tenant's `temp/envs/`),
 `env_spawn` (starts the runtime's Python isolated, `-I`, with a clean environment and `TEMP` in the
-call's temp scope; a temp folder that vanished gives `TEMP_SCOPE_GONE`: run the call again) and
+call's temp scope, its stdin, stdout and stderr as pipes; its handle's `kill()` ends it and
+everything it started, through a job object on Windows, where a venv's `python.exe` is only a
+launcher, and its process group on POSIX; a temp folder that vanished gives `TEMP_SCOPE_GONE`:
+run the call again) and
 `env_status` (what `runtimes show` reads, from the runtime's files alone, with no process started:
 its definition, whether it is built, what makes it stale, the versions its `uv.lock` installs, and
 the hand-added packages the workspace lock does not pin; a lock it can't read warns
@@ -254,8 +257,7 @@ runtime is a `runtime` artifact, so `debox runtimes show @last` works; a change 
 artifact when a failed `create` could not.
 
 Each runtime operation runs in a runtime that debox chooses and makes ready for it, as
-described here (`src/debox/runtimes/ensure.py`). Starting the operation in that runtime is not
-wired up yet: for now debox only makes the runtime ready. It takes one that already has every
+described here (`src/debox/runtimes/ensure.py`). It takes one that already has every
 feature the call needs: ready, not past its expiry,
 built for main's debox version and not a pipeline's own; `default` first, then the one with
 the fewest extra features, then the most recently used. Otherwise it installs what is missing
@@ -267,8 +269,10 @@ Before a call uses it, a runtime is rebuilt (`env_reset`) when its last change f
 interrupted, when it is past its expiry, or when it was built from another checkout, and synced
 (`env_sync`) when it was built for another debox version or a plugin's `pyproject.toml`
 changed. One whose first build storage refused before changing anything (`ENV_CONFLICT`,
-`PACKAGES_UNAVAILABLE`) is not rebuilt: that build is tried again. Each step says what it does
-and why, on stderr, and so does a wait (see the locks below), before the step it waits for:
+`PACKAGES_UNAVAILABLE`) is not rebuilt: that build is tried again. Whether a ready runtime
+drifted is checked before its change lock, so calls with nothing to change never wait for each
+other just to look. Each step says what it does and why, on stderr, and so does a wait (see
+the locks below), before the step it waits for:
 
 ```text
 runtime default: creating it with debox only (first runtime call)
@@ -286,6 +290,34 @@ db[oracle]`). A pipeline's plan names a runtime of its own, made and filled with
 pipeline's features on its run whatever these flags say, and never chosen for another call; a
 plan that names a runtime it does not make for itself gets `RUNTIME_NOT_FOUND` when it is
 missing and `FEATURE_MISSING` when it lacks a feature.
+
+How a call runs (`src/debox/runtimes/executor.py`): main makes the call a temp scope, plans it,
+makes the runtime ready and holds it, then starts `python -m debox.worker` in the runtime with a
+clean environment, in the temp scope. It sends the worker the call's ticket and receives one
+result, applies the effects the worker asked for (an artifact to register, a file to write),
+and reads the call's value from its file in the temp scope. The report says where it ran:
+`runtime`, `installed` (what was installed for this call, comma separated, often empty) and
+`ticket_id`; run history keeps those three, never the ticket. A first query that needed
+`db[oracle]` installed would end its `--json` report with
+`"runtime": "default", "installed": "db[oracle]", "ticket_id": "01JF..."`, and `debox runs
+show @last-run` keeps them.
+
+- What the worker and the plugin print goes to stderr, never into the channel, and main copies
+  it to its own stderr as it comes: your terminal, or in a notebook the cell's output.
+- A worker that exits without a result is `RUNTIME_CRASHED`: what it printed is above the
+  error, and the hint is `debox runtimes check NAME, then debox runtimes reset NAME`. The run
+  is recorded as failed.
+- Ctrl-C stops the call at once: the worker is killed, the run recorded as `cancelled`, the
+  temp scope removed, the runtime let go, and the KeyboardInterrupt goes on. Ctrl-C reaches
+  main only (the worker runs in a process group of its own, with no console window on
+  Windows), and main decides.
+- A worker that sends its result but does not exit within 30 s is killed and its result
+  dropped (`WORKER_NOT_EXITED`: nothing was applied, run the call again). Killing a worker ends
+  everything it started too, the real Python behind a Windows venv's launcher included.
+- With `DEBOX_DEBUG=1`, main starts the worker with `--debug` (its clean environment has no
+  `DEBOX_*` variable), so a bug in the runtime prints where it happened, file and line only.
+- `fetch_many` does not run in a runtime yet (`CURSOR_NOT_READY`): use `fetch_all` or
+  `fetch_one`.
 
 A runtime never changes while a call runs in it. Each call, and each cursor it leaves open,
 holds a use lock on its runtime; a change (`create`, `install`, `uninstall`, and the builds

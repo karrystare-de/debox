@@ -168,7 +168,7 @@ class WorkerChannel:
         try:
             return self._next()
         except DeboxError:
-            self._stop()
+            self.stop()
             raise
 
     def _next(self) -> BatchMessage | RuntimeResult:
@@ -237,7 +237,7 @@ class WorkerChannel:
             except subprocess.TimeoutExpired:
                 exited = False
         if not exited:
-            self._stop()  # its output ends with it
+            self.stop()  # its output ends with it
             drain.join(wait_s)
         if not drain.is_alive():  # never close a stream another thread still reads
             with contextlib.suppress(OSError):
@@ -251,7 +251,7 @@ class WorkerChannel:
         try:
             code: int | None = self._process.wait(timeout=self._wait_s())
         except subprocess.TimeoutExpired:
-            code = self._stop()
+            code = self.stop()
         return DeboxError(
             ErrorCategory.EXTERNAL,
             "RUNTIME_CRASHED",
@@ -259,7 +259,7 @@ class WorkerChannel:
             check_hint(self._runtime),
         )
 
-    def _stop(self) -> int | None:
+    def stop(self) -> int | None:
         """Kill the worker (harmless once it exited) and reap it within the exit wait; its
         exit code, or None if even that did not end it."""
         self._process.kill()
