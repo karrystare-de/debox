@@ -44,3 +44,17 @@ class ProfileParams(Params):
 class RowsParams(Params):
     n: int = field(metadata={"help": "How many rows: ids 0 to n-1."})
     batch: int = field(default=3, metadata={"help": "Rows per batch the source yields."})
+    register: str = field(
+        default="",
+        metadata={"help": "Register an echo artifact of this name when the source opens."},
+    )
+    fault: str = field(
+        default="",
+        metadata={
+            "help": "Break a later batch: 'sneak' dispatches an operation the plan never "
+            "declared, 'fail' raises a source error."
+        },
+    )
+    fault_at: int = field(
+        default=1, metadata={"help": "Index of the batch (from 0) where `fault` happens."}
+    )

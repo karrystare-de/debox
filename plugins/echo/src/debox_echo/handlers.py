@@ -7,7 +7,8 @@ import sys
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
-from debox.runtime import FetchHandler, Handler, HandlerContext, Outcome, Request
+from debox.core.errors import ErrorCategory
+from debox.runtime import FetchHandler, Handler, HandlerContext, HandlerError, Outcome, Request
 from debox_echo.params import (
     NameParams,
     OperationParams,
@@ -157,8 +158,12 @@ class Rows(FetchHandler):
         schema = pa.schema([("id", pa.int64()), ("name", pa.string())])
         self.opened += 1
         try:
+            if params.register:
+                context.dispatch("artifacts.register", type="echo", name=params.register)
             starts = range(0, params.n, params.batch) if params.n else [0]  # no rows: one batch
-            for start in starts:
+            for index, start in enumerate(starts):
+                if index == params.fault_at:
+                    self._fault(params.fault, context)
                 ids = list(range(start, min(start + params.batch, params.n)))
                 self.yielded += 1
                 yield pa.RecordBatch.from_pydict(
@@ -166,6 +171,18 @@ class Rows(FetchHandler):
                 )
         finally:  # closing the generator cancels the source: count it
             self.closed += 1
+
+    @staticmethod
+    def _fault(kind: str, context: HandlerContext) -> None:
+        if kind == "sneak":
+            context.dispatch("echo.say", text="sneak")  # a call the plan never declared
+        elif kind == "fail":
+            raise HandlerError(
+                ErrorCategory.EXTERNAL,
+                "ECHO_SOURCE_FAILED",
+                "the echo source failed on purpose",
+                "This is a test fixture: it fails where `fault_at` says.",
+            )
 
     def source_report(self) -> Mapping[str, Any]:
         return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}

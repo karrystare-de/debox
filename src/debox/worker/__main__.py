@@ -243,6 +243,8 @@ def _serve_cursor(run: TicketRun, channel_in: IO[bytes], channel_out: IO[bytes])
             message = run.batch(request.size)  # a request grants nothing: its size only
         return run.close()
     except BaseException:  # a bug or a broken channel: the source is still cancelled
+        # (a broken pipe means main is gone: nobody is left to hear the effects, so the
+        # OSError goes on to a bare refusal instead of a result that keeps them)
         with contextlib.suppress(Exception):
             run.close()
         raise

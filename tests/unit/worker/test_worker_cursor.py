@@ -9,9 +9,12 @@ from pathlib import Path
 
 from tests.unit.worker.worker_helpers import TIMEOUT_S, errors_of, make_ticket
 
-from debox.contracts import BatchMessage, BatchRequest, RuntimeResult
+from debox.artifacts.handlers import RegisterParams  # a test builds the plan's grant
+from debox.contracts import BatchMessage, BatchRequest, DeferredGrant, RuntimeResult
+from debox.core.ids import new_id
 from debox.runtime import channel as channel_module
 from debox.runtime.channel import write_frame
+from debox.runtime.planner import call_of
 from debox.runtime.values import read_value
 from debox.worker import __main__ as worker_main
 
@@ -91,7 +94,7 @@ def test_worker_closes_cursor_on_stdin_eof(worker, tmp_path):
     assert worker.process.wait(timeout=TIMEOUT_S) == 0
 
 
-def test_request_grants_nothing(worker, tmp_path):
+def test_a_request_is_read_as_size_only(worker, tmp_path):
     ticket = cursor_ticket(tmp_path, n=6, size=2)
     worker.channel.send_ticket(ticket)
     read_batch(worker, ticket)
@@ -166,7 +169,26 @@ def test_garbage_after_the_ticket_closes_the_cursor_with_a_hinted_error(worker, 
 # -- in-process: the serving loop ----------------------------------------------------------
 
 
-def served(tmp_path, requests: list[BatchRequest], max_frame: int | None = None, patch=None):
+def registering(tmp_path, **params):
+    """A cursor ticket whose source registers an artifact when it opens, as a plan granted."""
+    planned = RegisterParams(type="echo", name="early", id="ID-MAIN")
+    grant = DeferredGrant(call_of("echo", "artifacts.register", planned), ids={"id": "ID-MAIN"})
+    return make_ticket(
+        tmp_path,
+        operation="echo.fetch_many",
+        params={"n": 6, "size": 2, "register": "early", **params},
+        deferred=(grant,),
+    )
+
+
+def assert_early_effect_kept(result: RuntimeResult) -> None:
+    (effect,) = result.effects
+    assert effect.operation == "artifacts.register" and effect.params["name"] == "early"
+
+
+def served(
+    tmp_path, requests: list[BatchRequest], max_frame: int | None = None, patch=None, ticket=None
+):
     """Run a cursor ticket through the worker's own loop with `requests` on its stdin."""
     sent = io.BytesIO()
     for request in requests:
@@ -175,7 +197,9 @@ def served(tmp_path, requests: list[BatchRequest], max_frame: int | None = None,
     if patch is not None:  # after the requests were framed
         patch.setattr(channel_module, "MAX_FRAME", max_frame)
     channel_out = io.BytesIO()
-    result = worker_main._run(cursor_ticket(tmp_path, n=6, size=2), channel_in, channel_out)
+    result = worker_main._run(
+        ticket or cursor_ticket(tmp_path, n=6, size=2), channel_in, channel_out
+    )
     return result, channel_out
 
 
@@ -184,7 +208,61 @@ def test_an_oversized_batch_frame_fails_the_call_but_keeps_its_effects(tmp_path,
     (error,) = errors_of(result)
     assert error["code"] == "FRAME_TOO_LARGE" and error["hint"]
     assert out.getvalue() == b""  # nothing half-written to the channel
-    assert result.effects == ()
+
+
+def test_a_later_oversized_batch_keeps_the_effects_made_before_it(tmp_path, monkeypatch):
+    # the limit fits the first batch (2 rows) and not the second (100 rows: two digits more)
+    fits = len(BatchMessage(2, f"value-{new_id()}.arrow", False).to_bytes())
+    ticket = registering(tmp_path, n=200)
+    requests = [BatchRequest(size=100)]
+    result, out = served(tmp_path, requests, max_frame=fits, patch=monkeypatch, ticket=ticket)
+    (error,) = errors_of(result)
+    assert error["code"] == "FRAME_TOO_LARGE" and error["hint"]
+    assert_early_effect_kept(result)
+    sent = io.BytesIO(out.getvalue())
+    kinds = []
+    while sent.tell() < len(out.getvalue()):
+        kinds.append(channel_module.read_frame(sent)[0])
+    assert kinds == ["batch"]  # the first fit; the second never reached the channel
+
+
+def test_a_source_that_unplans_a_call_on_its_second_batch_is_refused_in_the_worker(
+    worker, tmp_path
+):
+    ticket = registering(tmp_path, fault="sneak", fault_at=1)
+    worker.channel.send_ticket(ticket)
+    first, ids = read_batch(worker, ticket)
+    assert (first.rows, first.done, ids) == (2, False, [0, 1])
+    worker.channel.request(BatchRequest(size=2))  # its second take dispatches echo.say
+    done = worker.channel.receive()
+    assert isinstance(done, BatchMessage) and done.done and done.rows == 0
+    final = worker.channel.receive()
+    assert isinstance(final, RuntimeResult)
+    (error,) = errors_of(final)
+    assert error["code"] == "NOT_GRANTED" and error["hint"]
+    assert final.child_runs == ()  # the refused call left no run
+    assert_early_effect_kept(final)  # the effect before it still goes back
+    assert [e.operation for e in final.effects] == ["artifacts.register"]
+    assert worker.process.wait(timeout=TIMEOUT_S) == 0
+    assert "sneak" not in worker.stderr()
+
+
+def test_a_source_that_fails_mid_cursor_sends_an_empty_done_batch_then_the_failure(
+    worker, tmp_path
+):
+    ticket = registering(tmp_path, fault="fail", fault_at=1)
+    worker.channel.send_ticket(ticket)
+    read_batch(worker, ticket)
+    worker.channel.request(BatchRequest(size=2))
+    failed, ids = read_batch(worker, ticket)
+    assert (failed.rows, failed.done, ids) == (0, True, [])
+    final = worker.channel.receive()
+    assert isinstance(final, RuntimeResult)
+    (error,) = errors_of(final)
+    assert error["code"] == "ECHO_SOURCE_FAILED" and error["hint"]
+    assert "SECRET-ROW" not in str(final.outcome)  # the code and message only
+    assert_early_effect_kept(final)
+    assert worker.process.wait(timeout=TIMEOUT_S) == 0
 
 
 def test_a_batch_that_cannot_be_written_closes_the_cursor_failed(tmp_path):
