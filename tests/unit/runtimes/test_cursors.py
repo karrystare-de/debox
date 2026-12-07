@@ -379,44 +379,73 @@ def test_idle_cursor_closed_at_its_own_next_step(make_exec_d, spawns, monkeypatc
     after(d)
 
 
-def test_a_request_restarts_the_idle_timer(d):
+def test_one_idle_watch_serves_a_cursor_and_each_request_moves_its_deadline(d):
     cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2))["cursor"]
     record = open_record(d, cursor)
-    timers = [record.timer]
+    watch = record.watch
+    assert watch.is_alive() and watch.name == "debox-cursor-idle"
     for _ in range(2):
+        record.last_request = 0.0  # long ago: the request below moves it to now
         ok(d.next_batch(cursor))
-        timers.append(record.timer)
-    assert len({id(t) for t in timers}) == 3  # a new timer for every request
-    assert all(t.finished.is_set() for t in timers[:-1])  # the older ones cancelled
-    assert timers[-1].is_alive()
+        assert record.last_request > 0.0
+    assert record.watch is watch  # one thread for the whole cursor, not one per request
     ok(d.close_cursor(cursor))
-    assert record.timer is None or record.timer.finished.is_set()
+    watch.join(5)
+    assert not watch.is_alive()
 
 
-def test_a_timer_that_fires_during_a_step_does_nothing(d, spawns):
+@pytest.mark.parametrize("how", ["close", "run-out", "crash", "ctrl-c", "abandon", "idle"])
+def test_the_idle_watch_ends_however_its_cursor_closes(make_exec_d, spawns, monkeypatch, how):
+    d = make_exec_d(runtimes=RuntimesConfig(cursor_idle_s=0.2 if how == "idle" else 600))
+    released = releases(d, monkeypatch)
+    spawns.mode = {"crash": "cursor-crash", "ctrl-c": "cursor-ctrl-c"}.get(how, "serve")
+    cursor = ok(d.dispatch("echo.fetch_many", n=3 if how == "run-out" else 9, size=2))["cursor"]
+    watch = open_record(d, cursor).watch
+    assert watch.is_alive()
+    if how == "close":
+        ok(d.close_cursor(cursor))
+    elif how == "run-out":
+        assert ok(d.next_batch(cursor))["done"] is True
+    elif how == "crash":
+        err(d.next_batch(cursor), "RUNTIME_CRASHED")
+    elif how == "ctrl-c":
+        with pytest.raises(KeyboardInterrupt):
+            d.next_batch(cursor)
+    elif how == "abandon":
+        d._executor.close()
+    else:
+        assert released.wait(10)
+    watch.join(5)
+    assert not watch.is_alive()
+
+
+def test_an_idle_wake_during_a_step_does_nothing(d, spawns):
     cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2))["cursor"]
     record = open_record(d, cursor)
-    executor = d._executor
+    record.last_request -= 10_000  # its deadline is long past
     with record.lock:  # a step is in progress
-        fired = threading.Thread(target=executor._on_idle, args=(record, record.generation))
-        fired.start()
-        fired.join(10)
-        assert not fired.is_alive()
+        woke = threading.Thread(target=d._executor._on_idle, args=(record,))
+        woke.start()
+        woke.join(10)
+        assert not woke.is_alive()  # it did not wait for the step
     assert record.kept is None  # nothing closed
     (proc,) = spawns.started
     assert proc.poll() is None
     step = d.next_batch(cursor)
     assert ok(step)["done"] is False and ids(step.value) == [2, 3]
+    assert d._executor._on_idle(record) is False  # the step moved the deadline: a stale wake
+    assert record.kept is None and proc.poll() is None
     ok(d.close_cursor(cursor))
     after(d)
 
 
 def test_a_step_that_finds_its_cursor_idled_leaves_it_to_the_release_queue(d, spawns):
-    """The timer closed the worker side between the step's safe point and the step: the step
-    says so and leaves the main side to the release queue, which closes the cursor once."""
+    """The idle watch closed the worker side between the step's safe point and the step: the
+    step says so and leaves the main side to the release queue, which closes the cursor once."""
     cursor = ok(d.dispatch("echo.fetch_many", n=9, size=2, register="early"))["cursor"]
     record = open_record(d, cursor)
-    d._executor._on_idle(record, record.generation)  # the timer, on this thread
+    record.last_request -= 10_000  # its deadline is long past
+    assert d._executor._on_idle(record) is True  # the watch's wake, on this thread
     (proc,) = spawns.started
     assert proc.gone and record.kept is not None
     step = d._executor.next_batch(cursor, None)  # past the Dispatcher's safe point
@@ -424,12 +453,14 @@ def test_a_step_that_finds_its_cursor_idled_leaves_it_to_the_release_queue(d, sp
     assert step.errors[0].code == "CURSOR_NOT_FOUND" and "cursor_idle_s" in step.errors[0].hint
     assert found(d) == ["early"]  # the queue's close applied it
     assert shown(d, cursor)["status"] == "success"
+    record.watch.join(5)
+    assert not record.watch.is_alive()
     after(d)
 
 
 def test_an_idle_worker_that_does_not_answer_its_close_is_stopped(make_exec_d, spawns, monkeypatch):
-    """The timer's wait for the final result is bounded: a worker that does not answer is
-    killed, its effects are dropped, and the run fails saying so."""
+    """The idle close's wait for the final result is bounded: a worker that does not answer
+    is killed, its effects are dropped, and the run fails saying so."""
     monkeypatch.setattr(channel_module, "EXIT_WAIT_S", 0.2)
     spawns.mode = "cursor-hang"
     d = make_exec_d(runtimes=RuntimesConfig(cursor_idle_s=0.1))

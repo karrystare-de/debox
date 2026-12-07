@@ -21,7 +21,7 @@
   own; the step that closes the cursor finishes its run (status, `rows`, `batches`). A cursor
   its owner dropped (`release_cursor`, from a finalizer) is closed at the next safe point: a
   top-level dispatch, `next_batch`, `close_cursor` or `close()`, never inside the GC. An
-  executor that ends a cursor on its own (a runtime's idle timer) releases it the same way,
+  executor that ends a cursor on its own (a runtime's idle watch) releases it the same way,
   with the reason, which a later step on that id gets instead of a bare CURSOR_NOT_FOUND.
 - `close()` closes open cursors (their effects are applied and their runs finished), then the
   executor, then shuts down every handler whose init ran, newest first.
@@ -718,7 +718,7 @@ class Dispatcher:
         """A cursor's owner dropped it, or its executor ended it on its own: close it at the
         next safe point (a top-level dispatch, `next_batch`, `close_cursor` or `close()`).
         Only queues the id, so it is safe in a finalizer, which can run in the middle of
-        anything (the cyclic GC), and on any thread (a runtime's idle timer). `reason` (a
+        anything (the cyclic GC), and on any thread (a runtime's idle watch). `reason` (a
         CURSOR_NOT_FOUND issue saying why) is what a later step on the id gets."""
         self._released.put((cursor_id, reason))
 

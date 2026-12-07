@@ -34,7 +34,7 @@ class Executor(Protocol):
     `cursor` None. An unknown id raises CURSOR_NOT_FOUND (`cursor_not_found`).
 
     A failed step whose `cursor` is still set leaves the cursor open for main's Dispatcher
-    to close. An executor that ends a cursor on its own (a runtime's idle timer) never
+    to close. An executor that ends a cursor on its own (a runtime's idle watch) never
     applies its effects there: it hands the id, with why, to `Dispatcher.release_cursor`,
     and the Dispatcher closes it through `close_cursor` at its next safe point."""
 

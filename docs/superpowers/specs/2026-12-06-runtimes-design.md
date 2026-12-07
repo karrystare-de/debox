@@ -944,8 +944,12 @@ Settled when it was built (Task 15c: cursors in a runtime):
   did not), it is `TEMP_NOT_REMOVED`, left for the session's sweep, never an error. Chosen
   over batches holding the scope as a call's value does: the scope would outlive the cursor
   for as long as the user keeps its last batch, and a close could never say it was clean.
-- **The idle timer.** One `threading.Timer` per open cursor, restarted on every request; a
-  generation number makes a timer that fired after a restart do nothing. When it fires, its
+- **The idle watch.** One thread per open cursor, which sleeps until the cursor's deadline:
+  its last request plus `cursor_idle_s`. A step moves the deadline when it starts and when it
+  ends, so a long batch is not idle time; a wake that finds the deadline moved sleeps again,
+  which does what a generation number would. Chosen over a `threading.Timer` per request (a
+  thread started and cancelled on every batch). The watch ends when the cursor ends, however
+  it ends (an event set by every close and drop). When it wakes with no request since, its
   thread does the worker side of the close: the close request, the final result within the
   exit wait, the worker stopped and `Ready.lock` released, so the runtime is free and the
   secrets are gone at once. It keeps the result on the cursor's record and puts the cursor's
@@ -953,17 +957,17 @@ Settled when it was built (Task 15c: cursors in a runtime):
   reason)`). The main side (apply the result, let go of the scope, finish the run with a
   `CURSOR_IDLE_CLOSED` warning) happens at the next safe point through the normal
   `close_cursor`, which takes the kept result instead of talking to the worker. Nothing on
-  the timer's thread touches a catalog, applies an effect or records a run. One lock per
-  cursor orders the two: a timer that fires during a step does nothing (it does not wait for
-  the lock; the step restarts the timer when it ends), and a step that finds the worker side
-  closed fails with the reason and leaves the close to the queue. It queues the cursor again,
-  which does no harm (closing a cursor no longer open does nothing), in case the timer's
-  entry was drained before the Dispatcher held the cursor.
+  the watch's thread touches a catalog, applies an effect or records a run. One lock per
+  cursor orders the two: a wake during a step does nothing (it waits for the lock in one short
+  step only; the step moves the deadline), and a step that finds the worker side closed fails
+  with the reason and leaves the close to the queue. It queues the cursor again, which does
+  no harm (closing a cursor no longer open does nothing), in case the watch's entry was
+  drained before the Dispatcher held the cursor.
 - **How the executor reaches the release queue.** It keeps one bound method,
   `context.dispatcher.release_cursor`, taken when it is built: it already holds its module's
   context, so nothing new is imported and the executor factory's signature stays as it is.
   `release_cursor` only puts on a thread-safe queue. Rejected: a callback passed through the
-  factory (a signature change for one queue), and the timer calling `close_cursor` itself
+  factory (a signature change for one queue), and the watch calling `close_cursor` itself
   (it would apply effects and record a run on its own thread, inside whatever call main is
   in).
 - **An idled id says so.** The Dispatcher remembers the reason of each cursor it closed from

@@ -55,18 +55,20 @@ the cursor closes (a runtime with an open cursor is busy):
 - `close()` abandons what main's Dispatcher left open (it closes its cursors first): the
   worker is stopped, the runtime freed, the effects dropped, and nothing raises.
 
-The idle timer. Each request restarts the cursor's timer (`cursor_idle_s` of the runtimes
-config). When it fires, its own thread closes the worker side: it sends the close, receives
-the final result within the exit wait, stops the worker and frees the runtime, so the runtime
-is free and the secrets are gone at once. It keeps that result on the cursor's record and
-hands the cursor to main's Dispatcher with why it ended (`release_cursor`, the one thing of
-the Dispatcher's the executor keeps). The Dispatcher closes it at its next safe point through
-`close_cursor`, which applies the kept result instead of talking to the worker, lets go of
-the temp scope and finishes the run (with a CURSOR_IDLE_CLOSED warning). Nothing on the
-timer's thread touches a catalog, applies an effect or records a run. One lock per cursor
-orders the two threads: a timer that fires during a step does nothing (the step restarts the
-timer when it ends), and a step that finds the worker side closed by the timer says why and
-leaves the close to the release queue.
+The idle watch. Each open cursor has one thread that sleeps until its deadline: its last
+request plus `cursor_idle_s` (the runtimes config). A step moves the deadline when it starts
+and when it ends, so a long batch is not idle time. When the watch wakes and no request came
+since, it closes the worker side: it sends the close, receives the final result within the
+exit wait, stops the worker and frees the runtime, so the runtime is free and the secrets are
+gone at once. It keeps that result on the cursor's record and hands the cursor to main's
+Dispatcher with why it ended (`release_cursor`, the one thing of the Dispatcher's the
+executor keeps). The Dispatcher closes it at its next safe point through `close_cursor`,
+which applies the kept result instead of talking to the worker, lets go of the temp scope and
+finishes the run (with a CURSOR_IDLE_CLOSED warning). Nothing on the watch's thread touches a
+catalog, applies an effect or records a run. One lock per cursor orders the two threads: a
+wake during a step does nothing (it does not wait for the lock; the step moves the
+deadline), and a step that finds the worker side closed by the watch says why and leaves the
+close to the release queue. The watch ends when the cursor ends, however it ends.
 """
 
 from __future__ import annotations
@@ -74,6 +76,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -96,7 +99,7 @@ from debox.runtime.fetch import opens_cursor
 from debox.runtime.ticketrun import fail_result
 from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.ensure import Ready, ensure_runtime
-from debox.runtimes.process import Worker
+from debox.runtimes.process import POLL_S, Worker
 
 log = logging.getLogger("debox.runtimes")
 
@@ -107,9 +110,10 @@ WORKER_ARGV = ("-m", "debox.worker")
 class _OpenCursor:
     """A cursor open in its worker: what it holds until it closes (the worker, the runtime's
     use lock, the call's temp scope). `lock` is held by whatever acts on it: a step, the
-    idle timer, `close`. `generation` counts the timer's restarts, so a timer that fired
-    after a restart does nothing; `kept` is the final result (or why there is none) once the
-    idle timer closed the worker side; `ended` once the cursor is closed or dropped."""
+    idle watch, `close`. `watch` is the idle watch's thread and `last_request` when a step
+    last started or ended (`time.monotonic()`); `kept` is the final result (or why there is
+    none) once the watch closed the worker side; `ended` is set once the cursor is closed or
+    dropped, which ends the watch."""
 
     cursor_id: str
     operation: str
@@ -118,10 +122,10 @@ class _OpenCursor:
     ready: Ready
     temp: Temp
     lock: threading.Lock = field(default_factory=threading.Lock)
-    timer: threading.Timer | None = None
-    generation: int = 0
+    watch: threading.Thread | None = None
+    last_request: float = 0.0
     kept: RuntimeResult | Issue | None = None
-    ended: bool = False
+    ended: threading.Event = field(default_factory=threading.Event)
 
 
 class RuntimeExecutor:
@@ -133,7 +137,7 @@ class RuntimeExecutor:
         self._temps = TempScopes(context)
         self._cursors: dict[str, _OpenCursor] = {}
         self._idle_s = cast(RuntimesConfig, context.config).cursor_idle_s
-        # the idle timer's only way to main: a queue the Dispatcher drains at a safe point
+        # the idle watch's only way to main: a queue the Dispatcher drains at a safe point
         self._release = context.dispatcher.release_cursor
 
     def __repr__(self) -> str:
@@ -249,7 +253,7 @@ class RuntimeExecutor:
                 closed = self._close_worker(record, ask=False)
                 return dataclasses.replace(self._outcome(record, closed), value=table)
             with record.lock:
-                self._arm(record)  # a thread that cannot start fails the call as above
+                self._watch_idle(record)  # a thread that cannot start fails the call as above
         except BaseException:  # Ctrl-C or a bug: nothing is left running
             worker.stop()
             raise
@@ -263,26 +267,24 @@ class RuntimeExecutor:
         if record is None:
             raise cursor_not_found(cursor_id)
         with record.lock:
-            if record.ended:  # closed meanwhile (another step took it, or `close`)
+            if record.ended.is_set():  # closed meanwhile (another step took it, or `close`)
                 raise cursor_not_found(cursor_id)
-            if record.timer is not None:
-                record.timer.cancel()
+            record.last_request = time.monotonic()  # a request: the idle deadline moves
             try:
                 outcome = self._serve(record, request)
             except BaseException:  # Ctrl-C or a bug: the cursor is dropped, its effects too
                 self._drop(record)
                 raise
-            if outcome.cursor is not None and record.kept is None:
-                self._arm(record)
+            record.last_request = time.monotonic()  # and again once it is answered
             return outcome
 
     def _serve(self, record: _OpenCursor, request: BatchRequest) -> Outcome:
         """`request` to the open cursor `record` (its lock held)."""
-        if record.kept is not None:  # the idle timer closed its worker side
+        if record.kept is not None:  # the idle watch closed its worker side
             if request.close:
                 return self._end(record, record.kept, warning=self._idled(record))
             # the release queue closes it: until then it stays the Dispatcher's. Queued again
-            # in case the timer's entry was drained before the Dispatcher held the cursor (a
+            # in case the watch's entry was drained before the Dispatcher held the cursor (a
             # close of a cursor no longer open does nothing)
             reason = self._idle_reason(record)
             self._release(record.cursor_id, reason)
@@ -327,7 +329,7 @@ class RuntimeExecutor:
     ) -> Outcome:
         """The main side of a close, once its worker side is done: the final result applied
         here, then the temp scope let go."""
-        record.ended = True
+        record.ended.set()  # its idle watch ends
         self._cursors.pop(record.cursor_id, None)
         try:
             outcome = self._outcome(record, got, failure)
@@ -358,53 +360,57 @@ class RuntimeExecutor:
 
     def _drop(self, record: _OpenCursor) -> None:
         """Drop a cursor without its effects (its lock held): interrupted, or main closing."""
-        if record.ended:  # its close went far enough to let go of everything itself
+        if record.ended.is_set():  # its close went far enough to let go of everything itself
             return
-        record.ended = True
+        record.ended.set()  # its idle watch ends
         self._cursors.pop(record.cursor_id, None)
-        if record.timer is not None:
-            record.timer.cancel()
         try:
             self._let_worker_go(record)
         finally:
             logged(self._temps.let_go(record.temp))
 
     def _abandon(self, record: _OpenCursor) -> None:
-        """Drop a cursor main left open. Its worker is killed first, so a step or a timer
+        """Drop a cursor main left open. Its worker is killed first, so a step or the idle watch
         that waits on it ends and lets go of the cursor's lock."""
-        if record.timer is not None:
-            record.timer.cancel()
         try:
             record.worker.channel.stop()
         finally:
             with record.lock:
                 self._drop(record)
 
-    # -- the idle timer ----------------------------------------------------------------
+    # -- the idle watch ----------------------------------------------------------------
 
-    def _arm(self, record: _OpenCursor) -> None:
-        """(Re)start the cursor's idle timer (its lock held)."""
-        if record.timer is not None:
-            record.timer.cancel()
-        record.generation += 1
-        timer = threading.Timer(self._idle_s, self._on_idle, args=(record, record.generation))
-        timer.name = "debox-cursor-idle"
-        timer.daemon = True
-        record.timer = timer
-        timer.start()
+    def _watch_idle(self, record: _OpenCursor) -> None:
+        """Start the cursor's idle watch (its lock held): one thread for the open cursor."""
+        record.last_request = time.monotonic()
+        watch = threading.Thread(
+            target=self._watch, args=(record,), name="debox-cursor-idle", daemon=True
+        )
+        record.watch = watch
+        watch.start()
 
-    def _on_idle(self, record: _OpenCursor, generation: int) -> None:
-        """The idle timer fired, on its own thread: close the worker side, keep the result,
-        and hand the cursor to main's release queue. Never touches a catalog, an effect or
-        a run: the Dispatcher's close does that, on main's side."""
-        if not record.lock.acquire(blocking=False):
-            return  # a step is in progress: it restarts the timer when it ends
+    def _watch(self, record: _OpenCursor) -> None:
+        """The idle watch's thread: sleep until the cursor's deadline, wake, look, and sleep
+        again until the cursor idled or ended."""
+        while not record.ended.wait(self._idle_left(record)):
+            if self._on_idle(record):
+                return
+
+    def _idle_left(self, record: _OpenCursor) -> float:
+        return max(0.0, record.last_request + self._idle_s - time.monotonic())
+
+    def _on_idle(self, record: _OpenCursor) -> bool:
+        """The watch woke at the cursor's deadline: close the worker side unless a request
+        came since, keep the result, and hand the cursor to main's release queue. Whether the
+        watch is done (the cursor idled or ended). Never touches a catalog, an effect or a
+        run: the Dispatcher's close does that, on main's side."""
+        if not record.lock.acquire(timeout=POLL_S):
+            return False  # a step is in progress: it moves the deadline, look again
         try:
-            if generation != record.generation or record.ended or record.kept is not None:
-                return  # restarted, closed, or idled meanwhile
-            if record.timer is not None:
-                record.timer.cancel()  # this one, or one left behind by a direct call
-                record.timer = None
+            if record.ended.is_set() or record.kept is not None:
+                return True
+            if self._idle_left(record) > 0:
+                return False  # a request came since: a stale wake
             try:
                 record.kept = self._close_worker(record, ask=True)
             except Exception as exc:  # a boundary: this thread has nobody to raise to
@@ -412,6 +418,7 @@ class RuntimeExecutor:
         finally:
             record.lock.release()
         self._release(record.cursor_id, self._idle_reason(record))
+        return True
 
     def _idle_reason(self, record: _OpenCursor) -> Issue:
         """Why an idle cursor is gone, for its user's next fetch."""

@@ -993,9 +993,9 @@ scope. A cursor ticket's first message may be its result (refused, or ended befo
 batch). Batches are read through `value_path` and do not hold the scope: a released batch's
 file is removed at the next step (`TempScopes.batch`). A worker that dies closes the cursor
 FAILED; Ctrl-C drops it without its effects; the executor's `close()` abandons what is left.
-The idle timer (`cursor_idle_s`) closes the worker side on its own thread and hands the cursor,
-with why it ended, to the Dispatcher's release queue (`release_cursor(id, reason)`), whose next
-safe point applies the kept result; that id's next step says it idled. A worker that does not
+The idle watch (one thread per open cursor, `cursor_idle_s`) closes the worker side and hands
+the cursor, with why it ended, to the Dispatcher's release queue (`release_cursor(id,
+reason)`), whose next safe point applies the kept result; that id's next step says it idled. A worker that does not
 answer a close within the exit wait is killed (`CURSOR_NOT_CLOSED`). Its tests are
 `test_cursors.py` (with `test_idle_cursor_closed_and_effects_applied` and
 `test_abandoned_cursor_frees_runtime`, and one real `python -m debox.worker` cursor). The
