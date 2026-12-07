@@ -857,13 +857,21 @@ Settled when it was built (Task 15b: running a call in a worker; cursors are 15c
   (the worker writes UTF-8 whatever the console's code page): a terminal, or in a notebook the
   cell's output. `RUNTIME_CRASHED`'s hint says the worker's words are above.
 - **Bounds and stops.** After its result the worker has `EXIT_WAIT_S` (30 s) to end its output
-  and exit; otherwise it is killed and the result dropped (`WORKER_NOT_EXITED`: nothing was
-  applied). A worker whose output ended without a result gets as long before it is killed.
+  and exit; otherwise it is killed and its result still applied, with a `WORKER_NOT_EXITED`
+  warning. The result is complete and checked (its ticket, nothing after it), and what the
+  runtime did for it is done. This rests on two rules: a runtime's durable writes are
+  registered in main (they are effects in its result, which main applies and records), and
+  running a call again must not write twice what a result already applied. Dropping the
+  result would break both: its writes would go unregistered, and the call run again for them
+  would write them twice. A worker whose output ended without a result gets as long before
+  it is killed.
   A channel failure (`CHANNEL_CORRUPT`, `TICKET_MISMATCH`, `FRAME_TOO_LARGE`) kills and reaps
   the worker, and a batch frame for a ticket that opens no cursor is `TICKET_MISMATCH`. Every
   path after the spawn kills the worker and what it started (harmless once it exited: what a
   call started ends with it), reaps it, and closes main's ends of its pipes once no helper
-  thread reads them.
+  thread reads them. The channel decides for stdout (`close_pipes`): its drain may still read
+  it when something outside the worker holds the pipe open, and then it stays open, since
+  closing a stream another thread reads waits for that read.
 - **Ctrl-C.** Main exchanges frames on a helper thread and waits in 0.1 s steps (a blocking
   pipe read cannot be interrupted on Windows): KeyboardInterrupt kills the worker, the run is
   recorded `cancelled`, the temp scope discarded, the runtime released, and it is raised on.

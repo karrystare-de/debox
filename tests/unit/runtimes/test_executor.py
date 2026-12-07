@@ -143,6 +143,14 @@ class FakeProcess:
         write_frame(self._out, "result", _result(ticket).to_bytes())
         return self._until_killed()  # never exits, never closes its stdout
 
+    def _held(self) -> int:
+        """Exits after its result, but something outside its reach holds its stdout open
+        (`held_fd`, until the test closes it)."""
+        ticket = self._ticket()
+        write_frame(self._out, "result", _result(ticket).to_bytes())
+        self.held_fd = os.dup(self._out.fileno())
+        return 0
+
     def _batch(self) -> int:
         self._ticket()
         write_frame(self._out, "batch", BatchMessage(1, None, False).to_bytes())
@@ -459,14 +467,38 @@ def test_a_worker_that_breaks_the_channel_is_killed_and_reaped(d, spawns, mode, 
     after(d)
 
 
-def test_a_worker_that_lingers_after_its_result_is_stopped(d, spawns, monkeypatch):
+def test_a_worker_that_lingers_after_its_result_is_stopped_and_its_result_applied(
+    d, spawns, monkeypatch
+):
     monkeypatch.setattr(channel_module, "EXIT_WAIT_S", 0.2)
     spawns.mode = "linger"
     res = d.dispatch("echo.say", text="hi")
-    e = err(res, "WORKER_NOT_EXITED")
-    assert "run the call again" in e.hint.lower()
+    assert ok(res)["text"] == "hi"
+    (warning,) = [w for w in res.warnings if w.code == "WORKER_NOT_EXITED"]
+    assert "applied" in warning.hint and "debox runtimes check default" in warning.hint
     (proc,) = spawns.started
     assert proc.killed.is_set() and proc.gone
+    after(d)
+
+
+def test_a_stdout_held_open_after_the_worker_exits_never_hangs_main(d, spawns, monkeypatch):
+    """Main's drain still reads that stdout: main leaves it open rather than wait on it."""
+    monkeypatch.setattr(channel_module, "EXIT_WAIT_S", 0.2)
+    spawns.mode = "held"
+    box: dict = {}
+    call = threading.Thread(target=lambda: box.update(res=d.dispatch("echo.say", text="hi")))
+    call.start()
+    try:
+        call.join(20)
+        assert not call.is_alive(), "main waited on a stdout its drain still reads"
+    finally:
+        (proc,) = spawns.started
+        os.close(proc.held_fd)  # what held the pipe lets go: the drain ends
+        call.join(20)
+    assert ok(box["res"])["text"] == "hi"
+    assert "WORKER_NOT_EXITED" in [w.code for w in box["res"].warnings]
+    assert proc.stdin.closed and proc.stderr.closed
+    proc.stdout.close()  # left open by main while its drain read it
     after(d)
 
 

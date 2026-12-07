@@ -16,10 +16,12 @@ ticket or a second one (TICKET_MISMATCH), and a worker that exits or dies before
 is RUNTIME_CRASHED. Frames are never logged: a ticket carries secrets.
 
 Main never waits on a worker without a bound. After its result, the worker has `EXIT_WAIT_S`
-to end its output and exit; one that does not is killed and its result dropped
-(WORKER_NOT_EXITED). A worker whose output ended without a result gets as long to exit before
-it is killed. When `receive` fails (a corrupt frame, a mismatch) the worker is killed and
-reaped too: it may still be running.
+to end its output and exit; one that does not is killed, and its result still counts: it is
+complete and checked, and what the runtime did for it is done (a WORKER_NOT_EXITED warning in
+`warnings`). A worker whose output ended without a result gets as long to exit before it is
+killed. When `receive` fails (a corrupt frame, a mismatch) the worker is killed and reaped too:
+it may still be running. Main's ends of the pipes close once nothing reads them
+(`close_pipes`): closing a stream another thread reads waits for that read.
 
 A payload over `MAX_FRAME` is refused both ways, when it is written and when it is read
 (FRAME_TOO_LARGE; a read one is a corrupt length). The worker checks its result first
@@ -36,7 +38,7 @@ import threading
 import time
 from typing import IO, Literal, Protocol
 
-from debox.contracts import BatchMessage, BatchRequest, RuntimeResult, Ticket
+from debox.contracts import BatchMessage, BatchRequest, Issue, RuntimeResult, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 
 FrameKind = Literal["ticket", "request", "batch", "result"]
@@ -116,6 +118,13 @@ class WorkerChannel:
         self._done = False  # the final result arrived: the channel serves nothing more
         self._cursor_done = False  # the cursor's last batch arrived: only its result is left
         self._pending: BatchMessage | RuntimeResult | None = None  # read after a broken pipe
+        self._drain: _Drain | None = None  # reads what follows the result, on its own thread
+        self._warnings: list[Issue] = []
+
+    @property
+    def warnings(self) -> tuple[Issue, ...]:
+        """What went wrong around a result that still counts (WORKER_NOT_EXITED)."""
+        return tuple(self._warnings)
 
     def __repr__(self) -> str:  # the ticket's id only: a ticket carries secrets
         return f"WorkerChannel(ticket_id={self._ticket_id!r}, runtime={self._runtime!r})"
@@ -199,8 +208,8 @@ class WorkerChannel:
                 "accepts one result per ticket",
                 self._runtime,
             )
-        if ended == "stuck":
-            raise _not_exited(self._ticket_id, self._runtime, self._wait_s())
+        if ended == "stuck":  # complete and checked: what it reports was done, so it counts
+            self._warnings.append(_not_exited(self._ticket_id, self._runtime, self._wait_s()))
         return result
 
     def _send(self, kind: FrameKind, payload: bytes) -> None:
@@ -227,7 +236,7 @@ class WorkerChannel:
                 stdin.close()
         wait_s = self._wait_s()
         deadline = time.monotonic() + wait_s
-        drain = _Drain(self._stdout())
+        drain = self._drain = _Drain(self._stdout())
         drain.start()
         drain.join(wait_s)
         exited = not drain.is_alive()
@@ -258,6 +267,17 @@ class WorkerChannel:
             f"the runtime's worker exited with code {code} before it sent a result",
             check_hint(self._runtime),
         )
+
+    def close_pipes(self) -> bool:
+        """Close main's ends of the worker's pipes: stdin, and stdout unless the channel's
+        drain still reads it (closing a stream another thread reads waits for that read).
+        Whether stdout is closed. Call it once the worker is stopped and the caller's own
+        threads no longer read stdout."""
+        _close_quietly(self._process.stdin)
+        if self._drain is not None and self._drain.is_alive():
+            return False  # something outside the worker holds its stdout open: left open
+        _close_quietly(self._process.stdout)
+        return True
 
     def stop(self) -> int | None:
         """Kill the worker (harmless once it exited) and reap it within the exit wait; its
@@ -296,15 +316,21 @@ class _Drain(threading.Thread):
                 self.more = True
 
 
-def _not_exited(ticket_id: str | None, runtime: str | None, wait_s: float) -> DeboxError:
-    return DeboxError(
-        ErrorCategory.EXTERNAL,
+def _not_exited(ticket_id: str | None, runtime: str | None, wait_s: float) -> Issue:
+    return Issue(
         "WORKER_NOT_EXITED",
         f"the worker for ticket {ticket_id} sent its result but did not exit within "
         f"{wait_s:g} s, so main stopped it",
-        "Its result was dropped and nothing it asked for was applied: run the call again. "
-        "If it repeats, something the call starts keeps running after it: " + check_hint(runtime),
+        "Its result was applied: do not run the call again for this. If it repeats, "
+        "something the call starts keeps running after it: " + check_hint(runtime),
+        ErrorCategory.EXTERNAL,
     )
+
+
+def _close_quietly(stream: IO[bytes] | None) -> None:
+    if stream is not None:
+        with contextlib.suppress(OSError):  # a broken pipe: the worker is gone
+            stream.close()
 
 
 def check_hint(runtime: str | None) -> str:

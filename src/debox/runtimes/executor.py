@@ -146,6 +146,9 @@ class RuntimeExecutor:
             if worker is not None:
                 worker.stop()
         outcome = apply_result(self.context, ticket, result)
+        outcome = dataclasses.replace(
+            outcome, warnings=(*outcome.warnings, *worker.channel.warnings)
+        )
         return self._temps.value_of(outcome, temp, result.value_file)
 
 
@@ -221,12 +224,11 @@ class _Worker:
     def stop(self) -> None:
         """Leave nothing running: kill the worker and what it started (harmless once it
         exited), reap it, then close main's ends of its pipes once no thread reads them
-        (closing a stream another thread reads blocks)."""
+        (closing a stream another thread reads blocks): stdin and stdout through the
+        channel, whose drain may still read stdout, once this worker's own step is done."""
         self.channel.stop()
-        step_done = _joined(self._step)
-        if step_done:
-            _close(self.process.stdin)
-            _close(self.process.stdout)
+        if _joined(self._step):
+            self.channel.close_pipes()
         if self._stderr is not None and _joined(self._stderr):
             _close(self._stderr.stream)
 
