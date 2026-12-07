@@ -195,11 +195,10 @@ class InlineExecutor:
         problem = next(iter((*res.errors, *res.warnings)), None)
         if problem is None:
             return None
-        return Issue(
+        return Issue(  # storage's hint says why it stayed and how it goes
             "TEMP_NOT_REMOVED",
             f"the call's temp scope {temp.scope} was not removed ({problem.code})",
-            f"Close what still holds files in {temp.path} (a table read from it); the next "
-            "debox command sweeps it, or delete the folder.",
+            problem.hint or f"The session's sweep tries {temp.path} again when it closes.",
         )
 
     # -- cursors -----------------------------------------------------------------------

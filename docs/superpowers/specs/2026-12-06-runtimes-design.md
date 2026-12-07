@@ -356,9 +356,14 @@ away after it.
   - `storage.temp_create(purpose, session)`: dispatched by the executor (as `runtimes`) for
     each ticket, with its Dispatcher's `session_id`. The scope is named by its id;
   - `storage.temp_discard(scope)`: only by the module it was made for (`SCOPE_OWNED`
-    otherwise); a scope that is gone already is no error;
+    otherwise), in the session that made it; a scope that is gone already is no error;
   - `storage.temp_sweep(session, closing=False)`: dispatched by the session for itself
-    (`Dispatcher.session_call`, caller `session`).
+    (`Dispatcher.session_call`, caller `session`); a module gets `SESSION_ONLY`, and no
+    module may be named `session` (`MODULE_NAME_RESERVED`).
+
+  A session makes, discards and sweeps its own temp scopes only: a `session` that is not the
+  Dispatcher's `session_id`, or another session's scope, is refused with `SESSION_MISMATCH`.
+  So no session holds another one's lock or removes its scopes while it is open.
 
   A top-level `storage.create --kind temp` is refused with `KIND_RESERVED`. The worker writes
   inside its own temp scope only; in main, `storage.copy_in` into it is allowed for the module
@@ -376,12 +381,19 @@ away after it.
   - A value released while a call runs (the GC can free it anywhere) is discarded at the
     executor's next step, never in the middle of a call. A session dropped without `close()`
     leaves its temp scopes to the next session's sweep.
+  - The sweep also removes what no row owns: a folder in `temp/scopes/` without a row (a row
+    is written before its folder and deleted after it) and the `temp/inline/` folder of
+    earlier versions. A link there is removed as a link, never followed.
 - **Windows.** A value file that is still memory-mapped can't be deleted. A failed discard
-  keeps the folder and the row (marked `discard_failed`) for the next sweep: `temp_discard`
-  warns `TEMP_BUSY` (`TEMP_DISCARD_FAILED` for any other error), the call gets a
-  `TEMP_NOT_REMOVED` warning, and `debox doctor` (`storage.doctor`, which exits 5 when it finds
-  anything) reports it with the fix (close the session that holds it; the next debox command
-  sweeps it).
+  keeps the folder and the row (marked `discard_failed`, with the problem) for the next
+  sweep. `temp_discard` warns `TEMP_BUSY` (a file in it is open), `TEMP_ACCESS_DENIED` (debox
+  may not delete a file in it), `TEMP_BAD_NAME` (a row named the way debox never names one:
+  nothing is deleted for it) or `TEMP_DISCARD_FAILED` (anything else); the call gets a
+  `TEMP_NOT_REMOVED` warning with storage's fix. A session's own sweeps say nothing about what
+  stays (a debug log on `debox.session` has it, and a sweep that fails leaves the session
+  working): `debox doctor` (`storage.doctor`, which exits 5 when it finds anything) lists each
+  one with the fix for its problem (for a busy file: close the session that holds it; the
+  next debox command sweeps it).
 - **What it is not.** Never an artifact, never backed up, never a project. Its contents take
   the classification of the call that made it, so a shortcut's `files.fetch_*` keeps the
   source's classification.

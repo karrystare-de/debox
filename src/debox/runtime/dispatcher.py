@@ -218,6 +218,14 @@ class Dispatcher:
 
     def register(self, spec: ModuleSpec) -> None:
         with self._lock:
+            if spec.name == SESSION_CALLER:  # a module by that name could act as the session
+                raise _err(
+                    ErrorCategory.INTERNAL,
+                    "MODULE_NAME_RESERVED",
+                    f"no module may be named {SESSION_CALLER!r}",
+                    f"`{SESSION_CALLER}` is the caller of what a session runs for itself "
+                    "(its temp sweep); give the module another name.",
+                )
             if spec.name in self._specs:
                 raise _err(
                     ErrorCategory.INTERNAL,

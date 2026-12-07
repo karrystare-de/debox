@@ -160,7 +160,9 @@ file, `temp/sessions/<session>.lock`, while it is open, and sweeps when it opens
 removes its own temp scopes when it closes, and those of sessions that are gone (no one holds
 their lock), so a crashed notebook's leftovers go with the next debox command. On Windows a file
 still open in a temp scope can keep it from going: it stays for the next sweep, and `debox
-doctor` (`storage.doctor`) lists it with the fix: close the session that holds it.
+doctor` (`storage.doctor`) lists it with the fix: close the session that holds it (or, when
+debox may not delete it, check the folder's permissions). Sessions don't print about what
+stays; the doctor does.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 

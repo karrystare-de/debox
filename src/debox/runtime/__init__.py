@@ -3,6 +3,7 @@
 from debox.runtime.apply import apply_result
 from debox.runtime.dispatcher import (
     MAX_DEPTH,
+    SESSION_CALLER,
     Dispatcher,
     NullRunStore,
     OperationInfo,
@@ -47,6 +48,7 @@ from debox.runtime.ticketrun import TicketRun
 
 __all__ = [
     "MAX_DEPTH",
+    "SESSION_CALLER",
     "BufferedRunStore",
     "CsvOptions",
     "Dispatcher",

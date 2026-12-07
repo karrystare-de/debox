@@ -19,7 +19,7 @@ from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
-from debox.runtime import Handler, Outcome, Request
+from debox.runtime import SESSION_CALLER, Handler, Outcome, Request
 from debox.storage import projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
@@ -894,6 +894,14 @@ class _Temp(_Storage):
             if session not in self._sessions:
                 self._sessions[session] = temp.hold(self.context.tenant, session)
 
+    def own_session(self, session: str) -> str:
+        """`session`, when it is this Dispatcher's: a session makes, discards and sweeps
+        its own temp scopes only, and holds no other session's lock."""
+        mine = self.context.dispatcher.session_id
+        if temp.check_session(session) != mine:
+            raise _not_this_session(f"session {session} is not this session ({mine})")
+        return session
+
     def on_shutdown(self):
         for path in getattr(self, "_sessions", {}).values():  # a partial init holds none
             temp.release(path)
@@ -907,7 +915,7 @@ class TempCreate(_Temp):
     params_cls = TempCreateParams
 
     def run(self, cat, files, p, r):
-        self.hold(temp.check_session(p.session))
+        self.hold(self.own_session(p.session))
         return temp.create(cat, self.context.tenant, p.purpose, p.session, r.caller)
 
 
@@ -936,6 +944,8 @@ class TempDiscard(_Temp):
                 "Only the module a temp scope was made for discards it; the session's sweep "
                 "removes the rest.",
             )
+        if row["session_id"] != self.context.dispatcher.session_id:
+            raise _not_this_session(f"temp scope {p.scope} belongs to another session")
         problem = temp.discard(cat, self.context.tenant, row)
         report: dict[str, Any] = {"scope": p.scope, "discarded": problem is None}
         if problem is not None:
@@ -951,7 +961,15 @@ class TempSweep(_Temp):
     params_cls = TempSweepParams
 
     def run(self, cat, files, p, r):
-        self.hold(temp.check_session(p.session))
+        if r.caller != SESSION_CALLER:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "SESSION_ONLY",
+                f"the temp sweep runs for the session itself, not for the {r.caller} module",
+                "Nothing to do: a session sweeps when it opens and closes. To see what was "
+                "left behind, run: debox doctor",
+            )
+        self.hold(self.own_session(p.session))
         report, problems = temp.sweep(cat, self.context.tenant, p.session, p.closing)
         if problems:
             report[WARNINGS] = problems
@@ -967,15 +985,19 @@ class Doctor(_Storage):
 
     def run(self, cat, files, p, r):
         rows = temp.failed(cat, self.context.tenant)
+        by_fix: dict[str, list[str]] = {}
+        for row in rows:
+            name = row["scope"]  # a name debox never gives is quoted: it can hold anything
+            by_fix.setdefault(row["fix"], []).append(name if row["path"] else repr(name))
         report: dict[str, Any] = {"temp_discard_failed": rows}
-        if rows:
-            names = ", ".join(x["scope"] for x in rows)
+        if rows:  # one warning per fix, naming the temp scopes it is for
             report[WARNINGS] = [
                 Issue(
                     "TEMP_DISCARD_FAILED",
-                    f"{len(rows)} temp scope(s) could not be removed: {names}",
-                    temp.FIX,
+                    f"{len(names)} temp scope(s) could not be removed: {', '.join(names)}",
+                    fix,
                 )
+                for fix, names in by_fix.items()
             ]
         return report
 
@@ -1195,6 +1217,16 @@ class ProjectNotebook(_Project):
         if sys.stderr.isatty():  # the token goes to the terminal, never into results
             print(f"open: {jupyter.full_url(info)}", file=sys.stderr)
         return {**jupyter.public(info), "log": info["log"]}
+
+
+def _not_this_session(message: str) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.PERMISSION,
+        "SESSION_MISMATCH",
+        message,
+        "A session makes, discards and sweeps only its own temp scopes: pass its "
+        "Dispatcher's session_id. The sweep removes another session's once it ends.",
+    )
 
 
 def _invalid(message: str, hint: str) -> DeboxError:

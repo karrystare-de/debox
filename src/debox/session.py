@@ -294,8 +294,10 @@ class Session:
         res = self.dispatcher.session_call(
             "storage.temp_sweep", session=self.dispatcher.session_id, closing=closing
         )
-        for issue in (*res.errors, *res.warnings):  # storage.doctor lists what stays
-            log.warning("%s: %s", issue.code, issue.message)
+        # Quiet: what stays is storage.doctor's to list, with the fix, not every command's
+        # to print; a sweep that failed leaves the session working and shows in a debug log.
+        for issue in (*res.errors, *res.warnings):
+            log.debug("temp sweep: %s: %s (%s)", issue.code, issue.message, issue.hint)
 
     def __enter__(self) -> Session:
         return self

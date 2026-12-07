@@ -85,6 +85,10 @@ MIGRATIONS = (
     """
     ALTER TABLE scopes ADD COLUMN discard_failed TEXT
     """,
+    # Why it failed (TEMP_BUSY, TEMP_ACCESS_DENIED, TEMP_BAD_NAME, ...): the doctor's fix.
+    """
+    ALTER TABLE scopes ADD COLUMN discard_problem TEXT
+    """,
 )
 
 

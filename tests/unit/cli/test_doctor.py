@@ -32,6 +32,14 @@ def busy(path, **kw):
     raise exc
 
 
+def test_doctor_help_names_its_exit_code(capsys):
+    for argv in (["--help"], ["doctor", "--help"]):
+        with pytest.raises(SystemExit):
+            main(argv)
+        out = " ".join(capsys.readouterr().out.split())  # argparse wraps long help
+        assert "exit code 5 when a check finds something" in out
+
+
 def test_doctor_summarizes_checks(dummy, acme, capsys):
     code, out, _ = run(capsys, "doctor")
     assert code == 5  # something was found: a script can tell

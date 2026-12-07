@@ -132,7 +132,10 @@ def build_parser(ops: list[OperationInfo]) -> Parser:
             _globals(op, top=False)
             for f in describe(info.params_cls):
                 _add_field(op, f)
-    doc = sub.add_parser("doctor", help="run every module's checks and print the fixes")
+    checks = (
+        "run every module's checks and print the fixes (exit code 5 when a check finds something)"
+    )
+    doc = sub.add_parser("doctor", help=checks, description=checks)
     _globals(doc, top=False)
     comp = sub.add_parser("completion", help="print a shell completion script")
     comp.add_argument("shell", choices=SHELLS)

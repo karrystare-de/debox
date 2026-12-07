@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import gc
+import logging
 import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,10 +28,13 @@ import debox_echo
 from debox import modules
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
+from debox.core.ids import new_id
 from debox.core.params import Params
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.session import Session, operations
+from debox.storage import temp
+from debox.storage.catalog import StorageCatalog
 from debox.storage.scopes import try_lock
 from debox.testing import inline_session
 
@@ -67,6 +72,11 @@ def lock_of(session: str) -> Path:
 def make(d, who: str = "runtimes", session: str | None = None) -> dict:
     sid = session or d.session_id
     return ok(by(d, who, "storage.temp_create", purpose="echo.say run R1", session=sid))
+
+
+def sweep(d, closing: bool = False):
+    """The session's own sweep, as the Session runs it."""
+    return d.session_call("storage.temp_sweep", session=d.session_id, closing=closing)
 
 
 def temp_rows(d) -> list[str]:
@@ -242,15 +252,14 @@ def test_discard_busy_file_left_for_sweep(d, monkeypatch):
         shown = ok(d.dispatch("storage.show", scope=made["scope"]))
         assert shown["discard_failed"] and path.is_dir()  # both kept, the row marked
         # the sweep tries it again: still busy, still kept, still no exception
-        closing = by(d, "probe", "storage.temp_sweep", session=d.session_id, closing=True)
+        closing = sweep(d, closing=True)
         assert closing.status is Status.SUCCESS and closing.report["left"] == [made["scope"]]
         assert [w.code for w in closing.warnings] == ["TEMP_BUSY"]
         d.close()  # the session ends; its lock is released
     later = Dispatcher(resolve_tenant(debox_home(), "acme"), {}, NullRunStore())
     with later:
         later.register(modules.STORAGE)
-        later.register(maker("probe"))
-        swept = ok(by(later, "probe", "storage.temp_sweep", session=later.session_id))
+        swept = ok(sweep(later))
         assert swept["discarded"] == [made["scope"]] and not path.exists()
         assert temp_rows(later) == []
 
@@ -276,6 +285,7 @@ def test_doctor_lists_failed_discards(d, monkeypatch):
         "runtimes",
     )
     assert row["session_id"] == d.session_id and row["failed_at"]
+    assert (row["problem"], row["fix"]) == ("TEMP_BUSY", w.hint)
 
 
 # -- the sweep --------------------------------------------------------------------------------
@@ -320,28 +330,28 @@ def test_sweep_discards_gone_session_keeps_open_one(make_d, tmp_path):
     gone_d.close()
     open_d.close()  # its lock is free here; another process takes it below
     with held_by_another_process(lock_of(open_d.session_id), tmp_path / "ready"):
-        swept = ok(by(me, "runtimes", "storage.temp_sweep", session=me.session_id))
+        swept = ok(sweep(me))
         assert swept["discarded"] == [gone["scope"]] and swept["sessions_gone"] == 1
         assert not Path(gone["path"]).exists() and not lock_of(gone_d.session_id).exists()
         assert Path(kept["path"]).is_dir()  # its session is open in the other process
         assert Path(mine["path"]).is_dir()  # the sweeping session's own stay while it is open
         assert sorted(temp_rows(me)) == sorted([kept["scope"], mine["scope"]])
     # the other process ended: that session is gone too
-    swept = ok(by(me, "runtimes", "storage.temp_sweep", session=me.session_id, closing=True))
+    swept = ok(sweep(me, closing=True))
     assert sorted(swept["discarded"]) == sorted([kept["scope"], mine["scope"]])
     assert not Path(kept["path"]).exists() and not Path(mine["path"]).exists()
     assert temp_rows(me) == [] and not lock_of(open_d.session_id).exists()
 
 
 def test_sweep_refuses_a_session_held_elsewhere(d, tmp_path, monkeypatch):
+    """A session id another process holds (a session copied there) is refused."""
     monkeypatch.setattr("debox.storage.temp.LOCK_WAIT", 0.3)  # how long it retries before giving up
-    other = "01OTHERSESSION0000000000000"
-    lock = lock_of(other)
+    lock = lock_of(d.session_id)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with held_by_another_process(lock, tmp_path / "ready"):
-        res = by(d, "probe", "storage.temp_sweep", session=other)
+        res = sweep(d)
     e = err(res, "SESSION_IN_USE")
-    assert other in e.message
+    assert d.session_id in e.message
 
 
 # -- the session ------------------------------------------------------------------------------
@@ -457,4 +467,293 @@ def test_failed_discard_at_call_end_is_a_warning(monkeypatch):
         assert res.status is Status.SUCCESS
         (w,) = res.warnings
         assert w.code == "TEMP_NOT_REMOVED" and "TEMP_BUSY" in w.message
-        assert "sweeps it" in w.hint and str(s.context.temp / "scopes") in w.hint
+        assert str(s.context.temp / "scopes") in w.hint
+        assert w.hint.endswith(temp.FIX)  # storage's wording: closing the session frees it
+
+
+# -- review fix round 1 -----------------------------------------------------------------------
+
+
+def test_temp_ops_only_for_their_own_session(make_d):
+    """A session makes, discards and sweeps its own temp scopes only, even in one process."""
+    a, b = make_d(), make_d()
+    for disp in (a, b):
+        disp.register(maker("runtimes"))
+    mine = make(a)
+    ok(sweep(a))
+    refused = [
+        by(b, "runtimes", "storage.temp_create", purpose="x", session=a.session_id),
+        by(b, "runtimes", "storage.temp_discard", scope=mine["scope"]),
+        b.session_call("storage.temp_sweep", session=a.session_id, closing=True),
+    ]
+    for res in refused:
+        e = err(res, "SESSION_MISMATCH")
+        assert "session_id" in e.hint
+    assert Path(mine["path"]).is_dir() and temp_rows(a) == [mine["scope"]]
+    # a module never sweeps, not even for its own session: the session does
+    e = err(by(a, "runtimes", "storage.temp_sweep", session=a.session_id), "SESSION_ONLY")
+    assert "debox doctor" in e.hint and Path(mine["path"]).is_dir()
+    a.close()
+    assert not lock_of(a.session_id).exists()  # b never held a's lock
+    assert ok(sweep(b))["discarded"] == [mine["scope"]]  # so a is gone for b's own sweep
+    b.close()
+
+
+def test_release_is_not_blocked_by_a_slow_lock(d, monkeypatch):
+    """Taking a session's lock may wait up to LOCK_WAIT; another thread's release (a
+    session closing, or a finalizer) goes on meanwhile."""
+    entered, go = threading.Event(), threading.Event()
+    real = temp._lock
+
+    def slow(path):
+        if path.stem == "SLOW":
+            entered.set()
+            go.wait(20)
+        return real(path)
+
+    monkeypatch.setattr(temp, "_lock", slow)
+    fast = temp.hold(d.tenant, "FAST")
+    taker = threading.Thread(target=temp.hold, args=(d.tenant, "SLOW"), daemon=True)
+    taker.start()
+    try:
+        assert entered.wait(20)
+        releaser = threading.Thread(target=temp.release, args=(fast,), daemon=True)
+        releaser.start()
+        releaser.join(5)
+        assert not releaser.is_alive()  # it did not wait for the slow take
+        assert not fast.exists()
+    finally:
+        go.set()
+        taker.join(20)
+    slow_lock = temp.lock_path(d.tenant, "SLOW")
+    assert slow_lock.is_file()
+    temp.release(slow_lock)
+    assert not slow_lock.exists()
+
+
+def test_two_threads_hold_one_session_at_once(d, monkeypatch):
+    """The second holder waits for the first's lock instead of taking it again (which
+    would find it held and give up after LOCK_WAIT)."""
+    monkeypatch.setattr(temp, "LOCK_WAIT", 0.3)
+    entered, go = threading.Event(), threading.Event()
+    real = temp._lock
+    calls: list[str] = []
+
+    def slow(path):
+        calls.append(path.stem)
+        if len(calls) == 1:
+            entered.set()
+            go.wait(20)
+        return real(path)
+
+    monkeypatch.setattr(temp, "_lock", slow)
+    errors: list[BaseException] = []
+
+    def hold() -> None:
+        try:
+            temp.hold(d.tenant, "SAME")
+        except Exception as exc:  # the test's own boundary: what the thread raised
+            errors.append(exc)
+
+    first = threading.Thread(target=hold, daemon=True)
+    first.start()
+    assert entered.wait(20)
+    second = threading.Thread(target=hold, daemon=True)
+    second.start()
+    time.sleep(0.6)  # longer than LOCK_WAIT: a second take would have given up by now
+    go.set()
+    first.join(20)
+    second.join(20)
+    assert errors == [] and calls == ["SAME"]
+    path = temp.lock_path(d.tenant, "SAME")
+    temp.release(path)
+    assert path.is_file()  # one holder left
+    temp.release(path)
+    assert not path.exists()
+
+
+def test_release_from_a_finalizer_inside_the_guard(d):
+    """gc can run a finalizer (a dropped session closing) while this thread is inside the
+    registry's guard: its release must not wait for itself."""
+    path = temp.hold(d.tenant, "INNER")
+
+    def nested() -> None:
+        with temp._guard:
+            temp.release(path)
+
+    t = threading.Thread(target=nested, daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive()
+    assert not path.exists()
+
+
+CHILD = """
+import debox_echo
+import debox.storage.temp as temp
+from debox.testing import inline_session
+
+def refuse(path, **kw):
+    raise PermissionError(13, "in use")
+
+temp.remove_tree = refuse  # every temp folder stays: a leftover for every sweep
+with inline_session(modules=(debox_echo.MODULE,)) as s:
+    assert s.dispatch("echo.say", text="hi").warnings
+with inline_session(modules=(debox_echo.MODULE,)):
+    pass
+"""
+
+
+def test_session_is_quiet_about_leftovers():
+    """A leftover is the doctor's to report, not every command's: opening and closing
+    sessions print nothing about it (a CLI run has no logging set up, so a warning would
+    reach stderr)."""
+    env = {**os.environ, "DEBOX_HOME": str(debox_home())}
+    proc = subprocess.run(
+        [sys.executable, "-c", CHILD], capture_output=True, text=True, env=env, timeout=120
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == ""
+    with Dispatcher(resolve_tenant(debox_home(), "t"), {}, NullRunStore()) as d:
+        d.register(modules.STORAGE)  # no session: nothing sweeps here
+        doc = d.dispatch("storage.doctor")
+        assert [w.code for w in doc.warnings] == ["TEMP_DISCARD_FAILED"]
+        (row,) = doc.report["temp_discard_failed"]
+        assert row["problem"] == "TEMP_ACCESS_DENIED"
+
+
+def test_failing_sweep_leaves_the_session_working(make_d, monkeypatch, caplog):
+    make_d()  # the tenant
+
+    def broken(self, context):
+        raise RuntimeError("storage is broken")
+
+    monkeypatch.setattr("debox.storage.handlers._Temp.on_init", broken)
+    with caplog.at_level(logging.DEBUG, logger="debox.session"):
+        s = session_with_probe()  # its sweep fails: it opens all the same
+        with s:
+            assert s.dispatch("storage.list").status is Status.SUCCESS
+    assert err(s.dispatch("storage.list"), "DISPATCHER_CLOSED")  # and it closed
+    swept = [r for r in caplog.records if r.name == "debox.session"]
+    assert len(swept) == 2  # the sweeps on open and on close, for a debug log only
+    assert all(r.levelno == logging.DEBUG for r in swept)
+    assert all("HANDLER_INIT_FAILED" in r.getMessage() for r in swept)
+
+
+def denied(path, **kw):
+    """What Windows says when debox may not delete a file (its permissions)."""
+    exc = PermissionError(13, "Access is denied")
+    exc.winerror = 5
+    raise exc
+
+
+def test_access_denied_has_its_own_fix(d, monkeypatch):
+    refused, held = make(d), make(d)
+    with monkeypatch.context() as m:
+        m.setattr(REMOVE_TREE, denied)
+        res = by(d, "runtimes", "storage.temp_discard", scope=refused["scope"])
+        m.setattr(REMOVE_TREE, busy)
+        by(d, "runtimes", "storage.temp_discard", scope=held["scope"])
+    (w,) = res.warnings
+    assert w.code == "TEMP_ACCESS_DENIED" and refused["path"] in w.hint
+    assert "permission" in w.hint.lower() and "close the session" not in w.hint.lower()
+    doc = d.dispatch("storage.doctor")
+    rows = {r["scope"]: r for r in doc.report["temp_discard_failed"]}
+    assert rows[refused["scope"]]["problem"] == "TEMP_ACCESS_DENIED"
+    assert rows[held["scope"]]["problem"] == "TEMP_BUSY"
+    fixes = {w.hint for w in doc.warnings}
+    assert fixes == {rows[refused["scope"]]["fix"], temp.FIX}  # one warning per kind of fix
+    assert "permission" in rows[refused["scope"]]["fix"].lower()
+
+
+def insert_temp_row(name: str, session: str | None) -> None:
+    """A temp row as a crash or an old version could leave it."""
+    now = "2026-12-07T00:00:00+00:00"
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme")) as cat:
+        cat.execute(
+            "INSERT INTO scopes (id, name, kind, made_for, session_id, created_at, updated_at) "
+            "VALUES (?, ?, 'temp', 'runtimes', ?, ?, ?)",
+            (new_id(), name, session, now, now),
+        )
+
+
+def test_bad_name_row_is_marked_for_the_doctor(d):
+    insert_temp_row("../outside", None)
+    outside = acme() / "temp" / "outside"  # where the name points: never touched
+    outside.mkdir(parents=True)
+    (outside / "keep.txt").write_text("x", encoding="utf-8")
+    swept = sweep(d)
+    assert swept.report["left"] == ["../outside"]
+    assert [w.code for w in swept.warnings] == ["TEMP_BAD_NAME"]
+    assert (outside / "keep.txt").is_file()
+    doc = d.dispatch("storage.doctor")
+    (row,) = doc.report["temp_discard_failed"]
+    assert (row["scope"], row["problem"], row["path"]) == ("../outside", "TEMP_BAD_NAME", None)
+    (w,) = doc.warnings
+    assert w.hint == row["fix"] and "storage.sqlite" in w.hint
+
+
+def test_sweep_takes_rows_no_session_can_hold(d):
+    """Rows whose session id no session can have (NULL, or not a session's name): nobody
+    comes back for them, so the next sweep removes them, folder and row."""
+    names = []
+    for session in (None, "", "not a session", "../x"):
+        name = new_id()
+        insert_temp_row(name, session)
+        (acme() / "temp" / "scopes" / name).mkdir(parents=True)
+        names.append(name)
+    swept = ok(sweep(d))
+    assert sorted(swept["discarded"]) == sorted(names)
+    assert temp_rows(d) == []
+    assert not any((acme() / "temp" / "scopes" / n).exists() for n in names)
+
+
+def test_sweep_removes_free_locks_of_ended_sessions(d, tmp_path):
+    sessions = acme() / "temp" / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    ended = sessions / "01ENDED.lock"  # a session that ended with nothing left
+    ended.write_text("", encoding="utf-8")
+    odd = sessions / "not-a-session.lock"  # no session has this name: left alone
+    odd.write_text("", encoding="utf-8")
+    held = sessions / "01HELDELSEWHERE.lock"  # open in another process
+    with held_by_another_process(held, tmp_path / "ready"):
+        ok(sweep(d))
+        assert not ended.exists() and held.is_file() and odd.is_file()
+        assert lock_of(d.session_id).is_file()  # its own, held while it is open
+
+
+def link_dir(link: Path, target: Path) -> None:
+    """A link to a folder: a symlink, else (Windows without the privilege) a junction."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+def test_sweep_removes_leftover_folders(d, tmp_path):
+    """A folder in temp/scopes without a row (rows come first, so nothing owns it) and the
+    old temp/inline folder go; a link goes as a link, never followed."""
+    root = acme() / "temp"
+    kept = make(d)  # a row: kept while its session is open
+    orphan = root / "scopes" / new_id()
+    (orphan / "sub").mkdir(parents=True)
+    (orphan / "sub" / "value.arrow").write_bytes(b"ARROW1")
+    stray = root / "scopes" / "notes"  # not a name debox gives: left alone
+    stray.mkdir()
+    legacy = root / "inline" / "01OLDCALL"  # where the inline executor wrote before
+    legacy.mkdir(parents=True)
+    (legacy / "value.arrow").write_bytes(b"ARROW1")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("x", encoding="utf-8")
+    link = root / "scopes" / new_id()
+    link_dir(link, outside)
+    swept = sweep(d)
+    assert swept.status is Status.SUCCESS and not swept.warnings, swept.warnings
+    assert not orphan.exists() and not (root / "inline").exists()
+    assert not os.path.lexists(link) and (outside / "keep.txt").is_file()
+    assert stray.is_dir() and Path(kept["path"]).is_dir() and temp_rows(d) == [kept["scope"]]

@@ -136,10 +136,9 @@ def test_inline_temp_left_behind_is_a_warning(monkeypatch):
     def refuse(path, **kw):
         raise PermissionError("in use")
 
-    with inline_session(modules=(debox_echo.MODULE,)) as s:
-        monkeypatch.setattr("debox.storage.temp.remove_tree", refuse)
+    with inline_session(modules=(debox_echo.MODULE,)) as s, monkeypatch.context() as m:
+        m.setattr("debox.storage.temp.remove_tree", refuse)  # undone before the session closes
         res = s.dispatch("echo.say", text="hi")
-        monkeypatch.undo()
     assert res.status is Status.SUCCESS
     assert [w.code for w in res.warnings] == ["TEMP_NOT_REMOVED"] and res.warnings[0].hint
 
@@ -148,10 +147,9 @@ def test_inline_temp_left_behind_after_a_failure_is_a_warning(monkeypatch):
     def refuse(path, **kw):
         raise PermissionError("in use")
 
-    with inline_session(modules=(debox_echo.MODULE,)) as s:
-        monkeypatch.setattr("debox.storage.temp.remove_tree", refuse)
+    with inline_session(modules=(debox_echo.MODULE,)) as s, monkeypatch.context() as m:
+        m.setattr("debox.storage.temp.remove_tree", refuse)  # undone before the session closes
         res = s.dispatch("echo.secret", profile="prod")  # planning fails: no vault module here
-        monkeypatch.undo()
     assert res.status is Status.FAILED
     assert [e.code for e in res.errors] == ["UNKNOWN_OPERATION"]
     assert [w.code for w in res.warnings] == ["TEMP_NOT_REMOVED"] and res.warnings[0].hint

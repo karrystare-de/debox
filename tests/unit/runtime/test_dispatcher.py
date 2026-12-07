@@ -753,6 +753,10 @@ def test_child_only_runs_as_a_child_or_for_the_session():
     assert err(d.session_call("a.echo", name="x")).code == "NOT_CHILD_ONLY"  # dispatch() it
     assert err(d.session_call("c.nope")).code == "UNKNOWN_OPERATION"
     assert seen == ["c", "session"]
+    # `session` is the session's own caller: no module may take the name and act as it
+    with pytest.raises(DeboxError) as ei:
+        d.register(ModuleSpec("session", ModuleConfig, ()))
+    assert ei.value.code == "MODULE_NAME_RESERVED" and ei.value.hint
 
 
 def test_in_call_only_while_a_call_runs():
