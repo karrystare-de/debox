@@ -1307,3 +1307,24 @@ def test_env_reset_with_a_busy_venv_says_which_runtime_to_free(d, uv, monkeypatc
     assert ".venv" in e.message and "half-deleted" in e.message
     assert "session" in e.hint and "kernel" in e.hint and "debox runtimes reset dev" in e.hint
     assert "Excel" not in e.hint  # not storage's hint for a user's file
+
+
+def test_redact_named_indexes_and_keeps_no_proxy_hosts():
+    """UV_INDEX entries are `name=URL` and uv prints only the URL, which may hold a token in
+    its path; NO_PROXY names hosts, which are no secret."""
+    env = {
+        "UV_INDEX": "corp=https://pkgs.example/t0k3n-9f8e/simple/ team=https://two.example/s3cr3t",
+        "UV_EXTRA_INDEX_URL": "extra=https://three.example/api/k3y-77/simple",
+        "NO_PROXY": "localhost,mirror.example",
+    }
+    said = (
+        "error: Failed to fetch: `https://pkgs.example/t0k3n-9f8e/simple/requests/`\n"
+        "  Caused by: https://two.example/s3cr3t/pyarrow/ and "
+        "https://three.example/api/k3y-77/simple/pyarrow/\n"
+        "  Caused by: tcp connect error to mirror.example (not localhost)\n"
+    )
+    out = uvmod.redact(said, env)
+    for secret in ("t0k3n", "s3cr3t", "k3y-77"):
+        assert secret not in out
+    assert "<UV_INDEX>/requests/" in out and "<UV_EXTRA_INDEX_URL>/pyarrow/" in out
+    assert "mirror.example (not localhost)" in out and "<NO_PROXY>" not in out

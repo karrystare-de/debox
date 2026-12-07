@@ -22,11 +22,12 @@ from debox.core.errors import DeboxError, ErrorCategory
 TAIL = 8000  # characters of uv's stderr kept: its error is at the end
 REASON = 400  # characters of uv's reason quoted in a message
 # Settings that can carry credentials (any case); their values never appear in messages.
+# NO_PROXY is not one: it names hosts, and hiding them would hide where uv failed to go.
 SECRET_VARS = (
-    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "UV_INDEX_URL",
-    "UV_EXTRA_INDEX_URL", "UV_DEFAULT_INDEX", "UV_INDEX", "PIP_INDEX_URL",
-    "PIP_EXTRA_INDEX_URL",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL",
+    "UV_DEFAULT_INDEX", "UV_INDEX", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL",
 )  # fmt: skip
+NAMED = re.compile(r"^[A-Za-z0-9_.-]+=")  # an index given as `name=URL` (UV_INDEX)
 USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
 TOO_LONG = re.compile(
     r"(?i)\(os error 206\)|filename or extension is too long|file name too long|path too long"
@@ -155,15 +156,23 @@ def _tail(data: bytes | None) -> str:
 
 
 def redact(text: str, env: Mapping[str, str]) -> str:
-    """`text` without the values of the network settings in `env` (each list item too) and
-    without the `user:password@` part of any URL."""
+    """`text` without the values of the network settings in `env` and without the
+    `user:password@` part of any URL."""
     for key, value in env.items():
         if key.upper() not in SECRET_VARS or not value:
             continue
-        for part in sorted({value, *re.split(r"[\s,]+", value)}, key=len, reverse=True):
-            if len(part) >= 4:
-                text = text.replace(part, f"<{key.upper()}>")
+        for part in sorted(_quoted_as(value), key=len, reverse=True):
+            text = text.replace(part, f"<{key.upper()}>")
     return USERINFO.sub(r"\1***@", text)
+
+
+def _quoted_as(value: str) -> set[str]:
+    """How uv may quote a setting's value: whole, each list item, and only the URL of a
+    `name=URL` item (a token may sit in its path); each without a trailing slash, as uv
+    adds paths after it."""
+    parts = {value, *re.split(r"[\s,]+", value)}
+    parts |= {NAMED.sub("", p) for p in parts}
+    return {p.rstrip("/") for p in parts if len(p.rstrip("/")) >= 4}
 
 
 def reason(text: str) -> str:
