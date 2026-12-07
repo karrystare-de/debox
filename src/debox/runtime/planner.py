@@ -13,88 +13,24 @@ here shows answers, params or reports, and error messages never carry values. Ex
 from __future__ import annotations
 
 import dataclasses
-import types
-import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
-from pathlib import PurePath
 from typing import Any
 
 from debox.contracts import Answer, Call, DeferredGrant, Ticket
-from debox.core.config import check_type
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse
+from debox.runtime.files import (
+    check_folder,
+    plan_download_targets,
+    plan_fetch_targets,
+    plan_stage,
+)
 from debox.runtime.handler import Handler, HandlerContext
-
-FOLDER_WRITE = "storage.write_file"  # the one operation a `path_under` grant can allow
-
-
-def to_json(value: Any, what: str = "a value") -> Any:
-    """`value` with JSON types only: mappings, lists (from tuples and sorted sets), paths as
-    text. Any other type than None, bool, int, float and str is refused with NOT_JSON, naming
-    the type (never the value, which may be sensitive); `what` says where it was found."""
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, Mapping):
-        return {str(k): to_json(v, what) for k, v in value.items()}
-    if isinstance(value, (set, frozenset)):  # sorted: the same call always has the same key
-        return sorted((to_json(v, what) for v in value), key=repr)
-    if isinstance(value, (list, tuple)):
-        return [to_json(v, what) for v in value]
-    if isinstance(value, PurePath):
-        return str(value)
-    raise DeboxError(
-        ErrorCategory.INVALID_INPUT,
-        "NOT_JSON",
-        f"{what} holds a {type(value).__name__}, which JSON cannot carry",
-        "Reports and params that cross to a runtime hold JSON values only: text, numbers, "
-        "booleans, None, lists and dicts (paths become text). Convert dates, decimals and "
-        "bytes to text first.",
-    )
-
-
-def fields_to_json(obj: Any) -> dict[str, Any]:
-    """Every field of a dataclass instance (Params, a Config), defaults too, as JSON values."""
-    return to_json(dataclasses.asdict(obj))
-
-
-def fields_from_json(cls: type, data: Mapping[str, Any]) -> dict[str, Any]:
-    """The inverse of `fields_to_json` for dataclass `cls`: lists back to the tuples and sets
-    its fields declare, text back to paths, objects back to nested dataclasses. Unknown keys
-    and values that fit nothing pass through, so `parse` reports them."""
-    hints = typing.get_type_hints(cls)
-    return {k: _revive(v, hints[k]) if k in hints else v for k, v in data.items()}
-
-
-def _revive(value: Any, annotation: Any) -> Any:
-    if check_type(value, annotation):
-        return value
-    union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
-    for a in typing.get_args(annotation) if union else (annotation,):
-        origin, args = typing.get_origin(a) or a, typing.get_args(a)
-        if isinstance(value, list) and origin in (tuple, list, set, frozenset):
-            if origin is tuple and args and args[-1] is not Ellipsis:
-                if len(args) != len(value):
-                    continue
-                items = [_revive(v, t) for v, t in zip(value, args, strict=True)]
-            else:
-                items = [_revive(v, args[0]) for v in value] if args else value
-            candidate = origin(items)
-        elif isinstance(value, dict) and dataclasses.is_dataclass(origin):
-            try:
-                candidate = origin(**fields_from_json(origin, value))
-            except (TypeError, DeboxError):  # not this dataclass: try the next type
-                continue
-        elif isinstance(value, str) and isinstance(origin, type) and issubclass(origin, PurePath):
-            candidate = origin(value)
-        else:
-            continue
-        if check_type(candidate, a):
-            return candidate
-    return value
+from debox.runtime.wire import FOLDER_WRITE, fields_to_json, to_json
 
 
 def ticket_params(params: Params, caller: str | None) -> dict[str, Any]:
@@ -353,6 +289,8 @@ class Planner:
                 f"A folder grant allows only {FOLDER_WRITE}. Defer {operation} with its exact "
                 f"params, or defer {FOLDER_WRITE} with path_under= for files named at run time.",
             )
+        if path_under is not None:
+            check_folder(path_under, "path_under")
         ids = {name: new_id() for name in allocate}
         if not self.dry_run:
             call = call_of(self.context.module, operation, parsed)
@@ -361,22 +299,16 @@ class Planner:
 
     def fetch_targets(self, params: Any) -> None:
         """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child."""
-        from debox.runtime.files import plan_fetch_targets
-
         plan_fetch_targets(self, params)
 
     def download_targets(self, params: Any, *, now: datetime | None = None) -> str:
         """Plan where a download writes (`FileTarget`): the scope's classification and a
         folder grant for the filled `to_dir`, which is returned. `now` (default: the local
         time) fills `{date}` and `{time}`; tests pass it to be exact."""
-        from debox.runtime.files import plan_download_targets
-
         return plan_download_targets(self, params, now=now or datetime.now().astimezone())
 
     def stage(self, path: str) -> str:
         """Copy an outside file into the call's temp scope; returns its path there."""
-        from debox.runtime.files import plan_stage
-
         inside = plan_stage(self, path)
         if not self.dry_run:
             self._state.staged.append(inside)

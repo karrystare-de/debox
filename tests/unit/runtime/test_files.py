@@ -509,7 +509,7 @@ def test_ask_refuses_a_report_json_cannot_carry(scope, kind):
 
 
 def test_to_json_refuses_unknown_types_and_keeps_json_ones():
-    from debox.runtime.planner import to_json
+    from debox.runtime.wire import to_json
 
     assert to_json({"a": (1, 2.5, None, True, "x"), "p": Path("a"), "s": {2, 1}}) == {
         "a": [1, 2.5, None, True, "x"],

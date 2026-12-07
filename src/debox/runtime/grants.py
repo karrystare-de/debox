@@ -15,12 +15,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Any, Literal
 
 from debox.contracts import Answer, Call, DeferredGrant, DispatchResult, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime.planner import FOLDER_WRITE, to_json
+from debox.runtime.wire import FOLDER_WRITE, to_json, under
 
 GrantKind = Literal["child", "answer", "deferred"]
 _LOOSE = ("path", "from_file")  # the params a folder grant checks itself
@@ -37,26 +37,6 @@ def not_granted(module: str, operation: str) -> DeboxError:
         "a write). If it is declared, params must match the planned call; a param left out "
         "matches its default.",
     )
-
-
-def _under(path: Any, folder: str) -> bool:
-    """`path` names a file strictly inside `folder`: relative, no `..`, no drive. A path with
-    a backslash never matches: Windows reads it as a separator, but POSIX storage keeps it in
-    one file name beside the folder, so the path would be inside on one system only."""
-    if not isinstance(path, str) or "\\" in path or "\\" in folder:
-        return False
-    if PureWindowsPath(path).drive:
-        return False
-    p, f = PurePosixPath(path), PurePosixPath(folder)
-    if p.is_absolute() or f.is_absolute() or ".." in p.parts or ".." in f.parts:
-        return False
-    return len(p.parts) > len(f.parts) and p.parts[: len(f.parts)] == f.parts
-
-
-def folder_grantable(folder: str) -> bool:
-    """Whether a folder grant (`path_under=folder`) can match any file at all: the same rule
-    `_under` applies, so a folder that fails it is refused when planned, not at run time."""
-    return _under(f"{folder}/x" if folder else "x", folder)
 
 
 @dataclass(frozen=True, repr=False)
@@ -136,7 +116,7 @@ class Grants:
         if rest != {k: v for k, v in planned.params.items() if k not in _LOOSE}:
             return False
         source = params.get("from_file")
-        return _under(params.get("path"), grant.path_under or "") and (
+        return under(params.get("path"), grant.path_under or "") and (
             source is None or self._staged(source)
         )
 

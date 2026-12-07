@@ -18,7 +18,7 @@ from debox.contracts import DispatchResult, Effect, Issue, RuntimeResult, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime.grants import Grants, not_granted
 from debox.runtime.handler import HandlerContext, Outcome
-from debox.runtime.planner import fields_from_json
+from debox.runtime.wire import fields_from_json
 
 
 def apply_result(context: HandlerContext, ticket: Ticket, result: RuntimeResult) -> Outcome:

@@ -28,8 +28,9 @@ from debox.runtime.executor import RuntimeCall, cursor_not_found
 from debox.runtime.fetch import opens_cursor
 from debox.runtime.handler import HandlerContext, Outcome
 from debox.runtime.module import ModuleSpec
-from debox.runtime.planner import Plan, Planner, fields_to_json, ticket_params
+from debox.runtime.planner import Plan, Planner, ticket_params
 from debox.runtime.ticketrun import TicketRun
+from debox.runtime.wire import fields_to_json
 
 log = logging.getLogger("debox.inline")
 

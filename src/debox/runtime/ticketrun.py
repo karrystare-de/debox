@@ -44,7 +44,8 @@ from debox.runtime.fetch import SourceCursor, opens_cursor
 from debox.runtime.grants import BufferedRunStore, Grants, not_granted
 from debox.runtime.handler import Handler, Outcome, Request
 from debox.runtime.module import ModuleSpec
-from debox.runtime.planner import call_of, fields_from_json, to_json
+from debox.runtime.planner import call_of
+from debox.runtime.wire import fields_from_json, to_json
 
 
 class StandIn(Handler):

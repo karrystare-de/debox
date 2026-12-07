@@ -498,3 +498,20 @@ def test_not_executor_hint_without_any_executor():
     res = d2.dispatch("fake.refuse")
     assert res.errors[0].code == "NOT_EXECUTOR"
     assert res.errors[0].hint and "executor is" not in res.errors[0].hint
+
+
+# -- final fix wave ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", ["..", "a/../b", "/abs", "a\\b", "C:/x", "C:\\x", "../x"])
+def test_defer_path_under_refuses_a_folder_no_grant_can_match(bad):
+    for p in (planner(make()), planner(make(), dry_run=True)):
+        with pytest.raises(DeboxError) as ei:
+            p.defer("storage.write_file", path_under=bad, path="out")
+        assert ei.value.code == "INVALID_PARAMS" and "path_under" in ei.value.message
+        assert ei.value.hint and "orders/2026" in ei.value.hint
+        assert p.finish().deferred == ()
+    p = planner(make())
+    with pytest.raises(DeboxError) as ei:  # a folder name Windows refuses, the same rule
+        p.defer("storage.write_file", path_under="out/con", path="out")
+    assert ei.value.code == "INVALID_NAME" and ei.value.hint

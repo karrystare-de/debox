@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from debox.core.config import Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime.grants import folder_grantable
+from debox.runtime.wire import folder_grantable
 
 if TYPE_CHECKING:
     from debox.runtime.handler import Outcome
@@ -387,10 +387,17 @@ def plan_fetch_targets(planner: Planner, params: Any) -> None:
     planner.child("dataset.write", table=params.to, mode=params.mode, keys=params.keys)
 
 
-def check_folder_names(to_dir: str) -> None:
-    """Refuse a folder whose segments `safe_name` would change or refuse (reserved names,
-    forbidden characters, trailing dots). Folder names are never rewritten silently."""
-    for segment in filter(None, to_dir.split("/")):
+def check_folder(folder: str, what: str) -> None:
+    """Refuse, at plan time, a folder grant (`path_under`) that could never match a file, or
+    whose names `safe_name` would change or refuse (reserved names, forbidden characters,
+    trailing dots): folder names are never rewritten silently. `what` names the param."""
+    if not folder_grantable(folder):
+        raise _invalid(
+            f"{what} {folder!r} is not a folder inside a scope",
+            "Use a relative folder with `/` between names: no `..`, no backslash, no "
+            f"drive or leading `/`, e.g. {what}='orders/2026'.",
+        )
+    for segment in filter(None, folder.split("/")):
         if safe_name(segment) != segment:
             raise _invalid(
                 f"the folder name {segment!r} has characters or an ending Windows does not allow",
@@ -406,13 +413,7 @@ def plan_download_targets(planner: Planner, params: Any, *, now: datetime) -> st
     to_dir = fill_dir_template(params.to_dir, run_id=planner.run_id, now=now)
     if params.to_name is not None:  # only the placeholder names: the source is unknown yet
         fill_name_template(params.to_name, source_name="x.y", run_id=planner.run_id, now=now)
-    if not folder_grantable(to_dir):
-        raise _invalid(
-            f"to_dir {params.to_dir!r} is not a folder inside a scope",
-            "Use a relative folder with `/` between names: no `..`, no backslash, no "
-            "drive or leading `/`, e.g. to_dir='orders/{date}'.",
-        )
-    check_folder_names(to_dir)
+    check_folder(to_dir, "to_dir")
     try:
         planner.ask("storage.show", scope=params.to_scope)
     except DeboxError as exc:

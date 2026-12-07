@@ -28,7 +28,7 @@ from debox.runtime import (
     apply_result,
     call_of,
 )
-from debox.runtime.planner import fields_to_json
+from debox.runtime.wire import fields_to_json
 from debox.storage.handlers import WriteFileParams
 from debox.testing import inline_session
 
