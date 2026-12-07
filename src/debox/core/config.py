@@ -11,6 +11,9 @@ from typing import Any, Literal, Self
 
 from debox.core.errors import DeboxError, ErrorCategory
 
+# The levels data is classified at, laxest first (storage scopes, lakes, fetched values).
+Classification = Literal["public", "internal", "confidential", "restricted"]
+
 
 def _name(annotation: Any) -> str:
     if typing.get_origin(annotation) is Literal:
@@ -81,6 +84,16 @@ def _hint(value: Any, annotation: Any, field: str) -> str:
     return f"Set `{field}` to a value of type {_name(annotation)}."
 
 
+def _json_list_as_tuple(value: Any, annotation: Any) -> Any:
+    """A list as a tuple when the field takes a tuple and not the list itself; anything else
+    as it is, for the type check to report."""
+    if not isinstance(value, list) or check_type(value, annotation):
+        return value
+    union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
+    arms = typing.get_args(annotation) if union else (annotation,)
+    return tuple(value) if any((typing.get_origin(a) or a) is tuple for a in arms) else value
+
+
 def _check_keys(cls: type, keys: Any) -> None:
     valid = [f.name for f in dataclasses.fields(cls)]
     for key in keys:
@@ -118,8 +131,11 @@ class Config:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        """Build from a mapping, such as parsed JSON: a list is taken for a tuple field,
+        since JSON has no tuples (`{"null_values": ["", "NA"]}`)."""
         _check_keys(cls, data)
-        return cls(**data)
+        hints = _hints(cls)
+        return cls(**{k: _json_list_as_tuple(v, hints[k]) for k, v in data.items()})
 
     def replace(self, **changes: Any) -> Self:
         _check_keys(type(self), changes)

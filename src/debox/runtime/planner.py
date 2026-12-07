@@ -1,0 +1,396 @@
+"""The planner: what main works out before a call runs in a runtime.
+
+Main runs a runtime operation's `plan(params, planner)` hook and collects four things into a
+`Plan`: the features the runtime must install, answers to questions asked now (`ask`,
+`profile`), child calls the runtime may run (`child`) and writes to apply later (`defer`).
+`Plan.ticket(...)` turns it into the single-use `Ticket` handed to the runtime.
+
+Secrets: `profile` fetches a connection's secret as an `Answer` for the ticket. No `repr`
+here shows answers, params or reports, and error messages never carry values. Explain mode
+(`Planner.for_explain`) plans without fetching secrets and without side effects.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import difflib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version
+from typing import Any
+
+from debox.contracts import Answer, Call, DeferredGrant, Ticket
+from debox.core.config import Classification
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import new_id
+from debox.core.params import Params, parse
+from debox.runtime.files import (
+    FileTarget,
+    LakeTarget,
+    check_folder,
+    plan_download_targets,
+    plan_fetch_targets,
+    plan_stage,
+)
+from debox.runtime.handler import Handler, HandlerContext
+from debox.runtime.wire import FOLDER_WRITE, fields_to_json, to_json
+
+
+def ticket_params(params: Params, caller: str | None) -> dict[str, Any]:
+    """The params a ticket carries, for the runtime to parse them as main did: every field
+    as JSON, except the internal fields of a top-level call (`caller` None). Only a calling
+    module can set those, so they hold their defaults, and a top-level parse refuses them."""
+    data = fields_to_json(params)
+    if caller is None:
+        internal = {f.name for f in dataclasses.fields(params) if f.metadata.get("internal")}
+        data = {k: v for k, v in data.items() if k not in internal}
+    return data
+
+
+def call_of(caller: str, operation: str, params: Params) -> Call:
+    """The `Call` for `operation` made by module `caller`, with every param (defaults too) as
+    JSON values. Planning and run-time grants both build calls with this, so they match."""
+    return Call(caller, operation, fields_to_json(params))
+
+
+def _debox_version() -> str:
+    try:
+        return version("debox")
+    except PackageNotFoundError:  # a source tree without install
+        return "0.0.0"
+
+
+@dataclass(frozen=True)
+class Plan:
+    features: tuple[str, ...]
+    answers: tuple[Answer, ...] = field(repr=False)
+    children: tuple[Call, ...]
+    deferred: tuple[DeferredGrant, ...] = field(repr=False)
+    staged: tuple[str, ...] = ()  # files copied into the temp scope, by their path there
+    runtime: str | None = None
+    made_for: str | None = None
+    tenant: str = ""
+    environment: str = ""
+    run_id: str = ""
+    temp: str = ""
+
+    def __repr__(self) -> str:  # answers can hold secrets: counts only
+        return (
+            f"Plan(features={self.features!r}, answers={len(self.answers)}, "
+            f"children={len(self.children)}, deferred={len(self.deferred)})"
+        )
+
+    def ticket(
+        self,
+        *,
+        operation: str,
+        params: Mapping[str, Any],
+        configs: Mapping[str, Mapping[str, Any]],
+        value_in: str | None,
+        caller: str | None = None,
+    ) -> Ticket:
+        return Ticket(
+            ticket_id=new_id(),
+            debox_version=_debox_version(),
+            plugin_versions={},  # filled by the runtimes module (Task 14)
+            tenant=self.tenant,
+            environment=self.environment,
+            run_id=self.run_id,
+            operation=operation,
+            params=params,
+            configs=configs,
+            features=self.features,
+            answers=self.answers,
+            children=self.children,
+            deferred=self.deferred,
+            temp=self.temp,
+            value_in=value_in,
+            runtime=self.runtime,
+            caller=caller,
+        )
+
+
+@dataclass
+class _State:
+    features: dict[str, None] = field(default_factory=dict)  # ordered set
+    answers: dict[str, Answer] = field(default_factory=dict)  # by Call.key()
+    children: dict[str, Call] = field(default_factory=dict)
+    deferred: list[DeferredGrant] = field(default_factory=list)
+    staged: list[str] = field(default_factory=list)
+    runtime: str | None = None
+    made_for: str | None = None
+    profiles: set[str] = field(default_factory=set)
+    chain: list[str] = field(default_factory=list)  # operations being planned, outermost first
+
+
+class Planner:
+    """Collects a call's needs. `context` is the planned handler's own context: questions are
+    asked as its module, so permission checks see the plugin, not main."""
+
+    def __init__(
+        self,
+        context: HandlerContext,
+        *,
+        run_id: str,
+        temp_scope: str | None,
+        dry_run: bool = False,
+        explain: bool = False,
+    ) -> None:
+        self.context = context
+        self.run_id = run_id
+        self.temp_scope = temp_scope
+        self.dry_run = dry_run or explain  # explaining must not change anything either
+        self.explain = explain
+        self._state = _State()
+
+    @classmethod
+    def for_explain(cls, context: HandlerContext) -> Planner:
+        return cls(context, run_id="", temp_scope=None, explain=True)
+
+    def __repr__(self) -> str:
+        return f"Planner(module={self.context.module!r}, run_id={self.run_id!r})"
+
+    # -- building a plan ---------------------------------------------------------------
+
+    def plan(self, handler: type[Handler], params: Params) -> Plan:
+        """Plan one call: base feature, profile fields, then the handler's own `plan` hook."""
+        self._plan_handler(handler, params)
+        return self.finish()
+
+    def finish(self) -> Plan:
+        s = self._state
+        tenant = self.context.tenant
+        return Plan(
+            features=tuple(s.features),
+            answers=tuple(s.answers.values()),
+            children=tuple(s.children.values()),
+            deferred=tuple(s.deferred),
+            staged=tuple(s.staged),
+            runtime=s.runtime,
+            made_for=s.made_for,
+            tenant=tenant.name if tenant else "",
+            environment=(tenant.environment or "") if tenant else "",
+            run_id=self.run_id,
+            temp=self.temp_scope or "",
+        )
+
+    def _plan_handler(self, handler: type[Handler], params: Params) -> None:
+        chain = self._state.chain
+        if handler.name in chain:
+            loop = " → ".join([*chain[chain.index(handler.name) :], handler.name])
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "PLAN_CYCLE",
+                f"planning {handler.name} loops back to itself",
+                f"{loop}: remove the child call that loops.",
+            )
+        chain.append(handler.name)
+        try:
+            self.feature(handler.module)
+            for f in dataclasses.fields(params):
+                value = getattr(params, f.name)
+                if f.metadata.get("complete") == "profile" and value is not None:
+                    self.profile(value)
+            handler.plan(params, self)
+        finally:
+            chain.pop()
+
+    def _for_module(self, module: str) -> Planner:
+        """A planner for a child's module that adds to this plan."""
+        sub = Planner(
+            self.context.dispatcher._context_for(module),
+            run_id=self.run_id,
+            temp_scope=self.temp_scope,
+            dry_run=self.dry_run,
+            explain=self.explain,
+        )
+        sub._state = self._state
+        return sub
+
+    # -- what a plan() hook may do -----------------------------------------------------
+
+    def feature(self, name: str) -> None:
+        self._state.features.setdefault(name, None)
+
+    def profile(self, name: str) -> Mapping[str, Any]:
+        """Resolve a connection profile (and fetch its secret, except when explaining); adds
+        the `<module>[<platform>]` feature. Returns the profile's report (never the secret)."""
+        report = self.ask("vault.resolve", name=name)
+        if name in self._state.profiles:
+            return report
+        platform = report.get("platform")
+        owners = [s for s in self.context.dispatcher.modules() if platform in s.connector_configs]
+        if not owners:
+            owned = sorted(
+                {p for s in self.context.dispatcher.modules() for p in s.connector_configs}
+            )
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "PROFILE_PLATFORM_UNOWNED",
+                f"profile {name!r} has platform {platform!r}, which no installed plugin provides",
+                "Install or enable the plugin that provides this platform, or fix the "
+                "profile's platform."
+                + (f" Platforms available: {', '.join(owned)}." if owned else ""),
+            )
+        for spec in owners:
+            self.feature(f"{spec.name}[{platform}]")
+        if not self.explain:  # the planner's own read: whatever tier the vault gives it
+            _, parsed = self._parse("vault.secret", {"name": name}, main_side="ask")
+            self._answer("vault.secret", {"name": name}, parsed)
+        self._state.profiles.add(name)
+        return report
+
+    def ask(self, operation: str, **params: Any) -> Mapping[str, Any]:
+        """Run read-only (S0) `operation` now, as the plugin's module, and keep its report
+        in the ticket. A write is planned with `defer`, never asked."""
+        cls, parsed = self._parse(operation, params, main_side="ask")
+        if cls.safety_tier != "S0":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "ASK_NOT_READ_ONLY",
+                f"{operation} is {cls.safety_tier}, so it may change something, and `ask` "
+                "would run it now, while planning",
+                f"`ask` runs read-only (S0) operations only. Plan it with "
+                f"`planner.defer({operation!r}, ...)`: main runs it after the call, and never "
+                "in a dry run.",
+            )
+        if getattr(parsed, "write", False) is True and self.dry_run:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "PLAN_WRITE_IN_DRY_RUN",
+                f"{operation} would write, which a dry run or explain must not do",
+                "Plan the write with `defer` instead, or leave `write=True` out of the ask.",
+            )
+        return self._answer(operation, params, parsed)
+
+    def _answer(self, operation: str, params: dict[str, Any], parsed: Params) -> Mapping[str, Any]:
+        """Run `operation` now, as the plugin's module, and keep its report in the ticket."""
+        # stored as JSON values (a Path becomes text), as the ticket and the runtime see it
+        report = to_json(
+            self.context.dispatch(operation, **params).report, f"the report of {operation}"
+        )
+        call = call_of(self.context.module, operation, parsed)
+        self._state.answers[call.key()] = Answer(call, report)
+        return report
+
+    def child(self, operation: str, **params: Any) -> None:
+        """Allow the runtime to run `operation` itself, and plan it (features, profiles and
+        questions) as part of this call."""
+        cls, parsed = self._parse(operation, params)
+        if cls.runs_in == "main":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "NOT_A_RUNTIME_OPERATION",
+                f"{operation} runs in main, so a runtime cannot run it as a child",
+                "Use `ask` to run it now in main, or `defer` it as an effect.",
+            )
+        call = call_of(self.context.module, operation, parsed)
+        self._state.children.setdefault(call.key(), call)
+        self._for_module(cls.module)._plan_handler(cls, parsed)
+
+    def defer(
+        self,
+        operation: str,
+        *,
+        path_under: str | None = None,
+        allocate: Sequence[str] = (),
+        **params: Any,
+    ) -> Mapping[str, str]:
+        """Allow the runtime to run `operation` later, once (defer twice for two writes).
+        `allocate` names params of `operation` that main fills with a new id each, now: the
+        grant and the effect main applies carry them, and the runtime gets them back in the
+        deferred write's answer (it leaves them out). Returns those ids. In dry run nothing
+        is recorded, but ids are still returned. `path_under` grants a folder instead of one
+        path, for `storage.write_file` only."""
+        ids = self._allocate(operation, allocate, params)
+        _, parsed = self._parse(operation, {**params, **ids}, main_side="defer")
+        if path_under is not None and operation != FOLDER_WRITE:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "PATH_UNDER_NOT_SUPPORTED",
+                f"path_under= cannot grant {operation}: a runtime could never match it",
+                f"A folder grant allows only {FOLDER_WRITE}. Defer {operation} with its exact "
+                f"params, or defer {FOLDER_WRITE} with path_under= for files named at run time.",
+            )
+        if path_under is not None:
+            check_folder(path_under, "path_under")
+        if not self.dry_run:
+            call = call_of(self.context.module, operation, parsed)
+            self._state.deferred.append(DeferredGrant(call, path_under, ids))
+        return ids
+
+    def fetch_targets(self, params: LakeTarget) -> None:
+        """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child."""
+        plan_fetch_targets(self, params)
+
+    def download_targets(
+        self,
+        params: FileTarget,
+        *,
+        classification: Classification,
+        now: datetime | None = None,
+    ) -> str:
+        """Plan where a download writes: a folder grant for the filled `to_dir`, which is
+        returned, for files of the source's `classification` (storage checks it against
+        the scope's in main). `now` (default: the local time) fills `{date}` and `{time}`;
+        tests pass it to be exact."""
+        when = now or datetime.now().astimezone()
+        return plan_download_targets(self, params, classification=classification, now=when)
+
+    def stage(self, path: str) -> str:
+        """Copy an outside file into the call's temp scope; returns its path there."""
+        inside = plan_stage(self, path)
+        if not self.dry_run:
+            self._state.staged.append(inside)
+        return inside
+
+    def use_runtime(self, name: str, *, made_for: str | None = None) -> None:
+        """Name a runtime of its own for this call (pipelines)."""
+        self._state.runtime = name
+        self._state.made_for = made_for
+
+    def _allocate(
+        self, operation: str, names: Sequence[str], params: Mapping[str, Any]
+    ) -> dict[str, str]:
+        """A new id for each name, which must be a param of `operation` the plan leaves to
+        main (not given in `params`); INVALID_ALLOCATE otherwise."""
+        fields = [
+            f.name
+            for f in dataclasses.fields(self.context.dispatcher.handler_for(operation).params_cls)
+        ]
+        for name in names:
+            if name not in fields:
+                near = difflib.get_close_matches(name, fields, n=1)
+                raise DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_ALLOCATE",
+                    f"allocate= names `{name}`, which is not a param of {operation}",
+                    (f"Did you mean `{near[0]}`? " if near else "")
+                    + f"allocate= names params of the deferred operation, each filled with a "
+                    f"new id: {', '.join(fields)}.",
+                )
+            if name in params:
+                raise DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_ALLOCATE",
+                    f"`{name}` is both given and allocated for {operation}",
+                    f"Leave `{name}` out of the params: allocate= fills it with a new id.",
+                )
+        return {name: new_id() for name in names}
+
+    def _parse(
+        self, operation: str, raw: dict[str, Any], *, main_side: str | None = None
+    ) -> tuple[type[Handler], Params]:
+        """The handler and parsed params of a call the plan declares. `main_side` names the
+        planner verb that only takes main-side operations (ask, defer)."""
+        cls = self.context.dispatcher.handler_for(operation)
+        parsed = parse(cls.params_cls, raw, caller=self.context.module)
+        if main_side and cls.runs_in == "runtime":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "NOT_A_MAIN_OPERATION",
+                f"{operation} runs in a runtime, so `{main_side}` can never be granted it",
+                f"Use `planner.child({operation!r}, ...)` to let the runtime run it itself.",
+            )
+        return cls, parsed

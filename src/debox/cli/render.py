@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from collections.abc import Mapping
@@ -10,7 +11,7 @@ from typing import Any
 from debox.api.rows import cell, text_table
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import ErrorCategory
-from debox.core.params import FieldInfo
+from debox.core.params import GLOBAL_FLAG_NAMES, FieldInfo, is_option_block
 
 EXIT = {
     ErrorCategory.INVALID_INPUT: 2,
@@ -29,9 +30,17 @@ def exit_code(result: DispatchResult) -> int:
     return EXIT.get(category, 1)
 
 
+GLOBAL_FLAGS = ["--" + name for name in GLOBAL_FLAG_NAMES]
+
+
 def flag(f: FieldInfo) -> str:
     name = f.name.rstrip("_")  # `as_` (a Python keyword) is --as
-    return name.upper() if f.positional else "--" + name.replace("_", "-")
+    if f.positional:
+        return name.upper()
+    # an option block named like a global flag (FileSource.json) must not take its place:
+    # --json-opts. Any other field named so is refused when its module is registered.
+    opts = name in GLOBAL_FLAG_NAMES and is_option_block(f.type)
+    return "--" + name.replace("_", "-") + ("-opts" if opts else "")
 
 
 def flagify(text: str, fields: list[FieldInfo]) -> str:
@@ -81,12 +90,36 @@ def plain(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def render(result: DispatchResult, *, as_json: bool, fields: list[FieldInfo]) -> int:
+def table_text(table: Any) -> str:
+    """A fetched `pyarrow.Table` as a plain table; with no rows, its columns and a note."""
+    rows = table.to_pylist()
+    if rows:
+        return text_table(rows)
+    header = "  ".join(table.column_names)
+    return f"{header}\n(no rows)" if header else "(no rows)"
+
+
+def render(
+    result: DispatchResult, *, as_json: bool, fields: list[FieldInfo], value: Any = None
+) -> int:
+    """Print a result. `value` is a fetched table: plain output shows it instead of the
+    report, and JSON adds its rows as `value` (readers ignore fields they do not know)."""
     if as_json:
-        print(result.to_json())
+        if value is None:
+            print(result.to_json())
+        else:
+            data = {**result.to_dict(), "value": value.to_pylist()}
+            print(json.dumps(data, indent=2, default=str))
         return exit_code(result)
-    if result.ok and result.report:
+    if value is not None:
+        print(table_text(value))
+    elif result.ok and result.report:
         print(plain(result.report))
+    return issues(result, fields)
+
+
+def issues(result: DispatchResult, fields: list[FieldInfo]) -> int:
+    """Print a result's warnings and errors (with hints) to stderr; its exit code."""
     lines = []
     if result.status is Status.PARTIAL:
         n = len(result.warnings)

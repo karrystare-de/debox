@@ -65,6 +65,114 @@ Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
 A runtime handler may implement `plan(params, planner)` to say which features and profiles a
 call needs before it runs. It runs in main and uses only the light part.
 
+In the runtime, a call gets only what its plan declared. Plugin code still calls
+`context.dispatch(...)`, and each child call is handled by the plan:
+
+- `planner.ask(op, ...)`: a main-side read, run now; the runtime gets the same report back.
+  It runs while planning, in a dry run too, so it takes read-only (S0) operations only
+  (`ASK_NOT_READ_ONLY`): plan a write with `defer`.
+- `planner.child(op, ...)`: a runtime operation the call may run in the runtime.
+- `planner.defer(op, ...)`: a main-side write. In the runtime it returns
+  `{"deferred": True}` (plus any ids it allocated) at once; main applies it after the call,
+  in order, even if the call then failed. A failed write makes the call `partial` and skips
+  the writes after it.
+- `planner.defer(op, allocate=("id",), ...)`: main fills the param `id` of `op` with a new
+  id now. `defer` returns `{"id": ...}`, and in the runtime the call returns
+  `{"deferred": True, "id": ...}`; leave `id` out there, main applies the write with its own.
+  A name that is not a param of `op`, or one you also pass, is refused (`INVALID_ALLOCATE`).
+- `planner.defer("storage.write_file", scope=..., path=..., path_under="out")`: any file
+  under `out/`, for names known only at run time. Stage the file in
+  `self.context.tenant.temp` and pass it as `from_file`. Use `/` in the path: a path with a
+  backslash never matches. `path_under` must be a relative folder with `/` between names
+  (`INVALID_PARAMS`, or `INVALID_NAME` for a name Windows forbids).
+
+**Each grant allows one write.** A `defer` allows its write once, and a `path_under` grant
+once per file path; a second write is `NOT_GRANTED` ("already used"). Plan one `defer` per
+write: two identical `defer` calls allow the write twice.
+
+`ask` and `defer` take main-side operations only (`NOT_A_MAIN_OPERATION`), and `path_under`
+works only for `storage.write_file` (`PATH_UNDER_NOT_SUPPORTED`). Any other child call fails
+with `NOT_GRANTED`, and its hint names the operation to declare. Params must match the
+planned call; a param left out matches its default. A field with `complete="profile"` is
+planned for you: its `vault.resolve` and `vault.secret` answers are in the ticket. A runtime
+handler sees the same `request.caller` as it would in main, and internal fields set by the
+calling module arrive with the call.
+
+**Reports and answers are JSON values.** A report a runtime call returns, and every `ask`
+answer, crosses between main and the runtime as JSON: text, numbers, booleans, `None`, lists
+and dicts. A `Path` arrives as text; a datetime, a `Decimal` or bytes is refused with
+`NOT_JSON`, naming its type. An answer like that fails the plan; a report like that fails
+the call, though the writes it already asked for are still applied. Turn them into text
+yourself.
+
+A params field may not be named like a global CLI flag (`json`, `tenant`, `environment`,
+`help`, `version`): registration refuses it (`PARAM_NAME_RESERVED`). Only an option block
+may, as `FileSource.json` does; the CLI shows it as `--json-opts`.
+
+## Files: `FileSource` and `FileTarget`
+
+An operation that reads a file takes `FileSource` params; one that writes files (a
+`download`) takes `FileTarget`. Extend them, and plan with the planner's helpers:
+
+```python
+from dataclasses import dataclass
+
+from debox.runtime import FileSource, FileTarget, Handler
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReadParams(FileSource):
+    pass
+
+
+class Read(Handler):
+    ...
+
+    @classmethod
+    def plan(cls, params, planner):
+        params.check()  # nothing checks the combination for you
+        if params.outside is not None:
+            planner.stage(params.outside)  # copied into the call's temp scope first
+        else:
+            # the folder: `name` may be a pattern (orders_*.csv)
+            planner.ask("storage.path", scope=params.scope, relative=params.dir)
+
+    def on_handle(self, request):
+        request.params.check()
+        options = request.params.options()  # the format's block, e.g. a CsvOptions
+        ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class GetParams(FileTarget):
+    remote_dir: str  # what to download: the source params
+
+
+class Get(Handler):
+    ...
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.download_targets(params, classification="internal")  # the source's level
+```
+
+- **Call `FileSource.check()` yourself,** in `plan()` and in the handler: parsing the params
+  does not run it. It refuses a source that names no file, names two, or carries the options
+  of another format.
+- **`stage(path)`** copies a file from outside debox into the call's temp scope (never in a
+  dry run or explain) and returns its path inside that scope.
+- **`download_targets(params, classification=...)`** checks that the scope exists and fills
+  `to_dir`'s template, then grants `storage.write_file` under that folder, with the source's
+  classification, so storage's own gate runs in main. It returns the filled folder: write
+  under exactly that folder. Never fill `to_dir` again in the runtime: a later `{time}` names
+  another folder, which the grant does not match.
+- **Each file is one `storage.write_file`** from the runtime, with `path` under that folder
+  and `from_file` staged in the call's temp scope. Repeat the planned params exactly:
+  `overwrite=if_exists == "overwrite"`, the same `classification` and the same
+  `allow_classification`. A call that differs is `NOT_GRANTED`.
+- **The call's report gets `files`,** one row per file written (`download_report`), added by
+  main when it applies the writes.
+
 ## The same verbs for every module that connects to something
 
 db, httpapi, transfer and mail use the same verbs with the same meaning. A module leaves out
@@ -79,6 +187,58 @@ a verb that makes no sense for it and never adds a synonym.
 | `fetch_one`, `fetch_many`, `fetch_all` | runtime | S0 | Arrow |
 | `download(..., +FileTarget)` | runtime | S1 | files in a scope |
 
+## The fetch verbs: `FetchHandler`
+
+A module that reads data writes one method and gets `fetch_one`, `fetch_many` and
+`fetch_all` from it. It never writes its own cursor. Copy `Rows` in `plugins/echo`:
+
+```python
+from debox.runtime import FetchConfig, FetchHandler, ModuleSpec
+
+
+class Orders(FetchHandler):
+    """Rows of a query."""
+
+    module = "db"
+    source_cls = QueryParams  # what to read: a profile and the SQL
+
+    def batches(self, params, context):
+        conn = connect(...)  # a driver: import it lazily, in types/<engine>/
+        try:
+            ...  # yield pyarrow.RecordBatch objects, all with one schema
+        finally:
+            conn.close()  # closing the generator cancels the source
+
+
+MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends FetchConfig
+```
+
+- **`batches(params, context)`** yields `pyarrow.RecordBatch`es, all with the first one's
+  schema (a change fails the call with `SCHEMA_CHANGED`). With no rows it yields one empty
+  batch with the schema, so every verb keeps the columns. Release what it opens in a
+  `finally`: a verb closes the generator to cancel the source (`fetch_one` after its row,
+  `fetch_all` at `max_rows`, a cursor when it is closed).
+- **`verbs()`** makes the three operations, `runs_in="runtime"`, tier S0. Their params are
+  `source_cls` plus the verb's own: `fetch_many` adds `size`; `fetch_all` adds `max_rows`,
+  `to`, `mode` and `keys`; all three add `allow_classification`. A source param with one of
+  those names is refused (`FETCH_PARAM_CLASH`). `plan()` on the subclass plans the source;
+  the verbs call it.
+- **The config** extends `FetchConfig` (`max_rows=1_000_000`, `fetch_size=10_000`); with
+  any other config the verbs fail with `NOT_A_FETCH_CONFIG`.
+- **`source_report()`** (optional) adds keys about the source to the call's report, once the
+  source is closed. Name the ones run history may keep in `history_keys`.
+- **What a caller gets:** a `pyarrow.Table` from `fetch_one` and `fetch_all` (PARTIAL with
+  `TRUNCATED` at `max_rows`), and a `Cursor` from `fetch_many` in a notebook
+  (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the
+  Dispatcher, the result's report holds the cursor's id (`cursor`) and whether it is `done`;
+  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it. `fetch_all(to=...)` needs
+  the dataset plugin, which is not in debox yet (`NEEDS_DATASET`, when planned and when run).
+- **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
+  `close()` in one could run while the other's batch is read). Hold your own lock if you must.
+- **A later batch gets only what the plan granted,** like the first: a child call `plan()`
+  did not declare fails the cursor with `NOT_GRANTED`. A source whose own cleanup raises is a
+  `SOURCE_NOT_CLOSED` warning; the rows already read are complete.
+
 ## Tests
 
 - Unit tests live in `plugins/<name>/tests/` and use fake drivers: no network, no database.
@@ -89,6 +249,19 @@ a verb that makes no sense for it and never adds a synonym.
   `--import-mode=importlib` because `pythonpath = ["."]`.
 - The root `conftest.py` gives every test, plugin tests included, a temporary `DEBOX_HOME` and
   no `DEBOX_TENANT`.
+- Run runtime operations through `debox.testing.inline_session(modules=(MODULE,))`. It takes
+  the same path as a real runtime (plan, ticket, stand-ins, effects, run history) in this
+  process, so a child call missing from `plan()` fails with `NOT_GRANTED` in the test too:
+
+  ```python
+  import debox_echo
+  from debox.testing import inline_session
+
+
+  def test_say():
+      with inline_session(modules=(debox_echo.MODULE,)) as s:
+          assert s.echo.say(text="hi")["text"] == "hi"
+  ```
 - Run one plugin with `uv run pytest plugins/<name>`. Set up the workspace first with
   `uv sync --all-packages --all-extras`.
 - Cover failure paths and check that no secret appears in output, errors or stored runs.

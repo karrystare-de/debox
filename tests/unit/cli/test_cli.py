@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import json
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ import pytest
 
 from debox import __version__
 from debox.cli import main
+from debox.core.config import Config
+from debox.core.params import Params, describe
 
 
 def run(capsys, *argv):
@@ -361,3 +364,204 @@ def test_plain_shows_empty_containers_as_none():
     from debox.cli.render import plain
 
     assert plain({"a": [], "b": {}, "c": [1], "d": None}) == "a: none\nb: none\nc: 1\nd: -"
+
+
+@pytest.fixture
+def echo_plugin(acme, monkeypatch):
+    """The echo plugin in the CLI, run through an inline executor (until runtimes exist)."""
+    import importlib
+
+    import debox_echo
+    from debox import modules
+    from debox.testing import inline_session
+
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, debox_echo.MODULE))
+
+    def session(tenant=None, environment=None):
+        return inline_session(tenant or "acme")
+
+    monkeypatch.setattr(importlib.import_module("debox.cli.main"), "session", session)
+
+
+def test_cli_fetch_many_non_tty_first_batch_only(echo_plugin, no_tty, monkeypatch, capsys):
+    monkeypatch.setattr(builtins, "input", lambda p="": pytest.fail("asked for more"))
+    code, out, err = run(capsys, "echo", "fetch-many", "--n", "7", "--size", "3")
+    assert code == 0, err
+    lines = out.splitlines()
+    assert lines[0].split() == ["id", "name"]
+    assert [line.split()[0] for line in lines[1:]] == ["0", "1", "2"]
+
+    code, out, err = run(capsys, "echo", "fetch_many", "--n", "7", "--size", "3", "--json")
+    assert code == 0, err
+    data = json.loads(out)
+    assert [r["id"] for r in data["value"]] == [0, 1, 2]
+    # the cursor was closed after the first batch: its source too, and its run finished
+    assert data["status"] == "success" and data["report"]["done"] is True
+    assert data["report"]["closed"] == 1 and data["metrics"] == {"rows": 3, "batches": 1}
+    code, out, _ = run(capsys, "runs", "show", data["run_id"], "--json")
+    assert json.loads(out)["report"]["status"] == "success"
+
+
+def test_cli_fetch_many_pages_in_a_terminal(echo_plugin, monkeypatch, capsys):
+    tty(monkeypatch)
+    asked = []
+    answers = iter(["y", "n"])
+    monkeypatch.setattr(builtins, "input", lambda p="": asked.append(p) or next(answers))
+    code, out, err = run(capsys, "echo", "fetch-many", "--n", "8", "--size", "3")
+    assert code == 0, err
+    assert asked == ["more? [y/N] ", "more? [y/N] "]
+    rows = [line.split()[0] for line in out.splitlines() if line.split()[0].isdigit()]
+    assert rows == ["0", "1", "2", "3", "4", "5"]
+
+
+def test_completion_knows_the_dashed_aliases(echo_plugin, capsys):
+    def complete(*words):
+        code, out, _ = run(capsys, "_complete", *words)
+        assert code == 0
+        return out.split()
+
+    assert complete("echo", "fetch-") == ["fetch-all", "fetch-many", "fetch-one"]
+    assert "fetch-many" not in complete("echo", "")  # one name each unless a dash is typed
+    assert {"--n", "--size", "--json"} <= set(complete("echo", "fetch-many", "--"))
+    assert complete("echo", "fetch-many", "--") == complete("echo", "fetch_many", "--")
+
+
+def test_cli_fetch_all_prints_the_table(echo_plugin, capsys):
+    code, out, err = run(capsys, "echo", "fetch-all", "--n", "5", "--max-rows", "2")
+    assert code == 5  # partial: truncated
+    assert [line.split()[0] for line in out.splitlines()[1:]] == ["0", "1"]
+    assert "TRUNCATED" in err and "fetch_many" in err
+
+
+@pytest.fixture
+def file_plugin(acme, monkeypatch):
+    """A module whose operation takes a FileSource, to see how the CLI reads its positionals."""
+    import importlib
+    from dataclasses import dataclass
+
+    from debox import modules
+    from debox.core.config import ModuleConfig
+    from debox.runtime import Handler, ModuleSpec, Outcome
+    from debox.runtime.files import FileSource
+    from debox.testing import inline_session
+
+    @dataclass(frozen=True, kw_only=True)
+    class ReadP(FileSource):
+        pass
+
+    class Read(Handler):
+        """Report the file named."""
+
+        name = "filesrc.read"
+        module = "filesrc"
+        params_cls = ReadP
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            p = request.params
+            return Outcome(report={"scope": p.scope, "dir": p.dir, "name": p.name, "json": p.json})
+
+    class Options(Handler):
+        """Check the file named and report its option block."""
+
+        name = "filesrc.options"
+        module = "filesrc"
+        params_cls = ReadP
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            request.params.check()
+            return Outcome(report={"options": request.params.options().to_dict()})
+
+    spec = ModuleSpec("filesrc", ModuleConfig, (Read, Options))
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, spec))
+    monkeypatch.setattr(
+        importlib.import_module("debox.cli.main"),
+        "session",
+        lambda tenant=None, environment=None: inline_session(tenant or "acme"),
+    )
+
+
+def test_cli_splits_dir_name(file_plugin, capsys):
+    code, out, err = run(capsys, "filesrc", "read", "landing", "2026/12/orders.csv", "--json")
+    assert code == 0, out + err
+    got = json.loads(out)["report"]
+    assert got == {"scope": "landing", "dir": "2026/12", "name": "orders.csv", "json": {}}
+    code, out, err = run(capsys, "filesrc", "read", "landing", "orders.csv", "--json")
+    assert json.loads(out)["report"] == {
+        "scope": "landing",
+        "dir": "",
+        "name": "orders.csv",
+        "json": {},
+    }
+    code, out, err = run(  # an explicit --dir is never overridden
+        capsys, "filesrc", "read", "landing", "a/b.csv", "--dir", "x", "--json"
+    )
+    assert (
+        json.loads(out)["report"]["dir"] == "x" and json.loads(out)["report"]["name"] == "a/b.csv"
+    )
+
+
+def test_field_named_like_a_global_flag_gets_its_own_flag(file_plugin, capsys):
+    with pytest.raises(SystemExit):
+        main(["filesrc", "read", "--help"])
+    out = capsys.readouterr().out
+    assert "--json-opts" in out and "--csv" in out
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PrettyOpts(Config):
+    pretty: bool = False
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class GlobalNameParams(Params):
+    json: PrettyOpts | None = None
+    tenant_name: str = ""
+
+
+def test_only_an_option_block_gets_the_opts_suffix():
+    from debox.cli.render import flag
+
+    fields = describe(GlobalNameParams)
+    assert [flag(f) for f in fields] == ["--json-opts", "--tenant-name"]
+    plain = dataclasses.replace(fields[0], type=str)  # refused at registration
+    assert flag(plain) == "--json"
+
+
+def test_json_opts_flag_fills_the_json_block(file_plugin, capsys):
+    code, out, err = run(
+        capsys,
+        "filesrc",
+        "read",
+        "landing",
+        "a.json",
+        "--json-opts",
+        '{"records": "rows"}',
+        "--json",
+    )
+    assert code == 0, out + err
+    assert json.loads(out)["report"]["json"] == {"records": "rows"}
+
+
+@pytest.mark.parametrize("arg", ["a/", "/x.csv"])
+def test_cli_refuses_a_dir_name_with_no_folder_or_no_name(file_plugin, capsys, arg):
+    code, out, err = run(capsys, "filesrc", "read", "landing", arg, "--json")
+    assert code != 0
+    (e,) = json.loads(out)["errors"]
+    assert e["code"] == "INVALID_ARGS" and e["hint"]
+
+
+def test_csv_block_with_a_json_list_from_the_cli(file_plugin, capsys):
+    code, out, err = run(
+        capsys,
+        "filesrc",
+        "options",
+        "landing",
+        "a.csv",
+        "--csv",
+        '{"null_values": ["", "NA"]}',
+        "--json",
+    )
+    assert code == 0, out + err
+    assert json.loads(out)["report"]["options"]["null_values"] == ["", "NA"]

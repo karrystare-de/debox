@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from debox.core.config import ModuleConfig
-from debox.runtime import ModuleSpec
+from debox.runtime import FetchConfig, ModuleSpec
 from debox_echo.handlers import HANDLERS
 
-MODULE = ModuleSpec("echo", ModuleConfig, HANDLERS)
+MODULE = ModuleSpec("echo", FetchConfig, HANDLERS, artifact_types=("echo",))
 
 __all__ = ["MODULE"]

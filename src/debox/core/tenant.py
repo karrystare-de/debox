@@ -68,6 +68,41 @@ class TenantContext:
     def temp(self) -> Path:
         return self.root / "temp"
 
+    @classmethod
+    def for_runtime(cls, name: str, environment: str | None, temp: Path) -> TenantContext:
+        """The tenant as a runtime sees it: its name, environment and the call's temp folder.
+        Catalogs and files stay in main, so opening them raises NOT_GRANTED."""
+        return RuntimeTenantContext(name, temp, environment, False)
+
+
+@dataclass(frozen=True)
+class RuntimeTenantContext(TenantContext):
+    """A runtime's tenant. `root` is the call's temp folder: a runtime holds nothing else of
+    the tenant, and main has checked `archived` before it planned the call."""
+
+    def catalog_path(self, module: str) -> Path:
+        raise DeboxError(
+            ErrorCategory.PERMISSION,
+            "NOT_GRANTED",
+            f"a runtime cannot open the {module} catalog",
+            "Catalogs stay in main. Declare what the call needs in its plugin's plan(): "
+            "planner.ask for a read, planner.defer for a write.",
+        )
+
+    @property
+    def files_root(self) -> Path:
+        raise DeboxError(
+            ErrorCategory.PERMISSION,
+            "NOT_GRANTED",
+            "a runtime cannot reach the tenant's files directly",
+            "Ask main for a path in the plugin's plan() (planner.ask('storage.path', ...)), "
+            "or write through a deferred storage.write_file.",
+        )
+
+    @property
+    def temp(self) -> Path:
+        return self.root
+
 
 def tenant_statuses(home: Path) -> dict[str, str]:
     """name -> status from the global list; never creates the catalog."""

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
-import shutil
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -598,7 +598,13 @@ class _Write(_Storage):
         level = p.classification or "internal"  # a user's own value counts as internal
         override = scopes.check_classification(cat, name, level, p.allow_classification)
         overwrote = scopes.write_atomic(files, path, p.overwrite, writer)
-        report.update(path=str(path), bytes=path.stat().st_size, overwrote=overwrote)
+        report.update(
+            path=str(path),
+            scope=p.scope,
+            rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
+            bytes=path.stat().st_size,
+            overwrote=overwrote,
+        )
         if override:
             report["classification_override"] = override
         return report
@@ -632,7 +638,17 @@ class WriteFile(_Write):
                     f"no file {p.from_file}",
                     "Check the --from-file path.",
                 )
-            return (lambda tmp: shutil.copyfile(src, tmp)), {}
+            report: dict[str, Any] = {"source": src.name}
+
+            def copy(tmp: Path) -> None:  # one pass: the hash is of the bytes written
+                digest = hashlib.sha256()
+                with open(src, "rb") as fi, open(tmp, "wb") as fo:
+                    while chunk := fi.read(1 << 20):
+                        digest.update(chunk)
+                        fo.write(chunk)
+                report["sha256"] = digest.hexdigest()
+
+            return copy, report
         if isinstance(data, str):
             raise _invalid("the value is text, not bytes", "Pass value=text.encode('utf-8').")
         if not isinstance(data, bytes | bytearray | memoryview):
@@ -640,7 +656,13 @@ class WriteFile(_Write):
                 "write_file needs bytes",
                 "Pass value=b'...' from Python, or --from-file PATH on the CLI.",
             )
-        return (lambda tmp: tmp.write_bytes(data)), {}
+        report = {}
+
+        def write(tmp: Path) -> None:
+            tmp.write_bytes(data)
+            report["sha256"] = hashlib.sha256(data).hexdigest()
+
+        return write, report
 
 
 class WriteParquet(_Write):

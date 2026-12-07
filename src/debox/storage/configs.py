@@ -6,12 +6,11 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
-from debox.core.config import Config, ModuleConfig
+from debox.core.config import Classification, Config, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 
-Classification = Literal["public", "internal", "confidential", "restricted"]
 LAKE_TOML = "lake.toml"
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 TASK_NAME = re.compile(r"^[A-Za-z0-9_-]{1,100}$")

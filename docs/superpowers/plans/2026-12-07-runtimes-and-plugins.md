@@ -244,7 +244,7 @@ to run a ticket in-process.
 - **Readers** ignore unknown fields and refuse other schema versions with `TICKET_VERSION` or
   `RESULT_VERSION`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_ticket_round_trip`.
   - `test_ticket_repr_hides_params_and_answers`: a secret marker in params and in an answer
     is absent from `repr` and `str`.
@@ -253,7 +253,7 @@ to run a ticket in-process.
   - `test_call_key_is_order_independent`.
   - `test_result_round_trip_with_effects`.
   - `test_batch_request_has_only_size_and_close`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
   `Add Ticket and RuntimeResult contracts`.
 
 ### Task 4: The planner and the `plan()` hook
@@ -299,7 +299,7 @@ fake `vault` and a fake `storage` module).
       its own for this call (pipelines, Task 49).
     - `stage`, `fetch_targets` and `download_targets`: Task 7.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_profile_field_planned_automatically`: an `oracle` profile on a fake spec with
     `connector_configs={"oracle": ...}` gives feature `fake[oracle]` and two answers.
   - `test_base_feature_always_added`.
@@ -310,7 +310,7 @@ fake `vault` and a fake `storage` module).
   - `test_explain_never_fetches_secrets`: the fake `vault.secret` is not called.
   - `test_defer_allocates_ids`.
   - `test_dispatch_for_refused_outside_executor_module`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
   `Add the planner and the plan() hook`.
 
 ### Task 5: Grants, stand-ins, ticket runs, effects and the inline executor
@@ -387,7 +387,7 @@ fake `vault` and a fake `storage` module).
     - `echo.nested(text)` plans `child echo.say`;
     - `echo.secret(profile)` returns the length of the profile's secret.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_runtime_op_without_executor_refused`.
   - `test_inline_echo_round_trip_records_run`.
   - `test_child_not_in_ticket_not_granted_with_hint`.
@@ -400,7 +400,7 @@ fake `vault` and a fake `storage` module).
   - `test_foreign_result_refused`: `TICKET_MISMATCH`.
   - `test_runtime_tenant_cannot_open_catalog`.
   - `test_no_secret_in_result_runs_or_errors`: a fake vault secret marker.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
   commit `Run tickets through stand-ins with an inline executor`.
 
 ### Task 6: Fetch verbs and cursors
@@ -438,8 +438,8 @@ fake `vault` and a fake `storage` module).
     value (an Arrow table, or a `Cursor`) instead of `Rows` or `Item`.
   - **`Dispatcher.next_batch(cursor_id: str, size: int | None = None) -> DispatchResult`** and
     **`Dispatcher.close_cursor(cursor_id) -> DispatchResult`** go to the executor and are not
-    recorded as runs. This is the spec's `db.fetch_many(cursor=<id>)`. An unknown id gives
-    `CURSOR_NOT_FOUND`.
+    recorded as runs (see the runtimes spec, "Cursors": `next_batch` and `close_cursor`).
+    An unknown id gives `CURSOR_NOT_FOUND`.
   - **The cursor's run** is recorded when it opens and finished when it closes, with metrics
     `rows` and `batches`.
   - **`Cursor`:** `fetch_many(size=None)`, `fetch_one()`, `fetch_all()` (each returns a
@@ -450,7 +450,7 @@ fake `vault` and a fake `storage` module).
   - **`echo.rows(n: int, batch: int = 3)`:** a `FetchHandler` that counts opens and closes in
     its report.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_fetch_all_truncates_partial_with_hint`.
   - `test_fetch_one_closes_source_and_keeps_columns_when_empty`.
   - `test_fetch_many_returns_successive_batches_until_empty`.
@@ -461,7 +461,7 @@ fake `vault` and a fake `storage` module).
   - `test_session_close_closes_open_cursors`.
   - `test_unknown_cursor_id_refused`.
   - `test_cli_fetch_many_non_tty_first_batch_only`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit plugins/echo -q`, then
   commit `Add fetch verbs and DB-API-style cursors`.
 
 ### Task 7: `FileSource`, `FileTarget`, format options and the planner's file helpers
@@ -503,21 +503,22 @@ fake `vault` and a fake `storage` module).
   - **Planner helpers:**
     - `fetch_targets(params)`: when `to` is set, `child("dataset.write", table=to, mode=mode,
       keys=keys)`.
-    - `download_targets(params) -> str`:
-      - `ask("storage.show", scope=to_scope)` for its classification; a missing scope gives
-        `SCOPE_NOT_FOUND` with the hint `debox storage create`;
+    - `download_targets(params: FileTarget, *, classification, now=None) -> str`:
+      - `ask("storage.show", scope=to_scope)`; a missing scope gives `SCOPE_NOT_FOUND` with
+        the hint `debox storage create`;
       - unless dry run, `defer("storage.write_file", scope=to_scope, path_under=<filled
-        to_dir>)`;
+        to_dir>, overwrite=..., classification=<the source's level>,
+        allow_classification=...)`, so storage's own classification gate runs in main;
       - returns the filled `to_dir`.
     - `stage(path: str) -> str`: unless explain or dry run, dispatches `storage.copy_in` into
       the call's temp scope; returns the path inside it.
   - **`download_report(outcome) -> list[dict]`:** one row per file, built from the
     `storage.write_file` effect reports. Each row holds the source name, `to_scope`,
-    `to_dir`, `to_name`, size, SHA-256 and `written|overwritten|skipped`. Every `download`
-    puts it in its report as `files`.
+    `to_dir`, `to_name`, size, SHA-256 and `written|overwritten|skipped`. `apply_result`
+    puts it in the report of every call that wrote files (a `download` included) as `files`.
   - **CLI:** a single `DIR/NAME` positional for a `FileSource` is split at the last `/`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_file_source_needs_scope_name_or_outside`.
   - `test_options_block_for_other_format_refused`.
   - `test_format_from_extension`.
@@ -531,9 +532,9 @@ fake `vault` and a fake `storage` module).
   - `test_download_targets_dry_run_defers_nothing`.
   - `test_stage_skipped_on_explain_and_dry_run`.
   - `test_cli_splits_dir_name`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
   `Add FileSource, FileTarget, format options and planner file helpers`.
-- [ ] Step 6: Open **PR 4.2**.
+- [x] Step 6: Open **PR 4.2**.
 
 ### PR 4.3: the worker
 

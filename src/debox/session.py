@@ -8,18 +8,18 @@ import logging
 import os
 import warnings
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from debox import modules
-from debox.api import Facade, Item, OperationError, Rows, facade_for, wrap
+from debox.api import Cursor, Facade, checked, facade_for, wrap
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import describe
 from debox.core.tenant import TenantContext, check_name, debox_home, resolve_tenant, tenant_statuses
-from debox.runtime import Dispatcher, NullRunStore, OperationInfo, operation_info
+from debox.runtime import Dispatcher, ModuleSpec, NullRunStore, OperationInfo, operation_info
 
 log = logging.getLogger("debox.session")
 
@@ -162,8 +162,10 @@ class Session:
         configs: Mapping[str, ModuleConfig] | None = None,
         *,
         record: bool = True,
+        _modules: Sequence[ModuleSpec] | None = None,
     ) -> None:
-        specs = modules.MODULES
+        # `_modules`: registered instead of debox.modules (debox.testing.inline_session)
+        specs = tuple(modules.MODULES if _modules is None else _modules)
         configs = dict(configs or {})
         names = [s.name for s in specs]
         for key in configs:
@@ -215,17 +217,18 @@ class Session:
             )
         return self.dispatcher.dispatch(operation, value, from_cli=from_cli, **params)
 
-    def run(self, operation: str, /, value: Any = None, **params: Any) -> Item | Rows:
-        """Run an operation; raise OperationError (code, message, hint) if it fails."""
-        result = self.dispatch(operation, value, **params)
-        if not result.ok:
-            raise OperationError.from_result(result)
-        for w in result.warnings:
-            warnings.warn(
-                f"{w.code}: {w.message}" + (f" (hint: {w.hint})" if w.hint else ""),
-                stacklevel=3,
-            )
-        return wrap(result)
+    def run(self, operation: str, /, value: Any = None, **params: Any) -> Any:
+        """Run an operation; raise OperationError (code, message, hint) if it fails.
+
+        A report comes back as `Item` or `Rows`. A fetch returns its value instead: a
+        `pyarrow.Table`, or for `fetch_many` a `Cursor` holding the first batch."""
+        result = checked(self.dispatch(operation, value, **params), stacklevel=3)
+        info = self._ops.get(operation)
+        if info is None or not info.returns_value:
+            return wrap(result)
+        if info.opens_cursor:
+            return Cursor(self.dispatcher, result, owner=self)  # it keeps the session alive
+        return result.value
 
     def _shortcuts(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         info = self._ops.get(operation)
