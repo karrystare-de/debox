@@ -504,8 +504,9 @@ class EnvOps:
             log = self.tenant.temp / "envs" / f"test-{short(scope)}-{plugin}.log"
             log.parent.mkdir(parents=True, exist_ok=True)
             replace_file(log, text.encode("utf-8"))
-            summary = [ln.strip() for ln in text.splitlines() if ln.strip()][-1:]
-            message += "".join(f": {s[: uvmod.REASON]}" for s in summary)  # pytest's last line
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if lines:  # pytest's last line: how many failed
+                message += f": {lines[-1][: uvmod.REASON]}"
             where = f"The end of their output is in {log}."
         return DeboxError(ErrorCategory.EXTERNAL, "TESTS_FAILED", message, f"{where} {compare}")
 

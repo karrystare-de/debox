@@ -182,7 +182,7 @@ def match_store(
     recorded hash is one `req` allows, else a file nobody recorded (a fetch stopped before
     it wrote store.toml) whose hash matches."""
     for name, w in records.items():
-        allowed = not req.hashes or w.sha256 in req.hashes
+        allowed = not req.hashes or w.sha256.lower() in req.hashes
         if wheel_key(name) == req.key and allowed and _same_size(folder / name, w.size):
             return name, w
     for path in sorted(folder.glob("*.whl")) if folder.is_dir() else []:
