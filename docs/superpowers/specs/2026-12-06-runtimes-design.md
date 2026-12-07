@@ -891,9 +891,10 @@ Settled when it was built (Task 15b: running a call in a worker; cursors are 15c
   pipe read cannot be interrupted on Windows): KeyboardInterrupt kills the worker, the run is
   recorded `cancelled`, the temp scope discarded, the runtime released, and it is raised on.
   Accepted gap: a Ctrl-C from the moment `env_spawn` has started the process (its child run
-  included) until `_Worker` holds it leaves the process to its collection. That limits
-  itself: collecting the process object closes main's ends of its pipes, the worker reads no
-  ticket and exits with code 2, and on Windows the job handle's finalizer ends the job.
+  included) until `Worker` (`process.py`) holds it leaves the process to its collection.
+  That limits itself: collecting the process object closes main's ends of its pipes, the
+  worker reads no ticket and exits with code 2, and on Windows the job handle's finalizer
+  ends the job.
 - **`DEBOX_DEBUG`** cannot reach the worker through its environment (no `DEBOX_*` there, and
   `env_spawn` keeps it that way): main passes `--debug`, and the worker prints where a bug
   happened, file and line only.
