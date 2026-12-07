@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from debox.contracts import Answer, Call, DeferredGrant, DispatchResult, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.runtime.handler import Planned
 from debox.runtime.wire import FOLDER_WRITE, to_json, under
 
 GrantKind = Literal["child", "answer", "deferred"]
@@ -72,6 +73,7 @@ class Grants:
     answers: Mapping[str, Answer] = field(default_factory=dict)
     deferred: tuple[DeferredGrant, ...] = ()  # in plan order: exact and `path_under` grants
     named: frozenset[tuple[str, str]] = frozenset()  # (module, operation) of every grant
+    planned: Planned | None = None  # how main planned the call: every request carries it
     _used: set[tuple[int, str]] = field(default_factory=set, init=False, compare=False)
 
     @classmethod
@@ -90,6 +92,7 @@ class Grants:
             answers={a.call.key(): a for a in ticket.answers},
             deferred=tuple(ticket.deferred),
             named=frozenset((c.module, c.operation) for c in calls),
+            planned=_planned(ticket),
         )
 
     def __repr__(self) -> str:  # answers can hold secrets: counts only
@@ -178,6 +181,11 @@ class Grants:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _planned(ticket: Ticket) -> Planned | None:
+    when = ticket.planned_time()
+    return None if when is None else Planned(ticket.run_id, when)
 
 
 class BufferedRunStore:

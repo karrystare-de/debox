@@ -117,7 +117,7 @@ An operation that reads a file takes `FileSource` params; one that writes files 
 ```python
 from dataclasses import dataclass
 
-from debox.runtime import FileSource, FileTarget, Handler
+from debox.runtime import FileSource, FileTarget, Handler, planned_dir, planned_name
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,6 +154,20 @@ class Get(Handler):
     @classmethod
     def plan(cls, params, planner):
         planner.download_targets(params, classification="internal")  # the source's level
+
+    def on_handle(self, request):
+        p = request.params
+        folder = planned_dir(p, request)  # the folder the plan granted, filled the same way
+        for remote_name in ...:
+            staged = self.context.tenant.temp / remote_name  # downloaded here first
+            self.context.dispatch(
+                "storage.write_file",
+                scope=p.to_scope,
+                path=f"{folder}/{planned_name(p, request, remote_name)}",
+                from_file=str(staged),
+                overwrite=p.if_exists == "overwrite",
+                classification="internal",
+            )
 ```
 
 - **Call `FileSource.check()` yourself,** in `plan()` and in the handler: parsing the params
@@ -163,9 +177,16 @@ class Get(Handler):
   dry run or explain) and returns its path inside that scope.
 - **`download_targets(params, classification=...)`** checks that the scope exists and fills
   `to_dir`'s template, then grants `storage.write_file` under that folder, with the source's
-  classification, so storage's own gate runs in main. It returns the filled folder: write
-  under exactly that folder. Never fill `to_dir` again in the runtime: a later `{time}` names
-  another folder, which the grant does not match.
+  classification, so storage's own gate runs in main. `{date}` and `{time}` take the plan's
+  time: main's local time when planning started (`planner.planned_at`), which the ticket
+  carries.
+- **In the runtime, `planned_dir(params, request)` fills `to_dir` exactly as the plan did**
+  (the plan's run id and time, from `request.planned`), and `planned_name(params, request,
+  source_name)` fills `to_name` the same way (default: the source's own name, made safe).
+  Never fill them with `datetime.now()`: a call planned at 23:59:59 that runs after
+  midnight would name another folder, which the grant does not match (`NOT_GRANTED`). Both
+  raise `NOT_PLANNED` outside a planned call; run the handler through the Dispatcher
+  (`inline_session` in tests).
 - **Each file is one `storage.write_file`** from the runtime, with `path` under that folder
   and `from_file` staged in the call's temp scope. Repeat the planned params exactly:
   `overwrite=if_exists == "overwrite"`, the same `classification` and the same

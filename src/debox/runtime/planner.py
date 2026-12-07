@@ -5,6 +5,10 @@ Main runs a runtime operation's `plan(params, planner)` hook and collects four t
 `profile`), child calls the runtime may run (`child`) and writes to apply later (`defer`).
 `Plan.ticket(...)` turns it into the single-use `Ticket` handed to the runtime.
 
+A plan has one time, `planned_at` (main's local time, fixed when planning starts): it fills
+`{date}` and `{time}` in `download_targets`, and the ticket carries it, so the runtime fills
+the same folder however long after midnight it runs (`files.planned_dir`).
+
 Secrets: `profile` fetches a connection's secret as an `Answer` for the ticket. No `repr`
 here shows answers, params or reports, and error messages never carry values. Explain mode
 (`Planner.for_explain`) plans without fetching secrets and without side effects.
@@ -54,11 +58,18 @@ def call_of(caller: str, operation: str, params: Params) -> Call:
     return Call(caller, operation, fields_to_json(params))
 
 
-def _debox_version() -> str:
+def debox_version() -> str:
+    """The installed debox version: the ticket carries main's, and the worker compares it
+    with its own (RUNTIME_STALE)."""
     try:
         return version("debox")
     except PackageNotFoundError:  # a source tree without install
         return "0.0.0"
+
+
+def _local_now() -> datetime:
+    """Now, in main's local time zone, with its UTC offset."""
+    return datetime.now().astimezone()
 
 
 @dataclass(frozen=True)
@@ -74,6 +85,7 @@ class Plan:
     environment: str = ""
     run_id: str = ""
     temp: str = ""
+    planned_at: datetime | None = None  # when it was planned, main's local time
 
     def __repr__(self) -> str:  # answers can hold secrets: counts only
         return (
@@ -92,7 +104,7 @@ class Plan:
     ) -> Ticket:
         return Ticket(
             ticket_id=new_id(),
-            debox_version=_debox_version(),
+            debox_version=debox_version(),
             plugin_versions={},  # filled by the runtimes module (Task 14)
             tenant=self.tenant,
             environment=self.environment,
@@ -108,6 +120,7 @@ class Plan:
             value_in=value_in,
             runtime=self.runtime,
             caller=caller,
+            planned_at=None if self.planned_at is None else self.planned_at.isoformat(),
         )
 
 
@@ -122,6 +135,8 @@ class _State:
     made_for: str | None = None
     profiles: set[str] = field(default_factory=set)
     chain: list[str] = field(default_factory=list)  # operations being planned, outermost first
+    # one time per plan; looked up at call time, so a test can stand in for the clock
+    planned_at: datetime = field(default_factory=lambda: _local_now())
 
 
 class Planner:
@@ -151,6 +166,12 @@ class Planner:
     def __repr__(self) -> str:
         return f"Planner(module={self.context.module!r}, run_id={self.run_id!r})"
 
+    @property
+    def planned_at(self) -> datetime:
+        """The plan's one time: main's local time when planning started, with its UTC
+        offset. Every placeholder this plan fills uses it, and the ticket carries it."""
+        return self._state.planned_at
+
     # -- building a plan ---------------------------------------------------------------
 
     def plan(self, handler: type[Handler], params: Params) -> Plan:
@@ -173,6 +194,7 @@ class Planner:
             environment=(tenant.environment or "") if tenant else "",
             run_id=self.run_id,
             temp=self.temp_scope or "",
+            planned_at=s.planned_at,
         )
 
     def _plan_handler(self, handler: type[Handler], params: Params) -> None:
@@ -333,9 +355,11 @@ class Planner:
     ) -> str:
         """Plan where a download writes: a folder grant for the filled `to_dir`, which is
         returned, for files of the source's `classification` (storage checks it against
-        the scope's in main). `now` (default: the local time) fills `{date}` and `{time}`;
-        tests pass it to be exact."""
-        when = now or datetime.now().astimezone()
+        the scope's in main). `{date}` and `{time}` take the plan's time (`planned_at`),
+        which the ticket carries: in the runtime, `files.planned_dir` fills the same folder.
+        `now` (tests of the folder alone) fills them with another time instead; the runtime
+        still fills with the plan's time, so never pass it in a real plan."""
+        when = now or self.planned_at
         return plan_download_targets(self, params, classification=classification, now=when)
 
     def stage(self, path: str) -> str:

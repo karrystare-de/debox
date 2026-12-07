@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -34,6 +34,8 @@ from debox.runtime.files import (
     download_report,
     fill_dir_template,
     fill_name_template,
+    planned_dir,
+    planned_name,
     safe_name,
 )
 from debox.runtime.planner import Plan, Planner, call_of
@@ -596,6 +598,7 @@ class GetParams(FileTarget):
     level: Classification = "restricted"  # the source's level
     allow_classification: Classification | None = None
     plain: bool = False  # write without the level: not the call that was planned
+    runtime_clock: bool = False  # fill to_dir with the runtime's own clock: not as planned
 
 
 class Get(Handler):
@@ -614,6 +617,11 @@ class Get(Handler):
     def on_handle(self, request: Request) -> Outcome:
         p = request.params
         level = {} if p.plain else {"classification": p.level}
+        folder = (
+            fill_dir_template(p.to_dir, run_id=request.run_id, now=datetime.now().astimezone())
+            if p.runtime_clock
+            else planned_dir(p, request)
+        )
         written = []
         for name in p.names:
             staged = self.context.tenant.temp / name
@@ -622,7 +630,7 @@ class Get(Handler):
                 "storage.write_file",
                 check=False,
                 scope=p.to_scope,
-                path=f"{p.to_dir}/{name}",
+                path=f"{folder}/{planned_name(p, request, name)}",
                 from_file=str(staged),
                 overwrite=p.if_exists == "overwrite",
                 allow_classification=p.allow_classification,
@@ -695,6 +703,49 @@ def test_download_write_must_carry_the_planned_classification(s):
     res = s.dispatch("dlx.download", to_scope="pub", to_dir="in", plain=True)
     assert res.report["written"] == [["NOT_GRANTED"]]  # the grant names the level
     assert "effects" not in res.report
+
+
+def test_a_date_folder_planned_before_midnight_is_granted_after_it(s, monkeypatch):
+    from debox.runtime import planner as planner_module
+
+    # main plans at 23:59:59 on 1 January, five hours behind UTC (already 2 January there)
+    planned = datetime(2020, 1, 1, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5)))
+    monkeypatch.setattr(planner_module, "_local_now", lambda: planned)
+    folder = Path(s.dispatch("storage.path", scope="pub").report["path"])
+    target = {"to_scope": "pub", "to_dir": "in/{date}", "to_name": "{stem}_{time}{ext}"}
+    res = s.dispatch("dlx.download", level="internal", **target)  # it runs after midnight
+    assert res.status is Status.SUCCESS, res.errors
+    assert res.report["written"] == [True]
+    assert (folder / "in" / "2020-01-01" / "a_235959.csv").read_bytes() == b"a.csv"
+    (row,) = res.report["files"]
+    assert (row["to_dir"], row["to_name"]) == ("in/2020-01-01", "a_235959.csv")
+    # filled with the runtime's own clock, the folder is another one, which nothing granted
+    res = s.dispatch("dlx.download", level="internal", runtime_clock=True, **target)
+    assert res.report["written"] == [["NOT_GRANTED"]]
+
+
+def test_planned_dir_needs_a_planned_call():
+    request = Request("R1", "dlx.download", GetParams(to_scope="pub", to_dir="in/{date}"))
+    for fill in (
+        lambda: planned_dir(request.params, request),
+        lambda: planned_name(request.params, request, "a.csv"),
+    ):
+        with pytest.raises(DeboxError) as e:
+            fill()
+        assert e.value.code == "NOT_PLANNED" and "inline_session" in e.value.hint
+
+
+def test_planned_name_defaults_to_the_source_name_made_safe():
+    from debox.runtime.handler import Planned
+
+    at = datetime(2020, 1, 1, 9, 5, 3, tzinfo=UTC)
+    request = Request("child", "dlx.download", GetParams(to_scope="pub"), planned=Planned("R0", at))
+    assert planned_name(request.params, request, "dir/a:b.csv") == "a_b.csv"
+    named = GetParams(to_scope="pub", to_dir="x/{run_id}", to_name="{run_id}_{name}")
+    request = Request("child", "dlx.download", named, planned=Planned("R0", at))
+    # a child's own run id differs: the plan's run id is what main filled in
+    assert planned_dir(named, request) == "x/R0"
+    assert planned_name(named, request, "a.csv") == "R0_a.csv"
 
 
 def test_download_targets_defers_the_write_with_the_level():

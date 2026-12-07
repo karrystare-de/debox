@@ -271,7 +271,11 @@ plugin's light part, and goes through the normal gates.
   - `children`: the runtime operations allowed, with their params;
   - `deferred`: the main-side writes allowed, with their params and allocated ids;
   - `temp`: the path of the call's temp scope, which storage created for this ticket;
-  - `value_in`: the path of an input value file, if the call has a value.
+  - `value_in`: the path of an input value file, if the call has a value;
+  - `planned_at`: when main planned the call, ISO 8601 with main's own UTC offset (never
+    converted to UTC). Every request in the runtime carries it with the plan's run id
+    (`request.planned`), so the runtime fills `{run_id}`, `{date}` and `{time}` with main's
+    values (`planned_dir`, `planned_name`), even after midnight or in another time zone.
 
 ### Choosing a runtime
 

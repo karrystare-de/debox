@@ -10,6 +10,9 @@ The planner helpers (`Planner.fetch_targets`, `download_targets`, `stage`) are w
 and reached through the Planner; `download_report` builds the `files` list main adds to a
 call's report when it applies `storage.write_file` effects (`apply_result`). Storage-relative
 paths are `PurePosixPath`s: storage uses `/` on every system.
+
+In the runtime, `planned_dir` and `planned_name` fill `to_dir` and `to_name` exactly as main
+planned them: with the plan's run id and time (`Request.planned`), never the runtime's clock.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from debox.core.params import Params
 from debox.runtime.wire import folder_grantable
 
 if TYPE_CHECKING:
-    from debox.runtime.handler import Outcome
+    from debox.runtime.handler import Outcome, Planned, Request
     from debox.runtime.planner import Planner
 
 FileFormat = Literal["csv", "json", "jsonl", "parquet", "xlsx", "xml"]
@@ -366,6 +369,38 @@ def fill_name_template(to_name: str, *, source_name: str, run_id: str, now: date
     return _fill(to_name, values, "to_name")
 
 
+def planned_dir(params: FileTarget, request: Request) -> str:
+    """The folder `Planner.download_targets` granted this call: `to_dir` filled with the
+    plan's run id and time, exactly as main filled it. Write every file under it."""
+    planned = _planned(request)
+    return fill_dir_template(params.to_dir, run_id=planned.run_id, now=planned.at)
+
+
+def planned_name(params: FileTarget, request: Request, source_name: str) -> str:
+    """The name to write the file `source_name` as: `to_name` filled like `planned_dir`
+    fills the folder (default: the source's own name), made safe with `safe_name`."""
+    planned = _planned(request)
+    if params.to_name is None:
+        return safe_name(source_name)
+    filled = fill_name_template(
+        params.to_name, source_name=source_name, run_id=planned.run_id, now=planned.at
+    )
+    return safe_name(filled)
+
+
+def _planned(request: Request) -> Planned:
+    if request.planned is None:
+        raise DeboxError(
+            ErrorCategory.INTERNAL,
+            "NOT_PLANNED",
+            f"{request.operation} was not planned by main, so its target cannot be filled "
+            "as planned",
+            "Run the call through the Dispatcher: main plans it, and the ticket carries the "
+            "plan's run id and time (in tests, use debox.testing.inline_session).",
+        )
+    return request.planned
+
+
 # -- planner helpers ---------------------------------------------------------------------
 
 
@@ -549,5 +584,7 @@ __all__ = [
     "download_report",
     "fill_dir_template",
     "fill_name_template",
+    "planned_dir",
+    "planned_name",
     "safe_name",
 ]

@@ -22,6 +22,8 @@ from debox.runtime.files import (
     download_report,
     fill_dir_template,
     fill_name_template,
+    planned_dir,
+    planned_name,
     safe_name,
 )
 from debox.runtime.grants import BufferedRunStore, Grants, not_granted
@@ -32,6 +34,7 @@ from debox.runtime.handler import (
     HandlerState,
     HandlerStateError,
     Outcome,
+    Planned,
     Request,
     RunsIn,
     SafetyTier,
@@ -65,6 +68,7 @@ __all__ = [
     "OperationInfo",
     "ParquetOptions",
     "Plan",
+    "Planned",
     "Planner",
     "Outcome",
     "Request",
@@ -84,5 +88,7 @@ __all__ = [
     "not_granted",
     "opens_cursor",
     "operation_info",
+    "planned_dir",
+    "planned_name",
     "safe_name",
 ]

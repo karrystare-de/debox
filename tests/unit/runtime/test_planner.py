@@ -572,3 +572,23 @@ def test_defer_refuses_an_allocate_name_that_is_not_a_free_param():
             p.defer("storage.keep", name="a", id="mine", allocate=("id",))
         assert ei.value.code == "INVALID_ALLOCATE" and ei.value.hint
         assert p.finish().deferred == ()
+
+
+def test_plan_time_fixed_once_and_carried_by_the_ticket(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from debox.runtime import planner as planner_module
+
+    zone = timezone(timedelta(hours=-5))
+    start = datetime(2020, 1, 1, 23, 59, 58, tzinfo=zone)
+    clock = (start + timedelta(seconds=i) for i in range(100))  # it ticks past midnight
+    monkeypatch.setattr(planner_module, "_local_now", lambda: next(clock))
+    d = make()
+    p = planner(d, temp_scope="t1")
+    assert p.planned_at == datetime(2020, 1, 1, 23, 59, 58, tzinfo=zone)
+    plan = p.plan(Outer, QueryParams())  # its child is planned at the same time
+    assert plan.planned_at == p.planned_at
+    t = plan.ticket(operation="fake.outer", params={}, configs={}, value_in=None)
+    assert t.planned_at == "2020-01-01T23:59:58-05:00"  # main's offset, not UTC
+    assert t.planned_time() == p.planned_at
+    assert Planner.for_explain(HandlerContext(d.tenant, ModuleConfig(), "fake", d)).planned_at

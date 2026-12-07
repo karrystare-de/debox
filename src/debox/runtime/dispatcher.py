@@ -14,7 +14,8 @@
 - Worker mode (`grants=`, inside a runtime): runtime operations run in-process, and a child
   call runs only as the ticket allows (`Grants`); anything else is NOT_GRANTED. The ticket's
   own call takes the ticket's run id and caller (its params are parsed as main parsed them)
-  and is not recorded here: main records it.
+  and is not recorded here: main records it. Every request carries how main planned the
+  call (`Request.planned`), so a runtime fills `to_dir` as the plan did.
 - Cursors (fetch_many): a call that leaves a cursor open stays one run, `running` until the
   cursor closes. `next_batch` and `close_cursor` go to the executor and are not runs of their
   own; the step that closes the cursor finishes its run (status, `rows`, `batches`). A cursor
@@ -349,7 +350,8 @@ class Dispatcher:
                 self._granted(cls, caller, operation, params)
         except DeboxError as exc:
             return DispatchResult(run_id, operation, Status.FAILED, errors=(Issue.from_error(exc),))
-        request = Request(run_id, operation, params, value, caller, parent_run_id)
+        planned = self._grants.planned if self._grants is not None else None
+        request = Request(run_id, operation, params, value, caller, parent_run_id, planned)
         record = cls.recorded and not ticket_call
         note = None
         if record:

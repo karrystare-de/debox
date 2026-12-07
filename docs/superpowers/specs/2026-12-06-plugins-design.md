@@ -136,7 +136,10 @@ in `debox.runtime` hold them *(call on the names)*.
 
 - **Names can be templates *(call)*.**
   - `to_dir` may use `{date}`, `{time}` and `{run_id}`. They are known when the call is
-    planned, so the grant names one exact folder: `to_dir="orders/{date}"`.
+    planned, so the grant names one exact folder: `to_dir="orders/{date}"`. The plan has one
+    time, main's local time when planning started; the ticket carries it (`planned_at`), and
+    the runtime fills the same folder with `planned_dir`, however long after midnight it
+    runs.
   - `to_name` may also use the source file's `{name}`, `{stem}` and `{ext}`, known only at run
     time: `to_name="{stem}_{date}{ext}"`.
 - **Names from outside are untrusted.** A remote file name, an attachment name or a
@@ -247,10 +250,14 @@ under "Storage". In short:
   exists (`ask storage.show`) and that the filled `to_dir` is a folder a grant can match, then
   `defer("storage.write_file", scope=to_scope, path=to_dir, path_under=to_dir,
   overwrite=if_exists == "overwrite", classification=<the source's level>,
-  allow_classification=...)`. It returns the filled `to_dir`: the runtime writes under that
-  folder, never one filled again (a later `{time}` would name another folder). The run-time
-  `storage.write_file` repeats `overwrite`, `classification` and `allow_classification`
-  exactly; only `path` and `from_file` differ, per file.
+  allow_classification=...)`. It returns the filled `to_dir`. `{date}` and `{time}` take the
+  plan's time (`planner.planned_at`); `now=` is for tests of the folder alone. In the
+  runtime, `planned_dir(params, request)` fills `to_dir` with the plan's run id and time
+  (`request.planned`, from the ticket), so the handler writes under the granted folder,
+  never one filled with the runtime's clock; `planned_name(params, request, source_name)`
+  fills `to_name` the same way. Both raise `NOT_PLANNED` outside a planned call. The
+  run-time `storage.write_file` repeats `overwrite`, `classification` and
+  `allow_classification` exactly; only `path` and `from_file` differ, per file.
 - **`planner.stage(path)`:** copy an outside file into the call's temp scope before the call.
 - **Classification.** A fetch sets `Outcome.classification` from the profile (part of the
   `vault.resolve` answer), or from the scope or the lake for internal reads. A file copied in

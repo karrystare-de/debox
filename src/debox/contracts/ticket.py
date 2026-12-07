@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Self
 
@@ -78,6 +79,30 @@ def _all_of(values: Any, kind: type, where: str) -> Any:
 
 def _items(data: Any, key: str, where: str) -> list[Any]:
     return field_of(data, key, list, where, [])
+
+
+def _checked_time(text: str | None, where: str) -> str | None:
+    """`text`, once it reads as a time with a UTC offset (the reader keeps the text)."""
+    _planned_time(text, where)
+    return text
+
+
+def _planned_time(text: str | None, where: str) -> datetime | None:
+    """`text` as a time with its UTC offset (ISO 8601), or None; INVALID_CONTRACT otherwise."""
+    if text is None:
+        return None
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        when = None
+    if when is None or when.utcoffset() is None:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_CONTRACT",
+            f"{where}: `planned_at` is not an ISO 8601 time with a UTC offset",
+            "The document is damaged or was not written by debox; regenerate it.",
+        )
+    return when
 
 
 @dataclass(frozen=True)
@@ -196,6 +221,9 @@ class Ticket:
     # the module that called the operation in main (None for a top-level call): the runtime
     # parses the params as main did, and the handler sees it as `request.caller`
     caller: str | None = None
+    # when main planned the call, ISO 8601 with main's own UTC offset (never converted to
+    # UTC): the runtime fills `{date}` and `{time}` with main's local time, as the plan did
+    planned_at: str | None = None
     schema_version: int = TICKET_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -207,6 +235,10 @@ class Ticket:
         return f"Ticket(ticket_id={self.ticket_id!r}, operation={self.operation!r})"
 
     __str__ = __repr__
+
+    def planned_time(self) -> datetime | None:
+        """`planned_at` as a time with main's offset (None when the ticket has none)."""
+        return _planned_time(self.planned_at, "ticket")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -228,6 +260,7 @@ class Ticket:
             "value_in": self.value_in,
             "runtime": self.runtime,
             "caller": self.caller,
+            "planned_at": self.planned_at,
         }
 
     @classmethod
@@ -263,6 +296,7 @@ class Ticket:
             value_in=field_of(data, "value_in", (str, type(None)), w, None),
             runtime=field_of(data, "runtime", (str, type(None)), w, None),
             caller=field_of(data, "caller", (str, type(None)), w, None),
+            planned_at=_checked_time(field_of(data, "planned_at", (str, type(None)), w, None), w),
         )
 
     def to_bytes(self) -> bytes:
