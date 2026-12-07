@@ -11,7 +11,8 @@
    writes): managing modules from `debox.modules`, a plugin by importing `debox_<name>` and
    reading its `MODULE`. A module that is neither is `PLUGIN_NOT_INSTALLED`.
 5. Run the ticket with `TicketRun`, write its value into the ticket's temp folder as an Arrow
-   IPC file, send the result frame and exit 0.
+   IPC file, send the result frame and exit 0. A result over the frame limit goes back failed
+   with `FRAME_TOO_LARGE`, keeping only what main must still do: the call's effects.
 
 A ticket that is refused still gets a failed result, so main learns why. Only a stream that
 never carries a whole ticket (or no ticket id) ends without one: exit 2, and the reason on
@@ -33,10 +34,10 @@ from importlib import metadata
 from pathlib import Path
 from typing import IO, Any
 
-from debox.contracts import DispatchResult, Issue, RuntimeResult, Status, Ticket
+from debox.contracts import DispatchResult, Effect, Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime import ModuleSpec, TicketRun, opens_cursor
-from debox.runtime.channel import read_frame, write_frame
+from debox.runtime.channel import check_frame_size, check_hint, read_frame, write_frame
 from debox.runtime.dispatcher import unexpected
 from debox.runtime.planner import debox_version
 from debox.runtime.values import read_value, write_value
@@ -51,7 +52,7 @@ _EXTRA = re.compile(r"\bextra\s*==")  # its marker names an extra
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.self_test:
-        return _self_test()
+        return _self_test(_take_stdout())
     channel_in, channel_out = _take_std_streams()
     try:
         raw = _read_ticket(channel_in)
@@ -65,7 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if result is None:
         return EXIT_NO_TICKET
     try:
-        write_frame(channel_out, "result", result.to_bytes())
+        write_frame(channel_out, "result", _encoded(result))
         channel_out.close()
     except OSError:  # main is gone: nobody is left to answer
         return EXIT_NOT_SENT
@@ -98,15 +99,21 @@ _START_HINT = (
 def _take_std_streams() -> tuple[IO[bytes], IO[bytes]]:
     """The channel's own stdin and stdout. Afterwards descriptor 0 reads the null device and
     descriptor 1 writes to stderr, for this process and the processes it starts."""
-    sys.stdout.flush()
     channel_in = os.fdopen(_binary(os.dup(0)), "rb")
-    channel_out = os.fdopen(_binary(os.dup(1)), "wb")
     null = os.open(os.devnull, os.O_RDONLY)
     os.dup2(null, 0)
     os.close(null)
+    return channel_in, _take_stdout()
+
+
+def _take_stdout() -> IO[bytes]:
+    """A copy of stdout that only debox writes to. Afterwards descriptor 1 and `sys.stdout`
+    write to stderr, so what a plugin, a driver or a child process prints ends up there."""
+    sys.stdout.flush()
+    saved = os.fdopen(_binary(os.dup(1)), "wb")
     os.dup2(2, 1)
     sys.stdout = sys.stderr
-    return channel_in, channel_out
+    return saved
 
 
 def _binary(fd: int) -> int:
@@ -127,6 +134,37 @@ def _read_ticket(channel_in: IO[bytes]) -> bytes:
             _START_HINT,
         )
     return payload
+
+
+def _encoded(result: RuntimeResult) -> bytes:
+    """The result frame's payload. A result over the frame limit goes back failed instead, with
+    FRAME_TOO_LARGE: without its report, value and child runs, and with its effects (what main
+    must still do for the call) unless even they are over the limit."""
+    payload = result.to_bytes()
+    try:
+        check_frame_size(len(payload))
+    except DeboxError as exc:
+        return _too_large(result, Issue.from_error(exc))
+    return payload
+
+
+def _too_large(result: RuntimeResult, issue: Issue) -> bytes:
+    kept = _failed_payload(result, issue, result.effects)
+    try:
+        check_frame_size(len(kept))
+    except DeboxError:  # the last resort, and never a silent one
+        lost = f"; the call's {len(result.effects)} effect(s) are over it too and were dropped"
+        return _failed_payload(result, dataclasses.replace(issue, message=issue.message + lost))
+    return kept
+
+
+def _failed_payload(result: RuntimeResult, issue: Issue, effects: tuple[Effect, ...] = ()) -> bytes:
+    """`result` failed with only `issue`: no report, value or child runs."""
+    outcome = result.outcome
+    failed = DispatchResult(
+        outcome.get("run_id", ""), outcome.get("operation", ""), Status.FAILED, errors=(issue,)
+    )
+    return RuntimeResult(result.ticket_id, failed.to_dict(), effects=effects).to_bytes()
 
 
 def _say(code: str, message: str, hint: str | None) -> None:
@@ -239,12 +277,11 @@ def _not_installed(name: str, ticket: Ticket) -> DeboxError:
 
 
 def _broken(name: str, ticket: Ticket, why: str) -> DeboxError:
-    runtime = ticket.runtime or "NAME"
     return DeboxError(
         ErrorCategory.INTERNAL,
         "PLUGIN_BROKEN",
         f"the plugin debox-{name} does not load in this runtime ({why})",
-        f"debox runtimes check {runtime}, then debox runtimes reset {runtime}",
+        check_hint(ticket.runtime),
     )
 
 
@@ -301,10 +338,11 @@ def _field(raw: bytes, key: str) -> str:
 # -- the self-test -------------------------------------------------------------------------
 
 
-def _self_test() -> int:
+def _self_test(out: IO[bytes]) -> int:
     """Import debox, every plugin, and the installed packages they need (a plugin's extras:
     the features installed here; debox's base only: a runtime installs it without extras),
-    then print the versions as JSON. Exit 1 if anything fails to import."""
+    then write the versions as JSON to `out`, the saved stdout (what an import prints goes to
+    stderr). Exit 1 if anything fails to import."""
     packages: dict[str, str] = {}
     failed: dict[str, str] = {}
     imports = _import_names()
@@ -329,7 +367,8 @@ def _self_test() -> int:
         "packages": packages,
         "failed": failed,
     }
-    print(json.dumps(report, indent=2, sort_keys=True))
+    out.write(json.dumps(report, indent=2, sort_keys=True).encode("utf-8") + b"\n")
+    out.close()
     return 1 if failed else 0
 
 

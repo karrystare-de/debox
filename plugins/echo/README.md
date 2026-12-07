@@ -17,7 +17,7 @@ Plugin `debox-echo` (import `debox_echo`), module `echo`.
 | Operation | Runs in | Tier | Help |
 |---|---|---|---|
 | `echo.ask_path` | runtime | S0 | Report main's storage.path answer for a scope (a fixture for answers). |
-| `echo.env` | runtime | S0 | List the names of the environment variables the call sees, never their values (a |
+| `echo.env` | runtime | S0 | List the names of the environment variables the call sees, never their values. |
 | `echo.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`. |
 | `echo.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `echo.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
@@ -26,6 +26,7 @@ Plugin `debox-echo` (import `debox_echo`), module `echo`.
 | `echo.say` | runtime | S0 | Say the text back (a fixture for runtime routing; `shout` for printing plugins). |
 | `echo.secret` | runtime | S0 | Report the length of a profile's secret, never the secret (a fixture for secrets). |
 | `echo.sneak` | runtime | S0 | Call an operation the plan never declared (a fixture for NOT_GRANTED). |
+| `echo.stdin` | runtime | S0 | Report what input() and sys.stdin.read() return (a fixture for the worker's stdin). |
 
 ## Tests
 

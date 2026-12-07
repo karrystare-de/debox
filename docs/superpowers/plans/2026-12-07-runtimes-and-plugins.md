@@ -546,7 +546,8 @@ fake `vault` and a fake `storage` module).
   - `src/debox/runtime/values.py`;
   - `src/debox/worker/{__init__,__main__}.py`.
 - Modify `plugins/echo`: `echo.say(shout=True)` prints to stdout; `echo.env()` reports the
-  names of its environment variables.
+  names of its environment variables; `echo.stdin()` reports what `input()` and
+  `sys.stdin.read()` return (EOF in a runtime: descriptor 0 is the null device).
 - Test: `tests/unit/worker/test_worker.py`. It spawns `sys.executable -m debox.worker` from
   the dev environment.
 

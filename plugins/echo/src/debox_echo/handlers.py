@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -45,13 +46,29 @@ class Say(_Echo):
 
 
 class Env(_Echo):
-    """List the names of the environment variables the call sees, never their values (a
-    fixture for the worker's clean environment)."""
+    """List the names of the environment variables the call sees, never their values.
+
+    A fixture for the worker's clean environment.
+    """
 
     name = "echo.env"
 
     def on_handle(self, request: Request) -> Outcome:
         return Outcome(report={"names": sorted(os.environ)})
+
+
+class Stdin(_Echo):
+    """Report what input() and sys.stdin.read() return (a fixture for the worker's stdin)."""
+
+    name = "echo.stdin"
+
+    def on_handle(self, request: Request) -> Outcome:
+        # in a runtime both reads end at once (the null device), never on the channel's bytes
+        try:
+            line: str | None = input()
+        except EOFError:
+            line = None
+        return Outcome(report={"input": line, "read": sys.stdin.read()})
 
 
 class AskPath(_Echo):
@@ -154,4 +171,4 @@ class Rows(FetchHandler):
         return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}
 
 
-HANDLERS = (Say, Env, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())
+HANDLERS = (Say, Env, Stdin, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())

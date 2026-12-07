@@ -415,9 +415,12 @@ New storage operations for runtimes. All are hidden, all are callable only with
   variables, `TEMP`/`TMP`/`TMPDIR` set to the ticket's temp scope, and no `DEBOX_*`.
 - **The channel** (`debox.runtime.channel`). Main and the worker exchange length-prefixed
   frames on the worker's stdin and stdout: `DBX`, one kind byte (`T` ticket, `Q` request, `B`
-  batch, `R` result), the payload's length (4 bytes, big-endian, at most 64 MiB:
-  `FRAME_TOO_LARGE`), then the contract's JSON. Bytes that are not a frame are
-  `CHANNEL_CORRUPT`. Values never travel in frames: they are Arrow IPC files in the temp scope
+  batch, `R` result), the payload's length (4 bytes, big-endian, at most 64 MiB), then the
+  contract's JSON. A larger payload is refused both ways, when it is written and when it is
+  read (`FRAME_TOO_LARGE`). The worker checks its result before it sends it: one over the
+  limit goes back as a failed result carrying `FRAME_TOO_LARGE`, without its report, value
+  and child runs, and with its effects unless even they are over the limit (the error then
+  says they were dropped). Bytes that are not a frame are `CHANNEL_CORRUPT`. Values never travel in frames: they are Arrow IPC files in the temp scope
   (`debox.runtime.values`). Main's end is `WorkerChannel(process)`: `send_ticket`, `request`
   and `receive`.
 - **Keeping the protocol channel clean.** First, it takes its own copies of stdin and stdout
@@ -447,8 +450,9 @@ New storage operations for runtimes. All are hidden, all are callable only with
   `RUNTIME_CRASHED` in main.
 - **`--self-test`** imports debox, every installed plugin (a `debox-<name>` distribution that
   needs debox) and the packages they need that are installed here, and prints a JSON object
-  (`debox`, `python`, `packages`: name to version, `failed`: name to the error's type). It
-  exits 1 if anything fails to import. `storage.env_check` runs it.
+  (`debox`, `python`, `packages`: name to version, `failed`: name to the error's type). The
+  JSON goes to the saved stdout, as a call's result does: what an import prints goes to
+  stderr. It exits 1 if anything fails to import. `storage.env_check` runs it.
 
 ### Child calls inside a runtime
 

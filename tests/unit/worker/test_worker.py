@@ -7,6 +7,7 @@ variables, and the temp folders pointing at the ticket's temp folder.
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import subprocess
@@ -18,12 +19,23 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from debox.contracts import Answer, Call, RuntimeResult, Ticket
+from debox.contracts import (
+    Answer,
+    BatchRequest,
+    Call,
+    DispatchResult,
+    Effect,
+    RuntimeResult,
+    Status,
+    Ticket,
+)
 from debox.core.errors import DeboxError
 from debox.core.ids import new_id
-from debox.runtime.channel import WorkerChannel
+from debox.runtime import channel as channel_module
+from debox.runtime.channel import WorkerChannel, write_frame
 from debox.runtime.planner import debox_version
 from debox.runtime.values import read_value
+from debox.worker import __main__ as worker_main
 
 SECRET = "TICKET-SECRET-9c4e"
 TIMEOUT_S = 120  # a hung worker is killed, so the test fails instead of hanging
@@ -255,6 +267,113 @@ def test_worker_env_reports_names_without_debox_variables(worker, tmp_path):
     assert not [n for n in names if n.upper().startswith("DEBOX_")]
     assert "TEMP" in {n.upper() for n in names}
     assert str(tmp_path) not in json.dumps(result.outcome["report"])  # names, never values
+
+
+def test_a_plugin_reading_stdin_gets_eof_not_the_channel(worker, tmp_path):
+    ticket = make_ticket(tmp_path, operation="echo.stdin", params={})
+    worker.channel.send_ticket(ticket)
+    request = io.BytesIO()
+    write_frame(request, "request", BatchRequest(size=1).to_bytes())
+    bait = request.getvalue() * 4096  # protocol bytes, more than the channel's buffer takes in
+    stdin = worker.process.stdin
+    with contextlib.suppress(OSError):  # the worker closes its end: a broken pipe
+        stdin.write(bait)
+        stdin.flush()
+    with contextlib.suppress(OSError):
+        stdin.close()
+    result = worker.channel.receive()
+    assert isinstance(result, RuntimeResult)
+    assert result.outcome["status"] == "success", result.outcome["errors"]
+    assert result.outcome["report"] == {"input": None, "read": ""}  # the null device: EOF
+
+
+# -- in-process: one ticket's pieces -------------------------------------------------------
+
+
+def test_a_call_without_a_cursor_closes_the_channel_stdin(tmp_path):
+    channel_in = io.BytesIO()
+    result = worker_main._run(make_ticket(tmp_path), channel_in)
+    assert result.outcome["status"] == "success", result.outcome["errors"]
+    assert channel_in.closed
+
+
+def test_a_call_that_opens_a_cursor_keeps_the_channel_stdin(tmp_path):
+    channel_in = io.BytesIO()
+    ticket = make_ticket(tmp_path, operation="echo.fetch_many", params={"n": 3, "size": 1})
+    worker_main._run(ticket, channel_in)
+    assert not channel_in.closed  # its requests arrive there (Task 9)
+
+
+def test_a_broken_plugin_hint_is_the_check_then_reset_hint(tmp_path):
+    error = worker_main._broken("echo", make_ticket(tmp_path, runtime="default"), "ImportError")
+    assert error.code == "PLUGIN_BROKEN"
+    assert error.hint == "debox runtimes check default, then debox runtimes reset default"
+
+
+def big_result(effects: tuple[Effect, ...] = ()) -> RuntimeResult:
+    outcome = DispatchResult("R1", "echo.say", Status.SUCCESS, report={"text": "x" * 3000})
+    return RuntimeResult(
+        "T1",
+        outcome.to_dict(),
+        value_file="v.arrow",
+        child_runs=({"run_id": "C1", "report": {"text": "y" * 500}},),
+        effects=effects,
+    )
+
+
+def test_a_result_that_fits_is_sent_as_it_is():
+    result = big_result()
+    assert worker_main._encoded(result) == result.to_bytes()
+
+
+def test_a_result_over_the_frame_limit_goes_back_failed_with_its_effects(monkeypatch):
+    effects = (Effect("artifacts", "artifacts.register", {"type": "echo", "name": "r1"}),)
+    monkeypatch.setattr(channel_module, "MAX_FRAME", 2000)
+    payload = worker_main._encoded(big_result(effects))
+    assert len(payload) <= 2000
+    sent = RuntimeResult.from_bytes(payload)
+    assert sent.ticket_id == "T1"
+    (error,) = errors_of(sent)
+    assert error["code"] == "FRAME_TOO_LARGE" and error["hint"]
+    assert sent.outcome["run_id"] == "R1" and sent.outcome["operation"] == "echo.say"
+    assert sent.outcome["report"] == {}  # the report, value and child runs are dropped
+    assert sent.value_file is None and sent.child_runs == ()
+    assert sent.effects == effects  # main still performs what the call asked of it
+
+
+def test_effects_are_dropped_only_when_even_they_do_not_fit(monkeypatch):
+    effects = (Effect("artifacts", "artifacts.register", {"name": "z" * 3000}),)
+    monkeypatch.setattr(channel_module, "MAX_FRAME", 2000)
+    payload = worker_main._encoded(big_result(effects))
+    assert len(payload) <= 2000
+    sent = RuntimeResult.from_bytes(payload)
+    (error,) = errors_of(sent)
+    assert error["code"] == "FRAME_TOO_LARGE"
+    assert "1 effect" in error["message"]  # said, never silent
+    assert sent.effects == () and sent.child_runs == ()
+
+
+def test_self_test_output_survives_an_import_that_prints(tmp_path):
+    # a stand-in for a plugin or driver that prints while it is imported
+    code = (
+        "import os, sys\n"
+        "from debox.worker import __main__ as w\n"
+        "real = w._check_plugin\n"
+        "def noisy(name, failed):\n"
+        "    print('noisy import', flush=True)\n"
+        "    os.write(1, b'noisy fd 1\\n')\n"
+        "    real(name, failed)\n"
+        "w._check_plugin = noisy\n"
+        "sys.exit(w.main(['--self-test']))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("DEBOX_")}
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, env=env, cwd=tmp_path, timeout=TIMEOUT_S
+    )
+    printed = done.stderr.decode(errors="replace")
+    assert done.returncode == 0, printed
+    assert json.loads(done.stdout)["failed"] == {}
+    assert "noisy import" in printed and "noisy fd 1" in printed
 
 
 def test_self_test_prints_versions(tmp_path):

@@ -21,6 +21,14 @@ def test_echo_plugin_registers():
     assert debox_echo.MODULE.artifact_types == ("echo",)
 
 
+def test_every_operation_has_a_whole_sentence_of_help():
+    # the help is the docstring's first line: a summary over two lines is cut mid-sentence
+    d = Dispatcher(None, {}, NullRunStore())
+    d.register(debox_echo.MODULE)
+    cut = [o.name for o in d.operations() if not o.help.endswith(".")]
+    assert cut == []
+
+
 def test_echo_runs_through_the_ticket_path():
     with inline_session(modules=(debox_echo.MODULE,)) as s:
         assert s.echo.say(text="hi")["text"] == "hi"
