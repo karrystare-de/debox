@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from debox.contracts import Status
-from debox.core.config import ModuleConfig
+from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
@@ -36,7 +36,8 @@ from debox.runtime.files import (
     fill_name_template,
     safe_name,
 )
-from debox.runtime.planner import Plan, Planner
+from debox.runtime.planner import Plan, Planner, call_of
+from debox.runtime.wire import fields_from_json, fields_to_json
 
 NOW = datetime(2026, 12, 7, 9, 5, 3)
 SEEN: list[tuple[str, str | None, dict]] = []  # (operation, caller, params)
@@ -298,7 +299,7 @@ def folder_grants(plan: Plan):
 def test_download_targets_grant_folder_and_classification():
     p = planner()
     target = FileTarget(to_scope="raw", to_dir="orders/{date}/{run_id}", if_exists="overwrite")
-    to_dir = p.download_targets(target, now=NOW)
+    to_dir = p.download_targets(target, classification="internal", now=NOW)
     assert to_dir == "orders/2026-12-07/R1"
     plan = p.finish()
     assert ("storage.show", "fake", {"scope": "raw"}) in SEEN
@@ -313,7 +314,7 @@ def test_download_targets_grant_folder_and_classification():
     from debox.runtime.grants import Grants
 
     grants = Grants(
-        operation="fake.dl", run_id="R1", temp="", folders=plan.deferred, named=frozenset()
+        operation="fake.dl", run_id="R1", temp="", deferred=plan.deferred, named=frozenset()
     )
     later = {**params, "path": f"{to_dir}/a.csv"}
     assert grants.match("fake", "storage.write_file", later) == "deferred"
@@ -328,17 +329,19 @@ def test_download_targets_dry_run_defers_nothing():
         ({"explain": True}, FileTarget(to_scope="raw")),
     ):
         p = planner(**kw)
-        assert p.download_targets(target) == ""
+        assert p.download_targets(target, classification="internal") == ""
         assert p.finish().deferred == ()
     # the scope is still checked
     with pytest.raises(DeboxError) as e:
-        planner(dry_run=True).download_targets(FileTarget(to_scope="gone", dry_run=True))
+        planner(dry_run=True).download_targets(
+            FileTarget(to_scope="gone", dry_run=True), classification="internal"
+        )
     assert e.value.code == "SCOPE_NOT_FOUND"
 
 
 def test_download_targets_missing_scope_hints_storage_create():
     with pytest.raises(DeboxError) as e:
-        planner().download_targets(FileTarget(to_scope="gone"))
+        planner().download_targets(FileTarget(to_scope="gone"), classification="internal")
     assert e.value.code == "SCOPE_NOT_FOUND"
     assert "debox storage create gone" in e.value.hint
     assert e.value.category is ErrorCategory.NOT_FOUND
@@ -348,14 +351,16 @@ def test_download_targets_missing_scope_hints_storage_create():
 def test_download_targets_refuses_a_folder_no_grant_can_match(bad):
     p = planner()
     with pytest.raises(DeboxError) as e:
-        p.download_targets(FileTarget(to_scope="raw", to_dir=bad))
+        p.download_targets(FileTarget(to_scope="raw", to_dir=bad), classification="internal")
     assert e.value.code == "INVALID_PARAMS" and e.value.hint
     assert p.finish().deferred == ()
 
 
 def test_download_targets_unknown_placeholder_refused():
     with pytest.raises(DeboxError) as e:
-        planner().download_targets(FileTarget(to_scope="raw", to_dir="x/{stem}"))
+        planner().download_targets(
+            FileTarget(to_scope="raw", to_dir="x/{stem}"), classification="internal"
+        )
     assert e.value.code == "INVALID_PARAMS"
 
 
@@ -554,7 +559,9 @@ def test_safe_name_limit_counts_utf8_bytes():
 def test_download_targets_checks_each_folder_name(bad):
     p = planner()
     with pytest.raises(DeboxError) as e:
-        p.download_targets(FileTarget(to_scope="raw", to_dir=bad), now=NOW)
+        p.download_targets(
+            FileTarget(to_scope="raw", to_dir=bad), classification="internal", now=NOW
+        )
     assert e.value.code == "INVALID_NAME" and e.value.hint
     assert p.finish().deferred == ()
 
@@ -562,15 +569,190 @@ def test_download_targets_checks_each_folder_name(bad):
 def test_download_targets_checks_to_name_placeholders_in_main():
     p = planner()
     with pytest.raises(DeboxError) as e:
-        p.download_targets(FileTarget(to_scope="raw", to_name="{stm}.csv"), now=NOW)
+        p.download_targets(
+            FileTarget(to_scope="raw", to_name="{stm}.csv"), classification="internal", now=NOW
+        )
     assert e.value.code == "INVALID_PARAMS" and "{stm}" in e.value.message
     p = planner()
-    p.download_targets(FileTarget(to_scope="raw", to_name="{stem}_{date}{ext}"), now=NOW)
+    p.download_targets(
+        FileTarget(to_scope="raw", to_name="{stem}_{date}{ext}"), classification="internal", now=NOW
+    )
     assert len(p.finish().deferred) == 1
 
 
 def test_download_targets_uses_the_given_clock():
     p = planner()
-    assert p.download_targets(FileTarget(to_scope="raw", to_dir="o/{date}"), now=NOW) == (
-        "o/2026-12-07"
-    )
+    assert p.download_targets(
+        FileTarget(to_scope="raw", to_dir="o/{date}"), classification="internal", now=NOW
+    ) == ("o/2026-12-07")
+
+
+# -- final fix wave -------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class GetParams(FileTarget):
+    names: tuple[str, ...] = ("a.csv",)
+    level: Classification = "restricted"  # the source's level
+    allow_classification: Classification | None = None
+    plain: bool = False  # write without the level: not the call that was planned
+
+
+class Get(Handler):
+    """Download files of one level into a scope, through download_targets."""
+
+    name = "dlx.download"
+    module = "dlx"
+    params_cls = GetParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.download_targets(params, classification=params.level)
+
+    def on_handle(self, request: Request) -> Outcome:
+        p = request.params
+        level = {} if p.plain else {"classification": p.level}
+        written = []
+        for name in p.names:
+            staged = self.context.tenant.temp / name
+            staged.write_bytes(name.encode())
+            res = self.context.dispatch(
+                "storage.write_file",
+                check=False,
+                scope=p.to_scope,
+                path=f"{p.to_dir}/{name}",
+                from_file=str(staged),
+                overwrite=p.if_exists == "overwrite",
+                allow_classification=p.allow_classification,
+                **level,
+            )
+            written.append([e.code for e in res.errors] or res.report["deferred"])
+        return Outcome(report={"written": written})
+
+
+DLX = ModuleSpec("dlx", ModuleConfig, (Get,))
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReadParams(FileSource):
+    pass
+
+
+class Read(Handler):
+    """Check a FileSource in the runtime and report its option block."""
+
+    name = "fsrc.read"
+    module = "fsrc"
+    params_cls = ReadParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    def on_handle(self, request: Request) -> Outcome:
+        request.params.check()
+        return Outcome(report={"options": fields_to_json(request.params.options())})
+
+
+FSRC = ModuleSpec("fsrc", ModuleConfig, (Read,))
+
+
+@pytest.fixture
+def s():
+    from debox.testing import inline_session
+
+    with inline_session(modules=(DLX, FSRC)) as session:
+        session.dispatch("storage.create", scope="pub", classification="internal").raise_for_error()
+        yield session
+
+
+def test_download_of_stricter_data_is_gated_by_storage_in_main(s):
+    folder = Path(s.dispatch("storage.path", scope="pub").report["path"]) / "in"
+    res = s.dispatch("dlx.download", to_scope="pub", to_dir="in")
+    assert res.status is Status.PARTIAL  # the runtime wrote nothing itself: storage refused
+    (e,) = res.errors
+    assert e.code == "CLASSIFICATION_BLOCKED" and "allow_classification=restricted" in e.hint
+    assert not (folder / "a.csv").exists()
+
+    res = s.dispatch("dlx.download", to_scope="pub", to_dir="in", allow_classification="restricted")
+    assert res.status is Status.SUCCESS, res.errors
+    (effect,) = res.report["effects"]
+    assert effect["classification_override"] == {
+        "value": "restricted",
+        "scope": "internal",
+        "allowed": "restricted",
+    }
+    assert (folder / "a.csv").read_bytes() == b"a.csv"
+
+
+def test_download_write_must_carry_the_planned_classification(s):
+    res = s.dispatch("dlx.download", to_scope="pub", to_dir="in", level="internal")
+    assert res.status is Status.SUCCESS, res.errors
+    assert res.report["written"] == [True]
+    (effect,) = res.report["effects"]
+    assert "classification_override" not in effect
+
+    res = s.dispatch("dlx.download", to_scope="pub", to_dir="in", plain=True)
+    assert res.report["written"] == [["NOT_GRANTED"]]  # the grant names the level
+    assert "effects" not in res.report
+
+
+def test_download_targets_defers_the_write_with_the_level():
+    p = planner()
+    p.download_targets(FileTarget(to_scope="raw", to_dir="x"), classification="confidential")
+    ((_, params),) = folder_grants(p.finish())
+    assert params["classification"] == "confidential"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        CsvOptions(delimiter=";", null_values=("", "NA")),
+        CsvOptions(),
+        ExcelOptions(sheet="Q1", header_row=2, range="A1:C9"),
+        JsonOptions(records="data.rows"),
+        XmlOptions(records="//row"),
+        ParquetOptions(compression="snappy"),
+    ],
+)
+def test_every_option_class_survives_the_wire(options):
+    cls = type(options)
+    wire = json.loads(json.dumps(fields_to_json(options)))
+    assert cls(**fields_from_json(cls, wire)) == options
+    assert cls.from_dict(wire) == options  # a JSON list where the field is a tuple
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        FileSource(scope="s", name="a.csv", csv=CsvOptions(delimiter=";", null_values=("", "NA"))),
+        FileSource(scope="s", name="a.csv", csv={"null_values": ["", "NA"]}),
+        FileSource(scope="s", name="a.xlsx", csv=CsvOptions()),  # a default block is no block
+        FileSource(scope="s", name="a.xlsx", excel=ExcelOptions(sheet="Q1")),
+        FileSource(scope="s", name="a.json", json=JsonOptions(records="rows")),
+        FileSource(scope="s", name="a.xml", xml=XmlOptions(records="//row")),
+        FileSource(scope="s", name="a.xml", xml={"records": "//row"}),
+    ],
+)
+def test_file_source_option_blocks_survive_the_ticket(source):
+    source.check()
+    wire = json.loads(json.dumps(fields_to_json(source)))
+    back = FileSource(**fields_from_json(FileSource, wire))
+    back.check()
+    assert back.options() == source.options()
+    # the same call on both sides: a grant planned with it still matches in the runtime
+    assert call_of("m", "m.read", back).key() == call_of("m", "m.read", source).key()
+
+
+def test_file_source_option_blocks_reach_a_runtime_call(s):
+    for csv in (
+        CsvOptions(delimiter=";", null_values=("", "NA")),
+        {"delimiter": ";", "null_values": ["", "NA"]},
+    ):
+        res = s.dispatch("fsrc.read", scope="raw", name="a.csv", csv=csv)
+        assert res.status is Status.SUCCESS, res.errors
+        got = res.report["options"]
+        assert (got["delimiter"], got["null_values"]) == (";", ["", "NA"])
+    res = s.dispatch("fsrc.read", scope="raw", name="a.xlsx", csv=CsvOptions())
+    assert res.status is Status.SUCCESS, res.errors
+    assert res.report["options"] == fields_to_json(ExcelOptions())

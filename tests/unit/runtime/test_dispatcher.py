@@ -480,6 +480,8 @@ def test_top_level_cannot_forge_caller():
         )
     assert "internal" in err(d.dispatch("a.echo", name="x", token="t")).message
     assert SEEN == []
+    # nothing public hands out a context that dispatches as another module
+    assert not [n for n in dir(Dispatcher) if not n.startswith("_") and "context" in n]
 
 
 def test_run_store_gets_sanitized_params():

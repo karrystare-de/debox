@@ -92,7 +92,7 @@ class InlineExecutor:
         dispatcher = self.context.dispatcher
         # planned as the plugin, so its questions and grants carry the plugin's name
         planner = Planner(
-            dispatcher.context_for(call.handler.module),
+            dispatcher._context_for(call.handler.module),
             run_id=request.run_id,
             temp_scope=str(temp),
             dry_run=getattr(request.params, "dry_run", False) is True,

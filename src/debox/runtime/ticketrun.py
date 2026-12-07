@@ -5,8 +5,8 @@
 themselves; every main-side handler is replaced by a **stand-in** with the same name and
 params, which never runs the real handler:
 - a call the ticket answered gets the stored report;
-- a write the ticket deferred is recorded as an `Effect` and returns
-  `{"deferred": true, **ids}` at once;
+- a write the ticket deferred is recorded as an `Effect` (its allocated params filled with
+  main's ids) and returns `{"deferred": true, **ids}` at once; each grant allows one write;
 - anything else is refused (NOT_GRANTED) by the Dispatcher before it runs.
 
 Stand-ins are not recorded in run history: main records the real calls, the questions when
@@ -182,10 +182,26 @@ class TicketRun:
         self._used = True
 
     def _envelope(self, outcome: dict[str, Any], problems: Sequence[Issue]) -> RuntimeResult:
+        """The result main gets. An outcome JSON cannot carry (a date or a Decimal in the
+        report) fails the call with NOT_JSON, but the effects the runtime already accepted
+        and its child runs still go back: main applies and records them as usual."""
         outcome["warnings"] += [p.to_dict() for p in problems]
+        operation = self.ticket.operation
+        try:
+            outcome["report"] = to_json(outcome["report"], f"the report of {operation}")
+            sent = to_json(outcome, f"the result of {operation}")
+        except DeboxError as exc:  # NOT_JSON: the type is named, never the value
+            failed = {
+                **outcome,
+                "status": Status.FAILED.value,
+                "report": {},
+                "metrics": {},
+                "errors": [*outcome["errors"], Issue.from_error(exc).to_dict()],
+            }
+            sent = to_json(failed)
         return RuntimeResult(
             ticket_id=self.ticket.ticket_id,
-            outcome=to_json(outcome),
+            outcome=sent,
             child_runs=self._store.records(),
             effects=tuple(self._effects),
         )
@@ -258,7 +274,9 @@ class TicketRun:
                 "Write the data into the call's temp folder (context.tenant.temp) and pass "
                 "its path as `from_file` instead of a value.",
             )
-        self._effects.append(Effect(call.module, call.operation, call.params))
+        grant = self._grants.use(call.module, call.operation, call.params)
+        params = {**call.params, **grant.ids}  # allocated params carry main's ids
+        self._effects.append(Effect(call.module, call.operation, params))
         return Outcome(report={"deferred": True, **grant.ids})
 
     def _run(self, dispatcher: Dispatcher, cursor: bool) -> DispatchResult:

@@ -63,10 +63,19 @@ def fields_from_json(cls: type, data: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _revive(value: Any, annotation: Any) -> Any:
+    union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
+    arms = typing.get_args(annotation) if union else (annotation,)
+    if isinstance(value, dict):  # an instance of a dataclass arm, sent as its fields
+        for a in arms:
+            if isinstance(a, type) and dataclasses.is_dataclass(a):
+                built = _dataclass_of(a, value)
+                # only its exact JSON: a dict the field also takes (`csv={"delimiter": ";"}`)
+                # stays a dict, so the call's key is the same on both sides
+                if built is not None and fields_to_json(built) == value:
+                    return built
     if check_type(value, annotation):
         return value
-    union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
-    for a in typing.get_args(annotation) if union else (annotation,):
+    for a in arms:
         origin, args = typing.get_origin(a) or a, typing.get_args(a)
         if isinstance(value, list) and origin in (tuple, list, set, frozenset):
             if origin is tuple and args and args[-1] is not Ellipsis:
@@ -77,9 +86,8 @@ def _revive(value: Any, annotation: Any) -> Any:
                 items = [_revive(v, args[0]) for v in value] if args else value
             candidate = origin(items)
         elif isinstance(value, dict) and dataclasses.is_dataclass(origin):
-            try:
-                candidate = origin(**fields_from_json(origin, value))
-            except (TypeError, DeboxError):  # not this dataclass: try the next type
+            candidate = _dataclass_of(origin, value)
+            if candidate is None:  # not this dataclass: try the next type
                 continue
         elif isinstance(value, str) and isinstance(origin, type) and issubclass(origin, PurePath):
             candidate = origin(value)
@@ -88,6 +96,14 @@ def _revive(value: Any, annotation: Any) -> Any:
         if check_type(candidate, a):
             return candidate
     return value
+
+
+def _dataclass_of(cls: type, value: Mapping[str, Any]) -> Any:
+    """`cls` built from JSON fields, or None when they do not make one."""
+    try:
+        return cls(**fields_from_json(cls, value))
+    except (TypeError, DeboxError):
+        return None
 
 
 def under(path: Any, folder: str) -> bool:

@@ -7,8 +7,9 @@ outside are made safe with `safe_name`, and `to_dir` / `to_name` may use `{date}
 placeholders (`fill_dir_template`, `fill_name_template`).
 
 The planner helpers (`Planner.fetch_targets`, `download_targets`, `stage`) are written here
-and reached through the Planner; `download_report` builds the `files` list every `download`
-reports. Storage-relative paths are `PurePosixPath`s: storage uses `/` on every system.
+and reached through the Planner; `download_report` builds the `files` list main adds to a
+call's report when it applies `storage.write_file` effects (`apply_result`). Storage-relative
+paths are `PurePosixPath`s: storage uses `/` on every system.
 """
 
 from __future__ import annotations
@@ -18,9 +19,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from debox.core.config import Config
+from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.runtime.wire import folder_grantable
@@ -367,13 +368,27 @@ def fill_name_template(to_name: str, *, source_name: str, run_id: str, now: date
 
 # -- planner helpers ---------------------------------------------------------------------
 
+
+class LakeTarget(Protocol):
+    """What `Planner.fetch_targets` reads: fetch_all's `to`, `mode` and `keys`."""
+
+    @property
+    def to(self) -> str | None: ...
+
+    @property
+    def mode(self) -> str: ...
+
+    @property
+    def keys(self) -> tuple[str, ...]: ...
+
+
 NEEDS_DATASET_HINT = (
     "The dataset plugin is not in this debox yet: call fetch_all without `to` "
     "(and `mode`, `keys`) to get the table, or read it in batches with fetch_many."
 )
 
 
-def plan_fetch_targets(planner: Planner, params: Any) -> None:
+def plan_fetch_targets(planner: Planner, params: LakeTarget) -> None:
     """A fetch with `to=` lets the runtime run `dataset.write`; refused without the plugin."""
     if params.to is None:
         return
@@ -407,9 +422,12 @@ def check_folder(folder: str, what: str) -> None:
             )
 
 
-def plan_download_targets(planner: Planner, params: Any, *, now: datetime) -> str:
-    """Ask for the target scope (its classification), then allow the runtime to write files
-    anywhere under the filled `to_dir`. Returns that folder."""
+def plan_download_targets(
+    planner: Planner, params: FileTarget, *, classification: Classification, now: datetime
+) -> str:
+    """Check the target scope exists, then allow the runtime to write files of the source's
+    `classification` anywhere under the filled `to_dir`. Returns that folder. The write is
+    deferred with that level, so storage's own gate checks it against the scope in main."""
     to_dir = fill_dir_template(params.to_dir, run_id=planner.run_id, now=now)
     if params.to_name is not None:  # only the placeholder names: the source is unknown yet
         fill_name_template(params.to_name, source_name="x.y", run_id=planner.run_id, now=now)
@@ -432,6 +450,7 @@ def plan_download_targets(planner: Planner, params: Any, *, now: datetime) -> st
             path=to_dir,
             path_under=to_dir,
             overwrite=params.if_exists == "overwrite",
+            classification=classification,
             allow_classification=getattr(params, "allow_classification", None),
         )
     return to_dir
@@ -462,7 +481,7 @@ def plan_stage(planner: Planner, path: str) -> str:
             "Install the runtimes module, or use `debox.testing.inline_session` in tests.",
         )
     report = (
-        dispatcher.context_for(holder)
+        dispatcher._context_for(holder)
         .dispatch("storage.copy_in", scope=planner.temp_scope, source=path)
         .report
     )
@@ -476,7 +495,7 @@ def download_report(outcome: Outcome) -> list[dict[str, Any]]:
     """One row per file a download wrote: `source`, `to_scope`, `to_dir`, `to_name`, `size`,
     `sha256` and `action` (written, overwritten or skipped). Built, in order, from the
     `storage.write_file` effect reports in `outcome.report["effects"]`; other effects are
-    not files and are left out."""
+    not files and are left out. `apply_result` calls it for every call that wrote a file."""
     rows = []
     for effect in outcome.report.get("effects", ()):
         if not isinstance(effect, Mapping) or "rel_path" not in effect:

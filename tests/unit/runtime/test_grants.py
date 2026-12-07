@@ -107,7 +107,7 @@ def test_deferred_path_under_matches_only_inside_folder(tmp_path):
         )
 
     planned = Call("dl", "storage.write_file", call("out"))
-    grant = DeferredGrant(planned, path_under="out", ids={"batch": "B1"})
+    grant = DeferredGrant(planned, path_under="out")
     grants = Grants.from_ticket(make_ticket("dl.get", {}, temp, deferred=(grant,)))
     for ok in (
         call("out/a.csv"),
@@ -158,7 +158,7 @@ def test_foreign_result_refused(s, tmp_path):
     ticket = make_ticket("echo.register", {"name": "a"}, tmp_path, deferred=(granted,))
     outcome = DispatchResult(ticket.run_id, "echo.register", Status.SUCCESS).to_dict()
     effect = Effect("echo", "artifacts.register", params)
-    ctx = s.dispatcher.context_for("runtimes")
+    ctx = s.dispatcher._context_for("runtimes")
 
     foreign = RuntimeResult(ticket_id=new_id(), outcome=outcome, effects=(effect,))
     with pytest.raises(DeboxError) as ei:
@@ -187,7 +187,7 @@ def test_effect_with_a_value_file_refused_in_main(s, tmp_path):
     outcome = DispatchResult(ticket.run_id, "echo.register", Status.SUCCESS).to_dict()
     (tmp_path / "v.arrow").write_bytes(b"x")
     effect = Effect("echo", "artifacts.register", params, value_file=str(tmp_path / "v.arrow"))
-    ctx = s.dispatcher.context_for("runtimes")
+    ctx = s.dispatcher._context_for("runtimes")
     out = apply_result(ctx, ticket, RuntimeResult(ticket.ticket_id, outcome, effects=(effect,)))
     assert out.status is Status.PARTIAL
     (e,) = out.errors
@@ -243,3 +243,65 @@ def test_ticket_run_serves_cursors_and_calls_apart(tmp_path):
         cursor.batch()
     assert closed.value.code == "BATCH_AFTER_CLOSE" and closed.value.hint
     assert closed.value.category is ErrorCategory.INTERNAL
+
+
+# -- final fix wave ---------------------------------------------------------------------
+
+
+def test_each_deferred_grant_allows_one_effect(tmp_path):
+    params = call_of("echo", "artifacts.register", RegisterParams(type="echo", name="a")).params
+    one = DeferredGrant(Call("echo", "artifacts.register", params))
+    grants = Grants.from_ticket(make_ticket("echo.register", {}, tmp_path, deferred=(one,)))
+    assert grants.match("echo", "artifacts.register", params) == "deferred"  # a look, no use
+    assert grants.use("echo", "artifacts.register", params) is one
+    for again in (grants.match, grants.use):
+        with pytest.raises(DeboxError) as ei:
+            again("echo", "artifacts.register", params)
+        assert ei.value.code == "NOT_GRANTED" and "already used" in ei.value.hint
+        assert "one defer per write" in ei.value.hint
+
+    twice = Grants.from_ticket(make_ticket("echo.register", {}, tmp_path, deferred=(one, one)))
+    twice.use("echo", "artifacts.register", params)
+    twice.use("echo", "artifacts.register", params)  # the plan deferred it twice
+    with pytest.raises(DeboxError):
+        twice.use("echo", "artifacts.register", params)
+
+
+def test_a_folder_grant_allows_one_effect_per_file(tmp_path):
+    def call(path: str) -> dict:
+        return dict(
+            call_of("dl", "storage.write_file", WriteFileParams(scope="in", path=path)).params
+        )
+
+    folder = DeferredGrant(Call("dl", "storage.write_file", call("out")), path_under="out")
+    grants = Grants.from_ticket(make_ticket("dl.get", {}, tmp_path, deferred=(folder,)))
+    grants.use("dl", "storage.write_file", call("out/a.csv"))
+    grants.use("dl", "storage.write_file", call("out/b.csv"))
+    for same in ("out/a.csv", "out/./a.csv", "out//a.csv"):
+        with pytest.raises(DeboxError) as ei:
+            grants.use("dl", "storage.write_file", call(same))
+        assert ei.value.code == "NOT_GRANTED" and "already used" in ei.value.hint, same
+
+
+def test_allocated_params_are_mains(tmp_path):
+    planned = RegisterParams(type="echo", name="a", id="ID-MAIN")
+    grant = DeferredGrant(call_of("echo", "artifacts.register", planned), ids={"id": "ID-MAIN"})
+    grants = Grants.from_ticket(make_ticket("echo.register", {}, tmp_path, deferred=(grant,)))
+    left_out = call_of("echo", "artifacts.register", RegisterParams(type="echo", name="a"))
+    assert grants.use("echo", "artifacts.register", left_out.params) is grant
+    with pytest.raises(DeboxError):  # every other param still has to match
+        grants.match("echo", "artifacts.register", {**left_out.params, "name": "b"})
+
+
+def test_main_applies_a_granted_effect_once(s, tmp_path):
+    params = call_of("echo", "artifacts.register", RegisterParams(type="echo", name="once")).params
+    granted = DeferredGrant(Call("echo", "artifacts.register", params))
+    ticket = make_ticket("echo.register", {"name": "once"}, tmp_path, deferred=(granted,))
+    outcome = DispatchResult(ticket.run_id, "echo.register", Status.SUCCESS).to_dict()
+    effect = Effect("echo", "artifacts.register", params)
+    ctx = s.dispatcher._context_for("runtimes")
+    out = apply_result(ctx, ticket, RuntimeResult(ticket.ticket_id, outcome, effects=(effect,) * 2))
+    assert out.status is Status.PARTIAL
+    (e,) = out.errors
+    assert e.code == "NOT_GRANTED" and "already used" in e.hint  # not ARTIFACT_EXISTS
+    assert len(s.dispatch("artifacts.find", status="all").report["artifacts"]) == 1

@@ -132,7 +132,110 @@ class Who(Handler):
         return Outcome(report={"caller": request.caller, "tag": request.params.tag})
 
 
-SINK = ModuleSpec("sink", ModuleConfig, (Put, Fill, Push, When, Who))
+class Stamp(Handler):
+    """Put an item and run a child, then report a value JSON cannot carry."""
+
+    name = "sink.stamp"
+    module = "sink"
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.defer("sink.put", item="stamped")
+        planner.child("sink.who", tag="stamp")
+
+    def on_handle(self, request: Request) -> Outcome:
+        self.context.dispatch("sink.put", item="stamped")
+        self.context.dispatch("sink.who", tag="stamp")
+        return Outcome(report={"at": datetime(2026, 12, 7, tzinfo=UTC)})
+
+
+@dataclass(frozen=True, kw_only=True)
+class PeekParams(Params):
+    dry_run: bool = False
+
+
+class Peek(Handler):
+    """Ask for a write while planning (which `ask` refuses)."""
+
+    name = "sink.peek"
+    module = "sink"
+    params_cls = PeekParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.ask("sink.put", item="while planning")
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+class Twice(Handler):
+    """Plan one put, then try it twice."""
+
+    name = "sink.twice"
+    module = "sink"
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.defer("sink.put", item="once")
+
+    def on_handle(self, request: Request) -> Outcome:
+        tries = [self.context.dispatch("sink.put", check=False, item="once") for _ in range(2)]
+        return Outcome(report={"tries": [[e.code for e in t.errors] for t in tries]})
+
+
+@dataclass(frozen=True, kw_only=True)
+class KeepParams(Params):
+    name: str
+    id: str | None = field(default=None, metadata={"internal": True})  # main allocates it
+
+
+class Keep(Handler):
+    """Keep a name under the id it was given (a main-side write)."""
+
+    name = "sink.keep"
+    module = "sink"
+    params_cls = KeepParams
+    safety_tier = "S1"
+
+    def on_handle(self, request: Request) -> Outcome:
+        LOG.append(f"keep {request.params.name} {request.params.id}")
+        return Outcome(report={"name": request.params.name, "id": request.params.id})
+
+
+@dataclass(frozen=True, kw_only=True)
+class LabelParams(Params):
+    name: str
+
+
+class Label(Handler):
+    """Keep a name under an id main allocates while planning."""
+
+    name = "sink.label"
+    module = "sink"
+    params_cls = LabelParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.defer("sink.keep", name=params.name, allocate=("id",))
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome(
+            report=dict(self.context.dispatch("sink.keep", name=request.params.name).report)
+        )
+
+
+SINK = ModuleSpec(
+    "sink", ModuleConfig, (Put, Fill, Push, When, Who, Stamp, Peek, Twice, Keep, Label)
+)
 
 
 class AskWho(Handler):
@@ -358,7 +461,7 @@ def test_folder_grant_writes_staged_files_inside_the_folder(s):
     temp.mkdir(parents=True)
     handler = s.dispatcher.handler_for("dl.get")
     params = NamesParams(names=("c.csv",))
-    plan = Planner(s.dispatcher.context_for("dl"), run_id=new_id(), temp_scope=str(temp)).plan(
+    plan = Planner(s.dispatcher._context_for("dl"), run_id=new_id(), temp_scope=str(temp)).plan(
         handler, params
     )
     ticket = plan.ticket(
@@ -372,7 +475,7 @@ def test_folder_grant_writes_staged_files_inside_the_folder(s):
         "out/c.csv",
     )
     assert Path(effect.params["from_file"]).parent == temp
-    ctx = s.dispatcher.context_for("runtimes")
+    ctx = s.dispatcher._context_for("runtimes")
     assert apply_result(ctx, ticket, sent).status is Status.SUCCESS
     assert (folder / "c.csv").read_bytes() == b"c.csv"
 
@@ -461,7 +564,7 @@ def test_no_secret_in_result_runs_or_errors():
         outer = s.dispatcher.handler_for("fakedb.outer")
         params = outer.params_cls(profile="prod")
         ticket = (
-            Planner(s.dispatcher.context_for("fakedb"), run_id=new_id(), temp_scope=str(temp))
+            Planner(s.dispatcher._context_for("fakedb"), run_id=new_id(), temp_scope=str(temp))
             .plan(outer, params)
             .ticket(
                 operation="fakedb.outer", params=fields_to_json(params), configs={}, value_in=None
@@ -476,7 +579,7 @@ def test_no_secret_in_result_runs_or_errors():
         assert [p.name for p in files] == ["rows.csv"]  # so the check below reads something
         assert all(SECRET.encode() not in p.read_bytes() for p in files)
 
-        planner = Planner(s.dispatcher.context_for("echo"), run_id="R", temp_scope="tmp")
+        planner = Planner(s.dispatcher._context_for("echo"), run_id="R", temp_scope="tmp")
         handler = s.dispatcher.handler_for("echo.secret")
         plan = planner.plan(handler, handler.params_cls(profile="prod"))
         ticket = plan.ticket(operation="echo.secret", params={}, configs={}, value_in=None)
@@ -484,3 +587,85 @@ def test_no_secret_in_result_runs_or_errors():
         grants = Grants.from_ticket(ticket)
         for text in (repr(plan), str(plan), repr(ticket), str(ticket), repr(planner), repr(grants)):
             assert SECRET not in text
+
+
+# -- final fix wave ---------------------------------------------------------------------
+
+
+def test_a_report_json_cannot_carry_keeps_the_effects_and_child_runs(s):
+    res = s.dispatch("sink.stamp")
+    assert res.status is Status.FAILED
+    (e,) = res.errors
+    assert e.code == "NOT_JSON" and "dates" in e.hint
+    assert "the report of sink.stamp" in e.message and "datetime" in e.message
+    assert "2026" not in e.message  # the type only, never the value
+    assert LOG == ["put stamped"]  # the write it was told was deferred is still applied
+    assert [r["item"] for r in res.report["effects"]] == ["stamped"]
+    assert "at" not in res.report
+    shown = s.dispatch("runs.show", run_id=res.run_id).raise_for_error().report
+    assert shown["status"] == "failed"
+    assert sorted(c["operation"].strip() for c in shown["children"]) == ["sink.put", "sink.who"]
+
+
+def test_ask_of_a_write_is_refused_and_never_runs(s):
+    for dry_run in (True, False):
+        res = s.dispatch("sink.peek", dry_run=dry_run)
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "ASK_NOT_READ_ONLY" and "defer" in e.hint
+    assert LOG == []
+
+
+def test_allocated_id_is_in_the_grant_and_the_applied_effect(s):
+    res = s.dispatch("sink.label", name="first")
+    assert res.status is Status.SUCCESS, res.errors
+    allocated = res.report["id"]  # the runtime got it back from the deferred write
+    assert res.report["deferred"] is True and allocated
+    (applied,) = res.report["effects"]
+    assert applied == {"name": "first", "id": allocated}
+    (kept,) = LOG
+    assert kept == f"keep first {allocated}"  # main applied it with the planned id
+
+    # step by step: the grant names the id, and the effect the runtime sends carries it
+    temp = s.context.temp / new_id()
+    temp.mkdir(parents=True)
+    params = LabelParams(name="by-hand")
+    plan = Planner(s.dispatcher._context_for("sink"), run_id=new_id(), temp_scope=str(temp)).plan(
+        Label, params
+    )
+    (grant,) = plan.deferred
+    assert grant.call.params["id"] == grant.ids["id"]
+    ticket = plan.ticket(
+        operation="sink.label", params=fields_to_json(params), configs={}, value_in=None
+    )
+    sent = TicketRun(ticket, (*modules.MODULES, SINK)).result()
+    (effect,) = sent.effects
+    assert effect.params["id"] == grant.ids["id"] == sent.outcome["report"]["id"]
+
+
+def test_a_deferred_grant_allows_one_write(s):
+    res = s.dispatch("sink.twice")
+    assert res.status is Status.SUCCESS, res.errors
+    first, second = res.report["tries"]
+    assert first == [] and second == ["NOT_GRANTED"]
+    assert LOG == ["put once"]
+    # two identical defers allow two identical writes: one grant each
+    res = s.dispatch("sink.fill", items=("a", "a"))
+    assert res.status is Status.SUCCESS, res.errors
+    assert LOG == ["put once", "handled", "put a", "put a"]
+
+
+def test_files_written_through_storage_are_listed_in_the_report(s):
+    import hashlib
+
+    s.dispatch("storage.create", scope="in").raise_for_error()
+    res = s.dispatch("dl.get", names=("a.csv", "b.csv"))
+    assert res.status is Status.SUCCESS, res.errors
+    rows = res.report["files"]
+    assert [(r["to_scope"], r["to_dir"], r["to_name"], r["size"], r["action"]) for r in rows] == [
+        ("in", "out", "a.csv", 5, "written"),
+        ("in", "out", "b.csv", 5, "written"),
+    ]
+    assert rows[1]["sha256"] == hashlib.sha256(b"b.csv").hexdigest()
+    other = s.dispatch("sink.fill", items=("a",))  # effects, but no file: no `files`
+    assert other.status is Status.SUCCESS and "files" not in other.report

@@ -97,6 +97,7 @@ class WriteOp(Handler):
     safety_tier = "S1"
 
     def on_handle(self, request: Request) -> Outcome:
+        SEEN.append((self.name, request.caller))
         return Outcome()
 
 
@@ -186,8 +187,28 @@ FAKE = ModuleSpec(
     (Query, Outer, MainOp, Refuser),
     connector_configs={"oracle": OracleConfig},
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class KeepParams(Params):
+    name: str
+    id: str | None = field(default=None, metadata={"internal": True})
+
+
+class Keep(Handler):
+    """Keep a named thing under an id main allocates."""
+
+    name = "storage.keep"
+    module = "storage"
+    params_cls = KeepParams
+    safety_tier = "S1"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
 VAULT = ModuleSpec("vault", ModuleConfig, (Resolve, Secret))
-STORAGE = ModuleSpec("storage", ModuleConfig, (PathOp, WriteOp))
+STORAGE = ModuleSpec("storage", ModuleConfig, (PathOp, WriteOp, Keep))
 EXEC = ModuleSpec("exec", ModuleConfig, (Acts,), executor=lambda ctx: None)
 
 
@@ -274,8 +295,8 @@ def test_child_unknown_and_bad_params_raise_normal_errors():
 def test_dry_run_records_no_deferred_and_refuses_write_asks():
     d = make()
     p = planner(d, dry_run=True)
-    ids = p.defer("storage.path", allocate=("a", "b"))
-    assert set(ids) == {"a", "b"} and all(ids.values())
+    ids = p.defer("storage.keep", name="a", allocate=("id",))
+    assert set(ids) == {"id"} and all(ids.values())
     with pytest.raises(DeboxError) as ei:
         p.ask("storage.path", write=True)
     assert ei.value.code == "PLAN_WRITE_IN_DRY_RUN"
@@ -294,12 +315,14 @@ def test_explain_never_fetches_secrets():
 
 def test_defer_allocates_ids():
     p = planner(make())
-    ids = p.defer("storage.write_file", path_under="out", path="out", allocate=("file", "dir"))
-    assert set(ids) == {"file", "dir"} and ids["file"] != ids["dir"]
-    (grant,) = p.finish().deferred
-    assert grant.path_under == "out"
-    assert dict(grant.ids) == dict(ids)
-    assert grant.call.module == "fake"
+    ids = p.defer("storage.write_file", path_under="out", path="out")
+    assert ids == {}
+    ids = p.defer("storage.keep", name="a", allocate=("id",))
+    first, second = p.finish().deferred
+    assert first.path_under == "out" and dict(first.ids) == {}
+    assert set(ids) == {"id"} and dict(second.ids) == dict(ids)
+    assert second.call.params["id"] == ids["id"]  # the grant names the call with its id
+    assert second.call.module == "fake"
 
 
 def test_grants_that_can_never_match_refused():
@@ -461,20 +484,20 @@ def test_unowned_platform_refused_before_secret():
 
 def test_plan_cycle_self_and_two_step():
     d = make_extra()
-    p = Planner(d.context_for("cyc"), run_id="R", temp_scope=None)
+    p = Planner(d._context_for("cyc"), run_id="R", temp_scope=None)
     with pytest.raises(DeboxError) as e1:
         p.plan(_Loop, Params())
     assert e1.value.code == "PLAN_CYCLE"
     assert "cyc.loop" in e1.value.hint
     with pytest.raises(DeboxError) as e2:
-        Planner(d.context_for("cyc"), run_id="R", temp_scope=None).plan(_Ping, Params())
+        Planner(d._context_for("cyc"), run_id="R", temp_scope=None).plan(_Ping, Params())
     assert e2.value.code == "PLAN_CYCLE"
     assert "cyc.ping" in e2.value.hint and "cyc.pong" in e2.value.hint
 
 
 def test_same_child_twice_by_siblings_is_not_a_cycle():
     d = make_extra()
-    plan = Planner(d.context_for("cyc"), run_id="R", temp_scope=None).plan(_Twice, Params())
+    plan = Planner(d._context_for("cyc"), run_id="R", temp_scope=None).plan(_Twice, Params())
     assert [c.operation for c in plan.children].count("cyc.leaf") == 1
 
 
@@ -487,7 +510,7 @@ def test_profile_twice_fetches_secret_once():
 
 def test_context_for_unknown_module_is_a_deboxerror():
     with pytest.raises(DeboxError) as ei:
-        make().context_for("nope")
+        make()._context_for("nope")
     assert ei.value.code == "UNKNOWN_MODULE" and ei.value.hint
 
 
@@ -515,3 +538,37 @@ def test_defer_path_under_refuses_a_folder_no_grant_can_match(bad):
     with pytest.raises(DeboxError) as ei:  # a folder name Windows refuses, the same rule
         p.defer("storage.write_file", path_under="out/con", path="out")
     assert ei.value.code == "INVALID_NAME" and ei.value.hint
+
+
+def test_ask_refuses_an_operation_that_may_write():
+    d = make()
+    explain = Planner.for_explain(HandlerContext(d.tenant, ModuleConfig(), "fake", d))
+    for p in (planner(d), planner(d, dry_run=True), explain):
+        with pytest.raises(DeboxError) as ei:
+            p.ask("storage.write_file", path="x")
+        assert ei.value.code == "ASK_NOT_READ_ONLY" and "S1" in ei.value.message
+        assert "planner.defer('storage.write_file'" in ei.value.hint
+        assert p.finish().answers == ()
+    assert ("storage.write_file", "fake") not in SEEN  # it never ran
+    assert planner(d).ask("storage.path")["path"] == "/x"  # an S0 read still runs
+
+
+def test_profile_still_fetches_a_secret_that_is_not_s0():
+    p = planner(make())
+    p.profile("prod")  # vault.secret is S2 here: the planner fetches it, a plugin's ask can't
+    assert ("vault.secret", "fake") in SEEN
+    with pytest.raises(DeboxError) as ei:
+        planner(make()).ask("vault.secret", name="prod")
+    assert ei.value.code == "ASK_NOT_READ_ONLY"
+
+
+def test_defer_refuses_an_allocate_name_that_is_not_a_free_param():
+    for p in (planner(make()), planner(make(), dry_run=True)):
+        with pytest.raises(DeboxError) as ei:
+            p.defer("storage.keep", name="a", allocate=("idd",))
+        assert ei.value.code == "INVALID_ALLOCATE" and "`idd`" in ei.value.message
+        assert "Did you mean `id`?" in ei.value.hint and "name, id" in ei.value.hint
+        with pytest.raises(DeboxError) as ei:  # a param it allocates is main's to fill
+            p.defer("storage.keep", name="a", id="mine", allocate=("id",))
+        assert ei.value.code == "INVALID_ALLOCATE" and ei.value.hint
+        assert p.finish().deferred == ()

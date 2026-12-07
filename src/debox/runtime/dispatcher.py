@@ -274,8 +274,10 @@ class Dispatcher:
             raise self._unknown(operation, None)
         return cls
 
-    def context_for(self, module: str) -> HandlerContext:
-        """A context for `module` (its config, this tenant), for planning on its behalf."""
+    def _context_for(self, module: str) -> HandlerContext:
+        """A context for `module` (its config, this tenant), for planning on its behalf.
+        Private to debox.runtime (the planner and the executor): a context dispatches as its
+        module, so handing one out would let any code act as any module."""
         with self._lock:
             spec = self._specs.get(module)
             if spec is None:
@@ -303,8 +305,9 @@ class Dispatcher:
         """Run `operation` with keyword params. `value` is in-process input (e.g. an Arrow
         table) that is never recorded. Never raises DeboxError: failures are in the result.
 
-        Top-level calls have no caller; only child dispatch (`HandlerContext.dispatch`) sets
-        one, so a caller cannot be forged from outside a handler."""
+        Top-level calls have no caller; only child dispatch (`HandlerContext.dispatch`, from
+        the context a handler was given) sets one, and nothing public makes a context for
+        another module, so a caller cannot be forged from outside a handler."""
         if self._grants is None and not self._runs.get():  # top level: a safe point
             self._drain()
         return self._dispatch(operation, value, None, None, from_cli, raw)
@@ -400,7 +403,7 @@ class Dispatcher:
                 module = self.executor_module()
                 if module is None:  # preflight checked; only a racing registry gets here
                     raise _no_executor(None)
-                self._executor = self._specs[module].executor(self.context_for(module))
+                self._executor = self._specs[module].executor(self._context_for(module))
             return self._executor
 
     def _ticket_call(self, cls: type[Handler], operation: str) -> None:

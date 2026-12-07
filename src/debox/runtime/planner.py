@@ -13,6 +13,7 @@ here shows answers, params or reports, and error messages never carry values. Ex
 from __future__ import annotations
 
 import dataclasses
+import difflib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -20,10 +21,13 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 from debox.contracts import Answer, Call, DeferredGrant, Ticket
+from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse
 from debox.runtime.files import (
+    FileTarget,
+    LakeTarget,
     check_folder,
     plan_download_targets,
     plan_fetch_targets,
@@ -195,7 +199,7 @@ class Planner:
     def _for_module(self, module: str) -> Planner:
         """A planner for a child's module that adds to this plan."""
         sub = Planner(
-            self.context.dispatcher.context_for(module),
+            self.context.dispatcher._context_for(module),
             run_id=self.run_id,
             temp_scope=self.temp_scope,
             dry_run=self.dry_run,
@@ -231,14 +235,26 @@ class Planner:
             )
         for spec in owners:
             self.feature(f"{spec.name}[{platform}]")
-        if not self.explain:
-            self.ask("vault.secret", name=name)
+        if not self.explain:  # the planner's own read: whatever tier the vault gives it
+            _, parsed = self._parse("vault.secret", {"name": name}, main_side="ask")
+            self._answer("vault.secret", {"name": name}, parsed)
         self._state.profiles.add(name)
         return report
 
     def ask(self, operation: str, **params: Any) -> Mapping[str, Any]:
-        """Run `operation` now, as the plugin's module, and keep its report in the ticket."""
-        _, parsed = self._parse(operation, params, main_side="ask")
+        """Run read-only (S0) `operation` now, as the plugin's module, and keep its report
+        in the ticket. A write is planned with `defer`, never asked."""
+        cls, parsed = self._parse(operation, params, main_side="ask")
+        if cls.safety_tier != "S0":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "ASK_NOT_READ_ONLY",
+                f"{operation} is {cls.safety_tier}, so it may change something, and `ask` "
+                "would run it now, while planning",
+                f"`ask` runs read-only (S0) operations only. Plan it with "
+                f"`planner.defer({operation!r}, ...)`: main runs it after the call, and never "
+                "in a dry run.",
+            )
         if getattr(parsed, "write", False) is True and self.dry_run:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
@@ -246,6 +262,10 @@ class Planner:
                 f"{operation} would write, which a dry run or explain must not do",
                 "Plan the write with `defer` instead, or leave `write=True` out of the ask.",
             )
+        return self._answer(operation, params, parsed)
+
+    def _answer(self, operation: str, params: dict[str, Any], parsed: Params) -> Mapping[str, Any]:
+        """Run `operation` now, as the plugin's module, and keep its report in the ticket."""
         # stored as JSON values (a Path becomes text), as the ticket and the runtime see it
         report = to_json(
             self.context.dispatch(operation, **params).report, f"the report of {operation}"
@@ -277,10 +297,14 @@ class Planner:
         allocate: Sequence[str] = (),
         **params: Any,
     ) -> Mapping[str, str]:
-        """Allow the runtime to run `operation` later; returns ids it was allocated. In dry
-        run nothing is recorded, but ids are still returned. `path_under` grants a folder
-        instead of one path, for `storage.write_file` only."""
-        _, parsed = self._parse(operation, params, main_side="defer")
+        """Allow the runtime to run `operation` later, once (defer twice for two writes).
+        `allocate` names params of `operation` that main fills with a new id each, now: the
+        grant and the effect main applies carry them, and the runtime gets them back in the
+        deferred write's answer (it leaves them out). Returns those ids. In dry run nothing
+        is recorded, but ids are still returned. `path_under` grants a folder instead of one
+        path, for `storage.write_file` only."""
+        ids = self._allocate(operation, allocate, params)
+        _, parsed = self._parse(operation, {**params, **ids}, main_side="defer")
         if path_under is not None and operation != FOLDER_WRITE:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
@@ -291,21 +315,28 @@ class Planner:
             )
         if path_under is not None:
             check_folder(path_under, "path_under")
-        ids = {name: new_id() for name in allocate}
         if not self.dry_run:
             call = call_of(self.context.module, operation, parsed)
             self._state.deferred.append(DeferredGrant(call, path_under, ids))
         return ids
 
-    def fetch_targets(self, params: Any) -> None:
+    def fetch_targets(self, params: LakeTarget) -> None:
         """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child."""
         plan_fetch_targets(self, params)
 
-    def download_targets(self, params: Any, *, now: datetime | None = None) -> str:
-        """Plan where a download writes (`FileTarget`): the scope's classification and a
-        folder grant for the filled `to_dir`, which is returned. `now` (default: the local
-        time) fills `{date}` and `{time}`; tests pass it to be exact."""
-        return plan_download_targets(self, params, now=now or datetime.now().astimezone())
+    def download_targets(
+        self,
+        params: FileTarget,
+        *,
+        classification: Classification,
+        now: datetime | None = None,
+    ) -> str:
+        """Plan where a download writes: a folder grant for the filled `to_dir`, which is
+        returned, for files of the source's `classification` (storage checks it against
+        the scope's in main). `now` (default: the local time) fills `{date}` and `{time}`;
+        tests pass it to be exact."""
+        when = now or datetime.now().astimezone()
+        return plan_download_targets(self, params, classification=classification, now=when)
 
     def stage(self, path: str) -> str:
         """Copy an outside file into the call's temp scope; returns its path there."""
@@ -318,6 +349,35 @@ class Planner:
         """Name a runtime of its own for this call (pipelines)."""
         self._state.runtime = name
         self._state.made_for = made_for
+
+    def _allocate(
+        self, operation: str, names: Sequence[str], params: Mapping[str, Any]
+    ) -> dict[str, str]:
+        """A new id for each name, which must be a param of `operation` the plan leaves to
+        main (not given in `params`); INVALID_ALLOCATE otherwise."""
+        fields = [
+            f.name
+            for f in dataclasses.fields(self.context.dispatcher.handler_for(operation).params_cls)
+        ]
+        for name in names:
+            if name not in fields:
+                near = difflib.get_close_matches(name, fields, n=1)
+                raise DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_ALLOCATE",
+                    f"allocate= names `{name}`, which is not a param of {operation}",
+                    (f"Did you mean `{near[0]}`? " if near else "")
+                    + f"allocate= names params of the deferred operation, each filled with a "
+                    f"new id: {', '.join(fields)}.",
+                )
+            if name in params:
+                raise DeboxError(
+                    ErrorCategory.INVALID_INPUT,
+                    "INVALID_ALLOCATE",
+                    f"`{name}` is both given and allocated for {operation}",
+                    f"Leave `{name}` out of the params: allocate= fills it with a new id.",
+                )
+        return {name: new_id() for name in names}
 
     def _parse(
         self, operation: str, raw: dict[str, Any], *, main_side: str | None = None

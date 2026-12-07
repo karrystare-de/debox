@@ -4,8 +4,13 @@
 `operation` with these params, and how? A runtime operation listed in the ticket's
 `children` runs in the runtime; a main-side read listed in `answers` gets the stored report;
 a main-side write listed in `deferred` becomes an effect main applies after the call.
-Anything else is NOT_GRANTED. Matching is exact on `Call.key()`, except a deferred
-`storage.write_file` granted for a folder (`path_under`).
+Anything else is NOT_GRANTED. Matching is exact on `Call.key()`, except that a deferred
+`storage.write_file` may be granted for a folder (`path_under`), and that params a defer
+allocated (`allocate=`) are main's: they take the allocated ids, whatever the runtime passes.
+
+Deferred grants are single-use: each allows one effect, and a folder grant one per file.
+Two identical defers in a plan are two grants, so they allow two identical writes. `use`
+takes a grant; `find` and `match` only look.
 
 Answers can hold secrets: no `repr` here shows params or reports.
 """
@@ -15,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from debox.contracts import Answer, Call, DeferredGrant, DispatchResult, Ticket
@@ -39,6 +44,24 @@ def not_granted(module: str, operation: str) -> DeboxError:
     )
 
 
+def already_used(module: str, operation: str) -> DeboxError:
+    """The refusal of a second write through a deferred grant that allowed one."""
+    return DeboxError(
+        ErrorCategory.PERMISSION,
+        "NOT_GRANTED",
+        f"{operation} with these params was already deferred once in this runtime call",
+        f"Each deferred grant allows one write (a folder grant one per file), and this one "
+        f"was already used. Plan one defer per write in `{module}`'s plan(): call "
+        f"planner.defer({operation!r}, ...) once for each write the call makes.",
+    )
+
+
+@dataclass(frozen=True)
+class _Slot:
+    grant: DeferredGrant
+    mark: tuple[int, str]  # (the grant's place in the ticket, the file of a folder grant)
+
+
 @dataclass(frozen=True, repr=False)
 class Grants:
     operation: str  # the ticket's own operation: the only top-level call
@@ -47,13 +70,12 @@ class Grants:
     caller: str | None = None  # who called the operation in main: the top-level call's caller
     children: Mapping[str, Call] = field(default_factory=dict)
     answers: Mapping[str, Answer] = field(default_factory=dict)
-    deferred: Mapping[str, DeferredGrant] = field(default_factory=dict)  # exact grants
-    folders: tuple[DeferredGrant, ...] = ()  # `path_under` grants
+    deferred: tuple[DeferredGrant, ...] = ()  # in plan order: exact and `path_under` grants
     named: frozenset[tuple[str, str]] = frozenset()  # (module, operation) of every grant
+    _used: set[tuple[int, str]] = field(default_factory=set, init=False, compare=False)
 
     @classmethod
     def from_ticket(cls, ticket: Ticket) -> Grants:
-        deferred = [d for d in ticket.deferred if d.path_under is None]
         calls = [
             *ticket.children,
             *(a.call for a in ticket.answers),
@@ -66,15 +88,14 @@ class Grants:
             caller=ticket.caller,
             children={c.key(): c for c in ticket.children},
             answers={a.call.key(): a for a in ticket.answers},
-            deferred={d.call.key(): d for d in deferred},
-            folders=tuple(d for d in ticket.deferred if d.path_under is not None),
+            deferred=tuple(ticket.deferred),
             named=frozenset((c.module, c.operation) for c in calls),
         )
 
     def __repr__(self) -> str:  # answers can hold secrets: counts only
         return (
             f"Grants(operation={self.operation!r}, children={len(self.children)}, "
-            f"answers={len(self.answers)}, deferred={len(self.deferred) + len(self.folders)})"
+            f"answers={len(self.answers)}, deferred={len(self.deferred)})"
         )
 
     @property
@@ -93,18 +114,42 @@ class Grants:
     def find(
         self, caller: str, operation: str, params: Mapping[str, Any]
     ) -> tuple[GrantKind, Call | Answer | DeferredGrant]:
-        """The grant that allows the call, with its kind; raises NOT_GRANTED."""
+        """The grant that allows the call, with its kind; raises NOT_GRANTED, also for a
+        deferred grant already used. Takes nothing: `use` does."""
         key = Call(caller, operation, params).key()
         if key in self.children:
             return "child", self.children[key]
         if key in self.answers:
             return "answer", self.answers[key]
-        if key in self.deferred:
-            return "deferred", self.deferred[key]
-        for grant in self.folders:
-            if self._in_folder(grant, caller, operation, params):
-                return "deferred", grant
-        raise not_granted(caller, operation)
+        return "deferred", self._free(caller, operation, params).grant
+
+    def use(self, caller: str, operation: str, params: Mapping[str, Any]) -> DeferredGrant:
+        """Take the deferred grant that allows this write, so it allows no second one. The
+        effect is `{**params, **grant.ids}`: allocated params take main's ids. Raises
+        NOT_GRANTED."""
+        slot = self._free(caller, operation, params)
+        self._used.add(slot.mark)
+        return slot.grant
+
+    def _free(self, caller: str, operation: str, params: Mapping[str, Any]) -> _Slot:
+        slots = self._slots(caller, operation, params)
+        for slot in slots:
+            if slot.mark not in self._used:
+                return slot
+        raise already_used(caller, operation) if slots else not_granted(caller, operation)
+
+    def _slots(self, caller: str, operation: str, params: Mapping[str, Any]) -> list[_Slot]:
+        """Every deferred grant that allows the write, used or not, in plan order."""
+        slots = []
+        for place, grant in enumerate(self.deferred):
+            filled = {**params, **grant.ids}  # allocated params are main's
+            if grant.path_under is None:
+                if Call(caller, operation, filled).key() == grant.call.key():
+                    slots.append(_Slot(grant, (place, "")))
+            elif self._in_folder(grant, caller, operation, filled):
+                file = PurePosixPath(filled["path"]).as_posix()  # out/./a.csv is out/a.csv
+                slots.append(_Slot(grant, (place, file)))
+        return slots
 
     def _in_folder(
         self, grant: DeferredGrant, caller: str, operation: str, params: Mapping[str, Any]

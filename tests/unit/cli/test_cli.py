@@ -446,7 +446,19 @@ def file_plugin(acme, monkeypatch):
             p = request.params
             return Outcome(report={"scope": p.scope, "dir": p.dir, "name": p.name, "json": p.json})
 
-    spec = ModuleSpec("filesrc", ModuleConfig, (Read,))
+    class Options(Handler):
+        """Check the file named and report its option block."""
+
+        name = "filesrc.options"
+        module = "filesrc"
+        params_cls = ReadP
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            request.params.check()
+            return Outcome(report={"options": request.params.options().to_dict()})
+
+    spec = ModuleSpec("filesrc", ModuleConfig, (Read, Options))
     monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, spec))
     monkeypatch.setattr(
         importlib.import_module("debox.cli.main"),
@@ -503,3 +515,18 @@ def test_cli_refuses_a_dir_name_with_no_folder_or_no_name(file_plugin, capsys, a
     assert code != 0
     (e,) = json.loads(out)["errors"]
     assert e["code"] == "INVALID_ARGS" and e["hint"]
+
+
+def test_csv_block_with_a_json_list_from_the_cli(file_plugin, capsys):
+    code, out, err = run(
+        capsys,
+        "filesrc",
+        "options",
+        "landing",
+        "a.csv",
+        "--csv",
+        '{"null_values": ["", "NA"]}',
+        "--json",
+    )
+    assert code == 0, out + err
+    assert json.loads(out)["report"]["options"]["null_values"] == ["", "NA"]

@@ -7,7 +7,8 @@ through the normal gates, only if the ticket deferred it. The first effect that 
 the call PARTIAL with its error; the effects after it are not applied (they may depend on
 it), and a warning says how many. The applied effects' reports go, in order, in the
 report's `effects` (replacing any the handler set), and the artifacts they touched join the
-call's.
+call's. When any `storage.write_file` effect was applied (a download), the report's `files`
+lists each file written (`download_report`), also replacing any the handler set.
 """
 
 from __future__ import annotations
@@ -16,9 +17,10 @@ from typing import Any
 
 from debox.contracts import DispatchResult, Effect, Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime.grants import Grants, not_granted
+from debox.runtime.files import download_report
+from debox.runtime.grants import Grants
 from debox.runtime.handler import HandlerContext, Outcome
-from debox.runtime.wire import fields_from_json
+from debox.runtime.wire import FOLDER_WRITE, fields_from_json
 
 
 def apply_result(context: HandlerContext, ticket: Ticket, result: RuntimeResult) -> Outcome:
@@ -38,6 +40,7 @@ def apply_result(context: HandlerContext, ticket: Ticket, result: RuntimeResult)
     if note:
         warnings.append(note)
     reports: list[dict[str, Any]] = []
+    written: list[dict[str, Any]] = []  # the storage.write_file reports: files written
     artifacts = list(ran.artifacts)
     grants = Grants.from_ticket(ticket)
     failed: Issue | None = None
@@ -48,6 +51,8 @@ def apply_result(context: HandlerContext, ticket: Ticket, result: RuntimeResult)
             failed = Issue.from_error(exc)
             break
         reports.append(dict(res.report))
+        if effect.operation == FOLDER_WRITE:
+            written.append(dict(res.report))
         warnings += res.warnings
         artifacts += [a for a in res.artifacts if a not in artifacts]
     status = ran.status
@@ -67,6 +72,8 @@ def apply_result(context: HandlerContext, ticket: Ticket, result: RuntimeResult)
     report = dict(ran.report)
     if result.effects:
         report["effects"] = reports
+    if written:
+        report["files"] = download_report(Outcome(report={"effects": written}))
     return Outcome(
         status,
         report,
@@ -79,9 +86,9 @@ def apply_result(context: HandlerContext, ticket: Ticket, result: RuntimeResult)
 
 
 def _apply(context: HandlerContext, grants: Grants, effect: Effect) -> DispatchResult:
-    """One effect, only if the ticket deferred it; raises its error."""
-    if grants.match(effect.module, effect.operation, effect.params) != "deferred":
-        raise not_granted(effect.module, effect.operation)
+    """One effect, only if the ticket deferred it and the grant is not used yet; raises its
+    error. Params a defer allocated take the grant's ids, whatever the envelope says."""
+    grant = grants.use(effect.module, effect.operation, effect.params)
     if effect.value_file is not None:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
@@ -90,5 +97,5 @@ def _apply(context: HandlerContext, grants: Grants, effect: Effect) -> DispatchR
             "Write the data into the call's temp folder and pass its path as `from_file`.",
         )
     cls = context.dispatcher.handler_for(effect.operation)
-    params = fields_from_json(cls.params_cls, effect.params)
+    params = fields_from_json(cls.params_cls, {**effect.params, **grant.ids})
     return context.dispatch_for(effect.module, effect.operation, **params)

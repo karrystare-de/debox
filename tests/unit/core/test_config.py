@@ -117,3 +117,13 @@ def test_unresolved_annotations_typed_error():
         Bad()
     assert e.value.code == "CONFIG_TYPES_UNRESOLVED"
     assert e.value.category is ErrorCategory.INTERNAL
+
+
+def test_from_dict_takes_a_json_list_for_a_tuple_field():
+    assert Outer.from_dict({"tags": ["a", "b"]}).tags == ("a", "b")
+    with pytest.raises(DeboxError) as e:  # only where the field is a tuple
+        Outer.from_dict({"name": ["a"]})
+    assert e.value.code == "INVALID_CONFIG" and "Outer.name" in e.value.message
+    with pytest.raises(DeboxError) as e:  # the items are still checked
+        Outer.from_dict({"tags": ["a", 1]})
+    assert e.value.code == "INVALID_CONFIG"
