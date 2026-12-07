@@ -1058,9 +1058,12 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
   which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
   creation) is `keep_unused_days` or more ago, pipeline runtimes whose `made_for`
   (`pipeline:<name>`) `artifacts.get` no longer finds, then the wheels no runtime uses. Each
-  runtime goes through `remove`'s code and is looked at again under its lock, so one used or
-  rebuilt since gc listed it stays. A runtime it can't remove (busy first of all) is a warning
-  naming it, and gc goes on; the result is then PARTIAL. Each busy runtime waits
+  runtime goes through `remove`'s code and is looked at again as soon as gc holds its change
+  lock, before it waits for the calls using it, so one a call took (or a reset rebuilt) since
+  gc listed it stays at once, with no wait; it is looked at once more after the wait. One that
+  another process removed meanwhile is gone, as gc wanted: no warning. A runtime it can't
+  remove (busy first of all) is a warning naming it, and gc goes on; the result is then
+  PARTIAL. Each busy runtime waits
   `busy_wait_s`. The dry run locks nothing and lists runtimes and wheels in one table (`kind`,
   `name`, `reason`, `bytes`); its store part counts the runtimes it would remove as gone.
 - **check and test** hold a use lock, as a call does, so no change runs while the self-test or

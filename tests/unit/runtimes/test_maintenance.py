@@ -10,6 +10,7 @@ import json
 import logging
 import sqlite3
 import subprocess
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -653,6 +654,49 @@ def test_gc_keeps_a_runtime_used_after_it_looked(d, storage):
     assert [i["name"] for i in got["items"]] == ["auto-a"]
     assert row("auto-a") is None and row("auto-b") is not None
     assert storage.trashed == ["runtimes/auto-a"]
+
+
+def test_gc_keeps_a_runtime_a_call_took_since_it_looked_without_waiting(make_d, storage):
+    """A runtime a call took since gc listed it is kept as soon as gc holds its change lock,
+    before it would wait for that call (busy_wait_s, then RUNTIME_BUSY)."""
+    d = make_d(runtimes=RuntimesConfig(busy_wait_s=5))
+    for name in ("auto-a", "auto-b"):
+        ok(d.dispatch("runtimes.create", name=name))
+        set_row(name, made_by="auto", last_used_at=ago(40))
+    taken = []
+
+    def a_call_takes_auto_b():
+        taken.append(hold("auto-b"))
+        set_row("auto-b", last_used_at=ago(0))
+
+    storage.hooks["storage.trash"] = a_call_takes_auto_b
+    start = time.monotonic()
+    try:
+        res = d.dispatch("runtimes.gc")
+    finally:
+        for use in taken:
+            use.release()
+    assert time.monotonic() - start < 2  # no wait for the call
+    assert res.status is Status.SUCCESS and res.warnings == ()
+    assert [i["name"] for i in res.report["items"]] == ["auto-a"] and row("auto-b") is not None
+
+
+def test_gc_counts_a_runtime_removed_meanwhile_as_done(d, storage):
+    """One that another process removed after gc listed it is gone, as gc wanted: no
+    warning, and the result is no partial one."""
+    for name in ("auto-a", "auto-b"):
+        ok(d.dispatch("runtimes.create", name=name))
+        set_row(name, made_by="auto", last_used_at=ago(40))
+
+    def removed_meanwhile():
+        with RuntimeCatalog.for_tenant(tenant()) as cat:
+            cat.delete("auto-b")
+
+    storage.hooks["storage.trash"] = removed_meanwhile
+    res = d.dispatch("runtimes.gc")
+    assert res.status is Status.SUCCESS and res.warnings == ()
+    assert [i["name"] for i in res.report["items"]] == ["auto-a"]
+    assert not lock_folder("auto-b").path.exists()
 
 
 def test_gc_removes_store_wheels_no_runtime_uses(d, storage):

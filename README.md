@@ -414,8 +414,9 @@ uv run debox runtimes gc
 - `gc` removes expired runtimes (but `default` and pipeline runtimes, which are rebuilt
   instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
   that are gone, and the package store's wheels no runtime uses. It removes each runtime as
-  `remove` does, looking at it again once it holds it, so one used meanwhile stays. A busy
-  runtime is skipped with a warning naming it (exit 5); the next gc tries again.
+  `remove` does, looking at it again as soon as it holds it, so one a call took meanwhile
+  stays at once, without waiting for that call. A busy runtime is skipped with a warning
+  naming it (exit 5); the next gc tries again.
 - Runtime names complete in the shell, and `@last` names the runtime last made or changed:
   `debox runtimes check @last`.
 

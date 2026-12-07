@@ -222,10 +222,13 @@ class _Removing(_Maintenance):
         through storage, which also drops it from store.toml's users and clears its test
         logs; then its artifact; then its row, last. A remove that stops part-way, even
         killed, leaves a runtime that remove finds and finishes. Its lock folder goes once
-        the lock is released. An empty report when `unless(row)`, asked under the lock,
-        keeps it."""
+        the lock is released. An empty report when `unless(row)` keeps it: asked under the
+        lock before it waits for the calls using it (one a call took since gc listed it is
+        kept at once), and again once they ended."""
         trashed: dict[str, Any] | None = None
         with self.change_lock(name) as lock:
+            if unless is not None and unless(self.row(cat, name)):
+                return {}, ()
             row = self.drained(cat, name, lock)
             if unless is not None and unless(row):
                 return {}, ()
@@ -403,6 +406,8 @@ class Gc(_Removing):
                     cat, r.name, unless=lambda seen: self.why(seen, now) is None
                 )
             except DeboxError as exc:  # a busy one first of all: gc goes on
+                if exc.code == "RUNTIME_NOT_FOUND":  # another remove did it meanwhile
+                    continue
                 skipped = True
                 message = f"runtime {r.name} was not removed ({why}): {exc.message}"
                 warnings.append(Issue(exc.code, message, exc.hint))
