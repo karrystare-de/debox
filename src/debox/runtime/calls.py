@@ -205,7 +205,8 @@ def explain_plan(
     """The handler of `operation`, and the plan a top-level call of it with `params` would
     get, made in explain mode (`Planner.for_explain`): as its own module, with no secret
     fetched and nothing granted (`Plan.would_ask` and `Plan.would_defer` name what would
-    be). No plan for an operation that runs in main: it never gets one. Raises what the call
+    be; a call that is a dry run itself would be granted no write, so it names none). No
+    plan for an operation that runs in main: it never gets one. Raises what the call
     would: UNKNOWN_OPERATION (with a close name), its own INVALID_PARAMS, a planner error.
     Only the executor's module may: planning asks main's questions as the plugin."""
     dispatcher = context.dispatcher
@@ -223,7 +224,11 @@ def explain_plan(
     parsed = parse(cls.params_cls, params)  # as a top-level call: its internal fields refused
     if cls.runs_in != "runtime":
         return cls, None
-    return cls, Planner.for_explain(dispatcher._context_for(cls.module)).plan(cls, parsed)
+    planner = Planner.for_explain(
+        dispatcher._context_for(cls.module),
+        dry_run=getattr(parsed, "dry_run", False) is True,  # its writes would not be granted
+    )
+    return cls, planner.plan(cls, parsed)
 
 
 def ticket_for(context: HandlerContext, call: RuntimeCall, plan: Plan, temp: Temp) -> Ticket:

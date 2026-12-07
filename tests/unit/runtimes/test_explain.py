@@ -76,6 +76,7 @@ class QueryParams(Params):
     sql: str
     binds: dict[str, Any] = field(default_factory=dict)
     to_scope: str = field(default="raw", metadata={"complete": "scope"})
+    dry_run: bool = False
 
 
 class Query(Handler):
@@ -298,6 +299,14 @@ def test_explain_says_when_the_call_would_stop(make_x, storage):
     res = explain(d, "fakedb.query", QUERY)
     assert ok(res)["would"].startswith("stop: RUNTIME_BEING_REMOVED: ")
     assert [w.code for w in res.warnings] == ["RUNTIME_BEING_REMOVED"]
+
+
+def test_explaining_a_dry_run_lists_no_writes(x):
+    # the call's own dry run is never granted a write, so explain names none
+    got = ok(explain(x, "fakedb.query", {**QUERY, "dry_run": True}))
+    assert got["writes"] == [] and got["children"] == ["fakedb.inner"]
+    assert got["reads"] == ["storage.show", "vault.resolve", "vault.secret"]
+    assert ok(explain(x, "fakedb.query", QUERY))["writes"] == ["artifacts.register"]
 
 
 def test_explain_of_a_main_side_operation_says_so(x, storage):

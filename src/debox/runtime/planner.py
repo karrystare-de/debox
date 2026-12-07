@@ -184,11 +184,13 @@ class Planner:
         self.temp_scope = temp_scope
         self.dry_run = dry_run or explain  # explaining must not change anything either
         self.explain = explain
+        self.call_dry_run = dry_run  # the call's own: explaining one names no write
         self._state = _State()
 
     @classmethod
-    def for_explain(cls, context: HandlerContext) -> Planner:
-        return cls(context, run_id="", temp_scope=None, explain=True)
+    def for_explain(cls, context: HandlerContext, *, dry_run: bool = False) -> Planner:
+        """A planner that explains a call (`dry_run`: the call is a dry run itself)."""
+        return cls(context, run_id="", temp_scope=None, dry_run=dry_run, explain=True)
 
     def __repr__(self) -> str:
         return f"Planner(module={self.context.module!r}, run_id={self.run_id!r})"
@@ -254,7 +256,7 @@ class Planner:
             self.context.dispatcher._context_for(module),
             run_id=self.run_id,
             temp_scope=self.temp_scope,
-            dry_run=self.dry_run,
+            dry_run=self.call_dry_run,
             explain=self.explain,
         )
         sub._state = self._state
@@ -372,7 +374,7 @@ class Planner:
         if path_under is not None:
             check_folder(path_under, "path_under")
         grant = DeferredGrant(call_of(self.context.module, operation, parsed), path_under, ids)
-        if self.explain:
+        if self.explain and not self.call_dry_run:  # what the call would be granted
             self._state.would_defer.append(grant)
         elif not self.dry_run:
             self._state.deferred.append(grant)

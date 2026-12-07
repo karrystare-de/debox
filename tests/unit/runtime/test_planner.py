@@ -338,6 +338,17 @@ def test_explain_names_what_it_would_grant_and_grants_nothing():
         assert (done.would_ask, done.would_defer, done.profiles) == ((), (), ("prod",))
 
 
+def test_explaining_a_dry_run_names_no_write_it_would_never_be_granted():
+    d = make()
+    p = Planner.for_explain(HandlerContext(d.tenant, ModuleConfig(), "fake", d), dry_run=True)
+    p.profile("prod")
+    ids = p.defer("storage.keep", name="a", allocate=("id",))
+    plan = p.finish()
+    assert set(ids) == {"id"} and (plan.deferred, plan.would_defer) == ((), ())
+    assert [c.operation for c in plan.would_ask] == ["vault.secret"]  # a dry run asks still
+    assert p.dry_run and p.explain  # it changes nothing either
+
+
 def test_explain_plan_is_the_executor_modules_only():
     d = make()
 

@@ -1131,9 +1131,12 @@ test):
   explain says it runs in main, and nothing more.
 - **The explain planner names what it leaves out.** It fetches no secret and grants no write,
   and now records both, by name: `Plan.would_ask` (the `vault.secret` answers) and
-  `Plan.would_defer` (the writes, `download_targets`' folder write included; a call's own
-  `dry_run=True` still plans none). `Plan.profiles` names the profiles planned. None of them
-  reaches a ticket; a plan that may run leaves the two empty.
+  `Plan.would_defer` (the writes, `download_targets`' folder write included).
+  `Plan.profiles` names the profiles planned. None of them reaches a ticket; a plan that may
+  run leaves the two empty. A call that is a dry run itself (`dry_run=True` in its params) is
+  never granted a write, so explaining it names none: `explain_plan` passes the call's
+  `dry_run` to `Planner.for_explain`, and `defer` records `would_defer` only when it is false
+  (a child planned for it is the same).
 - **The runtime is foreseen, not ensured.** `ensure.foresee` runs `ensure_runtime`'s rules
   (choice, `default`, `auto_create`, `auto_install`, a named or pipeline runtime, `REMOVING`,
   rebuild and sync) without taking a step: it reads the catalog and the chosen runtime's
