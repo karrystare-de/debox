@@ -29,6 +29,7 @@ from debox.storage.fsutil import replace_file
 RUNTIME_TOML = "runtime.toml"
 PYTHON = "3.12"
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+HEAD = re.compile(r"\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\])?")  # a name, its extras
 INSTALL_HINT = "debox runtimes install NAME FEATURE"
 
 
@@ -234,6 +235,15 @@ def pinned(spec: str) -> bool:
     req = spec.split(";", 1)[0]
     m = wheels.PIN.search(req)
     return m is not None and "*" not in m[1] and "," not in req
+
+
+def pin_at(spec: str, version: str) -> str:
+    """`spec` pinned at one exact `version`, its name, extras and marker kept:
+    `requests[socks]>=2` -> `requests[socks]==2.32.3`."""
+    req, sep, marker = spec.partition(";")
+    head = HEAD.match(req)
+    named = head[0].replace(" ", "") if head else package_name(spec)
+    return f"{named}=={version}" + (f";{marker}" if sep else "")
 
 
 def merge_packages(old: Sequence[str], new: Sequence[str]) -> tuple[str, ...]:

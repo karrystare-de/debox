@@ -43,6 +43,7 @@ from debox.storage.envdef import (
     invalid,
     merge_packages,
     package_name,
+    pin_at,
     pinned,
     pinned_names,
     plugin_hashes,
@@ -424,8 +425,9 @@ class EnvOps:
 
     def status(self, scope: str) -> dict[str, Any]:
         """What the runtime is, read from its files only (no process starts): its
-        definition, what makes it stale, what its lock installs, and the packages added by
-        hand that the workspace lock does not pin."""
+        definition, what makes it stale, what its lock installs, the packages added by hand
+        that neither the workspace lock nor one exact version pins (`not_pinned`), and the
+        exact spec that would pin each at the version installed now (`pin_now`)."""
         root = self.runtime(scope)
         d = read_runtime_toml(root / RUNTIME_TOML)
         built = venv_python(root).is_file()
@@ -438,6 +440,7 @@ class EnvOps:
         if pins is None:
             pins = set()  # every package added by hand counts as not pinned
             self.warnings.append(_unreadable(scope, PYPROJECT, "which packages the lock pins"))
+        loose = [s for s in d.packages if package_name(s) not in pins and not pinned(s)]
         return {
             "scope": scope,
             "built": built,
@@ -449,7 +452,12 @@ class EnvOps:
             "source": d.source,
             "stale": drift(d, checkout()),
             "installed": installed,
-            "not_pinned": [s for s in d.packages if package_name(s) not in pins],
+            "not_pinned": loose,
+            "pin_now": {
+                s: pin_at(s, installed[package_name(s)])
+                for s in loose
+                if package_name(s) in installed
+            },
         }
 
     def check(self, scope: str) -> dict[str, Any]:

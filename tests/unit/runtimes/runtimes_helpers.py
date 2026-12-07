@@ -215,6 +215,7 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
         def run(self, p):
             d = state.runtime(p.scope)
             installed = {"debox": "0.1.0", **{_name(s): "1.0" for s in d.packages}}
+            loose = [s for s in d.packages if _name(s) not in state.pinned and "==" not in s]
             return {
                 "scope": p.scope,
                 "features": list(d.features),
@@ -226,7 +227,8 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 "built": d.built_at is not None,
                 "stale": dict(state.stale.get(p.scope, {})),
                 "installed": installed if d.built_at else {},
-                "not_pinned": [s for s in d.packages if _name(s) not in state.pinned],
+                "not_pinned": loose,
+                "pin_now": {s: f"{_name(s)}==1.0" for s in loose} if d.built_at else {},
             }
 
     class EnvCheck(_Fake):

@@ -376,18 +376,23 @@ class _Ensure(RuntimeChanges):
             return f"its last change failed ({row.last_error_code or 'UNEXPECTED_ERROR'})", ""
         if expired(row, now):
             return "it expired" + (f" on {row.expires_at[:10]}" if row.expires_at else ""), ""
-        status = self.status(row)
-        stale = status["stale"]
-        if "source" in stale:
-            return "it was built from another checkout", ""
-        why = []
-        if row.debox_version != (main := debox_version()):
-            why.append(f"it was built for debox {row.debox_version} (main: {main})")
-        if changed := sorted(k for k in stale if k != "source"):  # plugins/<name>/pyproject.toml
-            why.append(f"{', '.join(changed)} changed")
-        if not status["built"]:
-            why.append("its environment is missing")
-        return "", "; ".join(why)
+        return behind(row, self.status(row))
+
+
+def behind(row: RuntimeRow, status: Mapping[str, Any]) -> tuple[str, str]:
+    """Why a ready runtime, unexpired, must be rebuilt, else why it must be synced ("" for
+    neither), from its row and its `storage.env_status` (`runtimes doctor` says it too)."""
+    stale = status["stale"]
+    if "source" in stale:
+        return "it was built from another checkout", ""
+    why = []
+    if row.debox_version != (main := debox_version()):
+        why.append(f"it was built for debox {row.debox_version} (main: {main})")
+    if changed := sorted(k for k in stale if k != "source"):  # plugins/<name>/pyproject.toml
+        why.append(f"{', '.join(changed)} changed")
+    if not status["built"]:
+        why.append("its environment is missing")
+    return "", "; ".join(why)
 
 
 def _missing(

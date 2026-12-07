@@ -34,7 +34,13 @@ from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome
 from debox.storage import MODULE, envdef, envgc, envs, projects, scopes, wheels
 from debox.storage import uv as uvmod
 from debox.storage.configs import StorageConfig
-from debox.storage.envdef import RuntimeDef, read_runtime_toml, write_runtime_toml
+from debox.storage.envdef import (
+    RuntimeDef,
+    pin_at,
+    pinned,
+    read_runtime_toml,
+    write_runtime_toml,
+)
 from debox.storage.uv import UvResult
 from debox.tenants import service
 
@@ -1430,6 +1436,27 @@ def test_env_status_reports_definition_lock_and_not_pinned(d, uv, monkeypatch):
     assert got["installed"] == {"debox": "0.1.0", "pyarrow": "26.0.1", "requests": "2.32.3"}
     # pyarrow is one of the workspace lock's pins (the runtime's constraints); requests is not
     assert got["not_pinned"] == ["requests"]
+    # the exact spec that pins it at the version installed now (what runtimes doctor offers)
+    assert got["pin_now"] == {"requests": "requests==2.32.3"}
+    # one exact version is pinned too, though not by the lock
+    ok(rt(d, "env_add", scope=DEV, packages=["requests==2.32.3"]))
+    (root() / "uv.lock").write_text(LOCK, encoding="utf-8")
+    again = ok(rt(d, "env_status", scope=DEV))
+    assert again["packages"] == ["pyarrow>=20", "requests==2.32.3"]
+    assert again["not_pinned"] == [] and again["pin_now"] == {}
+
+
+@pytest.mark.parametrize(
+    "spec,pin",
+    [
+        ("requests", "requests==2.32.3"),
+        ("Requests_X>=2,<3", "Requests_X==2.32.3"),
+        ("requests[socks]~=2.31", "requests[socks]==2.32.3"),
+        ("requests>=2; python_version >= '3.12'", "requests==2.32.3; python_version >= '3.12'"),
+    ],
+)
+def test_pin_at_keeps_extras_and_markers(spec, pin):
+    assert pin_at(spec, "2.32.3") == pin and pinned(pin)
 
 
 def test_env_status_says_why_a_runtime_is_stale_and_when_it_is_not_built(d, uv):

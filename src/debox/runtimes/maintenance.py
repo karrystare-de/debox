@@ -21,7 +21,7 @@ from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
-from debox.runtime import Outcome
+from debox.runtime import HandlerContext, Outcome
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.common import (
@@ -40,6 +40,7 @@ from debox.runtimes.common import (
     progress,
     summary,
 )
+from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.handlers import Runtimes, outcome
 from debox.runtimes.plugins import wanted
 from debox.runtimes.select import AUTO, expired
@@ -410,7 +411,49 @@ def _default_only(name: str) -> DeboxError:
     )
 
 
-class Gc(_Removing):
+class GcRules:
+    """Which runtimes gc removes, and why (`runtimes doctor` names them before it does).
+    Mixed into a runtimes handler: it reads the module's config and asks artifacts."""
+
+    config: RuntimesConfig
+    context: HandlerContext
+
+    def why(self, row: RuntimeRow, now: datetime) -> str | None:
+        """Why gc removes runtime `row`, or None: it stays. Raises when a pipeline's runtime
+        can't be judged (`orphaned`)."""
+        if row.name == self.config.default:
+            return None  # rebuilt when it expires, never removed (nor marked: remove refuses it)
+        if row.last_error_code == REMOVING:  # someone asked for it: finished as remove would
+            return "a remove that did not finish"
+        if row.made_by == "pipeline":
+            return self.orphaned(row)  # rebuilt when it expires, as long as its pipeline is
+        if expired(row, now):
+            return f"expired ({row.expires_at})" if row.expires_at else "expired"
+        if row.made_by == "auto" and row.name.startswith(AUTO):
+            last = row.last_used_at or row.built_at or row.created_at
+            days = (now - _aware(last)).days
+            keep = self.config.keep_unused_days
+            if days >= keep:
+                return f"unused for {days} days (keep_unused_days {keep})"
+        return None
+
+    def orphaned(self, row: RuntimeRow) -> str | None:
+        """Why a pipeline's runtime goes: its pipeline (`made_for`, `pipeline:<name>`) is no
+        artifact any more. One whose pipeline can't be named stays, and so does one whose
+        pipeline is archived (it can be restored). A lookup that fails otherwise raises: gc
+        can't tell, so the caller keeps it with a warning."""
+        kind, sep, name = (row.made_for or "").partition(":")
+        if not sep or not kind or not name:
+            return None
+        got = self.context.dispatch("artifacts.get", check=False, type=kind, name=name)
+        if got.ok:
+            return None
+        if got.errors[0].code != "ARTIFACT_NOT_FOUND":
+            got.raise_for_error()
+        return f"its {kind} {name} is gone"
+
+
+class Gc(GcRules, _Removing):
     """Remove expired, unused and orphaned runtimes, and the wheels no runtime uses.
 
     Expired: not default or pipeline runtimes, which are rebuilt. Unused: auto-* runtimes
@@ -479,40 +522,6 @@ class Gc(_Removing):
             if why is not None:
                 found.append((r, why))
         return found, unknown
-
-    def why(self, row: RuntimeRow, now: datetime) -> str | None:
-        """Why gc removes runtime `row`, or None: it stays. Raises when a pipeline's runtime
-        can't be judged (`orphaned`)."""
-        if row.name == self.config.default:
-            return None  # rebuilt when it expires, never removed (nor marked: remove refuses it)
-        if row.last_error_code == REMOVING:  # someone asked for it: finished as remove would
-            return "a remove that did not finish"
-        if row.made_by == "pipeline":
-            return self.orphaned(row)  # rebuilt when it expires, as long as its pipeline is
-        if expired(row, now):
-            return f"expired ({row.expires_at})" if row.expires_at else "expired"
-        if row.made_by == "auto" and row.name.startswith(AUTO):
-            last = row.last_used_at or row.built_at or row.created_at
-            days = (now - _aware(last)).days
-            keep = self.config.keep_unused_days
-            if days >= keep:
-                return f"unused for {days} days (keep_unused_days {keep})"
-        return None
-
-    def orphaned(self, row: RuntimeRow) -> str | None:
-        """Why a pipeline's runtime goes: its pipeline (`made_for`, `pipeline:<name>`) is no
-        artifact any more. One whose pipeline can't be named stays, and so does one whose
-        pipeline is archived (it can be restored). A lookup that fails otherwise raises: gc
-        can't tell, so the caller keeps it with a warning."""
-        kind, sep, name = (row.made_for or "").partition(":")
-        if not sep or not kind or not name:
-            return None
-        got = self.context.dispatch("artifacts.get", check=False, type=kind, name=name)
-        if got.ok:
-            return None
-        if got.errors[0].code != "ARTIFACT_NOT_FOUND":
-            got.raise_for_error()
-        return f"its {kind} {name} is gone"
 
     def wheels(
         self, *, dry_run: bool, gone: list[str]
