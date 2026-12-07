@@ -248,11 +248,11 @@ class RuntimeExecutor:
             if got.done:
                 closed = self._close_worker(record, ask=False)
                 return dataclasses.replace(self._outcome(record, closed), value=table)
+            with record.lock:
+                self._arm(record)  # a thread that cannot start fails the call as above
         except BaseException:  # Ctrl-C or a bug: nothing is left running
             worker.stop()
             raise
-        with record.lock:
-            self._arm(record)
         self._cursors[cursor_id] = record
         return Outcome(value=table, cursor=cursor_id)
 

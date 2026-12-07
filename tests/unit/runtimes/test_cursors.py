@@ -321,6 +321,23 @@ def test_closing_the_executor_raises_nothing_when_a_worker_will_not_stop(
 # -- the idle timer -------------------------------------------------------------------------------
 
 
+def test_a_cursor_whose_idle_watch_cannot_start_leaves_nothing_running(d, spawns, monkeypatch):
+    start = threading.Thread.start
+
+    def refusing(thread):
+        if thread.name == "debox-cursor-idle":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refusing)
+    res = d.dispatch("echo.fetch_many", n=9, size=2)
+    err(res, "UNEXPECTED_ERROR")
+    assert shown(d, res.run_id)["status"] == "failed"
+    (proc,) = spawns.started
+    assert proc.gone  # stopped as at any other failure to open
+    after(d)  # the runtime is free and the temp scope gone
+
+
 def test_idle_cursor_closed_and_effects_applied(make_exec_d, spawns, monkeypatch):
     d = make_exec_d(runtimes=RuntimesConfig(cursor_idle_s=0.2))
     released = releases(d, monkeypatch)
