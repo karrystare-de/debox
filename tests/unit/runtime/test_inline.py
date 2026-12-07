@@ -528,7 +528,7 @@ def test_child_runs_recorded_under_parent(s):
     assert (child["caller"], child["status"], child["params"]) == (
         "echo",
         "success",
-        {"text": "hi"},
+        {"text": "hi", "shout": False},
     )
 
 

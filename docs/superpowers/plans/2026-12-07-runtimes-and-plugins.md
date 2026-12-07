@@ -572,8 +572,13 @@ fake `vault` and a fake `storage` module).
     - exits 0 once a result is sent;
     - `--self-test` imports every installed feature's drivers and prints the versions (used
       by `storage.env_check`).
+  - **Carried from the PR 4.2 review:** a `{date}` / `{time}` in `to_dir` is filled with the
+    plan's time, not the runtime's clock. The planner fixes one time per plan
+    (`Planner.planned_at`, main's local time with its UTC offset); `Ticket.planned_at` carries
+    it (schema 1, optional); every request in the runtime gets `Request.planned` (the plan's
+    run id and time); `files.planned_dir` and `planned_name` fill the target as planned.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_worker_runs_echo_and_returns_envelope`.
   - `test_plugin_print_does_not_corrupt_channel`.
   - `test_worker_refuses_other_ticket_version`.
@@ -582,7 +587,8 @@ fake `vault` and a fake `storage` module).
   - `test_exit_without_envelope_is_crash`.
   - `test_ticket_never_written_to_disk`: after a run, no file under `tmp_path` contains the
     ticket's secret marker.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/worker tests/unit/runtime -q`,
+  - The carried fix: `test_a_date_folder_planned_before_midnight_is_granted_after_it`.
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/worker tests/unit/runtime -q`,
   then commit `Add the worker process and its channel`.
 
 ### Task 9: Worker cursors

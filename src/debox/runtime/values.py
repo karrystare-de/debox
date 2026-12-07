@@ -1,0 +1,101 @@
+"""Values between main and a runtime: Arrow IPC files in the call's temp folder.
+
+A worker writes a call's output value with `write_value` and sends its name in the result
+(`RuntimeResult.value_file`); main reads it back with `read_value`, memory-mapped, so a large
+table is not copied. A value file is written beside its final name and moved into place, so
+a reader never sees half a file.
+
+On Windows a memory-mapped file cannot be deleted while a table still uses it: storage leaves
+such a temp folder for the next sweep (see the runtimes spec, "Temp scopes").
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import new_id
+
+if TYPE_CHECKING:  # imported when used: main's start-up does not need pyarrow
+    import pyarrow as pa
+
+SUFFIX = ".arrow"
+
+
+def write_value(value: Any, folder: Path) -> str:
+    """Write `value` (a `pyarrow.Table` or `RecordBatch`) into `folder` as an Arrow IPC file;
+    returns its name. Anything else is refused with VALUE_NOT_ARROW; a folder that is missing
+    or full gives VALUE_NOT_WRITTEN."""
+    import pyarrow as pa
+
+    table = _table(value)
+    name = f"value-{new_id()}{SUFFIX}"
+    final = folder / name
+    partial = folder / f".{name}.part"
+    try:
+        with pa.OSFile(str(partial), "wb") as sink, pa.ipc.new_file(sink, table.schema) as w:
+            w.write_table(table)
+        os.replace(partial, final)
+    except (OSError, pa.ArrowException) as exc:
+        _discard(partial)
+        raise DeboxError(
+            ErrorCategory.RESOURCE,
+            "VALUE_NOT_WRITTEN",
+            f"the call's value was not written ({type(exc).__name__})",
+            "Check that the call's temp folder exists and its disk has room, then run the "
+            "call again.",
+        ) from None
+    except BaseException:
+        _discard(partial)
+        raise
+    return name
+
+
+def _discard(partial: Path) -> None:
+    with contextlib.suppress(OSError):  # best effort: the temp folder goes with the call
+        partial.unlink(missing_ok=True)
+
+
+def read_value(path: Path) -> pa.Table:
+    """The table in the Arrow IPC file at `path`, memory-mapped (read in place, not copied).
+    A missing file is VALUE_NOT_FOUND; one that is not an Arrow IPC file, VALUE_UNREADABLE."""
+    import pyarrow as pa
+
+    try:
+        with pa.memory_map(str(path), "r") as source:
+            return pa.ipc.open_file(source).read_all()
+    except FileNotFoundError:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "VALUE_NOT_FOUND",
+            f"the call's value file {path.name} is missing",
+            "The call's temp folder was removed before its value was read. Run the call "
+            "again, and keep its session open until the value is read.",
+        ) from None
+    except (pa.ArrowInvalid, OSError) as exc:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "VALUE_UNREADABLE",
+            f"the call's value file {path.name} is not an Arrow IPC file ({type(exc).__name__})",
+            "The file was damaged or not written by debox. Run the call again; if it repeats, "
+            "check the runtime: debox runtimes check NAME.",
+        ) from None
+
+
+def _table(value: Any) -> pa.Table:
+    import pyarrow as pa
+
+    if isinstance(value, pa.Table):
+        return value
+    if isinstance(value, pa.RecordBatch):
+        return pa.Table.from_batches([value])
+    raise DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "VALUE_NOT_ARROW",
+        f"the call's value is a {type(value).__name__}, which a runtime cannot send to main",
+        "A runtime operation returns its data as a pyarrow.Table (or a RecordBatch). Put "
+        "anything else in the report, as JSON values.",
+    )

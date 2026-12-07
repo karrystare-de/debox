@@ -102,7 +102,7 @@ def test_inline_echo_round_trip_records_run():
         assert dict(res.report) == {"text": "hi"}
         shown = s.dispatch("runs.show", run_id=res.run_id).raise_for_error().report
         assert (shown["operation"], shown["status"]) == ("echo.say", "success")
-        assert shown["params"] == {"text": "hi"}
+        assert shown["params"] == {"text": "hi", "shout": False}
         inline = s.context.temp / "inline"
         assert inline.is_dir() and not any(inline.iterdir())  # the call's temp folder is gone
 

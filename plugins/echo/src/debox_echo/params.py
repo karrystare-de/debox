@@ -13,6 +13,14 @@ class SayParams(Params):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ShoutParams(SayParams):
+    shout: bool = field(
+        default=False,
+        metadata={"help": "Say it in capitals, and print it to stdout too."},
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
 class ScopeParams(Params):
     scope: str = field(metadata={"help": "A scope to ask main about.", "complete": "scope"})
 

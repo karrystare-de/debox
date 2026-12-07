@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -13,6 +14,7 @@ from debox_echo.params import (
     RowsParams,
     SayParams,
     ScopeParams,
+    ShoutParams,
 )
 
 if TYPE_CHECKING:
@@ -26,13 +28,30 @@ class _Echo(Handler):
 
 
 class Say(_Echo):
-    """Say the text back (a fixture for runtime routing)."""
+    """Say the text back (a fixture for runtime routing; `shout` for printing plugins)."""
 
     name = "echo.say"
-    params_cls = SayParams
+    params_cls = ShoutParams
 
     def on_handle(self, request: Request) -> Outcome:
-        return Outcome(report={"text": request.params.text})
+        text = request.params.text
+        if request.params.shout:
+            text = text.upper()
+            # print() and a raw write to file descriptor 1, as a driver might: in a runtime
+            # neither may reach the worker's channel
+            print(f"echo: {text}", flush=True)
+            os.write(1, f"echo (fd 1): {text}\n".encode())
+        return Outcome(report={"text": text})
+
+
+class Env(_Echo):
+    """List the names of the environment variables the call sees, never their values (a
+    fixture for the worker's clean environment)."""
+
+    name = "echo.env"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome(report={"names": sorted(os.environ)})
 
 
 class AskPath(_Echo):
@@ -135,4 +154,4 @@ class Rows(FetchHandler):
         return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}
 
 
-HANDLERS = (Say, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())
+HANDLERS = (Say, Env, AskPath, Register, Sneak, Nested, Secret, *Rows.verbs())
