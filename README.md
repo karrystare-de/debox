@@ -226,7 +226,7 @@ uv run debox runtimes plugins --kind kit  # only the kits (toolkit/tools, toolki
 uv run debox runtimes create dev          # runtimes/dev with debox alone (the store comes first)
 uv run debox runtimes install dev db[oracle] dataset --kit fixedwidth --package requests
 uv run debox runtimes show dev            # definition, installed versions, "not pinned" packages
-uv run debox runtimes list
+uv run debox runtimes list                # status, features, size, when built and last used
 uv run debox runtimes uninstall dev --package requests
 ```
 
@@ -362,6 +362,52 @@ released); they hold between threads of one process as they do between processes
 lock can't be taken at all (a full disk, a permission), the error is `RUNTIME_LOCK_FAILED`,
 naming that folder; one whose path is too long (Windows) is `PATH_TOO_LONG`: enable long paths
 or use a shorter `DEBOX_HOME`.
+
+Keeping runtimes in shape (`src/debox/runtimes/maintenance.py`):
+
+```sh
+uv run debox runtimes list                  # each runtime's size too: 1.2 GiB (bytes in --json)
+uv run debox runtimes show dev              # ... and its last 10 runs (recent_runs)
+uv run debox runtimes check dev             # the worker's self-test: drivers import, versions match
+uv run debox runtimes test dev db           # the db plugin's tests, inside runtime dev
+uv run debox runtimes reset dev --dry-run   # what a reset would delete
+uv run debox runtimes reset dev             # delete it and rebuild it from its runtime.toml
+uv run debox runtimes fetch db[oracle] dataset  # fill the package store before going offline
+uv run debox runtimes remove dev --dry-run  # what would go, and its size
+uv run debox runtimes remove dev            # into the tenant's trash; debox storage gc frees the disk
+uv run debox runtimes gc --dry-run          # what gc would remove, each with why and its size
+uv run debox runtimes gc
+```
+
+- `list`'s `size` is the runtime's folder, its venv included, as `storage.show --size` measures
+  it: one walk of each runtime's folder per list (about 0.2 s for 13,000 files, a runtime with
+  pyarrow and a database driver). A runtime storage can't measure has none, with a
+  `SIZE_UNKNOWN` warning. `show`'s `recent_runs` are the runs whose history records
+  `runtime=NAME`, newest first; `debox runs list --where runtime=NAME --all` lists more.
+- `check` and `test` hold the runtime as a call does, so no change runs meanwhile. A `check`
+  whose self-test did not pass is partial (exit 5), with what to do; `test` runs the plugin's
+  `pytest -m "not integration"` from the checkout, and its failure says where the output is.
+- `reset` is a change: it waits for the calls and cursors using the runtime (as `remove`
+  does), deletes everything but `runtime.toml` and rebuilds from it, so its expiry counts from
+  the new build.
+- `fetch` fills `runtimes/store` (made first if missing) with what features, kits (`--kit`)
+  and packages (`--package`) need, so installing them later needs no network. No runtime uses
+  those wheels yet, so `runtimes gc` deletes them: install them before the next gc.
+- `remove` waits like a change (`RUNTIME_BUSY` after `busy_wait_s`: close the cursor or
+  notebook using it; nothing is killed), then moves the runtime's folder to the tenant's
+  trash, removes its artifact and, last, its record. The package store stops listing it as a
+  user, and its test logs go. Its disk is freed only by `debox storage gc` (trash older than
+  `trash_days`; `--older-than 0m` empties it now). `default` can only be reset
+  (`DEFAULT_RESET_ONLY`). A remove that stopped after its folder went to the trash leaves the
+  runtime `broken`: run it again to finish. Its lock folder goes too; one another process
+  holds stays, and the next gc deletes it.
+- `gc` removes expired runtimes (but `default` and pipeline runtimes, which are rebuilt
+  instead), `auto-*` runtimes unused for `keep_unused_days` (30), the runtimes of pipelines
+  that are gone, and the package store's wheels no runtime uses. It removes each runtime as
+  `remove` does, looking at it again once it holds it, so one used meanwhile stays. A busy
+  runtime is skipped with a warning naming it (exit 5); the next gc tries again.
+- Runtime names complete in the shell, and `@last` names the runtime last made or changed:
+  `debox runtimes check @last`.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 

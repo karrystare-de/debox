@@ -1059,6 +1059,23 @@ lock folder, `temp/runtimes/NAME/`.
   test`.
 - [ ] Step 6: Open **PR 4.5**. Update the runtimes spec if the build changed anything it says.
 
+**Built in two parts.** *16a landed*: `maintenance.py` with `runtimes.reset`, `check`, `test`,
+`fetch`, `remove` and `gc`; `runtimes.list`'s `size` (from `storage.show --size`, new) and
+`runtimes.show`'s `recent_runs` (through `runs.list --where KEY=VALUE`, new); runtime-name
+completion. Storage gained `storage.env_gc_store`, and `storage.trash` of a runtime drops it
+from `store.toml`'s users and deletes its test logs; `locks.remove` deletes a removed runtime's
+lock folder, and `debox.core.locks.try_lock` refuses a lock on a file removed meanwhile (POSIX).
+Its tests are `test_reset_restarts_expiry`, `test_default_cannot_be_removed`,
+`test_gc_dry_run_lists_expired_auto_and_orphaned_pipeline_runtimes`,
+`test_runtime_names_complete`, `test_list_shows_each_runtime_size_from_storage` and
+`test_show_lists_recent_runs_of_that_runtime_only` (`test_maintenance.py`, with one test per
+remove carry, a busy runtime, a remove that fails part-way, gc skipping a busy runtime and the
+store-wheel gc). The decisions are in the spec, "Settled when it was built (Task 16a)".
+*16b owes*: `runtimes.explain` (`test_explain_shows_names_never_values`), `runtimes.doctor`
+(`test_doctor_reports_with_fixes`, in `debox doctor`), the POSIX revisit of what a worker leaves
+running, `tests/e2e/test_runtime_e2e.py`, removing the CI `|| [ $? -eq 5 ]`,
+`test_affected_core_change_runs_all`'s `exists=`, and ticking this task's boxes.
+
 ---
 
 ## Phase 5: vault (PR 5)

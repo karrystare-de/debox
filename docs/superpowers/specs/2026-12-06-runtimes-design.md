@@ -417,6 +417,7 @@ exception: storage itself may call `env_fetch`, as the child run its own `env_ad
 | `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. It reports what is stale (see "Stale runtimes") with a `RUNTIME_STALE` warning. A Python whose path is too long to start is `PATH_TOO_LONG`. |
 | `storage.env_status(scope)` | What `runtimes show` reads, from the runtime's files alone (no process starts): `runtime.toml`'s definition, whether the venv is built, what makes it stale (`envdef.drift`), the versions its `uv.lock` installs (without the runtime's own project), and `not_pinned`: the packages added by hand that the generated project's `constraint-dependencies` (the workspace lock's pins) don't name. A lock it can't read warns `LOCK_UNREADABLE` (the hint names `debox runtimes reset NAME`). |
 | `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`), with the lock's pytest in a `uv run --with` overlay, so pytest is never installed in the runtime. A stale runtime is refused (`RUNTIME_STALE`, the hint names `debox runtimes reset NAME`). When the store lacks pytest and it can't be fetched, the hint says to run the tests once while online, which fetches it. On a failure, `TESTS_FAILED` says where pytest's output is: above, in a terminal; otherwise (a notebook) its redacted end is kept in the tenant's `temp/envs/` and named in the hint. |
+| `storage.env_gc_store(dry_run=False, gone=())` | Deletes the store's wheels that no runtime that exists uses (`store.toml`'s users are read against the runtime scopes there are), and wheel files `store.toml` does not record (a fetch that died). The dry run lists each wheel with its size and the total; `gone`, for a dry run only, counts runtime scopes as removed already (what `runtimes gc --dry-run` would remove first). A wheel that can't be deleted keeps its record (`WHEEL_NOT_REMOVED`). `runtimes gc` calls it. |
 | `storage.env_spawn(scope, argv, temp)` | Starts the runtime's Python, isolated (`-I`: nothing in the temp folder shadows the venv's modules), with a clean environment, and returns its handle as the in-process value. `temp` is the call's temp scope, made for the runtimes module in this session; if its folder is gone the call fails with `TEMP_SCOPE_GONE` (run it again), not as a broken runtime. |
 
 - **Stale runtimes.** A runtime is stale when it was built from another checkout (`source` in
@@ -429,6 +430,8 @@ exception: storage itself may call `env_fetch`, as the child run its own `env_ad
   installs as used by it, under the store's lock. When another process holds the store, the
   install still succeeds with a `STORE_USERS_STALE` warning: the fetch already listed the
   runtime as a user of what it needed, and the next env operation on it records the rest.
+  `storage.trash` of a runtime (its owner's `runtimes remove`) drops it from every wheel's
+  users and deletes its `env_test` logs (Task 16a, below).
 - **uv reads no config file.** Every uv run storage makes sets `UV_NO_CONFIG=1`: a user's
   `uv.toml` (prereleases, `resolution = "lowest"`, `exclude-newer`, an index) would move a
   runtime away from the lock. A project's own `[tool.uv]` still applies (checked with uv
@@ -998,21 +1001,85 @@ Settled when it was built (Task 15c: cursors in a runtime):
 - **The echo source plans its `register`** as a deferred effect, so a cursor's registration is
   applied when the cursor closes, as a real source's deferred write would be.
 
+Settled when it was built (Task 16a: maintenance operations, list size, recent runs, completion;
+16b adds `explain`, `doctor` and the end-to-end test):
+- **Where.** `reset`, `check`, `test`, `fetch`, `remove` and `gc` are `maintenance.py`,
+  registered in `MODULE` with the others. `change` and `remove` share one way into a runtime
+  under its change lock (`RuntimeChanges.drained`: drain, then read the row again).
+- **Storage operations added or extended.**
+  - `storage.trash` of a runtime scope (only its owner, the runtimes module, may trash one)
+    also drops the runtime from `store.toml`'s users, under the store's lock, and deletes its
+    `env_test` logs, `temp/envs/test-<runtime>-*.log`. Trash was extended rather than
+    `env_remove`, because a removed runtime has no environment left to change, and the trash
+    is the one step every removal takes. It runs after the scope is in the trash, so a busy
+    store (`STORE_USERS_STALE`) or a log that can't go (`TEST_LOG_LEFT`) is a warning, never a
+    failed trash. Runtime and plugin names may hold a `-`, so a log that may be a longer
+    runtime's (`test-dev-x-echo.log` while `dev-x` exists) stays when `dev` goes. The dry run
+    says how many wheels name the runtime and which logs would go.
+  - `storage.env_gc_store` (new, above) deletes the wheels no runtime uses. It goes by the
+    runtime scopes that exist, not by `store.toml` alone, so a user a busy store left there
+    does not keep a wheel.
+  - `storage.show --size` reports a scope's bytes (`fsutil.tree_size`: links and junctions
+    counted as themselves, never followed; the trash uses it too). `runs.list --where
+    KEY=VALUE` filters on a key run history keeps.
+- **How store users are dropped.** Storage does it, inside the trash of the runtime's scope:
+  the runtimes module never reads or writes `store.toml`.
+- **The order of a remove.** `default` is refused first (`DEFAULT_RESET_ONLY`, from the
+  `default` config), then an unknown name (`RUNTIME_NOT_FOUND`, before any lock, so a typo
+  leaves no lock folder). Then, under the change lock: drain (`RUNTIME_BUSY` after
+  `busy_wait_s`; nothing is stopped or killed), `storage.trash` as owner (store users and test
+  logs with it), the runtime's active artifact (`artifacts.remove`; archived ones stay, as
+  history), and the catalog row last. Storage refusing the trash leaves the runtime as it was
+  (storage puts back what it moved); anything that fails after it, or a stop that may have
+  come after it, leaves the row `broken` with the code, and its hint says to run the remove
+  again, which finds the scope in the trash already (`SCOPE_NOT_FOUND` is no error then) and
+  finishes. Last, with the change lock released, the lock folder goes (`locks.remove`: it
+  takes the change lock again and deletes the files nobody holds); one another process holds
+  stays, with the reason logged on `debox.runtimes.maintenance`, and `gc` deletes it later
+  (it deletes every lock folder whose runtime has no row). Deleting `change.lock` let two
+  processes lock two files at one path on POSIX, so `debox.core.locks.try_lock` now refuses a
+  lock on a file that was removed between its open and its lock, and a lock whose folder a
+  remove deleted makes it again.
+- **The disk.** A removed runtime's files stay in the tenant's trash until `debox storage gc`
+  empties it; `remove`'s and `gc`'s reports say so (`note`), with the size.
+- **gc.** It removes, each with its reason: expired runtimes (not `default` or pipeline ones,
+  which are rebuilt), `auto-*` runtimes (made by `auto`) whose last use (else build, else
+  creation) is `keep_unused_days` or more ago, pipeline runtimes whose `made_for`
+  (`pipeline:<name>`) `artifacts.get` no longer finds, then the wheels no runtime uses. Each
+  runtime goes through `remove`'s code and is looked at again under its lock, so one used or
+  rebuilt since gc listed it stays. A runtime it can't remove (busy first of all) is a warning
+  naming it, and gc goes on; the result is then PARTIAL. Each busy runtime waits
+  `busy_wait_s`. The dry run locks nothing and lists runtimes and wheels in one table (`kind`,
+  `name`, `reason`, `bytes`); its store part counts the runtimes it would remove as gone.
+- **check and test** hold a use lock, as a call does, so no change runs while the self-test or
+  the tests use the runtime. A check that does not pass is PARTIAL, with storage's warnings
+  (or `CHECK_FAILED` when storage gave none).
+- **fetch** makes the store if it is missing and checks the features against the catalog
+  first (`FEATURE_UNKNOWN` fetches nothing). It records no runtime as a user, so `gc` deletes
+  what was fetched ahead until a runtime installs it; the report says so.
+- **list size** costs one `storage.show --size` per runtime, which walks its folder (about
+  0.2 s for 13,000 files on the Windows machine it was built on). A runtime storage can't
+  measure has no size, with `SIZE_UNKNOWN`.
+- **Completion** reads the `runtime` artifacts (`artifacts.find`), not `runtimes.list`, so a
+  Tab press never walks the runtimes' folders; a runtime whose artifact is missing
+  (`ARTIFACT_MISSING`) does not complete until its next change registers one. `@last` already
+  worked for the `runtime` type.
+
 Operations:
 
 | Operation | Tier | What it does |
 |---|---|---|
-| `runtimes.list` | S0 | name, features, status, size, last used |
-| `runtimes.show NAME` | S0 | `runtime.toml`, installed packages and versions, recent runs |
+| `runtimes.list` | S0 | name, features, status, size (`storage.show --size`: human, and bytes in `--json`), last used |
+| `runtimes.show NAME` | S0 | `runtime.toml`, installed packages and versions, recent runs (the last 10 whose history records `runtime=NAME`, through `runs.list --where`) |
 | `runtimes.plugins` | S0 | the processor catalog: plugins and kits, their features, one-line help |
 | `runtimes.explain OPERATION [--param value ...]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
 | `runtimes.create NAME [--features ...] [--expires-after DAYS]` | S1 | a new runtime, made by hand |
 | `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...] [--expires-after DAYS]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth`; `--expires-after` sets the expiry (`0`: none) |
 | `runtimes.uninstall NAME [FEATURES...] [--kit ...] [--package ...]` | S1 | |
-| `runtimes.reset NAME [--dry-run]` | S1 | delete and rebuild from `runtime.toml` |
-| `runtimes.check NAME` / `runtimes.test NAME PLUGIN` | S0 / S1 | `storage.env_check` / `env_test` |
-| `runtimes.fetch FEATURES...` | S1 | fill the store ahead of time, for example before going offline |
-| `runtimes.remove NAME [--dry-run]` | S2 | trash a runtime. `default` can only be reset. |
+| `runtimes.reset NAME [--dry-run]` | S1 | delete and rebuild from `runtime.toml`; the expiry starts again |
+| `runtimes.check NAME` / `runtimes.test NAME PLUGIN` | S0 / S1 | `storage.env_check` / `env_test`, under a use lock |
+| `runtimes.fetch [FEATURES...] [--kit ...] [--package ...]` | S1 | fill the store ahead of time, for example before going offline |
+| `runtimes.remove NAME [--dry-run]` | S2 | trash a runtime (`debox storage gc` frees the disk). `default` can only be reset (`DEFAULT_RESET_ONLY`). |
 | `runtimes.gc [--dry-run]` | S1 | remove expired runtimes (except `default` and pipeline runtimes, which are rebuilt), `auto-*` runtimes unused for `keep_unused_days`, runtimes of pipelines that no longer exist, and store wheels no runtime uses |
 | `runtimes.doctor` | S0 | stale, broken or expired runtimes, unpinned packages, store size, unused runtimes, each with its fix |
 
