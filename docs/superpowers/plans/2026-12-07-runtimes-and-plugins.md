@@ -772,7 +772,7 @@ fake `vault` and a fake `storage` module).
     - Windows error 206 or "path too long" gives `PATH_TOO_LONG`, with the hint to enable
       long paths or use a shorter `DEBOX_HOME`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_env_ops_refused_for_other_callers`.
   - `test_env_ops_refuse_project`.
   - `test_env_add_runs_offline_from_store`: the args hold `--offline`, `--no-index` and
@@ -784,7 +784,7 @@ fake `vault` and a fake `storage` module).
   - `test_env_spawn_env_is_clean`.
   - `test_long_path_failure_maps_path_too_long` (Review Focus 5).
   - `test_runtime_toml_round_trip`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Add storage environment operations for runtimes`.
 - [ ] Step 6: Open **PR 4.4b** (Task 13).
 

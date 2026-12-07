@@ -1,0 +1,724 @@
+"""Storage's environment operations for runtimes (Task 13). A `FakeUv` stands in for uv: it
+records every call and answers as uv would, from a tiny index of fake wheels."""
+
+from __future__ import annotations
+
+import dataclasses
+import errno
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from tests.unit.storage.storage_helpers import CallParams, err, files, ok
+
+from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError
+from debox.core.tenant import debox_home, resolve_tenant
+from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
+from debox.storage import MODULE, envs, projects
+from debox.storage import uv as uvmod
+from debox.storage.configs import StorageConfig
+from debox.storage.envs import RuntimeDef, read_runtime_toml, write_runtime_toml
+from debox.storage.uv import UvResult
+from debox.tenants import service
+
+CHECKOUT = Path(envs.__file__).resolve().parents[3]
+STORE = "runtimes/store"
+DEV = "runtimes/dev"
+
+# uv's own words (uv 0.13, copied from real runs against a throwaway project)
+CONFLICT = """error: Failed to add dependencies
+  cause: No solution found when resolving dependencies
+  cause: Because all versions of tinyb depend on tinyc==2.0 and all versions of tinya depend \
+on tinyc==1.0, we can conclude that all versions of tinya and all versions of tinyb are \
+incompatible.
+         And because your project depends on tinya==1.0 and tinyb, we can conclude that your \
+project's requirements are unsatisfiable.
+
+hint: If you want to add the package regardless of the failed resolution, provide the \
+`--frozen` flag to skip locking and syncing
+"""
+NOT_IN_STORE = """error: No solution found when resolving dependencies
+  cause: Because {name} was not found in the provided package locations and you require \
+{name}, we can conclude that your requirements are unsatisfiable.
+"""
+MISSING_WHEEL = """error: No solution found when resolving dependencies
+  cause: Because pyarrow was not found in the provided package locations and debox depends \
+on pyarrow, we can conclude that your project's requirements are unsatisfiable.
+"""
+NETWORK = """error: Request failed after 3 retries
+  Caused by: Failed to fetch: `https://bob:t0ken@mirror.example/simple/requests/`
+  Caused by: error sending request for url (https://bob:t0ken@mirror.example/simple/requests/)
+  Caused by: client error (Connect) via http://alice:s3cret@proxy.example:8080
+  Caused by: tcp connect error: also tried https://carol:hunter2@other.example/simple
+"""
+LONG_PATH = """error: Failed to install: pyarrow-26.0.1-cp312-cp312-win_amd64.whl \
+(pyarrow==26.0.1)
+  Caused by: failed to create directory \
+`C:\\very\\deep\\.venv\\Lib\\site-packages\\pyarrow\\include`: \
+The filename or extension is too long. (os error 206)
+"""
+
+
+# -- a fake uv ------------------------------------------------------------------------------
+
+
+def blob(name: str, version: str) -> bytes:
+    return f"wheel {name} {version}".encode()
+
+
+def digest(name: str, version: str) -> str:
+    return hashlib.sha256(blob(name, version)).hexdigest()
+
+
+def wheel_file(name: str, version: str) -> str:
+    return f"{name.replace('-', '_')}-{version}-py3-none-any.whl"
+
+
+@dataclass
+class Call:
+    args: list[str]
+    cwd: Path
+    env: dict[str, str]
+
+    @property
+    def cmd(self) -> str:
+        a = self.args
+        if a[0] == "pip":
+            return f"pip {a[1]}"
+        if a[0] == "tool":  # uv tool run ... pip download|wheel
+            return "pip " + a[a.index("pip") + 1]
+        return a[0]
+
+    def opt(self, flag: str) -> str:
+        return self.args[self.args.index(flag) + 1]
+
+
+class FakeUv:
+    """Records each call; answers like uv from `index` (name -> version) and `pins` (the
+    workspace lock: package -> pinned names). `fail[cmd]` is returned instead of running."""
+
+    def __init__(self) -> None:
+        self.calls: list[Call] = []
+        self.index = {"pyarrow": "26.0.1", "hatchling": "1.27.0", "requests": "2.32.3"}
+        self.index |= {"editables": "0.5", "pytest": "9.0.0"}
+        self.pins: dict[str, list[str]] = {"debox": ["pyarrow"], "debox-echo": []}
+        self.fail: dict[str, UvResult] = {}
+        self.tamper = False  # pip download writes bytes that do not match their hash
+        self.locked: list[str] | None = None  # the wheels a runtime's lock names (None: all)
+        self.hooks: dict[str, Callable[[Call], None]] = {}
+
+    def run(self, args: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> UvResult:
+        call = Call([str(a) for a in args], Path(cwd), dict(env))
+        self.calls.append(call)
+        if hook := self.hooks.get(call.cmd):
+            hook(call)
+        if call.cmd in self.fail:
+            return self.fail[call.cmd]
+        answer = getattr(self, "_" + call.cmd.replace(" ", "_"), None)
+        return (answer(call) if answer else None) or UvResult(0, "")
+
+    def cmds(self) -> list[str]:
+        return [c.cmd for c in self.calls]
+
+    def last(self, cmd: str) -> Call:
+        return [c for c in self.calls if c.cmd == cmd][-1]
+
+    def _export(self, c: Call) -> None:
+        lines = []
+        for name in self.pins[c.opt("--package")]:
+            version = self.index[name]
+            lines.append(f"{name}=={version} \\\n    --hash=sha256:{digest(name, version)}")
+        Path(c.opt("-o")).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _pip_compile(self, c: Call) -> UvResult | None:
+        out = []
+        for raw in Path(c.args[2]).read_text(encoding="utf-8").splitlines():
+            line = raw.split(";")[0].strip()
+            if not line:
+                continue
+            name = re.split(r"[<>=!~\[ ]", line, maxsplit=1)[0].lower()
+            version = line.split("==")[1].strip() if "==" in line else self.index.get(name)
+            if version is None:
+                return UvResult(1, NOT_IN_STORE.format(name=name))
+            store = Path(c.opt("--find-links")) if "--find-links" in c.args else None
+            stored = store is not None and (store / wheel_file(name, version)).is_file()
+            if "--offline" in c.args and not stored:
+                return UvResult(1, NOT_IN_STORE.format(name=name))
+            out.append(f"{name}=={version} \\\n    --hash=sha256:{digest(name, version)}")
+        Path(c.opt("-o")).write_text("\n".join(out) + "\n", encoding="utf-8")
+        return None
+
+    def _pip_download(self, c: Call) -> None:
+        dest = Path(c.opt("-d"))
+        dest.mkdir(parents=True, exist_ok=True)
+        for raw in Path(c.opt("-r")).read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^([A-Za-z0-9_.-]+)==([^ ;\\]+)", raw)
+            if m:
+                data = b"tampered" if self.tamper else blob(m[1], m[2])
+                (dest / wheel_file(m[1], m[2])).write_bytes(data)
+
+    def _install(self, c: Call) -> None:
+        """add, remove and sync: lock the wheels of the store and make the venv."""
+        root = Path(c.opt("--project"))
+        store = Path(c.opt("--find-links"))
+        names = self.locked if self.locked is not None else [p.name for p in store.glob("*.whl")]
+        lock = ["version = 1"]
+        for name in sorted(names):
+            lock += ["", "[[package]]", f'name = "{name.split("-")[0]}"']
+            lock += [f'source = {{ registry = "{store.as_posix()}" }}']
+            lock += [f'wheels = [{{ path = "{name}" }}]']
+        (root / "uv.lock").write_text("\n".join(lock) + "\n", encoding="utf-8")
+        (root / ".venv").mkdir(exist_ok=True)
+
+    _add = _remove = _sync = _install
+
+
+# -- fixtures and helpers -------------------------------------------------------------------
+
+
+class RecordingStore:
+    """A run store that keeps everything it is handed, to look for secrets in it."""
+
+    def __init__(self) -> None:
+        self.started_runs: list[dict] = []
+        self.seen: list[str] = []
+
+    def started(self, **run):
+        self.started_runs.append(run)
+        self.seen.append(repr(run))
+
+    def finished(self, result):
+        self.seen.append(repr(result.to_dict()))
+
+    def cancelled(self, run_id, reason):
+        self.seen.append(reason)
+
+    def imported(self, records, parent_run_id):
+        self.seen.append(repr(records))
+
+
+def maker(name: str) -> ModuleSpec:
+    """`<name>.call` child-dispatches a storage op and passes its whole result on (the value
+    too), so `caller` is real."""
+
+    class CallOp(Handler):
+        module = name
+        params_cls = CallParams
+        safety_tier = "S1"
+
+        def on_handle(self, request: Request) -> Outcome:
+            p = request.params
+            res = self.context.dispatch(p.op, value=request.value, check=False, **p.args)
+            return Outcome(res.status, res.report, res.warnings, res.errors, value=res.value)
+
+    CallOp.name = f"{name}.call"
+    return ModuleSpec(name, ModuleConfig, (CallOp,))
+
+
+@pytest.fixture(name="uv")
+def uv_fixture() -> FakeUv:
+    return FakeUv()
+
+
+@pytest.fixture(name="runs")
+def runs_fixture() -> RecordingStore:
+    return RecordingStore()
+
+
+@pytest.fixture(name="d")
+def d_fixture(uv, runs):
+    service.create(debox_home(), "acme")
+    disp = Dispatcher(resolve_tenant(debox_home(), "acme"), {"storage": StorageConfig(uv=uv)}, runs)
+    for spec in (MODULE, maker("runtimes"), maker("dataset")):
+        disp.register(spec)
+    yield disp
+    disp.close()
+
+
+def as_(d, who, op, value=None, **args):
+    return d.dispatch(f"{who}.call", value=value, op=op, args=args)
+
+
+def rt(d, op, **args):
+    """`op` called by the runtimes module."""
+    return as_(d, "runtimes", f"storage.{op}", **args)
+
+
+def make_envs(d, *, store: bool = True) -> None:
+    """What the runtimes module does first: its scope, a runtime `dev` and the store."""
+    ok(as_(d, "runtimes", "storage.ensure_module_scope", module="runtimes"))
+    ok(as_(d, "runtimes", "storage.create", scope=DEV, kind="runtime"))
+    if store:
+        ok(as_(d, "runtimes", "storage.create", scope=STORE, kind="store"))
+
+
+def root() -> Path:
+    return files() / "runtimes" / "dev"
+
+
+def store_root() -> Path:
+    return files() / "runtimes" / "store"
+
+
+def users() -> dict[str, list[str]]:
+    data = tomllib.loads((store_root() / "store.toml").read_text(encoding="utf-8"))
+    return {name: w["users"] for name, w in data["wheels"].items()}
+
+
+PYARROW = wheel_file("pyarrow", "26.0.1")
+HATCHLING = wheel_file("hatchling", "1.27.0")
+EDITABLES = wheel_file("editables", "0.5")  # hatchling's editable builds ask for it
+REQUESTS = wheel_file("requests", "2.32.3")
+
+# every environment operation with valid args (the scope is a runtime, or the store)
+OPS: dict[str, dict] = {
+    "env_fetch": {"store": STORE, "features": ["echo"]},
+    "env_add": {"scope": DEV, "features": ["echo"]},
+    "env_remove": {"scope": DEV, "features": ["echo"]},
+    "env_sync": {"scope": DEV},
+    "env_reset": {"scope": DEV},
+    "env_check": {"scope": DEV},
+    "env_test": {"scope": DEV, "plugin": "echo"},
+    "env_spawn": {"scope": DEV, "argv": ["-c", "pass"], "temp": "X"},
+}
+
+
+# -- the brief's tests ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op", sorted(OPS))
+def test_env_ops_refused_for_other_callers(d, uv, op):
+    make_envs(d)
+    for res in (
+        d.dispatch(f"storage.{op}", **OPS[op]),  # the user, at the top level
+        as_(d, "dataset", f"storage.{op}", **OPS[op]),  # another module
+    ):
+        e = err(res, "SCOPE_OWNED")
+        assert "debox runtimes" in e.hint
+    assert uv.calls == []
+    assert sorted(p.name for p in root().iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["project", "folder"])
+def test_env_ops_refuse_project(d, uv, kind):
+    make_envs(d)
+    ok(d.dispatch("storage.create", scope="work", kind=kind))
+    for op, args in OPS.items():
+        if op == "env_fetch":
+            continue
+        e = err(rt(d, op, **{**args, "scope": "work"}), "NOT_A_RUNTIME")
+        assert f"work is a {kind}" in e.message
+    # the store takes fetches only, and env_fetch takes only the store
+    err(rt(d, "env_add", scope=STORE, features=["echo"]), "NOT_A_RUNTIME")
+    e = err(rt(d, "env_fetch", store=DEV, features=["echo"]), "NOT_A_RUNTIME")
+    assert STORE in e.message
+    err(rt(d, "env_fetch", store="work", features=["echo"]), "NOT_A_RUNTIME")
+    e = err(rt(d, "env_fetch", store=STORE, features=["echo"], runtime="work"), "NOT_A_RUNTIME")
+    assert "work" in e.message
+    assert uv.calls == []
+
+
+def test_env_add_runs_offline_from_store(d, uv, monkeypatch):
+    monkeypatch.setenv("DEBOX_SECRET_THING", "x")
+    make_envs(d)
+    got = ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    assert got["features"] == ["echo"] and got["added"] == ["echo"]
+    add = uv.last("add")
+    wheels = str(store_root() / "wheels")
+    assert {"--offline", "--no-index", "--find-links"} <= set(add.args)
+    assert add.opt("--find-links") == wheels and add.opt("--project") == str(root())
+    assert "debox-echo[run]" in add.args and "--raw" in add.args
+    assert add.opt("--python") == sys.executable and "--no-python-downloads" in add.args
+    assert add.cwd == root()
+    assert add.env["UV_CACHE_DIR"] == str(store_root() / ".uv-cache")
+    assert not any(k.upper().startswith("DEBOX_") for k in add.env)
+    # the generated project: debox and the plugin as editable installs from the checkout
+    project = tomllib.loads((root() / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["tool"]["uv"]["package"] is False
+    sources = project["tool"]["uv"]["sources"]
+    assert sources["debox"] == {"path": CHECKOUT.as_posix(), "editable": True}
+    assert sources["debox-echo"] == {
+        "path": (CHECKOUT / "plugins" / "echo").as_posix(),
+        "editable": True,
+    }
+    assert "pyarrow==26.0.1" in project["tool"]["uv"]["constraint-dependencies"]
+    assert project["project"]["dependencies"][0] == "debox"
+    # the definition
+    defined = read_runtime_toml(root() / "runtime.toml")
+    assert defined.features == ("echo",) and defined.packages == ()
+    assert defined.source == str(CHECKOUT) and defined.python == "3.12"
+    echo_hash = hashlib.sha256((CHECKOUT / "plugins/echo/pyproject.toml").read_bytes()).hexdigest()
+    assert dict(defined.plugin_hashes) == {"echo": echo_hash}
+    assert defined.built_at is not None
+    # nothing is left to add: no uv call at all
+    before = len(uv.calls)
+    again = ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    assert again["added"] == [] and len(uv.calls) == before
+
+
+def test_env_add_fetches_missing_first_as_child(d, uv, runs):
+    make_envs(d)
+    got = ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    cmds = uv.cmds()
+    assert cmds.index("pip download") < cmds.index("add")
+    assert "export" in cmds and "pip compile" in cmds
+    add_run = next(r for r in runs.started_runs if r["operation"] == "storage.env_add")
+    fetch = next(r for r in runs.started_runs if r["operation"] == "storage.env_fetch")
+    assert fetch["parent_run_id"] == add_run["run_id"] and fetch["caller"] == "storage"
+    assert got["fetched"] == 4  # pyarrow, requests and the build backend's two
+    # every wheel is in the store, checked, and used by the runtime
+    stored = sorted(p.name for p in (store_root() / "wheels").iterdir())
+    assert stored == sorted([PYARROW, REQUESTS, HATCHLING, EDITABLES])
+    assert all(DEV in u for u in users().values())
+    assert not list((store_root() / ".staging").iterdir())
+    assert "requests" in uv.last("add").args
+
+
+@pytest.mark.parametrize("cmd", ["add", "pip compile"])
+def test_resolution_conflict_maps_env_conflict(d, uv, cmd):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV))  # debox only
+    before = (root() / "pyproject.toml").read_bytes()
+    uv.fail[cmd] = UvResult(1, CONFLICT)
+    e = err(rt(d, "env_add", scope=DEV, features=["echo"]), "ENV_CONFLICT")
+    assert "echo" in e.message and "tinyb" in e.message
+    assert "runtimes create" in e.hint
+    assert read_runtime_toml(root() / "runtime.toml").features == ()
+    assert (root() / "pyproject.toml").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("cmd", "text"), [("pip compile", NETWORK), ("add", MISSING_WHEEL), ("pip download", NETWORK)]
+)
+def test_offline_maps_packages_unavailable_with_hint(d, uv, cmd, text):
+    make_envs(d)
+    uv.fail[cmd] = UvResult(2, text)
+    res = rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"])
+    e = err(res, "PACKAGES_UNAVAILABLE")
+    assert "debox runtimes fetch echo" in e.hint
+    assert "HTTPS_PROXY" in e.hint and "UV_INDEX_URL" in e.hint
+    assert read_runtime_toml(root() / "runtime.toml").features == ()
+    assert not list((store_root() / "wheels").glob("*.whl")) or cmd == "add"
+
+
+def test_env_reset_keeps_only_runtime_toml(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    first = read_runtime_toml(root() / "runtime.toml")
+    (root() / "notes.txt").write_text("x", encoding="utf-8")
+    (root() / ".venv" / "junk").write_text("x", encoding="utf-8")
+    calls = len(uv.calls)
+    dry = ok(rt(d, "env_reset", scope=DEV, dry_run=True))
+    assert dry["dry_run"] is True
+    assert dry["would_delete"] == [".venv", "notes.txt", "pyproject.toml", "uv.lock"]
+    assert len(uv.calls) == calls and (root() / "notes.txt").exists()
+
+    seen: list[list[str]] = []
+    uv.hooks["sync"] = lambda c: seen.append(sorted(p.name for p in root().iterdir()))
+    got = ok(rt(d, "env_reset", scope=DEV))
+    assert seen == [["pyproject.toml", "runtime.toml"]]  # rebuilt from runtime.toml alone
+    assert got["deleted"] == [".venv", "notes.txt", "pyproject.toml", "uv.lock"]
+    again = read_runtime_toml(root() / "runtime.toml")
+    assert again.features == first.features == ("echo",)
+    assert again.built_at >= first.built_at
+    assert {"--offline", "--no-index"} <= set(uv.last("sync").args)
+    assert not (root() / "notes.txt").exists()
+
+
+def test_env_spawn_env_is_clean(d, monkeypatch):
+    monkeypatch.setenv("DEBOX_SECRET_THING", "x")
+    monkeypatch.setenv("NOT_ALLOWED_VAR", "y")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+    temp = ok(as_(d, "runtimes", "storage.temp_create", purpose="t", session=d.session_id))
+    show = "import json, os, sys; sys.stdout.write(json.dumps(dict(os.environ)))"
+    res = rt(d, "env_spawn", scope=DEV, argv=["-c", show], temp=temp["scope"])
+    report = ok(res)
+    proc = res.value
+    assert isinstance(proc, subprocess.Popen) and proc.stdin is not None
+    out, _ = proc.communicate(timeout=60)
+    seen = json.loads(out)
+    assert report["pid"] == proc.pid
+    assert not [k for k in seen if k.upper().startswith("DEBOX_")]
+    assert "NOT_ALLOWED_VAR" not in seen
+    assert seen["HTTPS_PROXY"] == "http://proxy.example:8080"
+    for k in ("TEMP", "TMP", "TMPDIR"):
+        assert seen[k] == temp["path"]
+
+
+def test_long_path_failure_maps_path_too_long(d, uv):
+    make_envs(d)
+    uv.fail["add"] = UvResult(2, LONG_PATH)
+    e = err(rt(d, "env_add", scope=DEV, features=["echo"]), "PATH_TOO_LONG")
+    assert "long paths" in e.hint and "DEBOX_HOME" in e.hint
+    assert "os error 206" not in e.hint
+
+    # the same when the OS refuses to start uv at all
+    def refuse(*a, **k):
+        raise OSError(errno.ENAMETOOLONG, "File name too long")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(uvmod.subprocess, "run", refuse)
+        got = uvmod.SubprocessUv("uv").run(["sync"], cwd=Path("."), env={})
+    assert got.code != 0
+    assert uvmod.failure(got, what="sync", features=["echo"]).code == "PATH_TOO_LONG"
+
+
+def test_runtime_toml_round_trip(tmp_path):
+    full = RuntimeDef(
+        features=("db[oracle]", "echo"),
+        packages=("requests>=2",),
+        expires_after_days=30,
+        built_at="2026-12-07T10:00:00+00:00",
+        python="3.12",
+        source='C:\\Users\\a "b"\\debox',
+        plugin_hashes={"db": "ab" * 32, "echo": "cd" * 32},
+    )
+    for d in (full, RuntimeDef(source="/srv/debox")):
+        path = tmp_path / "runtime.toml"
+        write_runtime_toml(path, d)
+        assert read_runtime_toml(path) == d
+        tomllib.loads(path.read_text(encoding="utf-8"))  # plain TOML
+    assert not list(tmp_path.glob("*.tmp"))
+    # readers ignore fields they do not know
+    path.write_text(path.read_text(encoding="utf-8") + 'later = "x"\n', encoding="utf-8")
+    assert read_runtime_toml(path).source == "/srv/debox"
+    path.write_text('features = "echo"\n', encoding="utf-8")
+    with pytest.raises(DeboxError) as caught:
+        read_runtime_toml(path)
+    assert caught.value.code == "BAD_RUNTIME_TOML" and caught.value.hint
+
+
+# -- what the rulings add -----------------------------------------------------------------
+
+
+def test_proxy_credentials_never_reach_errors_reports_or_runs(d, uv, runs, monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:s3cret@proxy.example:8080")
+    monkeypatch.setenv("UV_INDEX_URL", "https://bob:t0ken@mirror.example/simple")
+    make_envs(d)
+    uv.fail["pip compile"] = UvResult(2, NETWORK)
+    res = rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"])
+    e = err(res, "PACKAGES_UNAVAILABLE")
+    seen = repr(res.to_dict()) + e.message + e.hint + "".join(runs.seen)
+    for secret in ("s3cret", "t0ken", "hunter2", "alice:", "bob:", "carol:"):
+        assert secret not in seen
+    assert "Request failed" in e.message  # uv's reason, redacted
+    # uv itself still gets the settings
+    assert uv.last("pip compile").env["HTTPS_PROXY"] == "http://alice:s3cret@proxy.example:8080"
+
+
+def test_fetch_downloads_only_what_the_store_lacks(d, uv, monkeypatch):
+    monkeypatch.setenv("UV_INDEX_URL", "https://mirror.example/simple")
+    make_envs(d)
+    got = ok(rt(d, "env_fetch", store=STORE, features=["echo"]))
+    assert sorted(got["downloaded"]) == sorted([PYARROW, HATCHLING, EDITABLES])
+    assert got["pins"] == ["pyarrow==26.0.1"]
+    # pip downloads with the same index uv reads, and checks the hashes
+    pip = uv.last("pip download")
+    assert pip.env["PIP_INDEX_URL"] == "https://mirror.example/simple"
+    assert "--no-deps" in pip.args and "--only-binary=:all:" in pip.args
+    assert pip.opt("--python") == sys.executable
+    assert "--no-cache-dir" in pip.args  # pip's cache is the user's, shared by tenants
+    uv.calls.clear()
+    dead = store_root() / ".staging" / "01DEADFETCH"  # what a fetch that died left
+    dead.mkdir()
+    (dead / "pyarrow.whl").write_bytes(b"half")
+    again = ok(rt(d, "env_fetch", store=STORE, features=["echo"]))
+    assert again["downloaded"] == [] and again["present"] == 3
+    assert "pip download" not in uv.cmds()  # the store had it all: no network at all
+    assert all("--offline" in c.args for c in uv.calls)
+    assert not list((store_root() / ".staging").iterdir())
+    # no runtime given: nobody uses them yet
+    assert users() == {PYARROW: [], HATCHLING: [], EDITABLES: []}
+
+
+def test_hash_mismatch_leaves_nothing_behind(d, uv):
+    make_envs(d)
+    uv.tamper = True
+    e = err(rt(d, "env_fetch", store=STORE, features=["echo"]), "HASH_MISMATCH")
+    assert any(name in e.message for name in ("pyarrow", "hatchling", "editables"))
+    assert not list((store_root() / "wheels").iterdir())
+    assert not list((store_root() / ".staging").iterdir())
+    assert not (store_root() / "store.toml").exists()
+
+
+def test_store_users_follow_the_runtime_lock(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    assert users()[REQUESTS] == [DEV]
+    uv.locked = [PYARROW]  # after the remove, the runtime's lock no longer names requests
+    got = ok(rt(d, "env_remove", scope=DEV, packages=["requests"]))
+    assert got["removed"] == ["requests"]
+    rm = uv.last("remove")
+    assert rm.args[:2] == ["remove", "requests"]
+    assert {"--offline", "--no-index", "--find-links"} <= set(rm.args)
+    # the build backend's wheels stay: an editable install builds with them
+    assert users() == {PYARROW: [DEV], REQUESTS: [], HATCHLING: [DEV], EDITABLES: [DEV]}
+    assert read_runtime_toml(root() / "runtime.toml").packages == ()
+    e = err(rt(d, "env_remove", scope=DEV, packages=["requests"]), "NOT_IN_RUNTIME")
+    assert "echo" in e.hint
+
+
+def test_env_remove_feature_runs_uv_remove(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    got = ok(rt(d, "env_remove", scope=DEV, features=["echo"]))
+    assert got["features"] == [] and got["removed"] == ["echo"]
+    assert uv.last("remove").args[:2] == ["remove", "debox-echo"]
+    assert read_runtime_toml(root() / "runtime.toml").features == ()
+
+
+def test_extras_merge_and_removing_one_keeps_the_rest(d, uv, tmp_path, monkeypatch):
+    """A plugin is one requirement with all its extras (as uv merges them): removing one
+    extra rewrites the project and syncs, instead of removing the plugin."""
+    ck = tmp_path / "checkout"
+    (ck / "src").mkdir(parents=True)
+    (ck / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    build = '[build-system]\nrequires = ["hatchling"]\n'
+    (ck / "pyproject.toml").write_text(f'[project]\nname = "debox"\n{build}', encoding="utf-8")
+    (ck / "plugins" / "db").mkdir(parents=True)
+    (ck / "plugins" / "db" / "pyproject.toml").write_text(
+        '[project]\nname = "debox-db"\n[project.optional-dependencies]\n'
+        f"run = []\noracle = []\nmssql = []\n{build}",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(envs, "checkout", lambda start=None: ck)
+    uv.pins["debox-db"] = []
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["db[oracle]"]))
+    got = ok(rt(d, "env_add", scope=DEV, features=["db[mssql]"]))
+    assert got["features"] == ["db[mssql,oracle]"] and got["added"] == ["db[mssql,oracle]"]
+    assert "debox-db[run,mssql,oracle]" in uv.last("add").args
+    calls = len(uv.calls)
+    got = ok(rt(d, "env_remove", scope=DEV, features=["db[oracle]"]))
+    assert got["features"] == ["db[mssql]"] and got["removed"] == ["db[oracle]"]
+    assert "remove" not in uv.cmds()[calls:] and uv.cmds()[-1] == "sync"
+    project = tomllib.loads((root() / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["project"]["dependencies"] == ["debox", "debox-db[run,mssql]"]
+    err(rt(d, "env_remove", scope=DEV, features=["db[oracle]"]), "NOT_IN_RUNTIME")
+    err(rt(d, "env_remove", scope=DEV), "INVALID_PARAMS")  # nothing named
+
+
+def test_env_sync_runs_uv_sync_offline(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    old = read_runtime_toml(root() / "runtime.toml")
+    write_runtime_toml(root() / "runtime.toml", dataclasses.replace(old, plugin_hashes={}))
+    ok(rt(d, "env_sync", scope=DEV))
+    sync = uv.last("sync")
+    assert {"--offline", "--no-index", "--find-links"} <= set(sync.args)
+    assert read_runtime_toml(root() / "runtime.toml").plugin_hashes == old.plugin_hashes
+
+
+def test_env_add_without_store_is_hinted(d, uv):
+    make_envs(d, store=False)
+    e = err(rt(d, "env_add", scope=DEV, features=["echo"]), "STORE_NOT_FOUND")
+    assert "debox runtimes create NAME" in e.hint
+    assert uv.calls == []
+
+
+def test_missing_uv_is_hinted(d, monkeypatch):
+    make_envs(d)
+    d2 = Dispatcher(d.tenant, {}, NullRunStore())
+    d2.register(MODULE)
+    d2.register(maker("runtimes"))
+    monkeypatch.setattr(projects, "find_uv", lambda: None)
+    e = err(rt(d2, "env_add", scope=DEV, features=["echo"]), "NOT_INSTALLED")
+    assert e.hint == projects.UV_HINT
+    d2.close()
+
+
+def test_unknown_feature_is_hinted(d, uv):
+    make_envs(d)
+    e = err(rt(d, "env_add", scope=DEV, features=["ecko"]), "FEATURE_UNKNOWN")
+    assert "echo" in e.hint
+    e = err(rt(d, "env_add", scope=DEV, features=["echo[nope]"]), "FEATURE_UNKNOWN")
+    assert "run" in e.hint
+    err(rt(d, "env_add", scope=DEV, packages=["-e ../x"]), "INVALID_PARAMS")
+    err(rt(d, "env_add", scope=DEV, packages=["requests @ https://x/r.whl"]), "INVALID_PARAMS")
+    assert uv.calls == []
+
+
+def test_uv_config_cannot_come_from_json():
+    for value in ("C:/uv.exe", {"run": "x"}):
+        with pytest.raises(DeboxError) as caught:
+            StorageConfig.from_dict({"uv": value})
+        assert caught.value.code == "INVALID_CONFIG"
+    assert StorageConfig().uv is None
+
+
+def test_env_spawn_temp_must_be_this_sessions_and_for_runtimes(d, monkeypatch):
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+    ok(d.dispatch("storage.create", scope="work"))
+    other = as_(d, "dataset", "storage.temp_create", purpose="t", session=d.session_id)
+    err(rt(d, "env_spawn", scope=DEV, argv=["-c", "pass"], temp=ok(other)["scope"]), "SCOPE_OWNED")
+    err(rt(d, "env_spawn", scope=DEV, argv=["-c", "pass"], temp="work"), "NOT_A_TEMP_SCOPE")
+    d2 = Dispatcher(d.tenant, {}, NullRunStore())
+    d2.register(MODULE)
+    d2.register(maker("runtimes"))
+    theirs = ok(as_(d2, "runtimes", "storage.temp_create", purpose="t", session=d2.session_id))
+    res = rt(d, "env_spawn", scope=DEV, argv=["-c", "pass"], temp=theirs["scope"])
+    err(res, "SESSION_MISMATCH")
+    d2.close()
+
+
+def test_env_spawn_needs_a_built_runtime(d):
+    make_envs(d)
+    temp = ok(as_(d, "runtimes", "storage.temp_create", purpose="t", session=d.session_id))
+    res = rt(d, "env_spawn", scope=DEV, argv=["-c", "pass"], temp=temp["scope"])
+    e = err(res, "RUNTIME_NOT_BUILT")
+    assert "debox runtimes reset dev" in e.hint
+
+
+def test_env_check_runs_the_self_test(d, monkeypatch):
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+    write_runtime_toml(root() / "runtime.toml", RuntimeDef(source=str(CHECKOUT)))
+    got = ok(rt(d, "env_check", scope=DEV))
+    assert got["ok"] is True and got["failed"] == {} and got["stale"] == {}
+    assert "pyarrow" in got["packages"] and got["python"].startswith("3.12")
+    monkeypatch.setattr(envs, "debox_version", lambda: "9.9.9")
+    res = rt(d, "env_check", scope=DEV)
+    stale = ok(res)
+    assert stale["ok"] is False and stale["stale"]["debox"]["main"] == "9.9.9"
+    assert [w.code for w in res.warnings] == ["RUNTIME_STALE"]
+
+
+def test_env_test_runs_plugin_tests_offline_in_an_overlay(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    got = ok(rt(d, "env_test", scope=DEV, plugin="echo"))
+    assert got["passed"] is True and got["exit_code"] == 0
+    run = uv.last("run")
+    assert {"--offline", "--no-index", "--find-links", "--no-sync"} <= set(run.args)
+    assert run.opt("--with").startswith("pytest==") and run.opt("--project") == str(root())
+    tail = run.args[run.args.index("pytest") - 2 :]
+    assert tail[:3] == ["python", "-m", "pytest"]
+    assert tail[3:5] == ["-m", "not integration"]
+    assert run.args[-1] == str(CHECKOUT / "plugins" / "echo" / "tests")
+    assert run.cwd == CHECKOUT
+    assert any(p.name.startswith("pytest-") for p in (store_root() / "wheels").iterdir())
+    uv.fail["run"] = UvResult(1, "")
+    e = err(rt(d, "env_test", scope=DEV, plugin="echo"), "TESTS_FAILED")
+    assert "echo" in e.message
+    e = err(rt(d, "env_test", scope=DEV, plugin="nope"), "PLUGIN_NOT_INSTALLED")
+    assert "debox runtimes install dev nope" in e.hint
+
+
+def test_checkout_outside_a_checkout_is_hinted(tmp_path):
+    fake = tmp_path / "site-packages" / "debox" / "storage" / "envs.py"
+    fake.parent.mkdir(parents=True)
+    with pytest.raises(DeboxError) as caught:
+        envs.checkout(fake)
+    assert caught.value.code == "NOT_A_CHECKOUT" and "checkout" in caught.value.hint
+    assert envs.checkout() == CHECKOUT

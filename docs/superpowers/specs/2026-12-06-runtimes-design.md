@@ -405,13 +405,13 @@ New storage operations for runtimes. All are hidden, all are callable only with
 
 | Operation | What it does |
 |---|---|
-| `storage.env_fetch(store, features, packages=())` | **The only operation that downloads packages for runtimes.** It resolves the features against the pins (see "Pins") with `uv pip compile --generate-hashes`, and downloads the wheels into the store. That includes the build backend's wheels (hatchling), which offline editable installs need. It ports `debox_kit/runtimes.py`'s wheel fetch. It does not import the toolkit. Operations still reach their own external systems (a database, an API, an SFTP server) from a runtime: that is what they are for. |
-| `storage.env_add(scope, features, packages=())` / `env_remove` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. |
+| `storage.env_fetch(store, features, packages=(), runtime=None)` | **The only operation that downloads packages for runtimes.** It resolves the features against the pins (see "Pins") with `uv pip compile --generate-hashes`, and downloads the wheels into the store. That includes the build backend's wheels (hatchling, and `editables`, which hatchling's editable builds ask for), which offline editable installs need. It ports `debox_kit/runtimes.py`'s wheel fetch. It does not import the toolkit. With `runtime`, `store.toml` lists that runtime as a user of what it fetched. Operations still reach their own external systems (a database, an API, an SFTP server) from a runtime: that is what they are for. |
+| `storage.env_add(scope, features=(), packages=(), expires_after_days=None)` / `env_remove(scope, features=(), packages=())` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. A plugin is one requirement with all its extras, as uv merges them; removing some of its extras rewrites the project and syncs. |
 | `storage.env_sync(scope)` | `uv sync` offline from the store. |
 | `storage.env_reset(scope, dry_run=False)` | Deletes `.venv`, `pyproject.toml` and `uv.lock`, then rebuilds from `runtime.toml`. |
 | `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. |
-| `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`). |
-| `storage.env_spawn(scope, argv)` | Starts a process in the runtime with a clean environment and returns its handle as the in-process value. |
+| `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`), with the lock's pytest in a `uv run --with` overlay, so pytest is never installed in the runtime. |
+| `storage.env_spawn(scope, argv, temp)` | Starts a process in the runtime with a clean environment and returns its handle as the in-process value. `temp` is the call's temp scope, made for the runtimes module in this session. |
 
 - **Where debox comes from.** Runtimes install `debox` and its plugins from the checkout main
   runs from, as editable path installs *(call)*. Code changes reach runtimes without a
@@ -843,6 +843,11 @@ Operations:
 - The exact framing on stdin and stdout (length-prefixed JSON is fine). *Decided:* see "The
   worker: running one ticket", "The channel".
 - How wheels are named and grouped in the store, beyond the flat `--find-links` folder.
+  *Decided:* the wheels keep their own file names. `store.toml` records each wheel's SHA-256,
+  size, whether it belongs to the build backend, and its users: a runtime uses the wheels its
+  `uv.lock` installs plus the build backend's. Each successful `env_add`, `env_remove`,
+  `env_sync` and `env_reset` sets them from the lock; `env_fetch(runtime=...)` adds the
+  runtime to what it fetched for it.
 - The lock that keeps a runtime from changing during a call.
 - Error codes beyond those named here.
 - Which operations of each plugin run in main, following the rule under "What runs where".

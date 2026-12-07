@@ -164,6 +164,27 @@ doctor` (`storage.doctor`) lists it with the fix: close the session that holds i
 debox may not delete it, check the folder's permissions). Sessions don't print about what
 stays; the doctor does.
 
+A runtime is built by storage's environment operations, which only the runtimes module may call
+(anyone else gets `SCOPE_OWNED`; a scope that is not a runtime gets `NOT_A_RUNTIME`):
+`storage.env_fetch`, `env_add`, `env_remove`, `env_sync`, `env_reset` (`--dry-run` lists what
+it would delete), `env_check` (the worker's `--self-test`, compared with main's versions),
+`env_test` (a plugin's tests from the checkout, run in the runtime through a `uv run --with
+pytest` overlay) and `env_spawn` (starts the runtime's Python with a clean environment and
+`TEMP` in the call's temp scope). A runtime's folder holds `runtime.toml` (its whole definition:
+features, packages, expiry, when it was built, Python 3.12, the checkout it came from and each
+plugin's `pyproject.toml` hash), a generated `pyproject.toml` that installs `debox` and its
+plugins as editable path installs from the checkout, `uv.lock` and `.venv/`. Only `env_fetch`
+downloads: it takes the versions from the checkout's `uv.lock` (`uv export --frozen`), resolves
+plain packages within them, adds the build backend (hatchling, editables), and keeps a wheel in
+`runtimes/store/wheels/` only once it matches its hash (`HASH_MISMATCH` keeps none).
+`runtimes/store/store.toml` lists each wheel's hash and the runtimes whose `uv.lock` uses it.
+Everything else installs offline from the store (`--offline --no-index --find-links`), with the
+store's own uv cache. uv's failures say what to do: `ENV_CONFLICT` (features that can't share a
+runtime), `PACKAGES_UNAVAILABLE` (offline or not in the store: `debox runtimes fetch FEATURES`,
+behind a proxy set `HTTPS_PROXY` / `UV_INDEX_URL`), `PATH_TOO_LONG` (Windows: enable long paths
+or use a shorter `DEBOX_HOME`), else `UV_FAILED`. Errors and run history never show a proxy's or
+index's password: uv's output is redacted first.
+
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 
 ```sh
@@ -460,7 +481,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
-| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/` |
+| `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (`envs.py`, uv through `uv.py`, the package store's wheels in `wheels.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |
 | `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |
