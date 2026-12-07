@@ -726,7 +726,8 @@ fake `vault` and a fake `storage` module).
 
 **Files:**
 - Create:
-  - `src/debox/storage/envs.py`;
+  - `src/debox/storage/envs.py` (the operations) and `src/debox/storage/envdef.py` (a
+    runtime's definition: `runtime.toml`, features, the generated `pyproject.toml`);
   - `src/debox/storage/uv.py` (`UvRunner`, `SubprocessUv`);
   - `src/debox/storage/wheels.py`, which ports the wheel fetch from
     `toolkit/src/debox_kit/runtimes.py` and does not import the toolkit.
@@ -738,33 +739,45 @@ fake `vault` and a fake `storage` module).
 - **Produces:**
   - **`UvRunner` protocol:**
     `run(args: Sequence[str], *, cwd: Path, env: Mapping[str, str]) -> UvResult(code: int,
-    stderr_tail: str)`. Storage's config may inject one; tests inject `FakeUv`.
+    stderr_tail: str, stdout_tail: str | None)`. `stdout_tail` is None when a terminal showed
+    the program's output, else its end. Storage's config may inject one; tests inject `FakeUv`.
   - **`runtime.toml`:** `features`, `packages`, `expires_after_days`, `built_at`,
     `python = "3.12"`, `source` (the checkout path) and `plugin_hashes` (the SHA-256 of each
     installed plugin's `pyproject.toml`).
     - `read_runtime_toml(path) -> RuntimeDef` and `write_runtime_toml(path, RuntimeDef)`.
-  - **The operations** (all hidden; `caller == "runtimes"` only, otherwise `SCOPE_OWNED`;
-    each refuses a non-runtime scope with `NOT_A_RUNTIME`):
-    - **`storage.env_fetch(store, features, packages=())`:**
+  - **The operations** (all hidden; `caller == "runtimes"` only, otherwise `SCOPE_OWNED`,
+    except that storage's own operations call `env_fetch` as a child run; each refuses a
+    non-runtime scope with `NOT_A_RUNTIME`):
+    - **`storage.env_fetch(store, features, packages=(), runtime=None, refresh=False)`:**
       - exports pinned requirements with hashes for the features from the workspace lock
         (`uv export --frozen`);
+      - resolves from the store first; `refresh=True` asks the index first (newer releases of
+        packages without an exact `==` version), which `env_reset` and an `env_add` of such a
+        package set;
       - downloads the missing wheels into `wheels/`, checking each hash;
-      - includes the build backend (hatchling);
-      - records the users in `store.toml`.
-    - **`storage.env_add(scope, features, packages=())` and `env_remove`:**
+      - includes the build backend (hatchling, editables);
+      - records the users in `store.toml` (`runtime`, when given) and reports the build
+        backend's wheels it needed (`build_wheels`).
+    - **`storage.env_add(scope, features=(), packages=(), expires_after_days=None)` and
+      `env_remove(scope, features=(), packages=())`:**
       - update `runtime.toml` and the generated `pyproject.toml` (debox and plugins as
         editable path installs from the checkout);
       - `env_add` fetches what's missing first, as a child call;
+      - `env_add` refuses `expires_after_days` below 1 (`INVALID_PARAMS`);
       - run `uv add` or `uv remove` with `--offline --no-index --find-links <store>/wheels`;
       - set `UV_CACHE_DIR=<store>/.uv-cache`.
-    - **`storage.env_sync(scope)`, `storage.env_reset(scope, dry_run=False)`** (keeps only
-      `runtime.toml`, then rebuilds), **`storage.env_check(scope)`** (the worker's
-      `--self-test`), **`storage.env_test(scope, plugin)`** (`pytest -m "not integration"`
-      on the plugin's tests from the checkout).
-    - **`storage.env_spawn(scope, argv) -> value: subprocess.Popen`:**
-      - starts the venv's Python with stdin and stdout as pipes;
+    - **`storage.env_sync(scope)`, `storage.env_reset(scope, dry_run=False)`** (checks and
+      fetches first, then keeps only `runtime.toml` and rebuilds), **`storage.env_check(scope)`**
+      (the worker's `--self-test`), **`storage.env_test(scope, plugin)`** (`pytest -m "not
+      integration"` on the plugin's tests from the checkout).
+    - **`storage.env_spawn(scope, argv, temp) -> value: subprocess.Popen`:**
+      - `temp` is the call's temp scope (`storage.temp_create` for the runtimes module, this
+        session);
+      - starts the venv's Python isolated (`-I`) with `argv`, stdin and stdout as pipes;
       - environment: the `ENV_ALLOW` names from `storage/configs.py`, plus
-        `TEMP`/`TMP`/`TMPDIR` set to the call's temp scope, and no `DEBOX_*`.
+        `TEMP`/`TMP`/`TMPDIR` set to the call's temp scope, and no `DEBOX_*`;
+      - a vanished temp folder gives `TEMP_SCOPE_GONE`, a Python that can't start
+        `SPAWN_FAILED`.
   - **Mapped failures:**
     - a resolution conflict gives `ENV_CONFLICT`, naming the features;
     - no network or a missing wheel gives `PACKAGES_UNAVAILABLE`, with the hint
@@ -786,6 +799,11 @@ fake `vault` and a fake `storage` module).
   - `test_runtime_toml_round_trip`.
 - [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Add storage environment operations for runtimes`.
+- [x] Review fixes (review of 66ea0bd): store-first resolution with `refresh`, `-I` for the
+  runtime's Python, `expires_after_days` of 1 or more, wheel names that can't hold a path,
+  build-wheel users from the runtime's own fetch, recorded hashes checked, `env_reset`
+  fetches before it deletes, `TEMP_SCOPE_GONE`, `TESTS_FAILED` names where the output is,
+  `envdef.py` split out, and tests for the untested failure paths.
 - [ ] Step 6: Open **PR 4.4b** (Task 13).
 
 ### PR 4.5: the `runtimes` module
@@ -871,7 +889,8 @@ that runs `TicketRun` on a thread over OS pipes.
        - `env_reset` when an expired `default` or pipeline runtime is used, or when
          `runtime.toml`'s `source` is another checkout;
        - `env_sync` when the debox version or a plugin hash differs;
-    4. `env_spawn([-m, debox.worker])`, send the ticket, receive;
+    4. `env_spawn(scope, argv=[-m, debox.worker], temp=<the temp scope from step 1>)`, send
+       the ticket, receive;
     5. `apply_result`;
     6. read the value with `weakref.finalize(value, temp_discard)`.
 
