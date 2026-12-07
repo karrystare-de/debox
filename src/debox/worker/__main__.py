@@ -35,7 +35,7 @@ import sys
 from collections.abc import Iterator, Sequence
 from importlib import metadata
 from pathlib import Path
-from typing import IO, Any
+from typing import IO
 
 from debox.contracts import (
     BatchMessage,
@@ -58,7 +58,8 @@ from debox.runtime.channel import (
 )
 from debox.runtime.dispatcher import unexpected
 from debox.runtime.planner import debox_version
-from debox.runtime.values import read_value, value_path, write_value
+from debox.runtime.ticketrun import fail_result
+from debox.runtime.values import read_value_in, write_value
 
 EXIT_OK = 0
 EXIT_NOT_SENT = 1  # the result could not be sent: main sees RUNTIME_CRASHED
@@ -213,7 +214,7 @@ def _run(ticket: Ticket, channel_in: IO[bytes], channel_out: IO[bytes]) -> Runti
     cursor = _opens_cursor(ticket, specs)
     if not cursor:  # a cursor reads its requests from it
         channel_in.close()
-    run = TicketRun(ticket, specs, _value_in(ticket))
+    run = TicketRun(ticket, specs, read_value_in(ticket))
     if cursor:
         return _serve_cursor(run, channel_in, channel_out)
     result = run.result()
@@ -222,7 +223,7 @@ def _run(ticket: Ticket, channel_in: IO[bytes], channel_out: IO[bytes]) -> Runti
     try:
         name = write_value(run.value, Path(ticket.temp))
     except DeboxError as exc:  # the call ran: its effects and child runs still go back
-        return _failed(result, Issue.from_error(exc))
+        return fail_result(result, Issue.from_error(exc))
     return dataclasses.replace(result, value_file=name)
 
 
@@ -237,13 +238,13 @@ def _serve_cursor(run: TicketRun, channel_in: IO[bytes], channel_out: IO[bytes])
             try:
                 _send_batch(run, message, Path(run.ticket.temp), channel_out)
             except DeboxError as exc:  # too large, or its value did not write
-                return _failed(run.close(), Issue.from_error(exc))
+                return fail_result(run.close(), Issue.from_error(exc))
             if message.done:
                 break
             try:
                 request = _next_request(channel_in, run.ticket.runtime)
             except DeboxError as exc:  # bytes that are not a request: nothing more is served
-                return _failed(run.close(), Issue.from_error(exc))
+                return fail_result(run.close(), Issue.from_error(exc))
             if request is None or request.close:
                 break
             message = run.batch(request.size)  # a request grants nothing: its size only
@@ -368,20 +369,6 @@ def _broken(name: str, ticket: Ticket, why: str) -> DeboxError:
 def _opens_cursor(ticket: Ticket, specs: Sequence[ModuleSpec]) -> bool:
     handler = next((h for s in specs for h in s.handlers if h.name == ticket.operation), None)
     return handler is not None and opens_cursor(handler)
-
-
-def _value_in(ticket: Ticket) -> Any:
-    """The call's input value: a file main wrote into the ticket's temp folder."""
-    if ticket.value_in is None:
-        return None
-    return read_value(value_path(Path(ticket.temp), ticket.value_in))
-
-
-def _failed(result: RuntimeResult, issue: Issue) -> RuntimeResult:
-    outcome = dict(result.outcome)
-    outcome["status"] = Status.FAILED.value
-    outcome["errors"] = [*outcome["errors"], issue.to_dict()]
-    return dataclasses.replace(result, outcome=outcome)
 
 
 def _refusal(raw: bytes, issue: Issue) -> RuntimeResult | None:

@@ -249,7 +249,7 @@ under "Storage". In short:
 - **`planner.download_targets(params, classification=...)`:** checks that the scope
   exists (`ask storage.show`) and that the filled `to_dir` is a folder a grant can match, then
   `defer("storage.write_file", scope=to_scope, path=to_dir, path_under=to_dir,
-  overwrite=if_exists == "overwrite", classification=<the source's level>,
+  if_exists=if_exists, classification=<the source's level>,
   allow_classification=...)`. It returns the filled `to_dir`. `{date}` and `{time}` take the
   plan's time (`planner.planned_at`; a test patches `planner._local_now`). In the
   runtime, `planned_dir(params, request)` fills `to_dir` with the plan's run id and time
@@ -258,8 +258,8 @@ under "Storage". In short:
   fills `to_name` the same way, and `planned_path(params, request, source_name)` joins them
   into the `storage.write_file` path (just the name when `to_dir` is empty). All raise
   `NOT_PLANNED` outside a planned call. The
-  run-time `storage.write_file` repeats `overwrite`, `classification` and
-  `allow_classification` exactly; only `path` and `from_file` differ, per file.
+  run-time `storage.write_file` repeats `if_exists`, `classification` and
+  `allow_classification` exactly; only `path` and `staged` (or `from_file`) differ, per file.
 - **`planner.stage(path)`:** copy an outside file into the call's temp scope before the call.
 - **Classification.** A fetch sets `Outcome.classification` from the profile (part of the
   `vault.resolve` answer), or from the scope or the lake for internal reads. A file copied in

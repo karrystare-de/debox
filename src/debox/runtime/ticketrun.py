@@ -272,7 +272,7 @@ class TicketRun:
                 f"{request.operation} was deferred with an in-process value, which main "
                 "cannot receive",
                 "Write the data into the call's temp folder (context.tenant.temp) and pass "
-                "its path as `from_file` instead of a value.",
+                "its path as `staged` (or `from_file`) instead of a value.",
             )
         grant = self._grants.use(call.module, call.operation, call.params)
         params = {**call.params, **grant.ids}  # allocated params carry main's ids
@@ -296,6 +296,15 @@ class TicketRun:
                 t.run_id, t.operation, Status.FAILED, errors=(Issue.from_error(exc),)
             )
         return dispatcher.dispatch(t.operation, self._value_in, **params)
+
+
+def fail_result(result: RuntimeResult, issue: Issue) -> RuntimeResult:
+    """The envelope with its call failed by `issue` (its value could not be sent back); its
+    effects and child runs still go back, so main applies and records them."""
+    outcome = dict(result.outcome)
+    outcome["status"] = Status.FAILED.value
+    outcome["errors"] = [*outcome["errors"], issue.to_dict()]
+    return dataclasses.replace(result, outcome=outcome)
 
 
 def _closed(ticket: Ticket) -> DeboxError:

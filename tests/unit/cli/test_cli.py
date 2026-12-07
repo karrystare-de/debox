@@ -300,33 +300,6 @@ def test_plain_cells_escape_control_characters():
     assert cell("a\nb\x1b[31mc") == "a\\nb\\x1b[31mc"
 
 
-def test_doctor_summarizes_checks(dummy, acme, capsys):
-    code, out, _ = run(capsys, "doctor")
-    assert code == 0
-    assert "echo.doctor" in out and "ECHO_STALE: echo cache is stale" in out
-    assert "hint: Run: echo fix" in out
-
-
-def test_doctor_without_checks(capsys, monkeypatch):
-    from debox import modules
-
-    monkeypatch.setattr(modules, "MODULES", (modules.TENANTS,))
-    code, out, _ = run(capsys, "doctor")
-    assert code == 0 and "no checks yet" in out
-
-
-def test_doctor_without_tenant_says_how_to_make_one(capsys):
-    code, out, _ = run(capsys, "doctor")  # a fresh install: checks that need a tenant skip
-    assert code == 0 and "runs.doctor: skipped" in out and "debox tenant create" in out
-    assert "artifacts.doctor: skipped" in out and "2 skipped" in out
-    code, out, _ = run(capsys, "--json", "doctor")
-    docs = json.loads(out)["doctors"]
-    assert code == 0 and len(docs) == 2
-    for res in docs:
-        assert res["status"] == "success"
-        assert res["warnings"][0]["code"] == "SKIPPED_NO_TENANT"
-
-
 def test_cli_builds_one_session(dummy, acme, monkeypatch, capsys):
     from debox.runtime import Dispatcher
 
@@ -565,3 +538,16 @@ def test_csv_block_with_a_json_list_from_the_cli(file_plugin, capsys):
     )
     assert code == 0, out + err
     assert json.loads(out)["report"]["options"]["null_values"] == ["", "NA"]
+
+
+@pytest.mark.parametrize("op", ["write-file", "write-parquet", "write_file"])
+def test_renamed_flag_points_at_its_replacement(capsys, acme, op):
+    code, _, err = run(capsys, "storage", op, "work", "a.csv", "--overwrite")
+    assert code == 2 and "Did you mean `--if-exists overwrite`?" in err
+    assert "--version" not in err
+
+
+def test_overwrite_stays_valid_where_it_still_exists(capsys, acme):
+    # copy_in still takes --overwrite: no renamed-flag hint, the flag is simply accepted
+    code, _, err = run(capsys, "storage", "copy-in", "work", "--overwrite")
+    assert "Did you mean" not in err and "unrecognized" not in err

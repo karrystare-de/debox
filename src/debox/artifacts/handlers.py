@@ -135,7 +135,8 @@ def live_scopes(context: Any) -> list[dict[str, Any]]:
     """Storage's scopes (child dispatch), or none when storage is not registered."""
     if not any(o.name == "storage.list" for o in context.dispatcher.operations()):
         return []
-    return context.dispatch("storage.list").report["scopes"]
+    scopes = context.dispatch("storage.list").report["scopes"]
+    return [s for s in scopes if s["kind"] in SCOPE_TYPES]  # runtime, store, temp: none here
 
 
 def _owned(row: dict[str, Any], caller: str | None) -> None:

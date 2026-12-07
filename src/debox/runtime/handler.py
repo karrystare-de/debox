@@ -149,6 +149,8 @@ class Handler(ABC):
     runs_in: ClassVar[RunsIn] = "main"
     needs_tenant: ClassVar[bool] = True  # False only for tenant commands
     hidden: ClassVar[bool] = False  # module-only: left out of the CLI, completion and facades
+    # True: only a child dispatch (or the session itself) runs it; top level gets CHILD_ONLY
+    child_only: ClassVar[bool] = False
     takes_value: ClassVar[bool] = False  # facades add `value=None` (in-process data)
     # True: `Session.run` returns the in-process value (an Arrow table, a Cursor), not Rows/Item
     returns_value: ClassVar[bool] = False

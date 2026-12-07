@@ -23,6 +23,10 @@
   top-level dispatch, `next_batch`, `close_cursor` or `close()`, never inside the GC.
 - `close()` closes open cursors (their effects are applied and their runs finished), then the
   executor, then shuts down every handler whose init ran, newest first.
+- A `child_only` operation (storage's temp scopes) runs only as a child dispatch, or for the
+  session itself through `session_call`; a top-level call is refused with CHILD_ONLY.
+- `in_call()` says whether any Dispatcher is running a call on this thread: a finalizer that
+  would dispatch (a released value's temp scope) waits for a safe point while it is true.
 """
 
 from __future__ import annotations
@@ -64,6 +68,15 @@ log = logging.getLogger("debox.dispatcher")
 MAX_DEPTH = 8  # child dispatch nesting; deeper means a cycle
 SAFETY_TIERS = ("S0", "S1", "S2")
 RUNS_IN = ("main", "runtime")
+SESSION_CALLER = "session"  # the caller of what a session runs for itself (its temp sweep)
+# calls running on this thread, in any Dispatcher: a finalizer can run in the middle of one
+# (even inside a catalog transaction), so it must not dispatch while this is above zero
+_IN_CALL: ContextVar[int] = ContextVar("debox-in-call", default=0)
+
+
+def in_call() -> bool:
+    """Whether a Dispatcher is running a call (or a cursor step) on this thread."""
+    return _IN_CALL.get() > 0
 
 
 class RunStore(Protocol):
@@ -154,6 +167,15 @@ def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxEr
     return DeboxError(category, code, message, hint)
 
 
+def _child_only(cls: type[Handler]) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "CHILD_ONLY",
+        f"{cls.name} is run by debox itself when it needs to, not called directly",
+        f"Nothing to do here. See what you can run: debox {cls.module} --help",
+    )
+
+
 def _no_executor(cls: type[Handler] | None) -> DeboxError:
     what = f"{cls.name} runs" if cls else "this operation runs"
     return _err(
@@ -196,6 +218,14 @@ class Dispatcher:
 
     def register(self, spec: ModuleSpec) -> None:
         with self._lock:
+            if spec.name == SESSION_CALLER:  # a module by that name could act as the session
+                raise _err(
+                    ErrorCategory.INTERNAL,
+                    "MODULE_NAME_RESERVED",
+                    f"no module may be named {SESSION_CALLER!r}",
+                    f"`{SESSION_CALLER}` is the caller of what a session runs for itself "
+                    "(its temp sweep); give the module another name.",
+                )
             if spec.name in self._specs:
                 raise _err(
                     ErrorCategory.INTERNAL,
@@ -326,6 +356,22 @@ class Dispatcher:
             self._drain()
         return self._dispatch(operation, value, None, None, from_cli, raw)
 
+    def session_call(self, operation: str, /, **raw: Any) -> DispatchResult:
+        """Run a child-only operation for the session itself (its temp sweep), with the
+        caller `session`. Anything else is refused: call `dispatch` for it. Never raises."""
+        cls = self._ops.get(operation)
+        if cls is not None and not cls.child_only:
+            err = _err(
+                ErrorCategory.INTERNAL,
+                "NOT_CHILD_ONLY",
+                f"{operation} is not a child-only operation",
+                "session_call runs child-only operations only; run it with dispatch().",
+            )
+            return DispatchResult(
+                new_id(), operation, Status.FAILED, errors=(Issue.from_error(err),)
+            )
+        return self._child(SESSION_CALLER, operation, None, raw)
+
     def _dispatch(
         self,
         operation: str,
@@ -345,6 +391,8 @@ class Dispatcher:
                 caller = self._grants.caller  # as main called it: parsed and seen the same
             elif self._grants is not None:
                 self._granted(cls, caller, operation, None)  # before params: a clearer refusal
+            if cls.child_only and caller is None:
+                raise _child_only(cls)
             params = parse(cls.params_cls, raw, from_cli=from_cli, caller=caller)
             if self._grants is not None and not ticket_call:
                 self._granted(cls, caller, operation, params)
@@ -367,6 +415,7 @@ class Dispatcher:
                 params=sanitize(params),
             )
         token = self._runs.set((*runs, run_id))
+        calling = _IN_CALL.set(_IN_CALL.get() + 1)
         try:
             try:
                 outcome = self._run(cls, request)
@@ -395,6 +444,7 @@ class Dispatcher:
                 self._record("cancelled", run_id, type(exc).__name__)
             raise
         finally:
+            _IN_CALL.reset(calling)
             self._runs.reset(token)
 
     def _child(
@@ -639,6 +689,7 @@ class Dispatcher:
                 cursor.run_id, cursor.operation, Status.FAILED, errors=(Issue.from_error(err),)
             )
         token = self._runs.set((cursor.run_id,))  # effects are recorded under the cursor's run
+        calling = _IN_CALL.set(_IN_CALL.get() + 1)
         try:
             outcome = self._executor_step(cursor, cursor_id, size, close)
         except BaseException as exc:  # Ctrl-C: the executor abandoned the cursor
@@ -648,6 +699,7 @@ class Dispatcher:
                 self._record("cancelled", cursor.run_id, type(exc).__name__)
             raise
         finally:
+            _IN_CALL.reset(calling)
             self._runs.reset(token)
         result = _result(cursor.run_id, cursor.operation, _cursor_outcome(outcome, cursor_id))
         if not close:
@@ -678,6 +730,11 @@ class Dispatcher:
             return Outcome(
                 Status.FAILED, errors=(unexpected(exc, cursor.operation, cursor.run_id),)
             )
+
+    def close_cursors(self) -> list[Issue]:
+        """Close every open cursor now (a session closing: their temp scopes can go after
+        this); what their closes reported. `close()` does this too."""
+        return self._close_cursors()
 
     def _close_cursors(self) -> list[Issue]:
         """Close every cursor still open (closing the dispatcher), released ones first; what

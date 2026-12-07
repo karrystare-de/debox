@@ -638,14 +638,14 @@ fake `vault` and a fake `storage` module).
     scope that is not a project.
   - `ListParams.kind` gains `runtime`, `store` and `temp`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_top_level_create_runtime_refused_with_hint`.
   - `test_runtimes_creates_runtime_and_store`.
   - `test_user_write_into_runtime_refused_env_managed`.
   - `test_project_ops_refuse_runtime`.
   - `test_list_and_show_runtime`.
   - `test_only_runtimes_trashes_runtime`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Add runtime, store and temp scope kinds`.
 
 ### Task 11: Temp scopes, the session sweep, `storage.doctor` and `debox doctor`
@@ -679,7 +679,7 @@ fake `vault` and a fake `storage` module).
   - **`debox doctor`:** runs every registered `<module>.doctor` operation, prints one summary
     with fixes, and exits 5 when anything is found.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_temp_create_layout_and_row`.
   - `test_temp_create_refused_top_level`.
   - `test_discard_on_value_release`: the inline executor's value is dropped, then
@@ -691,7 +691,7 @@ fake `vault` and a fake `storage` module).
   - `test_session_sweeps_on_open_and_close`.
   - `test_doctor_lists_failed_discards`.
   - `test_debox_doctor_aggregates`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage tests/unit/cli
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage tests/unit/cli
   tests/unit/runtime -q`, then commit `Add temp scopes, the session sweep and debox doctor`.
 
 ### Task 12: `storage.write_file` takes staged files, plus `if_exists`
@@ -710,15 +710,17 @@ fake `vault` and a fake `storage` module).
   - **On Windows and macOS,** an existing name that differs only in case counts as existing.
   - **`if_exists="fail"`** gives `FILE_EXISTS`, naming the file.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_staged_file_moved_into_place`.
   - `test_staged_outside_temp_refused`.
   - `test_if_exists_fail_names_file`.
   - `test_if_exists_skip_reports_skipped`.
   - `test_case_collision_counts_as_exists` (case-insensitive file systems only).
   - `test_report_has_size_and_sha256`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Let storage.write_file move staged files and choose if_exists`.
+- [x] Step 6: Open **PR 4.4** (Tasks 10–12). Task 13 is large enough for its own review, so it
+  ships as **PR 4.4b**.
 
 ### Task 13: Environment operations
 
@@ -784,7 +786,7 @@ fake `vault` and a fake `storage` module).
   - `test_runtime_toml_round_trip`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
   `Add storage environment operations for runtimes`.
-- [ ] Step 6: Open **PR 4.4**.
+- [ ] Step 6: Open **PR 4.4b** (Task 13).
 
 ### PR 4.5: the `runtimes` module
 
@@ -926,7 +928,8 @@ that runs `TicketRun` on a thread over OS pipes.
     ones, `auto-*` runtimes unused for `keep_unused_days`, pipeline runtimes whose
     `made_for` artifact is gone (`artifacts.get`), and store wheels no runtime uses.
   - `runtimes.doctor`: stale, broken or expired runtimes, unpinned packages, store size,
-    unused runtimes and failed temp discards, each with its fix.
+    unused runtimes, each with its fix. (Failed temp discards are `storage.doctor`'s; `debox
+    doctor` would print them twice.)
   - **QoL:** runtime names complete (`complete="runtime"`) and `@last` works.
   - **The end-to-end test:**
     - `runtimes.fetch echo` (the only network step);

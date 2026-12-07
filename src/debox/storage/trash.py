@@ -7,7 +7,6 @@ still findable; gc renames a slot to `<id>.deleting` before removing anything.""
 from __future__ import annotations
 
 import difflib
-import errno
 import json
 import os
 import posixpath
@@ -26,6 +25,8 @@ from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage import projects
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
+    ENV_KINDS,
+    ENV_OWNER,
     LAKE_OWNER,
     LEVELS,
     Cat,
@@ -44,16 +45,21 @@ from debox.storage.scopes import (
     _write_lake_toml,
     busy_error,
     check_classification,
+    check_env_managed,
+    check_kind_allowed,
     check_not_owned,
+    check_not_temp,
     check_reserved,
     check_scope,
     deepest_scope,
     folder,
     get,
+    move_error,
     owned_by,
     owned_error,
     resolve,
     scope_level,
+    temp_managed,
     try_lock,
 )
 
@@ -82,15 +88,7 @@ def _move(src: Path, dst: Path, label: str) -> None:
     try:
         os.rename(src, dst)
     except OSError as exc:
-        if exc.errno == errno.EXDEV:
-            raise _err(
-                ErrorCategory.RESOURCE,
-                "MOVE_ACROSS_DEVICES",
-                f"{label} is on another disk than the tenant's trash",
-                "The tenant's files/ and temp/ must be on one disk: move the folder (or "
-                "mount) back onto it, or copy the data out by hand.",
-            ) from exc
-        raise busy_error(exc, label) or exc from exc
+        raise move_error(exc, label, "the tenant's trash") or exc from exc
 
 
 def _locate(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:
@@ -140,9 +138,33 @@ def _invalid(message: str, hint: str) -> DeboxError:
     return _err(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
 
-def _whole(cat: Cat, files: Path, scope: str) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+def _owned_whole(row: dict[str, Any]) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "SCOPE_OWNED",
+        f"{row['name']} belongs to the {row['owner']} module",
+        "Module scopes are managed by their module; trash files inside it with that "
+        f"module's operations (debox {row['owner']} --help).",
+    )
+
+
+def _whole(
+    cat: Cat, files: Path, scope: str, caller: str | None
+) -> tuple[Path, dict[str, Any], dict[str, Any]]:
     rows = _subtree(cat, scope)
-    owned = [r for r in rows if r["owner"] and r["kind"] != "lake"]
+    for r in rows[:1]:  # the scope asked for: its own ownership is the clearest answer
+        if r["owner"] and r["kind"] not in ("lake", *ENV_KINDS):
+            raise _owned_whole(r)
+    for r in rows:
+        if r["kind"] in ENV_KINDS:
+            check_env_managed(cat, r["name"], "trashing", allowed=caller == ENV_OWNER)
+    owned = [
+        r
+        for r in rows
+        if r["owner"]
+        and r["kind"] != "lake"
+        and not (r["kind"] in ENV_KINDS and r["owner"] == caller)
+    ]
     if owned:
         raise _err(
             ErrorCategory.PERMISSION,
@@ -208,12 +230,12 @@ def trash(
     force: bool = False,
     caller: str | None = None,
 ) -> dict[str, Any]:
-    get(cat, scope)
+    check_not_temp(get(cat, scope), "trashing")
     snapshot = None
     if rel is None:
         if lake_table:
             raise _invalid("lake_table needs the table's path", "Pass path=TABLE.")
-        src, snapshot, report = _whole(cat, files, scope)
+        src, snapshot, report = _whole(cat, files, scope, caller)
         level = max(snapshot["levels"].values(), key=LEVELS.index)  # strictest inside
         if report.get("unsaved") and not force and not dry_run:
             message, hint = projects.describe_work(report["unsaved"])
@@ -254,6 +276,7 @@ def trash(
                     row, "Only the dataset module drops tables; run: debox dataset drop."
                 )
         else:
+            check_env_managed(cat, name, "trashing", allowed=caller == ENV_OWNER)
             _check_owner(cat, name, caller, "trash")
         if not _there(src):
             raise _not_found(src, rel)
@@ -390,7 +413,7 @@ def _conflict(tid: str, what: str, free: list[str]) -> DeboxError:
 
 
 def _gone(cat: Cat, tid: str, scope: str, code: str, what: str, kind: str | None) -> DeboxError:
-    sql = "SELECT name FROM scopes" + (" WHERE kind = ?" if kind else "")
+    sql = "SELECT name FROM scopes WHERE " + ("kind = ?" if kind else "kind != 'temp'")
     names = [r["name"] for r in cat.rows(sql, (kind,) if kind else ())]
     near = difflib.get_close_matches(scope, names, n=1)
     return _err(
@@ -495,7 +518,7 @@ def _moved_back(dst: Path, data: Path, made: list[Path]) -> None:
 def _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved) -> dict[str, Any]:
     old = item["scope"]
     if to is not None:
-        get(cat, to)
+        check_not_temp(get(cat, to), "restoring into it")
     parent = old.rpartition("/")[0] if to is None else to
     new = f"{parent}/{as_ or old.rpartition('/')[2]}".lstrip("/")
     check_scope(new)
@@ -509,6 +532,16 @@ def _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved) -> 
     if snap.get("had_folder", True) and not data.is_dir():
         raise _no_data(item["id"])
     rows = [{**r, "name": new + r["name"][len(old) :]} for r in snap["scopes"]]
+    for r in rows:
+        if r["kind"] in ENV_KINDS and caller != ENV_OWNER:
+            raise _err(
+                ErrorCategory.PERMISSION,
+                "KIND_RESERVED",
+                f"{item['id']} holds the {r['kind']} {old}; only the {ENV_OWNER} module "
+                "restores environments",
+                "Make a new one with: debox runtimes create NAME",
+            )
+        check_kind_allowed(r["kind"], r["name"], caller)
     notes = []
     for r in rows:
         alias = r["alias"]
@@ -577,12 +610,15 @@ def _restore_path(cat, tenant, files, item, data, as_, to, allow, caller) -> dic
             raise _gone(cat, tid, scope, "LAKE_NOT_FOUND", "lake", "lake")
     if row is None:
         raise _gone(cat, tid, scope, "SCOPE_NOT_FOUND", "scope", None)
+    if row["kind"] == "temp":
+        raise temp_managed(scope, "restoring into it")
     if not _there(data):
         raise _no_data(tid)
     if as_:
         rel = f"{rel.rpartition('/')[0]}/{as_}".lstrip("/")
     target, name = _locate(tenant, files, scope, rel)
     if not item["lake_table"]:
+        check_env_managed(cat, name, "restoring a file")
         _check_owner(cat, name, caller, "restore")
     if _there(target):
         stem, suffix = target.stem, target.suffix

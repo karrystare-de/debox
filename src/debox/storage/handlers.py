@@ -5,7 +5,9 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import os
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -18,8 +20,9 @@ from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
-from debox.runtime import Handler, Outcome, Request
-from debox.storage import projects, reading, scopes, trash
+from debox.runtime import SESSION_CALLER, Handler, Outcome, Request
+from debox.runtime.files import IfExists
+from debox.storage import projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 
@@ -29,7 +32,7 @@ _PATH = {
     "positional": True,
     "complete": "scope_path",
 }
-Kind = Literal["folder", "lake", "project"]
+Kind = Literal["folder", "lake", "project", "runtime", "store", "temp"]
 Status = Literal["open", "done", "archived"]
 
 
@@ -59,7 +62,7 @@ class CreateParams(Params):
 
 @dataclass(frozen=True, kw_only=True)
 class ListParams(Params):
-    kind: Literal["folder", "lake", "project", "module"] | None = field(
+    kind: Literal["folder", "lake", "project", "module", "runtime", "store", "temp"] | None = field(
         default=None, metadata={"help": "Only this kind."}
     )
     status: Status | None = field(default=None, metadata={"help": "Only this status."})
@@ -133,7 +136,10 @@ class MkdirParams(Params):
 class WriteParams(Params):
     scope: str = field(metadata=_SCOPE)
     path: str = field(metadata=_PATH)
-    overwrite: bool = field(default=False, metadata={"help": "Replace an existing file."})
+    if_exists: IfExists = field(
+        default="fail",
+        metadata={"help": "What to do with a file that exists: fail, overwrite or skip."},
+    )
     allow_classification: Classification | None = field(
         default=None, metadata={"help": "Write data up to this level into a laxer scope, once."}
     )
@@ -146,6 +152,13 @@ class WriteParams(Params):
 class WriteFileParams(WriteParams):
     from_file: str | None = field(
         default=None, metadata={"help": "Local file whose bytes to write (CLI input)."}
+    )
+    staged: str | None = field(
+        default=None,
+        metadata={
+            "help": "A file in a temp scope, moved into place (a runtime call's output).",
+            "internal": True,
+        },
     )
 
 
@@ -253,6 +266,20 @@ class CopyInParams(Params):
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class TempCreateParams(Params):
+    purpose: str = field(metadata={"help": "What the call is, e.g. `echo.say run <run id>`."})
+    session: str = field(metadata={"help": "The calling session's id (Dispatcher.session_id)."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class TempSweepParams(Params):
+    session: str = field(metadata={"help": "The sweeping session's id (Dispatcher.session_id)."})
+    closing: bool = field(
+        default=False, metadata={"help": "The session is closing: its own temp scopes go too."}
+    )
+
+
 class _Storage(Handler):
     module = "storage"
     params_cls = ScopeParams
@@ -301,6 +328,8 @@ class _Storage(Handler):
             raise
 
     def register(self, cat: StorageCatalog, row: dict[str, Any], done: list[str]) -> None:
+        if row["kind"] not in ARTIFACT_TYPES:
+            return
         op, params = _registration(row)
         try:
             res = self.context.dispatch(op, **params)
@@ -350,6 +379,11 @@ class _Storage(Handler):
             (name, len(name) + 1, name + "/"),
         )
 
+    @staticmethod
+    def registered(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The scopes that have an artifact (runtime, store and temp scopes have none here)."""
+        return [x for x in rows if x["kind"] in ARTIFACT_TYPES]
+
     def ancestors(self, cat: StorageCatalog, name: str) -> list[tuple[str, dict[str, Any]]]:
         """Registration of each parent scope (idempotent: they may exist already)."""
         parts = name.split("/")[:-1]
@@ -389,7 +423,7 @@ class Create(_Storage):
                 reserved=self.reserved(),
                 register=register,
             )
-        if register:
+        if register and p.kind in ARTIFACT_TYPES:
             report["artifact_id"] = scopes.get(cat, p.scope)["id"]
         return report
 
@@ -401,7 +435,8 @@ class Show(_Storage):
     safety_tier = "S0"
 
     def run(self, cat, files, p, r):
-        report = scopes.show(cat, files, p.scope)
+        root = scopes.root_of(self.context.tenant, files, scopes.get(cat, p.scope))
+        report = scopes.show(cat, root, p.scope)
         if report["kind"] == "project":
             report.update(projects.show(cat, scopes.folder(files, p.scope), p.scope))
         return report
@@ -447,7 +482,7 @@ class Mark(_Storage):
                 "Pass --status, --alias, --classification or --purpose.",
             )
         report = scopes.mark(cat, files, p.scope, changes, caller=r.caller)
-        if self.registry():
+        if self.registry() and report["kind"] in ARTIFACT_TYPES:
             steps = []
             if "classification" in changes:
                 level = {"id": report["id"], "level": report["classification"]}
@@ -491,11 +526,11 @@ class Rename(_Storage):
         """The moved scopes' artifacts take the new names; new parents are registered."""
         if report.get("dry_run") or not self.registry():
             return report
-        rows = self.subtree(cat, report["to"])
+        rows = self.registered(self.subtree(cat, report["to"]))
         steps = self.ancestors(cat, report["to"])
         steps += [("artifacts.rename", {"id": x["id"], "name": x["name"]}) for x in rows]
         self.sync(report, steps)
-        return {**report, "artifact_id": rows[0]["id"]}
+        return {**report, **({"artifact_id": rows[0]["id"]} if rows else {})}
 
 
 class Move(Rename):
@@ -555,8 +590,8 @@ class ResolvePath(_Storage):
         if p.write:
             path, _ = scopes.gate(cat, t, files, p.scope, p.relative, r.caller, write_path=True)
         else:
-            scopes.get(cat, p.scope)
-            path, _ = scopes.resolve(t, files, p.scope, p.relative)
+            root = scopes.root_of(t, files, scopes.get(cat, p.scope))
+            path, _ = scopes.resolve(t, root, p.scope, p.relative)
         return {"path": str(path)}
 
 
@@ -586,9 +621,10 @@ class Mkdir(_Storage):
 
 class _Write(_Storage):
     takes_value = True
+    hashes = False  # whether the report carries the sha256 of the file
 
     def run(self, cat, files, p, r):
-        writer, report = self.prepare(p, r)
+        writer, report = self.prepare(p, r, cat)
         path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
         if path == scopes.folder(files, p.scope):
             raise _invalid(
@@ -597,19 +633,26 @@ class _Write(_Storage):
             )
         level = p.classification or "internal"  # a user's own value counts as internal
         override = scopes.check_classification(cat, name, level, p.allow_classification)
-        overwrote = scopes.write_atomic(files, path, p.overwrite, writer)
+        restore = getattr(writer, "restore", None)  # a staged file goes back if the write fails
+        action = scopes.write_atomic(files, path, p.if_exists, writer, restore)
+        if action == "skipped":  # say what is there, not what was refused
+            report.pop("rows", None)
+            if self.hashes:
+                report["sha256"] = scopes.sha256_of(path)
         report.update(
             path=str(path),
             scope=p.scope,
             rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
-            bytes=path.stat().st_size,
-            overwrote=overwrote,
+            size=path.stat().st_size,
+            action=action,
         )
         if override:
             report["classification_override"] = override
         return report
 
-    def prepare(self, p: Any, r: Request) -> tuple[Callable[[Path], None], dict[str, Any]]:
+    def prepare(
+        self, p: Any, r: Request, cat: StorageCatalog
+    ) -> tuple[Callable[[Path], None], dict[str, Any]]:
         raise NotImplementedError
 
 
@@ -618,9 +661,12 @@ class WriteFile(_Write):
 
     name = "storage.write_file"
     params_cls = WriteFileParams
+    hashes = True
 
-    def prepare(self, p, r):
+    def prepare(self, p, r, cat):
         data = r.value
+        if p.staged is not None:
+            return self.move_staged(cat, p, r)
         if data is None and p.from_file:
             src = Path(p.from_file).expanduser()
             t = self.context.tenant
@@ -664,6 +710,37 @@ class WriteFile(_Write):
 
         return write, report
 
+    def move_staged(self, cat, p, r):
+        """Hash `p.staged`, then move it to where write_atomic stages the write (it is
+        replaced into place from there). A file outside every temp scope is NOT_STAGED."""
+        if r.value is not None or p.from_file:
+            raise _invalid(
+                "`staged` cannot be combined with a value or from_file",
+                "Give one source: staged=PATH, from_file=PATH or a value.",
+            )
+        session = self.context.dispatcher.session_id
+        src = scopes.staged_file(cat, self.context.tenant, p.staged, session)
+        report: dict[str, Any] = {"source": src.name}
+        return _MoveStaged(src, report), report
+
+
+class _MoveStaged:
+    """The writer of a staged write: hashes the staged file and moves it to the staging
+    path. `restore` moves it back when the write fails after that."""
+
+    def __init__(self, src: Path, report: dict[str, Any]) -> None:
+        self.src, self.report = src, report
+
+    def __call__(self, tmp: Path) -> None:
+        self.report["sha256"] = scopes.sha256_of(self.src)
+        try:
+            os.replace(self.src, tmp)
+        except OSError as exc:
+            raise scopes.move_error(exc, "the staged file", "the scope's folder") or exc from exc
+
+    def restore(self, tmp: Path) -> None:
+        os.replace(tmp, self.src)
+
 
 class WriteParquet(_Write):
     """Write an Arrow table or batch stream as Parquet (atomic; streams batches)."""
@@ -671,7 +748,7 @@ class WriteParquet(_Write):
     name = "storage.write_parquet"
     params_cls = WriteParams
 
-    def prepare(self, p, r):
+    def prepare(self, p, r, cat):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
@@ -723,7 +800,7 @@ class Trash(_Storage):
 
     def run(self, cat, files, p, r):
         whole = p.path is None and not p.dry_run and self.registry()
-        rows = self.subtree(cat, p.scope) if whole else []
+        rows = self.registered(self.subtree(cat, p.scope)) if whole else []
         report = trash.trash(
             cat,
             self.context.tenant,
@@ -763,12 +840,12 @@ class Restore(_Storage):
         )
         if report["kind"] != "scope" or not self.registry():
             return report
-        rows = self.subtree(cat, report["scope"])
+        rows = self.registered(self.subtree(cat, report["scope"]))
         steps = self.ancestors(cat, report["scope"])
         for x in rows:  # renamed first: its old name may belong to a newer scope by now
             steps += [("artifacts.rename", _named(x)), _status(x["id"], "active")]
         self.sync(report, steps)
-        return {**report, "artifact_id": rows[0]["id"]}
+        return {**report, **({"artifact_id": rows[0]["id"]} if rows else {})}
 
 
 class TrashList(_Storage):
@@ -798,9 +875,9 @@ class Gc(_Storage):
         report = trash.gc(cat, self.context.tenant, older, p.dry_run)
         if p.dry_run or not self.registry():
             return report
-        gone = [
-            x for i in report["emptied"] for x in snaps.get(i["trash_id"], {}).get("scopes", [])
-        ]
+        gone = self.registered(
+            [x for i in report["emptied"] for x in snaps.get(i["trash_id"], {}).get("scopes", [])]
+        )
         self.sync(report, [("artifacts.remove", {"id": x["id"]}) for x in gone])
         return report
 
@@ -850,6 +927,133 @@ class CopyIn(_Storage):
             max_bytes=self.context.config.max_unpack_bytes,
             overwrite=p.overwrite,
         )
+
+
+class _Temp(_Storage):
+    """Temp scopes, for the executor and the session only (the runtimes spec, "Temp
+    scopes"). Each handler holds the lock of every session it served until it shuts down
+    with that session, so a sweep elsewhere sees the session is open."""
+
+    hidden = True
+    child_only = True
+    safety_tier = "S0"  # a call's scratch: fetches still run on an archived tenant
+    recorded = False  # bookkeeping of the call that needs it, not a run of its own
+
+    def on_init(self, context):
+        self._sessions: dict[str, Path] = {}
+        self._holding = threading.Lock()
+
+    def hold(self, session: str) -> None:
+        with self._holding:
+            if session not in self._sessions:
+                self._sessions[session] = temp.hold(self.context.tenant, session)
+
+    def own_session(self, session: str) -> str:
+        """`session`, when it is this Dispatcher's: a session makes, discards and sweeps
+        its own temp scopes only, and holds no other session's lock."""
+        mine = self.context.dispatcher.session_id
+        if temp.check_session(session) != mine:
+            raise scopes.not_this_session(f"session {session} is not this session ({mine})")
+        return session
+
+    def on_shutdown(self):
+        for path in getattr(self, "_sessions", {}).values():  # a partial init holds none
+            temp.release(path)
+        self._sessions = {}
+
+
+class TempCreate(_Temp):
+    """Make a temp scope for one runtime call (the executor)."""
+
+    name = "storage.temp_create"
+    params_cls = TempCreateParams
+
+    def run(self, cat, files, p, r):
+        self.hold(self.own_session(p.session))
+        return temp.create(cat, self.context.tenant, p.purpose, p.session, r.caller)
+
+
+class TempDiscard(_Temp):
+    """Remove a temp scope, folder and row (the module it was made for)."""
+
+    name = "storage.temp_discard"
+
+    def run(self, cat, files, p, r):
+        row = cat.one("SELECT * FROM scopes WHERE name = ?", (p.scope,))
+        if row is None:
+            return {"scope": p.scope, "discarded": False, "note": "it was gone already"}
+        if row["kind"] != "temp":
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "NOT_A_TEMP_SCOPE",
+                f"{p.scope} is a {row['kind']}, not a temp scope",
+                f"temp_discard removes temp scopes only; trash a scope with: debox storage "
+                f"trash {p.scope}",
+            )
+        if row["made_for"] != r.caller:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "SCOPE_OWNED",
+                f"temp scope {p.scope} was made for the {row['made_for']} module",
+                "Only the module a temp scope was made for discards it; the session's sweep "
+                "removes the rest.",
+            )
+        if row["session_id"] != self.context.dispatcher.session_id:
+            raise scopes.not_this_session(f"temp scope {p.scope} belongs to another session")
+        problem = temp.discard(cat, self.context.tenant, row)
+        report: dict[str, Any] = {"scope": p.scope, "discarded": problem is None}
+        if problem is not None:
+            report[WARNINGS] = [problem]
+        return report
+
+
+class TempSweep(_Temp):
+    """Discard the temp scopes of sessions that are gone, and the session's own when it
+    closes (the session, when it opens and closes)."""
+
+    name = "storage.temp_sweep"
+    params_cls = TempSweepParams
+
+    def run(self, cat, files, p, r):
+        if r.caller != SESSION_CALLER:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "SESSION_ONLY",
+                f"the temp sweep runs for the session itself, not for the {r.caller} module",
+                "Nothing to do: a session sweeps when it opens and closes. To see what was "
+                "left behind, run: debox doctor",
+            )
+        self.hold(self.own_session(p.session))
+        report, problems = temp.sweep(cat, self.context.tenant, p.session, p.closing)
+        if problems:
+            report[WARNINGS] = problems
+        return report
+
+
+class Doctor(_Storage):
+    """Check storage: temp scopes that could not be removed, with the fix."""
+
+    name = "storage.doctor"
+    params_cls = Params
+    safety_tier = "S0"
+
+    def run(self, cat, files, p, r):
+        rows = temp.failed(cat, self.context.tenant)
+        by_fix: dict[str, list[str]] = {}
+        for row in rows:
+            name = row["scope"]  # a name debox never gives is quoted: it can hold anything
+            by_fix.setdefault(row["fix"], []).append(name if row["path"] else repr(name))
+        report: dict[str, Any] = {"temp_discard_failed": rows}
+        if rows:  # one warning per fix, naming the temp scopes it is for
+            report[WARNINGS] = [
+                Issue(
+                    "TEMP_DISCARD_FAILED",
+                    f"{len(names)} temp scope(s) could not be removed: {', '.join(names)}",
+                    fix,
+                )
+                for fix, names in by_fix.items()
+            ]
+        return report
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1084,7 +1288,12 @@ def _left_behind(ids: list[str]) -> Issue:
     )
 
 
-ARTIFACT_TYPES = {"folder": "scope", "module": "scope", "project": "project", "lake": "lake"}
+ARTIFACT_TYPES = {
+    "folder": "scope",
+    "module": "scope",
+    "project": "project",
+    "lake": "lake",
+}  # runtime scopes are registered by the runtimes module; store and temp are no artifacts
 
 
 def _registration(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -1124,6 +1333,10 @@ HANDLERS = (
     Gc,
     Search,
     CopyIn,
+    TempCreate,
+    TempDiscard,
+    TempSweep,
+    Doctor,
     ApproveSecrets,
     Run,
     ProjectNotebook,

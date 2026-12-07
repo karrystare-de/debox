@@ -350,15 +350,25 @@ away after it.
   already needs that), so storage moves a staged file into a user scope with `os.replace`. It
   is a row in `scopes` with kind `temp`, the module it was made for, and the session that made
   it *(call)*.
-- **Who.** Only storage creates or deletes one, through hidden operations:
-  - `storage.temp_create(purpose)`: dispatched by the executor (as `runtimes`) for each
-    ticket;
-  - `storage.temp_discard(scope)`;
-  - `storage.temp_sweep()`: dispatched by the session.
+- **Who.** Only storage creates or deletes one, through hidden, child-only operations (a
+  top-level call gets `CHILD_ONLY`). They are S0 (a fetch still runs on an archived tenant) and
+  not recorded in run history (they are part of the call that needs them):
+  - `storage.temp_create(purpose, session)`: dispatched by the executor (as `runtimes`) for
+    each ticket, with its Dispatcher's `session_id`. The scope is named by its id;
+  - `storage.temp_discard(scope)`: only by the module it was made for (`SCOPE_OWNED`
+    otherwise), in the session that made it; a scope that is gone already is no error;
+  - `storage.temp_sweep(session, closing=False)`: dispatched by the session for itself
+    (`Dispatcher.session_call`, caller `session`); a module gets `SESSION_ONLY`, and no
+    module may be named `session` (`MODULE_NAME_RESERVED`).
+
+  A session makes, discards and sweeps its own temp scopes only: a `session` that is not the
+  Dispatcher's `session_id`, or another session's scope, is refused with `SESSION_MISMATCH`.
+  So no session holds another one's lock or removes its scopes while it is open.
 
   A top-level `storage.create --kind temp` is refused with `KIND_RESERVED`. The worker writes
-  inside its own temp scope only. The owner can `list` and `show` temp scopes, to look while a
-  call runs, and nothing more.
+  inside its own temp scope only; in main, `storage.copy_in` into it is allowed for the module
+  it was made for (`planner.stage`). The owner can `list` and `show` temp scopes, to look while
+  a call runs, and nothing more (`TEMP_MANAGED`).
 - **When it goes *(owner)*.**
   - Storage discards it when the fetch is done: the value is released, the cursor is closed,
     or the call failed.
@@ -366,10 +376,24 @@ away after it.
     closes. It discards its own leftovers, and those of sessions that are gone.
   - A session counts as gone when it no longer holds its lock file
     (`temp/sessions/<id>.lock`). So a second notebook that is still open keeps its temp scopes
-    *(call)*.
-- **Windows.** A value file that is still memory-mapped can't be deleted. A failed discard is
-  left for the next sweep, and `debox doctor` reports it with the fix (close the session that
-  holds it).
+    *(call)*. The first temp operation of a session takes its lock, and storage holds it until
+    it shuts down with the session; the OS drops it when the process dies.
+  - A value released while a call runs (the GC can free it anywhere) is discarded at the
+    executor's next step, never in the middle of a call. A session dropped without `close()`
+    leaves its temp scopes to the next session's sweep.
+  - The sweep also removes what no row owns: a folder in `temp/scopes/` without a row (a row
+    is written before its folder and deleted after it) and the `temp/inline/` folder of
+    earlier versions. A link there is removed as a link, never followed.
+- **Windows.** A value file that is still memory-mapped can't be deleted. A failed discard
+  keeps the folder and the row (marked `discard_failed`, with the problem) for the next
+  sweep. `temp_discard` warns `TEMP_BUSY` (a file in it is open), `TEMP_ACCESS_DENIED` (debox
+  may not delete a file in it), `TEMP_BAD_NAME` (a row named the way debox never names one:
+  nothing is deleted for it) or `TEMP_DISCARD_FAILED` (anything else); the call gets a
+  `TEMP_NOT_REMOVED` warning with storage's fix. A session's own sweeps say nothing about what
+  stays (a debug log on `debox.session` has it, and a sweep that fails leaves the session
+  working): `debox doctor` (`storage.doctor`, which exits 5 when it finds anything) lists each
+  one with the fix for its problem (for a busy file: close the session that holds it; the
+  next debox command sweeps it).
 - **What it is not.** Never an artifact, never backed up, never a project. Its contents take
   the classification of the call that made it, so a shortcut's `files.fetch_*` keeps the
   source's classification.
@@ -479,8 +503,13 @@ How matching works:
 - A folder grant matches only `storage.write_file`. Its `path` must name a file inside the
   folder: relative, no `..`, no drive. A path with a backslash never matches: Windows reads it
   as a separator, but POSIX storage writes it into one file name beside the folder. A
-  `from_file` must be a file staged inside the ticket's own temp scope. Every other param must
-  match the plan.
+  `staged` or `from_file` must be a file staged inside the ticket's own temp scope. Every
+  other param must match the plan. A folder grant's one write per file counts names that differ
+  only in case once on Windows and macOS (`same_name_key`).
+- `storage.write_file` takes `staged` (a file inside a temp scope, moved into place with
+  `os.replace`; `NOT_STAGED` for any other path) and `if_exists` (`fail`, `overwrite` or
+  `skip`). Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action`
+  (`written`, `overwritten` or `skipped`); a skipped file reports what is on disk.
 - **Each deferred grant allows one write.** A second write that matches only a used grant is
   `NOT_GRANTED`, and the hint says the grant was already used: plan one `defer` per write. A
   folder grant allows one write per file path, so a download that writes `a.csv` twice is
@@ -493,7 +522,7 @@ How matching works:
 - An operation the runtime has no handler for is `NOT_GRANTED` too, never
   `UNKNOWN_OPERATION`.
 - A deferred write cannot carry an in-process value (`VALUE_NOT_DEFERRABLE`): the runtime
-  stages the data in its temp scope and passes `from_file`.
+  stages the data in its temp scope and passes `staged`.
 - Stand-ins are not recorded in the runtime's run history. Main records the real calls: the
   questions when it plans, and the writes when it applies them.
 

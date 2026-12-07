@@ -5,8 +5,8 @@ A worker writes a call's output value with `write_value` and sends its name in t
 table is not copied. A value file is written beside its final name and moved into place, so
 a reader never sees half a file.
 
-On Windows a memory-mapped file cannot be deleted while a table still uses it: storage leaves
-such a temp folder for the next sweep (see the runtimes spec, "Temp scopes").
+On Windows a memory-mapped file may not be deletable while a table still uses it: storage
+leaves such a temp scope for the next sweep (see the runtimes spec, "Temp scopes").
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from debox.contracts import Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 
@@ -102,6 +103,14 @@ def read_value(path: Path) -> pa.Table:
             "The file was damaged or not written by debox. Run the call again; if it repeats, "
             "check the runtime: debox runtimes check NAME.",
         ) from None
+
+
+def read_value_in(ticket: Ticket) -> pa.Table | None:
+    """The call's input value: the file main wrote into the ticket's temp folder (None
+    when the call takes none)."""
+    if ticket.value_in is None:
+        return None
+    return read_value(value_path(Path(ticket.temp), ticket.value_in))
 
 
 def _table(value: Any) -> pa.Table:

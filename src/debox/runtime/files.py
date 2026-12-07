@@ -495,7 +495,7 @@ def plan_download_targets(
             scope=params.to_scope,
             path=to_dir,
             path_under=to_dir,
-            overwrite=params.if_exists == "overwrite",
+            if_exists=params.if_exists,
             classification=classification,
             allow_classification=getattr(params, "allow_classification", None),
         )
@@ -546,32 +546,25 @@ def download_report(outcome: Outcome) -> list[dict[str, Any]]:
     for effect in outcome.report.get("effects", ()):
         if not isinstance(effect, Mapping) or "rel_path" not in effect:
             continue
-        missing = [k for k in ("scope", "bytes", "sha256", "overwrote") if k not in effect]
+        missing = [k for k in ("scope", "size", "sha256", "action") if k not in effect]
         if missing:
             raise DeboxError(
                 ErrorCategory.INTERNAL,
                 "BAD_EFFECT_REPORT",
                 f"a storage.write_file effect report lacks {', '.join(missing)}",
                 "This is a debox bug: the report of storage.write_file must carry scope, "
-                "rel_path, bytes, sha256 and overwrote. Report it with the run id.",
+                "rel_path, size, sha256 and action. Report it with the run id.",
             )
         rel = PurePosixPath(effect["rel_path"])
-        action = (
-            "skipped"
-            if effect.get("skipped")
-            else "overwritten"
-            if effect["overwrote"]
-            else "written"
-        )
         rows.append(
             {
                 "source": effect.get("source"),
                 "to_scope": effect["scope"],
                 "to_dir": "" if rel.parent == PurePosixPath(".") else rel.parent.as_posix(),
                 "to_name": rel.name,
-                "size": effect["bytes"],
+                "size": effect["size"],
                 "sha256": effect["sha256"],
-                "action": action,
+                "action": effect["action"],
             }
         )
     return rows

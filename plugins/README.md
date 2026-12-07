@@ -57,8 +57,9 @@ Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
 
 - `main`: needs nothing beyond main's own dependencies (catalog operations).
 - `runtime`: touches a driver, a Delta table or a remote system. In a runtime:
-  - **a call's value** must be a `pyarrow.Table` or `RecordBatch` (anything else is refused with
-    `VALUE_NOT_ARROW`); put other data in the report;
+  - **a call's value,** the one it is given and the one it returns, must be a `pyarrow.Table`
+    or `RecordBatch` (anything else is refused with `VALUE_NOT_ARROW`); put other data in the
+    report;
   - **stdout goes to stderr and stdin reads EOF:** the channel to main uses the real ones, so
     a `print()` is safe but never reaches main's output, and `input()` cannot be used;
   - **a report is at most 64 MiB,** with its effects and child runs (`MAX_FRAME`); a larger one
@@ -88,7 +89,8 @@ In the runtime, a call gets only what its plan declared. Plugin code still calls
   A name that is not a param of `op`, or one you also pass, is refused (`INVALID_ALLOCATE`).
 - `planner.defer("storage.write_file", scope=..., path=..., path_under="out")`: any file
   under `out/`, for names known only at run time. Stage the file in
-  `self.context.tenant.temp` and pass it as `from_file`. Use `/` in the path: a path with a
+  `self.context.tenant.temp` and pass it as `staged` (main moves it into place; `from_file`
+  copies it). Use `/` in the path: a path with a
   backslash never matches. `path_under` must be a relative folder with `/` between names
   (`INVALID_PARAMS`, or `INVALID_NAME` for a name Windows forbids).
 
@@ -170,8 +172,8 @@ class Get(Handler):
                 "storage.write_file",
                 scope=p.to_scope,
                 path=planned_path(p, request, remote_name),  # the folder the plan granted
-                from_file=str(staged),
-                overwrite=p.if_exists == "overwrite",
+                staged=str(staged),  # main moves it into place
+                if_exists=p.if_exists,
                 classification="internal",
             )
 ```
@@ -196,8 +198,8 @@ class Get(Handler):
   raise `NOT_PLANNED` outside a planned call; run the handler through the Dispatcher
   (`inline_session` in tests).
 - **Each file is one `storage.write_file`** from the runtime, with `path` under that folder
-  and `from_file` staged in the call's temp scope. Repeat the planned params exactly:
-  `overwrite=if_exists == "overwrite"`, the same `classification` and the same
+  and `staged` (or `from_file`) a file in the call's temp scope. Repeat the planned params
+  exactly: `if_exists=if_exists`, the same `classification` and the same
   `allow_classification`. A call that differs is `NOT_GRANTED`.
 - **The call's report gets `files`,** one row per file written (`download_report`), added by
   main when it applies the writes.
@@ -279,8 +281,9 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
 - The root `conftest.py` gives every test, plugin tests included, a temporary `DEBOX_HOME` and
   no `DEBOX_TENANT`.
 - Run runtime operations through `debox.testing.inline_session(modules=(MODULE,))`. It takes
-  the same path as a real runtime (plan, ticket, stand-ins, effects, run history) in this
-  process, so a child call missing from `plan()` fails with `NOT_GRANTED` in the test too:
+  the same path as a real runtime (plan, ticket, stand-ins, effects, run history, and values as
+  Arrow files in the call's temp scope) in this process, so a child call missing from `plan()`
+  fails with `NOT_GRANTED` and a value that is not Arrow with `VALUE_NOT_ARROW` in the test too:
 
   ```python
   import debox_echo

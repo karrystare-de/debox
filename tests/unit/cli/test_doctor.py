@@ -1,0 +1,97 @@
+"""`debox doctor`: every module's checks in one summary (moved from test_cli.py, Task 11)."""
+
+from __future__ import annotations
+
+import gc
+import json
+
+import pytest
+
+import debox_echo
+from debox.cli import main
+from debox.testing import inline_session
+
+
+def run(capsys, *argv):
+    code = main(list(argv))
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+@pytest.fixture
+def acme(capsys):
+    assert run(capsys, "tenant", "create", "acme")[0] == 0
+
+
+REMOVE_TREE = "debox.storage.temp.remove_tree"  # how temp scopes are deleted
+
+
+def busy(path, **kw):
+    exc = PermissionError(13, "The process cannot access the file")
+    exc.winerror = 32  # what Windows says when a file in the folder is still open
+    raise exc
+
+
+def test_doctor_help_names_its_exit_code(capsys):
+    for argv in (["--help"], ["doctor", "--help"]):
+        with pytest.raises(SystemExit):
+            main(argv)
+        out = " ".join(capsys.readouterr().out.split())  # argparse wraps long help
+        assert "exit code 5 when a check finds something" in out
+
+
+def test_doctor_summarizes_checks(dummy, acme, capsys):
+    code, out, _ = run(capsys, "doctor")
+    assert code == 5  # something was found: a script can tell
+    assert "echo.doctor" in out and "ECHO_STALE: echo cache is stale" in out
+    assert "hint: Run: echo fix" in out
+    assert "4 checks, 1 with findings" in out
+
+
+def test_doctor_without_checks(capsys, monkeypatch):
+    from debox import modules
+
+    monkeypatch.setattr(modules, "MODULES", (modules.TENANTS,))
+    code, out, _ = run(capsys, "doctor")
+    assert code == 0 and "no checks yet" in out
+
+
+def test_doctor_without_tenant_says_how_to_make_one(capsys):
+    code, out, _ = run(capsys, "doctor")  # a fresh install: checks that need a tenant skip
+    assert code == 0 and "runs.doctor: skipped" in out and "debox tenant create" in out
+    assert "artifacts.doctor: skipped" in out and "storage.doctor: skipped" in out
+    assert "3 checks, 0 with findings, 3 skipped" in out
+    code, out, _ = run(capsys, "--json", "doctor")
+    docs = json.loads(out)["doctors"]
+    assert code == 0 and len(docs) == 3
+    for res in docs:
+        assert res["status"] == "success"
+        assert res["warnings"][0]["code"] == "SKIPPED_NO_TENANT"
+
+
+def test_debox_doctor_aggregates(acme, capsys, monkeypatch):
+    code, out, _ = run(capsys, "doctor")
+    assert code == 0, out
+    for check in ("artifacts.doctor", "runs.doctor", "storage.doctor"):
+        assert f"{check}: ok" in out
+    assert "3 checks, 0 with findings" in out
+    # a temp scope whose folder could not be removed: a file in it is still open
+    with monkeypatch.context() as m:  # until the block ends, the file is still open
+        with inline_session("acme", modules=(debox_echo.MODULE,)) as s:
+            table = s.echo.fetch_all(n=3)
+            m.setattr(REMOVE_TREE, busy)
+            del table
+            gc.collect()
+        code, out, _ = run(capsys, "doctor")  # its own sweep finds it busy too
+        assert code == 5, out
+        assert "storage.doctor: found" in out and "TEMP_DISCARD_FAILED" in out
+        assert "doctor: success" not in out
+        assert "hint: Close the session that holds it; the next debox command sweeps it." in out
+        assert "artifacts.doctor: ok" in out and "3 checks, 1 with findings" in out
+        code, out, _ = run(capsys, "--json", "doctor")
+        by_name = {d["operation"]: d for d in json.loads(out)["doctors"]}
+        (failed,) = by_name["storage.doctor"]["report"]["temp_discard_failed"]
+        assert code == 5 and failed["scope"] and failed["made_for"] == "runtimes"
+    # the file was closed: the next command sweeps it, and all is clean
+    code, out, _ = run(capsys, "doctor")
+    assert code == 0 and "storage.doctor: ok" in out, out

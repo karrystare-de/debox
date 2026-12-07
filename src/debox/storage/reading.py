@@ -17,6 +17,7 @@ from debox.core.paths import locate
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
+    ENV_KINDS,
     LEVELS,
     Cat,
     _err,
@@ -30,6 +31,7 @@ from debox.storage.scopes import (
     gate,
     get,
     resolve,
+    root_of,
     scope_level,
     try_lock,
     write_atomic,
@@ -54,11 +56,15 @@ def _name_match(name: str, pattern: str) -> bool:
     return fnmatch.fnmatch(name, pattern) if any(c in pattern for c in "*?[") else pattern in name
 
 
-def _walk(root: Path):
-    """Files under root (sorted, SKIP_DIRS pruned), with the links among them; links to
-    folders are listed, not entered."""
+def _walk(root: Path, skip: frozenset[Path] = frozenset()):
+    """Files under root (sorted, SKIP_DIRS and the `skip` folders pruned), with the links
+    among them; links to folders are listed, not entered."""
     for d, dirs, fs in os.walk(root):
-        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(WORK_PREFIX))
+        dirs[:] = sorted(
+            x
+            for x in dirs
+            if x not in SKIP_DIRS and not x.startswith(WORK_PREFIX) and Path(d, x) not in skip
+        )
         links = [x for x in dirs if (Path(d) / x).is_symlink()]
         yield from (Path(d) / f for f in sorted(fs))
         yield from (Path(d) / x for x in links)
@@ -85,6 +91,12 @@ def _mtime_window(newer_than: str | None, older_than: str | None) -> tuple[float
     return low, high
 
 
+def _env_folders(cat: Cat, files: Path) -> frozenset[Path]:
+    kinds = ",".join("?" * len(ENV_KINDS))
+    rows = cat.rows(f"SELECT name FROM scopes WHERE kind IN ({kinds})", ENV_KINDS)
+    return frozenset(folder(files, r["name"]) for r in rows)
+
+
 def search(
     cat: Cat,
     tenant: TenantContext,
@@ -109,13 +121,16 @@ def search(
         root, _ = resolve(tenant, files, scope, "")
     else:
         root = files
+    # A search of the whole tenant leaves out runtimes and the package store (installed code,
+    # not data); naming one as the scope still searches it. Temp scopes live outside files/.
+    skip = frozenset() if scope else _env_folders(cat, files)
     real_root = os.path.normcase(os.path.realpath(root))
     lower = case_insensitive(files)
     needle = text.lower() if text else None
     matches: list[dict[str, Any]] = []
     skipped = {"skipped_large": 0, "skipped_binary": 0}
     truncated = False
-    for p in _walk(root):
+    for p in _walk(root, skip):
         if p.is_symlink() and not _inside(real_root, p):
             continue
         if not p.is_file():  # folder links, dangling links, FIFOs, devices, sockets
@@ -387,8 +402,9 @@ def copy_in(
 ) -> dict[str, Any]:
     src, level, area = _source(cat, tenant, files, source)
     rel = path or src.name
-    dest, name = gate(cat, tenant, files, scope, rel, caller)
-    if dest == folder(files, scope):
+    dest, name = gate(cat, tenant, files, scope, rel, caller, temp_ok=True)
+    root = root_of(tenant, files, get(cat, scope))  # a temp scope's folder is under temp/
+    if dest == folder(root, scope):
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
@@ -425,9 +441,9 @@ def copy_in(
                 fo.write(chunk)
 
     if not src.is_dir():
-        write_atomic(files, dest, overwrite, lambda tmp: copy(src, tmp))
+        write_atomic(root, dest, "overwrite" if overwrite else "fail", lambda tmp: copy(src, tmp))
     else:
-        made = _mkdirs(files, dest.parent)
+        made = _mkdirs(root, dest.parent)
         work = _work_dir(tenant, dest.parent)
         staged, backup = work / "s", work / "b"
         lock = try_lock(work / "lock")  # held while the copy runs: gc leaves the folder
@@ -435,7 +451,7 @@ def copy_in(
         try:
             staged.mkdir(mode=0o700)
             _stage(pairs, staged, copy, lambda: max_bytes - budget[0])
-            _merge_or_rename(files, staged, dest, [r for _, r in pairs], backup, exists)
+            _merge_or_rename(root, staged, dest, [r for _, r in pairs], backup, exists)
         except DeboxError as exc:
             keep = exc.code == "COPY_ROLLBACK_INCOMPLETE"  # the backup holds originals
             raise
@@ -450,7 +466,7 @@ def copy_in(
     report: dict[str, Any] = {
         "from": source,
         "to": str(dest),
-        "path": dest.relative_to(folder(files, scope)).as_posix(),
+        "path": dest.relative_to(folder(root, scope)).as_posix(),
         "files": len(pairs),
         "bytes": max_bytes - budget[0],
         "classification": level,

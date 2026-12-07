@@ -3,14 +3,17 @@ main's storage/scope.py). Every function takes the open catalog and the `files/`
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import errno
+import hashlib
 import os
 import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
@@ -23,7 +26,11 @@ from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfi
 SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
 SEGMENT_RULE = "^[a-z0-9][a-z0-9_.-]{0,99}$"
 MAX_DEPTH = 8
-SEALED_KINDS = ("project", "lake")  # hold plain folders only: no child scopes
+SEALED_KINDS = ("project", "lake", "runtime", "store", "temp")  # plain folders only
+RESERVED_KINDS = ("runtime", "store", "temp")  # made by debox itself, never by `storage.create`
+ENV_KINDS = ("runtime", "store")  # written only by the environment operations
+ENV_OWNER = "runtimes"
+STORE_NAME = f"{ENV_OWNER}/store"
 ALIAS = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 RESERVED_ALIASES = frozenset(
     {"main", "memory", "temp", "scratch", "system", "information_schema", "pg_catalog"}
@@ -110,10 +117,16 @@ def _subtree(cat: Cat, name: str) -> list[dict[str, Any]]:
     )
 
 
+def _suggestable(cat: Cat) -> list[str]:
+    """Scope names worth suggesting in a hint: not temp scopes (ids debox makes per call)."""
+    rows = cat.rows("SELECT name FROM scopes WHERE kind != 'temp' ORDER BY name")
+    return [r["name"] for r in rows]
+
+
 def get(cat: Cat, name: str) -> dict[str, Any]:
     row = cat.one("SELECT * FROM scopes WHERE name = ?", (name,))
     if row is None:
-        names = [r["name"] for r in cat.rows("SELECT name FROM scopes ORDER BY name")]
+        names = _suggestable(cat)
         near = difflib.get_close_matches(name, names, n=1)
         raise _err(
             ErrorCategory.NOT_FOUND,
@@ -142,7 +155,9 @@ def _sealed_ancestor(cat: Cat, name: str) -> None:
                 ErrorCategory.INVALID_INPUT,
                 "INSIDE_PROJECT",
                 f"{sealed} is a {row['kind']}; it holds plain folders, not scopes",
-                f"Pick a place outside {sealed}, or use a plain folder inside it.",
+                f"Pick a place outside {sealed}; an environment is managed by the runtimes module."
+                if row["kind"] in ENV_KINDS
+                else f"Pick a place outside {sealed}, or use a plain folder inside it.",
             )
 
 
@@ -201,8 +216,38 @@ def _undo_dirs(made: list[Path]) -> None:
             break
 
 
+TEMP_FIELDS = ("made_for", "session_id", "discard_failed", "discard_problem")
+
+
 def describe(files: Path, row: Mapping[str, Any]) -> dict[str, Any]:
-    return {**row, "path": str(folder(files, row["name"]))}
+    """A scope row for a report, with the temp-only columns kept for temp scopes."""
+    shown = {k: v for k, v in row.items() if row["kind"] == "temp" or k not in TEMP_FIELDS}
+    return {**shown, "path": str(folder(files, row["name"]))}
+
+
+def temp_root(tenant: TenantContext) -> Path:
+    """Where temp scopes live: `temp/scopes/<id>/`, beside files/ (never inside it)."""
+    return tenant.temp / "scopes"
+
+
+def root_of(tenant: TenantContext, files: Path, row: Mapping[str, Any]) -> Path:
+    """The folder a scope's folder is in: files/, or the temp root for a temp scope."""
+    return temp_root(tenant) if row["kind"] == "temp" else files
+
+
+def temp_managed(name: str, action: str) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "TEMP_MANAGED",
+        f"{name} is a temp scope; {action} is not allowed in it",
+        "debox makes a temp scope for each runtime call and removes it afterwards; you can "
+        f"only look at them: debox storage list --kind temp, debox storage show {name}",
+    )
+
+
+def check_not_temp(row: Mapping[str, Any], action: str) -> None:
+    if row["kind"] == "temp":
+        raise temp_managed(row["name"], action)
 
 
 # -- owners and reserved names --------------------------------------------------------
@@ -250,6 +295,66 @@ def check_not_owned(cat: Cat, name: str, caller: str | None, whole_lake_ok: bool
     if whole_lake_ok and row["kind"] == "lake" and row["name"] == name:
         return
     raise owned_error(row, _owner_hint(row["owner"]) + ".")
+
+
+def check_kind_allowed(kind: str, name: str, caller: str | None) -> None:
+    """Refuse a reserved kind to anyone but its maker, and a runtime or store named wrongly."""
+    if kind not in RESERVED_KINDS:
+        return
+    if kind == "temp":
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "KIND_RESERVED",
+            "temp scopes are made by debox for each runtime call, not with storage.create",
+            "Nothing to create: debox makes one when a runtime call needs it and removes it "
+            "afterwards. Look at them with: debox storage list --kind temp",
+        )
+    if caller != ENV_OWNER:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "KIND_RESERVED",
+            f"{kind} scopes are made by the {ENV_OWNER} module",
+            "Run: debox runtimes create NAME"
+            + (" (the package store is made with the first runtime)" if kind == "store" else ""),
+        )
+    parts = name.split("/")
+    if kind == "store":
+        ok, shape, extra = name == STORE_NAME, STORE_NAME, ""
+    else:
+        ok = len(parts) == 2 and parts[0] == ENV_OWNER and parts[1] != "store"
+        shape = f"{ENV_OWNER}/NAME"
+        extra = " ('store' is taken by the package store)"
+    if not ok:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_NAME",
+            f"a {kind} scope is named {shape}, not {name!r}",
+            f"Create it as {shape}{extra}.",
+        )
+
+
+def env_managed_error(name: str, action: str) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "ENV_MANAGED",
+        f"{name} is a runtime environment; {action} is not allowed in it",
+        "Its files are changed only by the runtimes operations: debox runtimes --help",
+    )
+
+
+def check_env_managed(cat: Cat, name: str, action: str, *, allowed: bool = False) -> None:
+    """Refuse `action` on `name` inside a runtime or the package store unless `allowed`.
+    Who is allowed is the caller's call: `gate(env_write=True)` is how storage's own
+    environment operations write (Task 13), and it then passes the owner check for the
+    `runtimes` module only; trash allows the runtimes module."""
+    row = cat.one("SELECT name, kind FROM scopes WHERE name = ?", (deepest_scope(cat, name),))
+    if row and row["kind"] in ENV_KINDS and not allowed:
+        raise env_managed_error(row["name"], action)
+
+
+def _in_env_scope(cat: Cat, name: str) -> bool:
+    row = cat.one("SELECT kind FROM scopes WHERE name = ?", (deepest_scope(cat, name),))
+    return bool(row and row["kind"] in ENV_KINDS)
 
 
 def check_reserved(
@@ -358,16 +463,25 @@ def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[P
 
 def gate(
     cat: Cat, tenant: TenantContext, files: Path, scope: str, rel: str, caller: str | None,
-    *, write_path: bool = False,
+    *, write_path: bool = False, env_write: bool = False, temp_ok: bool = False,
 ) -> tuple[Path, str]:  # fmt: skip
     """The path for `rel` in `scope` and its real name, refused inside an owned scope or
     lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
-    caller) a user scope; modules write into user scopes through write_file/write_parquet."""
-    get(cat, scope)
+    caller) a user scope; modules write into user scopes through write_file/write_parquet.
+    A runtime or the package store takes writes only with `env_write`, which only storage's
+    own environment operations set (never a param), and then only for the `runtimes` module
+    (the owner check passes for it there; nothing else changes). A temp scope takes writes
+    only with `temp_ok` (copy_in, for `planner.stage`), from the module it was made for."""
+    row = get(cat, scope)
+    if row["kind"] == "temp":
+        return _temp_gate(tenant, row, rel, caller, temp_ok and not write_path)
     path, name = resolve(tenant, files, scope, rel)
     link = _link_on(files, folder(files, scope) / rel)
     if deepest_scope(cat, name) is None:  # e.g. a scope folder linked to files/ itself
         raise _outside(rel, link)
+    check_env_managed(cat, name, "writing", allowed=env_write)
+    if env_write and caller == ENV_OWNER and _in_env_scope(cat, name):
+        return path, name
     row = owned_by(cat, name)
     if row and not (write_path and row["owner"] == caller):
         hint = _owner_hint(row["owner"])
@@ -384,6 +498,17 @@ def gate(
             "Write into user scopes with storage.write_file / storage.write_parquet.",
         )
     return path, name
+
+
+def _temp_gate(
+    tenant: TenantContext, row: Mapping[str, Any], rel: str, caller: str | None, allowed: bool
+) -> tuple[Path, str]:
+    """`rel` in a temp scope, for the module it was made for; its name is the scope's own
+    (a temp scope is one flat folder: no child scopes, owners or levels inside it)."""
+    if not allowed or caller is None or caller != row["made_for"]:
+        raise temp_managed(row["name"], "writing")
+    path, _ = resolve(tenant, temp_root(tenant), row["name"], rel)
+    return path, row["name"]
 
 
 def deepest_scope(cat: Cat, name: str) -> str | None:
@@ -449,10 +574,20 @@ def mkdir(files: Path, path: Path) -> dict[str, Any]:
     return {"path": str(path), "created": bool(_mkdirs(files, path))}
 
 
-def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path], None]) -> bool:
-    """Stage `write` in a temp file next to `path`, then os.replace it into place.
-    Returns whether a file was replaced."""
-    if path.is_dir() or (path.exists() and not overwrite):
+def write_atomic(
+    files: Path,
+    path: Path,
+    if_exists: str,
+    write: Callable[[Path], None],
+    restore: Callable[[Path], None] | None = None,
+) -> Literal["written", "overwritten", "skipped"]:
+    """Stage `write` in a temp file next to `path`, then os.replace it into place. An
+    existing file is an error (`fail`), replaced (`overwrite`) or kept, with `write` never
+    called (`skip`); a folder is always an error. On a case-insensitive volume a file whose
+    name differs only in case exists, because the volume says so. When `write` moved its
+    source in (a staged file), `restore(tmp)` gives it back if the final replace fails; if
+    that fails too, the staged data stays in the temp file rather than be deleted."""
+    if path.is_dir() or (path.exists() and if_exists == "fail"):
         stem, suffix = path.stem, path.suffix
         free = _free(stem, lambda n: path.with_name(n + suffix).exists())
         names = ", ".join(n + suffix for n in free)
@@ -460,24 +595,116 @@ def write_atomic(files: Path, path: Path, overwrite: bool, write: Callable[[Path
             ErrorCategory.CONFLICT,
             "FILE_EXISTS",
             f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
-            ("" if path.is_dir() else "Pass --overwrite (overwrite=True) to replace it, or ")
+            (
+                ""
+                if path.is_dir()
+                else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
+                "--if-exists skip to keep it, or "
+            )
             + f"use a free name: {names}.",
         )
+    if path.exists() and if_exists == "skip":
+        return "skipped"
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
     # for no-overwrite writes if two writers ever share a scope.
     overwrote = path.exists()
     made = _mkdirs(files, path.parent)
     tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+    wrote = False
     try:
         write(tmp)
+        wrote = True
         os.replace(tmp, path)
     except BaseException as exc:
-        tmp.unlink(missing_ok=True)
+        kept = False
+        if wrote and restore is not None:
+            try:
+                restore(tmp)
+            except OSError:
+                kept = True  # it is the only copy of the staged data
+        if not kept:
+            tmp.unlink(missing_ok=True)
         _undo_dirs(made)
         if busy := busy_error(exc, path.name):
             raise busy from exc
         raise
-    return overwrote
+    return "overwritten" if overwrote else "written"
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def not_this_session(message: str) -> DeboxError:
+    return _err(
+        ErrorCategory.PERMISSION,
+        "SESSION_MISMATCH",
+        message,
+        "A session makes, discards and sweeps only its own temp scopes: pass its "
+        "Dispatcher's session_id. The sweep removes another session's once it ends.",
+    )
+
+
+def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
+    """`staged` as a file inside a temp scope's folder, else NOT_STAGED. Judged on the
+    resolved path (links followed), so no link or `..` leads out of the temp scope. The
+    scope must belong to `session` (its row's session, not the module it was made for: the
+    plugin that writes the file is not the executor that made the scope)."""
+    try:
+        path = Path(staged).resolve()
+        rel = path.relative_to(temp_root(tenant).resolve())
+    except (OSError, ValueError):
+        rel = None
+    row = (
+        rel
+        and len(rel.parts) > 1
+        and cat.one(
+            "SELECT name, session_id FROM scopes WHERE kind = 'temp' AND name = ?", (rel.parts[0],)
+        )
+    )
+    if not row:
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            "`staged` is not a file inside a temp scope",
+            "A runtime call stages its files in its temp scope (its `temp` folder); copy "
+            "anything else in with --from-file instead.",
+        )
+    if row["session_id"] != session:
+        raise not_this_session(f"temp scope {row['name']} belongs to another session")
+    if path.is_dir():
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            "`staged` is a folder, not a file",
+            "Stage one file and pass its path; write each file of a folder separately.",
+        )
+    if not path.is_file():
+        raise _err(
+            ErrorCategory.NOT_FOUND,
+            "FILE_NOT_FOUND",
+            "the staged file does not exist",
+            "Stage the file in the call's temp scope before writing it.",
+        )
+    return path
+
+
+def move_error(exc: OSError, label: str, other: str) -> DeboxError | None:
+    """What a refused move or rename of `label` means: files/ and temp/ on two disks
+    (`other` is what it was moved to or from), or a file another program holds open."""
+    if exc.errno == errno.EXDEV:
+        return _err(
+            ErrorCategory.RESOURCE,
+            "MOVE_ACROSS_DEVICES",
+            f"{label} is on another disk than {other}",
+            "The tenant's files/ and temp/ must be on one disk: move the folder (or "
+            "mount) back onto it, or copy the data out by hand.",
+        )
+    return busy_error(exc, label)
 
 
 def busy_error(exc: BaseException, name: str) -> DeboxError | None:
@@ -550,6 +777,7 @@ def create(
     """`register(row)` runs for each new scope row (parents first) before the commit; if it
     raises, the rows roll back and the folder is undone."""
     check_scope(name)
+    check_kind_allowed(kind, name, caller)
     wrong = [
         n
         for n, v, k in (
@@ -614,7 +842,7 @@ def create(
                 alias if kind == "lake" else None,
                 classification,
                 purpose,
-                LAKE_OWNER if kind == "lake" else None,
+                LAKE_OWNER if kind == "lake" else ENV_OWNER if kind in ENV_KINDS else None,
                 now,
                 now,
             ),
@@ -697,6 +925,7 @@ def mark(
     _check_text(changes.get("purpose"), "purpose")
     with cat.transaction():
         row = get(cat, name)
+        check_not_temp(row, "marking")
         check_not_owned(cat, name, caller, whole_lake_ok=True)
         if "alias" in changes:
             if row["kind"] != "lake":
@@ -731,6 +960,9 @@ def relocate(
 ) -> dict[str, Any]:
     """Move a scope and its children to `new`: rows and folder together, or neither.
     `under` is set for `move` (hints and the did-you-mean note), None for `rename`."""
+    found = cat.one("SELECT name, kind FROM scopes WHERE name = ?", (name,))
+    if found:  # first: a temp scope's moved name (work/<ID>) would only be INVALID_NAME
+        check_not_temp(found, "renaming or moving")
     check_scope(new)
     row = get(cat, name)
     if new == name or new.startswith(name + "/"):
@@ -779,8 +1011,7 @@ def relocate(
     }
     notes = []
     if under and under in creates:
-        names = [r["name"] for r in cat.rows("SELECT name FROM scopes ORDER BY name")]
-        near = difflib.get_close_matches(under, names, n=1)
+        near = difflib.get_close_matches(under, _suggestable(cat), n=1)
         notes.append(
             f"{under} did not exist and is created"
             + (f"; Did you mean `{near[0]}`?" if near else "")
@@ -848,3 +1079,17 @@ def try_lock(path: Path) -> Any:
         fh.close()
         return None
     return fh
+
+
+def unlock(fh: Any) -> None:
+    """Release a lock `try_lock` took, now, and close its handle. Windows frees a lock only
+    some time after its handle closes, so the byte is unlocked first."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            with contextlib.suppress(OSError):  # not locked (any more): closing is enough
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        fh.close()  # POSIX: closing the descriptor releases the flock at once

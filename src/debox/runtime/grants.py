@@ -25,11 +25,12 @@ from typing import Any, Literal
 
 from debox.contracts import Answer, Call, DeferredGrant, DispatchResult, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.paths import same_name_key
 from debox.runtime.handler import Planned
 from debox.runtime.wire import FOLDER_WRITE, to_json, under
 
 GrantKind = Literal["child", "answer", "deferred"]
-_LOOSE = ("path", "from_file")  # the params a folder grant checks itself
+_LOOSE = ("path", "from_file", "staged")  # the params a folder grant checks itself
 
 
 def not_granted(module: str, operation: str) -> DeboxError:
@@ -150,7 +151,8 @@ class Grants:
                 if Call(caller, operation, filled).key() == grant.call.key():
                     slots.append(_Slot(grant, (place, "")))
             elif self._in_folder(grant, caller, operation, filled):
-                file = PurePosixPath(filled["path"]).as_posix()  # out/./a.csv is out/a.csv
+                # out/./a.csv is out/a.csv, and A.csv is a.csv where case does not matter
+                file = same_name_key(PurePosixPath(filled["path"]).as_posix())
                 slots.append(_Slot(grant, (place, file)))
         return slots
 
@@ -163,9 +165,9 @@ class Grants:
         rest = {k: v for k, v in params.items() if k not in _LOOSE}
         if rest != {k: v for k, v in planned.params.items() if k not in _LOOSE}:
             return False
-        source = params.get("from_file")
-        return under(params.get("path"), grant.path_under or "") and (
-            source is None or self._staged(source)
+        sources = [params[k] for k in ("from_file", "staged") if params.get(k) is not None]
+        return under(params.get("path"), grant.path_under or "") and all(
+            self._staged(source) for source in sources
         )
 
     def _staged(self, source: Any) -> bool:

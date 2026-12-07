@@ -190,7 +190,7 @@ def test_cursor_gc_closes():
     with inline_session(modules=(debox_echo.MODULE,)) as s:
         cur = s.echo.fetch_many(n=9, size=2)
         run_id = cur.run_id
-        temps = s.context.temp / "inline"
+        temps = s.context.temp / "scopes"
         assert len(list(temps.iterdir())) == 1  # an open cursor keeps its temp folder
         del cur
         gc.collect()
@@ -206,7 +206,7 @@ def test_session_close_closes_open_cursors():
     s = inline_session(modules=(debox_echo.MODULE,))
     a = s.echo.fetch_many(n=9, size=2)
     b = s.echo.fetch_many(n=9, size=4)
-    temps = s.context.temp / "inline"
+    temps = s.context.temp / "scopes"
     assert len(list(temps.iterdir())) == 2
     s.close()
     assert list(temps.iterdir()) == []
@@ -222,7 +222,7 @@ def test_session_close_closes_open_cursors():
 
 
 def temps_of(s) -> list:
-    folder = s.context.temp / "inline"
+    folder = s.context.temp / "scopes"
     return list(folder.iterdir()) if folder.exists() else []
 
 

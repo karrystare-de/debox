@@ -218,3 +218,38 @@ def test_module_scope_folder_failure_removes_its_artifact(s, monkeypatch):
         assert not s.dispatch("notebook.list").ok  # its init could not make the scope
     assert ok(s.dispatch("artifacts.find", status="all"))["artifacts"] == []
     assert ok(s.dispatch("storage.list"))["scopes"] == []
+
+
+@pytest.fixture
+def rs(monkeypatch):
+    """A session with a fake `runtimes` module that can child-dispatch storage."""
+    from tests.unit.storage.storage_helpers import fake_module
+
+    from debox import modules
+
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, fake_module("runtimes")))
+    with debox.session() as t:
+        t.tenant.create(name="acme")
+    with debox.session("acme") as session:
+        yield session
+
+
+def as_runtimes(s, op, **args):
+    return s.dispatch("runtimes.call", op=op, args=args)
+
+
+def test_gc_and_mark_of_a_runtime_have_no_artifact_warnings(rs):
+    ok(as_runtimes(rs, "storage.ensure_module_scope", module="runtimes"))
+    made = ok(as_runtimes(rs, "storage.create", scope="runtimes/dev", kind="runtime"))
+    assert "artifact_id" not in made
+    ok(rs.dispatch("storage.create", scope="work"))
+    marked = rs.dispatch("storage.mark", scope="runtimes/dev", purpose="x")
+    assert marked.status is Status.FAILED  # the user cannot; runtimes can:
+    res = as_runtimes(rs, "storage.mark", scope="runtimes/dev", purpose="x")
+    assert res.status is Status.SUCCESS and not res.warnings and "artifact_id" not in res.report
+    ok(as_runtimes(rs, "storage.trash", scope="runtimes/dev"))
+    ok(rs.dispatch("storage.trash", scope="work"))
+    got = rs.dispatch("storage.gc", older_than="0m")
+    assert got.status is Status.SUCCESS and not got.warnings, got.warnings
+    assert len(got.report["emptied"]) == 2
+    assert rs.dispatch("artifacts.find", name="work").report["artifacts"] == []

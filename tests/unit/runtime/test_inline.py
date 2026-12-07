@@ -669,3 +669,93 @@ def test_files_written_through_storage_are_listed_in_the_report(s):
     assert rows[1]["sha256"] == hashlib.sha256(b"b.csv").hexdigest()
     other = s.dispatch("sink.fill", items=("a",))  # effects, but no file: no `files`
     assert other.status is Status.SUCCESS and "files" not in other.report
+
+
+# -- temp scopes and values (Task 11) ----------------------------------------------------------
+
+
+@dataclass(frozen=True, kw_only=True)
+class SourceParams(Params):
+    source: str
+
+
+class Staged(Handler):
+    """Stage an outside file while planning, then read it in the runtime."""
+
+    name = "box.staged"
+    module = "box"
+    params_cls = SourceParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.stage(params.source)
+
+    def on_handle(self, request: Request) -> Outcome:
+        staged = self.context.tenant.temp / Path(request.params.source).name
+        return Outcome(report={"text": staged.read_text(encoding="utf-8")})
+
+
+@dataclass(frozen=True, kw_only=True)
+class BounceParams(Params):
+    raw: bool = False  # answer bytes, which a runtime cannot send back
+
+
+class Bounce(Handler):
+    """Return the value it was given (or bytes, when asked)."""
+
+    name = "box.bounce"
+    module = "box"
+    params_cls = BounceParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+    takes_value = True
+    returns_value = True
+
+    def on_handle(self, request: Request) -> Outcome:
+        if request.params.raw:
+            return Outcome(value=b"not arrow")
+        rows = None if request.value is None else request.value.num_rows
+        return Outcome(report={"rows": rows}, value=request.value)
+
+
+BOX = ModuleSpec("box", ModuleConfig, (Staged, Bounce))
+
+
+def temp_scopes(s) -> list:
+    return s.dispatch("storage.list", kind="temp").raise_for_error().report["scopes"]
+
+
+def test_stage_copies_into_the_calls_temp_scope(tmp_path):
+    outside = tmp_path / "in.csv"
+    outside.write_text("a,b\n1,2\n", encoding="utf-8")
+    with inline_session(modules=(BOX,)) as s:
+        res = s.dispatch("box.staged", source=str(outside))
+        assert res.status is Status.SUCCESS, res.errors
+        assert res.report["text"] == "a,b\n1,2\n"  # copied in by main, read by the runtime
+        assert temp_scopes(s) == []  # and the temp scope went with the call
+
+
+def test_values_travel_as_arrow_files_inline():
+    import gc
+
+    import pyarrow as pa
+
+    table = pa.table({"a": [1, 2, 3]})
+    with inline_session(modules=(BOX,)) as s:
+        res = s.dispatch("box.bounce", value=table)
+        assert res.status is Status.SUCCESS, res.errors
+        assert res.report["rows"] == 3 and res.value.equals(table)
+        assert res.value is not table  # it came back through a file, as from a runtime
+        (kept,) = temp_scopes(s)  # the value's file keeps its temp scope
+        out = s.dispatch("box.bounce", raw=True)
+        assert out.status is Status.FAILED and [e.code for e in out.errors] == ["VALUE_NOT_ARROW"]
+        assert out.errors[0].hint
+        given = s.dispatch("box.bounce", value=b"bytes")  # main writes the input as a file too
+        assert given.status is Status.FAILED
+        assert [e.code for e in given.errors] == ["VALUE_NOT_ARROW"]
+        assert [x["name"] for x in temp_scopes(s)] == [kept["name"]]
+        del res
+        gc.collect()
+        assert temp_scopes(s) == []

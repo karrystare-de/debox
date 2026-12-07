@@ -124,7 +124,7 @@ def test_deferred_path_under_matches_only_inside_folder(tmp_path):
         call("/out/a.csv"),
         call("C:/out/a.csv"),
         call("out"),  # the folder itself is no file inside it
-        call("out/a.csv", overwrite=True),  # every other param must still match
+        call("out/a.csv", if_exists="overwrite"),  # every other param must still match
         call("out/a.csv", from_file=str(outside)),  # only a file staged in the call's temp
         call("out/a.csv", from_file="a.csv"),
         call("out/a.csv", from_file=str(temp / "a\x00.csv")),  # no file can have this name
@@ -281,6 +281,48 @@ def test_a_folder_grant_allows_one_effect_per_file(tmp_path):
         with pytest.raises(DeboxError) as ei:
             grants.use("dl", "storage.write_file", call(same))
         assert ei.value.code == "NOT_GRANTED" and "already used" in ei.value.hint, same
+
+
+def test_a_folder_grant_counts_case_variants_once_where_case_is_ignored(tmp_path):
+    import sys
+
+    def call(path: str) -> dict:
+        return dict(
+            call_of("dl", "storage.write_file", WriteFileParams(scope="in", path=path)).params
+        )
+
+    folder = DeferredGrant(Call("dl", "storage.write_file", call("out")), path_under="out")
+    grants = Grants.from_ticket(make_ticket("dl.get", {}, tmp_path, deferred=(folder,)))
+    grants.use("dl", "storage.write_file", call("out/Report.csv"))
+    if sys.platform in ("win32", "darwin"):  # the volume would write one file for both
+        with pytest.raises(DeboxError) as ei:
+            grants.use("dl", "storage.write_file", call("out/report.CSV"))
+        assert ei.value.code == "NOT_GRANTED" and "already used" in ei.value.hint
+    else:  # two names on a case-sensitive volume are two files
+        grants.use("dl", "storage.write_file", call("out/report.CSV"))
+
+
+def test_a_folder_grant_takes_a_staged_file_like_from_file(tmp_path):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    staged = temp / "a.csv"
+    staged.write_bytes(b"x")
+    outside = tmp_path / "secret.txt"
+    outside.write_bytes(b"x")
+
+    def call(path: str, **kw) -> dict:
+        return dict(
+            call_of("dl", "storage.write_file", WriteFileParams(scope="in", path=path, **kw)).params
+        )
+
+    folder = DeferredGrant(Call("dl", "storage.write_file", call("out")), path_under="out")
+    grants = Grants.from_ticket(make_ticket("dl.get", {}, temp, deferred=(folder,)))
+    assert grants.match("dl", "storage.write_file", call("out/a.csv", staged=str(staged))) == (
+        "deferred"
+    )
+    with pytest.raises(DeboxError) as ei:  # only a file staged in the call's own temp scope
+        grants.match("dl", "storage.write_file", call("out/a.csv", staged=str(outside)))
+    assert ei.value.code == "NOT_GRANTED"
 
 
 def test_allocated_params_are_mains(tmp_path):
