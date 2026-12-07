@@ -917,7 +917,7 @@ def test_env_spawn_failures_say_which_fix(d, monkeypatch, tmp_path):
         raise OSError(errno.ENAMETOOLONG, "File name too long")
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(envs.subprocess, "Popen", too_long)
+        mp.setattr(envs.procs, "start", too_long)
         e = err(rt(d, "env_spawn", **args), "PATH_TOO_LONG")
     assert "DEBOX_HOME" in e.hint
     # the temp scope's folder went away: run the call again, the runtime is fine

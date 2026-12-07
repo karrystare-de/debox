@@ -1452,7 +1452,8 @@ class EnvTest(_Env):
 
 
 class EnvSpawn(_Env):
-    """Start a process in a runtime; its handle (subprocess.Popen) is the value."""
+    """Start a process in a runtime; its handle (a subprocess.Popen whose kill() ends it and
+    what it started) is the value. Its stdin, stdout and stderr are pipes: read stderr too."""
 
     name = "storage.env_spawn"
     params_cls = EnvSpawnParams

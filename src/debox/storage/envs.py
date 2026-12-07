@@ -27,7 +27,7 @@ from debox.core.ids import new_id
 from debox.core.paths import path_too_long
 from debox.core.tenant import TenantContext
 from debox.runtime.planner import debox_version
-from debox.storage import projects, scopes, temp, wheels
+from debox.storage import procs, projects, scopes, temp, wheels
 from debox.storage import uv as uvmod
 from debox.storage.catalog import StorageCatalog
 from debox.storage.envdef import (
@@ -578,10 +578,11 @@ class EnvOps:
 
     def spawn(
         self, scope: str, argv: Sequence[str], temp_scope: str, session: str
-    ) -> tuple[dict[str, Any], subprocess.Popen]:
+    ) -> tuple[dict[str, Any], procs.RuntimeProcess]:
         """Start the runtime's Python, isolated (`-I`: no module from the temp folder or
-        the user's site shadows the venv's), with `argv`, stdin and stdout as pipes, in the
-        call's temp scope (TEMP, TMP and TMPDIR point at it) with a clean environment."""
+        the user's site shadows the venv's), with `argv`, stdin, stdout and stderr as pipes,
+        in the call's temp scope (TEMP, TMP and TMPDIR point at it) with a clean environment.
+        Its `kill()` ends it and every process it started (`procs`)."""
         root = self.runtime(scope)
         row = scopes.get(self.cat, temp_scope)
         temp.check_use(
@@ -593,13 +594,8 @@ class EnvOps:
         folder = scopes.temp_root(self.tenant) / row["name"]
         py = self.python(root, scope)
         try:
-            proc = subprocess.Popen(
-                [str(py), ISOLATED, *argv],
-                cwd=folder,
-                env=projects.base_env(folder),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-            )
+            env = projects.base_env(folder)
+            proc = procs.start([str(py), ISOLATED, *argv], cwd=folder, env=env)
         except OSError as exc:
             raise _not_started(scope, row["name"], folder, exc) from None
         return {"scope": scope, "temp": row["name"], "pid": proc.pid}, proc
