@@ -174,16 +174,34 @@ def store_text(wheels: Mapping[str, StoreWheel]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def lock_wheels(lock: Path) -> set[str] | None:
-    """The wheel file names a runtime's uv.lock installs, or None when it can't be read."""
+def _lock_packages(lock: Path) -> list[dict[str, Any]] | None:
+    """The `[[package]]` tables of a uv.lock, or None when it can't be read or has another
+    shape: a package, a source or a wheel that is no table, or wheels that are no list."""
     try:
         data = tomllib.loads(lock.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
         return None
+    packages = data.get("package", [])
+    if not isinstance(packages, list) or not all(isinstance(p, dict) for p in packages):
+        return None
+    for pkg in packages:
+        found = pkg.get("wheels", [])
+        if not isinstance(pkg.get("source", {}), dict) or not isinstance(found, list):
+            return None
+        if not all(isinstance(w, dict) for w in found):
+            return None
+    return packages
+
+
+def lock_wheels(lock: Path) -> set[str] | None:
+    """The wheel file names a runtime's uv.lock installs, or None when it can't be read."""
+    packages = _lock_packages(lock)
+    if packages is None:
+        return None
     names: set[str] = set()
-    for pkg in data.get("package", []):
-        for w in pkg.get("wheels", []) if isinstance(pkg, dict) else []:
-            ref = w.get("path") or w.get("url") or w.get("filename") if isinstance(w, dict) else ""
+    for pkg in packages:
+        for w in pkg.get("wheels", []):
+            ref = w.get("path") or w.get("url") or w.get("filename")
             if isinstance(ref, str) and ref:
                 names.add(re.split(r"[?#]", ref)[0].replace("\\", "/").rsplit("/", 1)[-1])
     return names
@@ -192,15 +210,14 @@ def lock_wheels(lock: Path) -> set[str] | None:
 def lock_versions(lock: Path) -> dict[str, str] | None:
     """{package: version} a runtime's uv.lock installs, without the runtime's own project
     (a virtual source), or None when it can't be read."""
-    try:
-        data = tomllib.loads(lock.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+    packages = _lock_packages(lock)
+    if packages is None:
         return None
     versions: dict[str, str] = {}
-    for pkg in data.get("package", []):
-        if not isinstance(pkg, dict) or "virtual" in (pkg.get("source") or {}):
-            continue
+    for pkg in packages:
         name, version = pkg.get("name"), pkg.get("version")
+        if "virtual" in pkg.get("source", {}):
+            continue
         if isinstance(name, str) and isinstance(version, str):
             versions[normal(name)] = version
     return dict(sorted(versions.items()))

@@ -1436,3 +1436,43 @@ def test_env_status_with_an_unreadable_lock_warns(d, uv):
     assert ok(res)["installed"] == {}
     assert [w.code for w in res.warnings] == ["LOCK_UNREADABLE"]
     assert "debox runtimes reset dev" in res.warnings[0].hint
+
+
+BAD_LOCKS = {
+    "package_not_a_list": "package = 5\n",
+    "package_not_a_table": "package = [1]\n",
+    "source_not_a_table": '[[package]]\nname = "x"\nversion = "1"\nsource = 1\n',
+    "wheels_not_a_list": '[[package]]\nname = "x"\nversion = "1"\nwheels = 5\n',
+}
+
+
+@pytest.mark.parametrize("text", BAD_LOCKS.values(), ids=BAD_LOCKS.keys())
+def test_a_lock_of_the_wrong_shape_is_unreadable_not_a_bug(d, uv, text, tmp_path):
+    lock = tmp_path / "uv.lock"
+    lock.write_text(text, encoding="utf-8")
+    assert wheels.lock_versions(lock) is None and wheels.lock_wheels(lock) is None
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    (root() / "uv.lock").write_text(text, encoding="utf-8")
+    res = rt(d, "env_status", scope=DEV)
+    assert ok(res)["installed"] == {}
+    assert [w.code for w in res.warnings] == ["LOCK_UNREADABLE"]
+
+
+@pytest.mark.parametrize("pins", ["5", "[5]", '"pyarrow"'])
+def test_constraints_of_the_wrong_shape_are_unreadable_not_a_bug(d, uv, pins):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    project = root() / "pyproject.toml"
+    text = re.sub(
+        r"constraint-dependencies = \[[^\]]*\]",
+        f"constraint-dependencies = {pins}",
+        project.read_text(encoding="utf-8"),
+    )
+    project.write_text(text, encoding="utf-8")
+    res = rt(d, "env_status", scope=DEV)
+    got = ok(res)
+    assert got["not_pinned"] == ["requests"]  # nothing is known to be pinned
+    (w,) = res.warnings
+    assert w.code == "LOCK_UNREADABLE" and "pyproject.toml" in w.message
+    assert "debox runtimes reset dev" in w.hint

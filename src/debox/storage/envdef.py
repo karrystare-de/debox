@@ -318,15 +318,20 @@ def pyproject_text(
     return "\n".join(lines) + "\n"
 
 
-def pinned_names(project: Path) -> set[str]:
+def pinned_names(project: Path) -> set[str] | None:
     """The packages the generated project constrains to the workspace lock's versions (its
-    `[tool.uv] constraint-dependencies`); none before the runtime is first built."""
+    `[tool.uv] constraint-dependencies`): none before the runtime is first built (no
+    project yet), None when the project can't be read or has another shape."""
+    if not project.exists():
+        return set()
     try:
         data = tomllib.loads(project.read_text(encoding="utf-8"))
         pins = data["tool"]["uv"]["constraint-dependencies"]
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError, KeyError, TypeError):
-        return set()
-    return {package_name(p) for p in pins if isinstance(p, str)}
+        return None
+    if not isinstance(pins, list) or not all(isinstance(p, str) for p in pins):
+        return None
+    return {package_name(p) for p in pins}
 
 
 def pytest_pin(ck: Path) -> str:

@@ -430,15 +430,11 @@ class EnvOps:
         if installed is None:
             installed = {}
             if built or (root / UV_LOCK).exists():
-                self.warnings.append(
-                    Issue(
-                        "LOCK_UNREADABLE",
-                        f"runtime {short(scope)}'s uv.lock can't be read, so its installed "
-                        "versions are not shown",
-                        f"Rebuild the runtime: debox runtimes reset {short(scope)}",
-                    )
-                )
+                self.warnings.append(_unreadable(scope, UV_LOCK, "its installed versions"))
         pins = pinned_names(root / PYPROJECT)
+        if pins is None:
+            pins = set()  # every package added by hand counts as not pinned
+            self.warnings.append(_unreadable(scope, PYPROJECT, "which packages the lock pins"))
         return {
             "scope": scope,
             "built": built,
@@ -713,6 +709,15 @@ def _stale_issue(scope: str, stale: Mapping[str, Mapping[str, Any]]) -> Issue:
         "RUNTIME_STALE",
         f"runtime {short(scope)} does not match main: {_said(stale)}",
         f"Rebuild it: debox runtimes reset {short(scope)}",
+    )
+
+
+def _unreadable(scope: str, file: str, what: str) -> Issue:
+    return Issue(
+        "LOCK_UNREADABLE",
+        f"runtime {short(scope)}'s {file} can't be read or has another shape, so {what} "
+        "can't be shown",
+        f"Rebuild the runtime: debox runtimes reset {short(scope)}",
     )
 
 
