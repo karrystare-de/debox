@@ -10,7 +10,8 @@ runtime's files stay in the tenant's trash until `debox storage gc` empties it."
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -32,6 +33,7 @@ from debox.runtimes.common import (
     Names,
     failure_code,
     human_size,
+    not_found,
     plugins,
     progress,
     summary,
@@ -100,13 +102,24 @@ class GcParams(Params):
 
 
 class _Maintenance(Runtimes):
-    def use(self, name: str) -> locks.UseLock:
-        """A use lock on runtime `name`, as a call takes one: no change runs while it is
-        held. Waits up to `busy_wait_s` for a change to end (RUNTIME_BUSY)."""
+    @contextmanager
+    def held(self, cat: RuntimeCatalog, name: str) -> Iterator[RuntimeRow]:
+        """Runtime `name`'s row, read again under a use lock, which it holds as a call does:
+        no change runs meanwhile. Waits up to `busy_wait_s` for a change to end
+        (RUNTIME_BUSY). One removed before the lock was taken is RUNTIME_NOT_FOUND, and the
+        lock folder the lock made again goes."""
+        self.row(cat, name)  # before the lock: a typo makes no lock folder
         where = locks.folder(cast(TenantContext, self.context.tenant), name)
-        return locks.for_use(
+        use = locks.for_use(
             where, wait_s=self.config.busy_wait_s, say=lambda what: progress(name, what)
         )
+        with use:
+            row = cat.get(name)
+            if row is not None:
+                yield row
+                return
+        locks.remove(where)  # its lock released first: remove takes the change lock
+        raise not_found(cat, name)
 
 
 class Reset(_Maintenance):
@@ -145,8 +158,7 @@ class Check(_Maintenance):
     history_keys = ("name", "ok")
 
     def run(self, cat, p):
-        row = self.row(cat, p.name)
-        with self.use(row.name):
+        with self.held(cat, p.name) as row:
             got = self.context.dispatch("storage.env_check", scope=row.scope)
         report = {"name": row.name, **{k: v for k, v in got.report.items() if k != "scope"}}
         warnings = tuple(got.warnings)
@@ -173,8 +185,7 @@ class PluginTests(_Maintenance):
     history_keys = ("name", "plugin", "passed")
 
     def run(self, cat, p):
-        row = self.row(cat, p.name)
-        with self.use(row.name):
+        with self.held(cat, p.name) as row:
             got = self.context.dispatch("storage.env_test", scope=row.scope, plugin=p.plugin)
         report = {"name": row.name, "plugin": p.plugin}
         report |= {"passed": got.report["passed"], "exit_code": got.report["exit_code"]}

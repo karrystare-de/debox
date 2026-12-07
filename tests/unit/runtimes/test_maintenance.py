@@ -401,6 +401,35 @@ def test_test_runs_a_plugins_tests_in_the_runtime(d, storage):
     assert not list(lock_folder("dev").path.glob("use-*.lock"))
 
 
+@pytest.mark.parametrize(
+    ("op", "args"), [("runtimes.check", {}), ("runtimes.test", {"plugin": "db"})]
+)
+def test_check_and_test_of_a_runtime_removed_before_its_lock_say_it_is_gone(
+    d, storage, monkeypatch, op, args
+):
+    """A remove between the row's read and the use lock: the row is read again under the
+    lock, so the answer is RUNTIME_NOT_FOUND with close names, not storage's; and the lock
+    folder the lock made again is deleted."""
+    for name in ("dev", "devs"):
+        ok(d.dispatch("runtimes.create", name=name))
+    real = locks.for_use
+
+    def removed_first(where, **kwargs):
+        monkeypatch.setattr(locks, "for_use", real)
+        ok(d.dispatch("runtimes.remove", name="dev"))
+        assert not where.path.exists()
+        return real(where, **kwargs)
+
+    monkeypatch.setattr(locks, "for_use", removed_first)
+    calls = len(storage.calls)
+    e = err(d.dispatch(op, name="dev", **args), "RUNTIME_NOT_FOUND")
+    assert "Did you mean devs?" in e.hint
+    assert not [
+        c for c in storage.calls[calls:] if c[0] in ("storage.env_check", "storage.env_test")
+    ]
+    assert not lock_folder("dev").path.exists()
+
+
 def test_fetch_fills_the_store_ahead_of_time(d, storage):
     got = ok(d.dispatch("runtimes.fetch", features=["DB[oracle]"], kit=["fixedwidth"]))
     # the store is made first when there is none yet

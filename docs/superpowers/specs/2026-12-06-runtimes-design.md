@@ -1070,7 +1070,10 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
   `busy_wait_s`. The dry run locks nothing and lists runtimes and wheels in one table (`kind`,
   `name`, `reason`, `bytes`); its store part counts the runtimes it would remove as gone.
 - **check and test** hold a use lock, as a call does, so no change runs while the self-test or
-  the tests use the runtime. A check that does not pass is PARTIAL, with storage's warnings
+  the tests use the runtime. They read the row again under the lock: a runtime removed between
+  the first read and the lock is `RUNTIME_NOT_FOUND` with close names, not storage's error, and
+  the lock folder the lock made again is deleted at once (`locks.remove`; not making it at all
+  would need a lock that never makes its folder, for this one race). A check that does not pass is PARTIAL, with storage's warnings
   (or `CHECK_FAILED` when storage gave none).
 - **fetch** makes the store if it is missing and checks the features against the catalog
   first (`FEATURE_UNKNOWN` fetches nothing). It records no runtime as a user, so `gc` deletes

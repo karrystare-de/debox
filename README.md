@@ -386,7 +386,8 @@ uv run debox runtimes gc
   pyarrow and a database driver). A runtime storage can't measure has none, with a
   `SIZE_UNKNOWN` warning. `show`'s `recent_runs` are the runs whose history records
   `runtime=NAME`, newest first; `debox runs list --where runtime=NAME --all` lists more.
-- `check` and `test` hold the runtime as a call does, so no change runs meanwhile. A `check`
+- `check` and `test` hold the runtime as a call does, so no change runs meanwhile (one
+  removed just before is `RUNTIME_NOT_FOUND`, with close names). A `check`
   whose self-test did not pass is partial (exit 5), with what to do; `test` runs the plugin's
   `pytest -m "not integration"` from the checkout, and its failure says where the output is.
 - `reset` is a change: it waits for the calls and cursors using the runtime (as `remove`
