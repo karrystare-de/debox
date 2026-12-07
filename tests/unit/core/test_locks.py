@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -89,3 +92,28 @@ def test_a_lock_on_a_file_removed_meanwhile_is_no_lock(tmp_path, monkeypatch, ma
     assert fh is not None
     assert locks.try_lock(path) is None  # and it is a real lock
     locks.unlock(fh)
+
+
+def test_a_lock_file_that_cannot_be_looked_at_is_not_trusted(tmp_path, monkeypatch):
+    """Any OSError looking at the lock's path (a permission, its folder removed meanwhile),
+    not only FileNotFoundError, means the lock can't be shown to be the file at the path: it
+    counts as gone, and `try_lock` closes the handle and refuses it."""
+    path = tmp_path / "a.lock"
+    real = os.stat
+
+    def refused(p, *args, **kwargs):
+        if Path(p) == path:
+            raise PermissionError(errno.EACCES, "denied")
+        return real(p, *args, **kwargs)
+
+    with open(path, "a+b") as fh:
+        monkeypatch.setattr(locks.os, "stat", refused)
+        assert locks._still_there(fh, path) is False
+        monkeypatch.setattr(locks.os, "stat", real)
+    if sys.platform != "win32":  # Windows can't remove an open file: it never looks
+        monkeypatch.setattr(locks.os, "stat", refused)
+        assert locks.try_lock(path) is None
+        monkeypatch.setattr(locks.os, "stat", real)
+        fh = locks.try_lock(path)  # the refused try held nothing
+        assert fh is not None
+        locks.unlock(fh)

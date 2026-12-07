@@ -44,13 +44,12 @@ def try_lock(path: Path) -> Any:
 def _still_there(fh: Any, path: Path) -> bool:
     """Whether `path` is still the file `fh` opened. POSIX lets another process remove it
     (`drop`), and make a new one, between our open and our lock; Windows refuses to remove
-    a file that is open."""
+    a file that is open. A path that can't be looked at at all (gone, its folder gone, a
+    permission) counts as not there: the lock can't be shown to be the one others check."""
     try:
-        now = os.stat(path)
-    except FileNotFoundError:
+        return os.path.samestat(os.fstat(fh.fileno()), os.stat(path))
+    except OSError:
         return False
-    mine = os.fstat(fh.fileno())
-    return (now.st_dev, now.st_ino) == (mine.st_dev, mine.st_ino)
 
 
 def unlock(fh: Any) -> None:

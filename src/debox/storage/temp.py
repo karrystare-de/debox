@@ -22,7 +22,7 @@ from typing import Any
 from debox.contracts import Issue
 from debox.core.errors import ErrorCategory
 from debox.core.ids import new_id
-from debox.core.locks import drop, try_lock, unlock, wait_for
+from debox.core.locks import drop, try_lock, wait_for
 from debox.core.tenant import TenantContext
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
@@ -152,8 +152,8 @@ def _take(path: Path, session: str) -> Any:
 
 
 def _lock(path: Path) -> Any:
-    """The lock on `path`, or None when someone holds it. The file is checked to still be
-    the one at `path` (a sweep may have removed it meanwhile), else it counts as held."""
+    """The lock on `path`, or None when someone holds it. `try_lock` checks the file is
+    still the one at `path` (a sweep may have removed it meanwhile), else it counts as held."""
     try:
         _ensure_dir(path.parent.parent)  # a user may have deleted the tenant's temp/ folder
         _mkdirs(path.parent.parent, path.parent)
@@ -166,15 +166,6 @@ def _lock(path: Path) -> Any:
             f"Check free disk space and the permissions of {path.parent}, then run the "
             "command again.",
         ) from None
-    if fh is None:
-        return None
-    try:
-        same = os.path.samestat(os.fstat(fh.fileno()), os.stat(path))
-    except OSError:
-        same = False
-    if not same:
-        unlock(fh)
-        return None
     return fh
 
 
