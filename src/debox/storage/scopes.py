@@ -17,14 +17,12 @@ from typing import Any, Literal
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.names import is_reserved
+from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfig, lake_toml
 
-SEGMENT = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,99}$")
-SEGMENT_RULE = "^[a-z0-9][a-z0-9_.-]{0,99}$"
 MAX_DEPTH = 8
 SEALED_KINDS = ("project", "lake", "runtime", "store", "temp")  # plain folders only
 RESERVED_KINDS = ("runtime", "store", "temp")  # made by debox itself, never by `storage.create`
@@ -53,17 +51,11 @@ def _now() -> str:
 # -- names ----------------------------------------------------------------------------
 
 
-def _slug(segment: str) -> str:
-    s = re.sub(r"[^a-z0-9_.-]", "", re.sub(r"\s+", "-", segment.strip().lower()))
-    s = s.lstrip("_.-")[:100]
-    return s + "-1" if s and is_reserved(s) else s
-
-
 def check_scope(name: str) -> str:
     parts = name.split("/")
     bad = [p for p in parts if not SEGMENT.fullmatch(p) or is_reserved(p)]
     if bad or len(parts) > MAX_DEPTH:
-        fix = "/".join(s for s in map(_slug, parts) if s).split("/")[:MAX_DEPTH]
+        fix = "/".join(s for s in map(slug, parts) if s).split("/")[:MAX_DEPTH]
         if not bad:
             why = f"{len(parts)} segments deep"
         elif is_reserved(bad[0]):
