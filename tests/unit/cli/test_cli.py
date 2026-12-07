@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import dataclasses
 import json
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ import pytest
 
 from debox import __version__
 from debox.cli import main
+from debox.core.config import Config
+from debox.core.params import Params, describe
 
 
 def run(capsys, *argv):
@@ -411,6 +414,18 @@ def test_cli_fetch_many_pages_in_a_terminal(echo_plugin, monkeypatch, capsys):
     assert rows == ["0", "1", "2", "3", "4", "5"]
 
 
+def test_completion_knows_the_dashed_aliases(echo_plugin, capsys):
+    def complete(*words):
+        code, out, _ = run(capsys, "_complete", *words)
+        assert code == 0
+        return out.split()
+
+    assert complete("echo", "fetch-") == ["fetch-all", "fetch-many", "fetch-one"]
+    assert "fetch-many" not in complete("echo", "")  # one name each unless a dash is typed
+    assert {"--n", "--size", "--json"} <= set(complete("echo", "fetch-many", "--"))
+    assert complete("echo", "fetch-many", "--") == complete("echo", "fetch_many", "--")
+
+
 def test_cli_fetch_all_prints_the_table(echo_plugin, capsys):
     code, out, err = run(capsys, "echo", "fetch-all", "--n", "5", "--max-rows", "2")
     assert code == 5  # partial: truncated
@@ -492,6 +507,26 @@ def test_field_named_like_a_global_flag_gets_its_own_flag(file_plugin, capsys):
         main(["filesrc", "read", "--help"])
     out = capsys.readouterr().out
     assert "--json-opts" in out and "--csv" in out
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PrettyOpts(Config):
+    pretty: bool = False
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class GlobalNameParams(Params):
+    json: PrettyOpts | None = None
+    tenant_name: str = ""
+
+
+def test_only_an_option_block_gets_the_opts_suffix():
+    from debox.cli.render import flag
+
+    fields = describe(GlobalNameParams)
+    assert [flag(f) for f in fields] == ["--json-opts", "--tenant-name"]
+    plain = dataclasses.replace(fields[0], type=str)  # refused at registration
+    assert flag(plain) == "--json"
 
 
 def test_json_opts_flag_fills_the_json_block(file_plugin, capsys):

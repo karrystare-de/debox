@@ -43,10 +43,9 @@ from debox.contracts import DispatchResult, Issue, Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.params import Params, parse, sanitize
+from debox.core.params import GLOBAL_FLAG_NAMES, Params, global_flag_clashes, parse, sanitize
 from debox.core.tenant import TenantContext, debox_home, tenant_required, tenant_statuses
 from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
-from debox.runtime.fetch import opens_cursor
 from debox.runtime.grants import Grants, not_granted
 from debox.runtime.handler import (
     Handler,
@@ -136,7 +135,7 @@ def operation_info(h: type[Handler]) -> OperationInfo:
         h.hidden,
         h.runs_in,
         h.returns_value,
-        opens_cursor(h),
+        h.opens_cursor,
     )
 
 
@@ -243,6 +242,20 @@ class Dispatcher:
                         "INVALID_RUNS_IN",
                         f"handler {h.__name__} has runs_in {getattr(h, 'runs_in', None)!r}",
                         f"Set `runs_in` to one of: {', '.join(RUNS_IN)}.",
+                    )
+                clash = global_flag_clashes(h.params_cls)
+                if clash:
+                    flag = "--" + clash[0].rstrip("_")
+                    raise _err(
+                        ErrorCategory.INTERNAL,
+                        "PARAM_NAME_RESERVED",
+                        f"{h.name} has a param `{clash[0]}`, which the CLI would read as its "
+                        f"global {flag} flag",
+                        f"Rename `{clash[0]}` in {h.params_cls.__name__} (e.g. "
+                        f"`{clash[0].rstrip('_')}_name`). The CLI keeps "
+                        + ", ".join("--" + n for n in GLOBAL_FLAG_NAMES)
+                        + "; only an option block (a Config field) may share one of these "
+                        "names, and the CLI shows it as --<name>-opts.",
                     )
                 if h.name in self._ops or h.name in names:
                     raise _err(
@@ -362,7 +375,7 @@ class Dispatcher:
             except Exception as exc:  # a bug in a handler: report the type only
                 outcome = Outcome(Status.FAILED, errors=(unexpected(exc, operation, run_id),))
             executed = cls.runs_in == "runtime" and self._grants is None
-            if executed and opens_cursor(cls):
+            if executed and cls.opens_cursor:
                 outcome = _cursor_outcome(outcome, outcome.cursor or run_id)
             result = _result(run_id, operation, outcome)
             if executed and outcome.cursor is not None:  # its run goes on until it closes

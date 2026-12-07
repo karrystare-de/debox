@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from debox.contracts import DispatchResult, ErrorCategory, Issue, Status
-from debox.core.config import ModuleConfig
+from debox.core.config import Config, ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
@@ -665,3 +665,51 @@ def test_register_refuses_bad_runs_in():
         make().register(ModuleSpec("y", ModuleConfig, (Remote,)))
     assert e.value.code == "INVALID_RUNS_IN"
     assert e.value.hint
+
+
+@dataclass(frozen=True, kw_only=True)
+class Opts(Config):
+    pretty: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class TenantParams(Params):
+    tenant: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class VersionParams(Params):
+    version_: int = 1  # `version_` is --version on the CLI
+
+
+@dataclass(frozen=True, kw_only=True)
+class FineParams(Params):
+    json: Opts | dict = field(default_factory=dict)  # an option block: --json-opts
+    help: str = field(default="", metadata={"internal": True})  # never on the CLI
+
+
+def _module_taking(params_cls: type[Params]) -> ModuleSpec:
+    class Op(Handler):
+        """x"""
+
+        name = "y.x"
+        module = "y"
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            return Outcome()
+
+    Op.params_cls = params_cls
+    return ModuleSpec("y", ModuleConfig, (Op,))
+
+
+@pytest.mark.parametrize("params_cls", [TenantParams, VersionParams])
+def test_register_refuses_a_param_named_like_a_global_flag(params_cls):
+    with pytest.raises(HandlerError) as e:
+        make().register(_module_taking(params_cls))
+    assert e.value.code == "PARAM_NAME_RESERVED"
+    assert "--" in e.value.message and "Rename" in e.value.hint
+
+
+def test_register_takes_an_option_block_or_internal_field_with_a_global_name():
+    make().register(_module_taking(FineParams))

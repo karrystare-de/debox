@@ -65,7 +65,7 @@ class Collect(Handler):
 class TallyParams(Params):
     n: int
     fail_at: int = -1  # the row where the source fails
-    fail: Literal["source", "bug", "ctrl-c", "drift"] = "source"
+    fail: Literal["source", "bug", "ctrl-c", "drift", "sneak"] = "source"
     close_fails: bool = False  # the source's own cleanup raises
     report_fails: bool = False  # the source's report fails (so does the cursor's close)
     hold_close: bool = False  # the source's close waits for RELEASE
@@ -97,6 +97,9 @@ class Tally(FetchHandler):
                 rows = pa.array(range(start, min(start + 2, params.n)))
                 if start == params.fail_at and params.fail == "drift":
                     yield pa.record_batch({"j": rows})  # a second schema: a module's bug
+                elif start == params.fail_at and params.fail == "sneak":
+                    # a call plan() never declared, made while a later batch is read
+                    context.dispatch("tally.collect", run_id="r").raise_for_error()
                 elif start == params.fail_at:
                     raise _fail(params.fail)
                 yield pa.record_batch({"i": rows})
@@ -282,6 +285,21 @@ def test_source_failing_mid_cursor_fails_its_run_and_applies_effects():
         empty = cur.fetch_many()  # done: an empty table with the columns, as in DB-API
         assert empty.num_rows == 0 and empty.column_names == ["i"]
         assert cur.to_arrow().num_rows == 0  # what the last fetch returned
+        cur.close()
+
+
+def test_next_batch_cannot_reach_an_operation_the_plan_did_not_grant():
+    with inline_session(modules=(TALLY,)) as s:
+        cur = s.tally.fetch_many(n=9, size=2, fail_at=4, fail="sneak")
+        assert ids(cur.fetch_many(), "i") == [2, 3]
+        with pytest.raises(OperationError) as e:
+            cur.fetch_many()  # the batch that asks for tally.collect
+        assert e.value.code == "NOT_GRANTED" and e.value.hint
+        assert NOTES == ["opened 9"]  # the effects granted so far are applied
+        assert EVENTS == ["closed"] and temps_of(s) == []
+        shown = run_of(s, cur.run_id)
+        assert shown["status"] == "failed"
+        assert [c["operation"].strip() for c in shown["children"]] == ["tally.note"]
         cur.close()
 
 

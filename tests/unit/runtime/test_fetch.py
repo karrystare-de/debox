@@ -14,7 +14,7 @@ from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime import FetchConfig, FetchHandler, ModuleSpec
+from debox.runtime import FetchConfig, FetchHandler, Handler, ModuleSpec, Outcome, Request
 from debox.testing import inline_session
 
 
@@ -217,3 +217,48 @@ def test_fetch_verbs_need_a_fetch_config():
             (e,) = res.errors
             assert e.code == "NOT_A_FETCH_CONFIG" and e.category is ErrorCategory.INTERNAL
             assert "FetchConfig" in e.hint
+
+
+@dataclass(frozen=True, kw_only=True)
+class TableParams(Params):
+    table: str
+    mode: str = "append"
+    keys: tuple[str, ...] = ()
+
+
+class LakeWrite(Handler):
+    """A dataset.write that does nothing, so a fetch_all with `to` plans."""
+
+    name = "dataset.write"
+    module = "dataset"
+    params_cls = TableParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+def test_fetch_all_to_is_refused_at_run_time_until_it_writes():
+    lake = ModuleSpec("dataset", ModuleConfig, (LakeWrite,))
+    with inline_session(modules=(debox_echo.MODULE, lake)) as s:
+        res = s.dispatch("echo.fetch_all", n=3, to="sales.orders")
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "NEEDS_DATASET" and "fetch_many" in e.hint
+        assert res.value is None  # the rows are never returned instead of written
+        assert "opened" not in res.report  # the source was never opened
+
+
+def test_opens_cursor_is_a_handler_class_variable():
+    from pathlib import Path
+
+    import debox.runtime.dispatcher
+
+    assert Handler.opens_cursor is False
+    verbs = {v.name: v for v in Count.verbs()}
+    assert verbs["plain.fetch_many"].opens_cursor is True
+    assert not verbs["plain.fetch_one"].opens_cursor and not verbs["plain.fetch_all"].opens_cursor
+    # the Dispatcher reads it from the handler: it never imports the fetch verbs
+    source = Path(debox.runtime.dispatcher.__file__).read_text(encoding="utf-8")
+    assert "debox.runtime.fetch" not in source

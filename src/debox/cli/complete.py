@@ -130,9 +130,10 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
         return list(SHELLS) if len(rest) == 1 else []
     if rest[0] not in tree:
         return []
-    if len(rest) == 1:
-        return sorted(tree[rest[0]])
-    info = tree[rest[0]].get(rest[1])
+    if len(rest) == 1:  # `fetch-many` is an alias of `fetch_many`: offered once a dash is typed
+        names = tree[rest[0]]
+        return sorted(n.replace("_", "-") for n in names) if "-" in cur else sorted(names)
+    info = tree[rest[0]].get(rest[1].replace("-", "_"))
     if info is None:
         return []
     fields = describe(info.params_cls)

@@ -30,6 +30,7 @@ from debox.contracts import Issue, Status
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
+from debox.runtime.files import NEEDS_DATASET_HINT
 from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
 
 if TYPE_CHECKING:
@@ -295,6 +296,7 @@ class FetchOne(_Verb):
 
 class FetchMany(_Verb):
     op = "fetch_many"
+    opens_cursor = True
     head = "Open a cursor and fetch its first `size` rows; the cursor gives the rest."
 
     @classmethod
@@ -354,6 +356,13 @@ class FetchAll(_Verb):
         super().plan(params, planner)
 
     def on_handle(self, request: Request) -> Outcome:
+        if request.params.to is not None:  # never return the rows it was told to write
+            raise DeboxError(
+                ErrorCategory.UNSUPPORTED,
+                "NEEDS_DATASET",
+                f"{self.name} cannot write its rows to a lake table (`to`) yet",
+                NEEDS_DATASET_HINT,
+            )
         cap = request.params.max_rows or self._config().max_rows
         reader = self._open(request.params)
         try:
@@ -410,4 +419,4 @@ def _verb(source: type[FetchHandler], verb: type[_Verb]) -> type[Handler]:
 
 def opens_cursor(handler: type[Handler]) -> bool:
     """Whether calls of `handler` open a cursor (a module's fetch_many)."""
-    return issubclass(handler, FetchMany)
+    return handler.opens_cursor

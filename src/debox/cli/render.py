@@ -11,7 +11,7 @@ from typing import Any
 from debox.api.rows import cell, text_table
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import ErrorCategory
-from debox.core.params import FieldInfo
+from debox.core.params import GLOBAL_FLAG_NAMES, FieldInfo, is_option_block
 
 EXIT = {
     ErrorCategory.INVALID_INPUT: 2,
@@ -30,16 +30,17 @@ def exit_code(result: DispatchResult) -> int:
     return EXIT.get(category, 1)
 
 
-GLOBAL_FLAGS = ["--json", "--tenant", "--environment", "--help", "--version"]
-GLOBAL_NAMES = tuple(f[2:] for f in GLOBAL_FLAGS)
+GLOBAL_FLAGS = ["--" + name for name in GLOBAL_FLAG_NAMES]
 
 
 def flag(f: FieldInfo) -> str:
     name = f.name.rstrip("_")  # `as_` (a Python keyword) is --as
     if f.positional:
         return name.upper()
-    # a field named like a global flag (FileSource.json) must not take its place: --json-opts
-    return "--" + name.replace("_", "-") + ("-opts" if name in GLOBAL_NAMES else "")
+    # an option block named like a global flag (FileSource.json) must not take its place:
+    # --json-opts. Any other field named so is refused when its module is registered.
+    opts = name in GLOBAL_FLAG_NAMES and is_option_block(f.type)
+    return "--" + name.replace("_", "-") + ("-opts" if opts else "")
 
 
 def flagify(text: str, fields: list[FieldInfo]) -> str:
