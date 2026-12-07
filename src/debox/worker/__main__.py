@@ -49,7 +49,13 @@ from debox.contracts import (
 )
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime import ModuleSpec, TicketRun, opens_cursor
-from debox.runtime.channel import check_frame_size, check_hint, read_frame, write_frame
+from debox.runtime.channel import (
+    channel_corrupt,
+    check_frame_size,
+    check_hint,
+    read_frame,
+    write_frame,
+)
 from debox.runtime.dispatcher import unexpected
 from debox.runtime.planner import debox_version
 from debox.runtime.values import read_value, write_value
@@ -235,7 +241,7 @@ def _serve_cursor(run: TicketRun, channel_in: IO[bytes], channel_out: IO[bytes])
             if message.done:
                 break
             try:
-                request = _next_request(channel_in)
+                request = _next_request(channel_in, run.ticket.runtime)
             except DeboxError as exc:  # bytes that are not a request: nothing more is served
                 return _failed(run.close(), Issue.from_error(exc))
             if request is None or request.close:
@@ -256,20 +262,15 @@ def _send_batch(run: TicketRun, message: BatchMessage, temp: Path, channel_out: 
     write_frame(channel_out, "batch", dataclasses.replace(message, value_file=name).to_bytes())
 
 
-def _next_request(channel_in: IO[bytes]) -> BatchRequest | None:
+def _next_request(channel_in: IO[bytes], runtime: str | None) -> BatchRequest | None:
     """The next request main sent, or None when its end of the channel is closed. It is read
     from the same buffered stream as the ticket, which may hold bytes read ahead."""
     try:
-        kind, payload = read_frame(channel_in)
+        kind, payload = read_frame(channel_in, runtime=runtime)
     except EOFError:
         return None
     if kind != "request":
-        raise DeboxError(
-            ErrorCategory.INTERNAL,
-            "CHANNEL_CORRUPT",
-            f"the worker's channel carried a {kind} frame where it expected a request",
-            check_hint(None),
-        )
+        raise channel_corrupt(f"a {kind} frame where it expected a request", runtime)
     return BatchRequest.from_bytes(payload)
 
 
@@ -283,11 +284,22 @@ def _check_versions(ticket: Ticket) -> None:
         except metadata.PackageNotFoundError:
             have = "none"
         if have != wanted:
-            raise _stale(ticket, f"this runtime has debox-{name} {have}, and main runs {wanted}")
+            raise _stale(
+                ticket,
+                f"this runtime has debox-{name} {have}, and main runs {wanted}",
+                missing=name if have == "none" else None,
+            )
 
 
-def _stale(ticket: Ticket, message: str) -> DeboxError:
+def _stale(ticket: Ticket, message: str, *, missing: str | None = None) -> DeboxError:
     name = ticket.runtime or "NAME"
+    if missing is not None:  # a plugin that is not installed: rebuilding would not add it
+        return DeboxError(
+            ErrorCategory.CONFLICT,
+            "RUNTIME_STALE",
+            message,
+            f"Install the plugin into the runtime: debox runtimes install {name} {missing}",
+        )
     return DeboxError(
         ErrorCategory.CONFLICT,
         "RUNTIME_STALE",

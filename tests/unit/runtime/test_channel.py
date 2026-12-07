@@ -124,6 +124,29 @@ def test_frames_over_the_limit_refused_both_ways(monkeypatch):
     assert e.value.code == "FRAME_TOO_LARGE"
 
 
+def test_frame_too_large_hint_fits_each_case(monkeypatch):
+    monkeypatch.setattr(channel_module, "MAX_FRAME", 4)
+    with pytest.raises(DeboxError) as e:  # a result: its data belongs in the call's value
+        write_frame(io.BytesIO(), "result", b"12345")
+    assert "value" in e.value.hint and "Arrow" in e.value.hint
+    with pytest.raises(DeboxError) as e:  # a ticket: its params are what is big
+        write_frame(io.BytesIO(), "ticket", b"12345")
+    assert "params" in e.value.hint and "Arrow table" not in e.value.hint
+    big = b"DBXQ" + struct.pack(">I", 5) + b"12345"  # a length no debox end sends: corrupt
+    with pytest.raises(DeboxError) as e:
+        read_frame(io.BytesIO(big), runtime="default")
+    assert e.value.code == "FRAME_TOO_LARGE"
+    assert "debox runtimes check default" in e.value.hint and "Arrow table" not in e.value.hint
+
+
+def test_send_ticket_too_large_has_the_ticket_hint(monkeypatch):
+    monkeypatch.setattr(channel_module, "MAX_FRAME", 10)
+    channel = WorkerChannel(FakeProcess())
+    with pytest.raises(DeboxError) as e:
+        channel.send_ticket(ticket())
+    assert e.value.code == "FRAME_TOO_LARGE" and "params" in e.value.hint
+
+
 # -- WorkerChannel -------------------------------------------------------------------------
 
 
@@ -271,6 +294,105 @@ def test_receive_after_the_result_is_refused():
     with pytest.raises(DeboxError) as e:
         channel.request(BatchRequest(close=True))
     assert e.value.code == "CHANNEL_CLOSED"
+
+
+def test_a_request_after_the_done_batch_is_refused_with_a_hint():
+    out = frames(("batch", BatchMessage(1, None, True).to_bytes()), ("result", result().to_bytes()))
+    channel = WorkerChannel(FakeProcess(out), runtime="default")
+    channel.send_ticket(ticket())
+    assert channel.receive() == BatchMessage(1, None, True)
+    with pytest.raises(DeboxError) as e:
+        channel.request(BatchRequest(size=2))
+    assert e.value.code == "CURSOR_DONE"
+    assert "receive" in e.value.hint and "result" in e.value.hint
+    got = channel.receive()  # the result was not discarded
+    assert isinstance(got, RuntimeResult) and got.ticket_id == "T1"
+
+
+def test_a_broken_pipe_on_request_still_delivers_a_result_in_the_pipe():
+    # the worker ended on its own with its whole result written: not a crash
+    process = FakeProcess(frames(("result", result().to_bytes())), stdin=Pipe())
+    channel = WorkerChannel(process)
+    channel.send_ticket(ticket())
+    process.stdin = Broken()  # the worker exited: its end of the pipe is gone
+    channel.request(BatchRequest(size=2))
+    got = channel.receive()
+    assert isinstance(got, RuntimeResult) and got.ticket_id == "T1"
+
+
+def test_a_broken_pipe_on_request_without_a_result_is_runtime_crashed():
+    process = FakeProcess(code=3, stdin=Pipe())
+    channel = WorkerChannel(process)
+    channel.send_ticket(ticket())
+    process.stdin = Broken()
+    with pytest.raises(DeboxError) as e:
+        channel.request(BatchRequest(size=2))
+    assert e.value.code == "RUNTIME_CRASHED" and "exited with code 3" in e.value.message
+
+
+def test_finishing_closes_stdin_then_drains_stdout_and_closes_it():
+    order: list[str] = []
+
+    class Stdout(io.BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            order.append("read")
+            assert size > 0  # in bounded chunks, never all at once
+            return super().read(size)
+
+        def close(self) -> None:
+            order.append("close stdout")
+            super().close()
+
+    class Stdin(Pipe):
+        def close(self) -> None:
+            order.append("close stdin")
+            super().close()
+
+    process = FakeProcess(stdin=Stdin())
+    process.stdout = Stdout(frames(("result", result().to_bytes())))
+    channel = WorkerChannel(process)
+    channel.send_ticket(ticket())
+    channel.receive()
+    assert order.index("close stdin") < order.index("read", order.index("close stdin"))
+    assert order[-1] == "close stdout" and process.stdout.closed
+
+
+def test_a_worker_waiting_on_stdin_after_its_result_does_not_hang_main(tmp_path):
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    script = chr(10).join(
+        [
+            "import sys",
+            "from debox.contracts import RuntimeResult, Ticket",
+            "from debox.runtime.channel import read_frame, write_frame",
+            "_, raw = read_frame(sys.stdin.buffer)",
+            "ticket_id = Ticket.from_bytes(raw).ticket_id",
+            "write_frame(sys.stdout.buffer, 'result', RuntimeResult(ticket_id, {}).to_bytes())",
+            "sys.stdin.buffer.read()",  # waits for main to close stdin before it exits
+        ]
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        cwd=tmp_path,
+    )
+    killer = threading.Timer(30, process.kill)  # a hang fails the test below, not the run
+    killer.start()
+    try:
+        channel = WorkerChannel(process)
+        channel.send_ticket(ticket())
+        started = time.monotonic()
+        got = channel.receive()
+        assert time.monotonic() - started < 15, "main waited for a worker that waits for main"
+    finally:
+        killer.cancel()
+        process.kill()
+        process.wait()
+    assert isinstance(got, RuntimeResult) and got.ticket_id == "T1"
 
 
 def test_channel_repr_shows_no_ticket():

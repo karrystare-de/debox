@@ -80,7 +80,6 @@ def test_worker_refuses_other_ticket_version(worker, tmp_path):
     [
         {"debox_version": "0.0.0+other"},
         {"plugin_versions": {"echo": "9.9.9"}},
-        {"plugin_versions": {"nope": "1.0.0"}},
     ],
 )
 def test_worker_stale_debox_version(tmp_path, changes):
@@ -92,6 +91,17 @@ def test_worker_stale_debox_version(tmp_path, changes):
     (error,) = errors_of(result)
     assert error["code"] == "RUNTIME_STALE"
     assert "debox runtimes reset NAME" in error["hint"]
+
+
+def test_worker_missing_plugin_version_hints_the_install_command(tmp_path):
+    w = Worker(tmp_path)
+    try:
+        result = w.run(make_ticket(tmp_path, plugin_versions={"nope": "1.0.0"}, runtime="default"))
+    finally:
+        w.close()
+    (error,) = errors_of(result)
+    assert error["code"] == "RUNTIME_STALE" and "debox-nope none" in error["message"]
+    assert "debox runtimes install default nope" in error["hint"]  # not a reset
 
 
 def test_worker_matches_its_plugin_versions(worker, tmp_path):

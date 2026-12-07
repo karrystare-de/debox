@@ -166,6 +166,36 @@ def test_garbage_after_the_ticket_closes_the_cursor_with_a_hinted_error(worker, 
     assert worker.process.wait(timeout=TIMEOUT_S) == 0
 
 
+def test_a_request_of_the_wrong_kind_has_the_named_corrupt_hint(worker, tmp_path):
+    ticket = make_ticket(
+        tmp_path,
+        operation="echo.fetch_many",
+        params={"n": 10, "size": 2},
+        runtime="default",
+    )
+    worker.channel.send_ticket(ticket)
+    read_batch(worker, ticket)
+    write_frame(worker.process.stdin, "ticket", b"{}")  # a frame only main's first send is
+    final = worker.channel.receive()
+    (error,) = errors_of(final)
+    assert error["code"] == "CHANNEL_CORRUPT"
+    assert "a ticket frame where it expected a request" in error["message"]
+    assert "debox runtimes check default" in error["hint"]  # the runtime is known: name it
+    assert "NAME" not in error["hint"]
+
+
+def test_garbage_request_hint_names_the_runtime(worker, tmp_path):
+    ticket = make_ticket(
+        tmp_path, operation="echo.fetch_many", params={"n": 10, "size": 2}, runtime="default"
+    )
+    worker.channel.send_ticket(ticket)
+    read_batch(worker, ticket)
+    worker.process.stdin.write(b"not a frame at all")
+    worker.process.stdin.flush()
+    (error,) = errors_of(worker.channel.receive())
+    assert error["code"] == "CHANNEL_CORRUPT" and "debox runtimes check default" in error["hint"]
+
+
 # -- in-process: the serving loop ----------------------------------------------------------
 
 
