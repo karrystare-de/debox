@@ -1122,6 +1122,10 @@ def test_runtime_builds_offline_with_real_uv(tmp_path, monkeypatch):
     uv.toml (here: never install a wheel) does not reach the runtime's uv."""
     ck, index = fake_checkout(tmp_path)
     user_uv_toml(tmp_path, monkeypatch, "no-binary = true\n")
+    # no network: an index that never answers, so a step that went online would fail
+    for name in ("UV_INDEX", "UV_EXTRA_INDEX_URL", "UV_DEFAULT_INDEX"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("UV_INDEX_URL", "http://127.0.0.1:9/simple")
     monkeypatch.setattr(envs, "checkout", lambda start=None: ck)
     service.create(debox_home(), "acme")
     disp = Dispatcher(resolve_tenant(debox_home(), "acme"), {}, NullRunStore())

@@ -94,7 +94,7 @@ def _requirement(text: str) -> Requirement:
     return Requirement(normal(name[0] if name else spec), spec, version, hashes)
 
 
-def either(a: Requirement, b: Requirement) -> Requirement:
+def merge_pin(a: Requirement, b: Requirement) -> Requirement:
     """One pin from two exports that pin the same version (debox and a plugin): it applies
     where either applies, with the hashes of both. No marker on one side: none at all."""
     base, _, mark_a = (s.strip() for s in a.spec.partition(";"))
@@ -450,7 +450,7 @@ class Fetch:
                 raise self.fail(res, "export")
             for r in read_requirements(out):
                 had = pins.get(r.key)
-                pins[r.key] = r if had is None else either(had, r)
+                pins[r.key] = r if had is None else merge_pin(had, r)
         return list(pins.values())
 
     def compile(self, label: str, lines: Sequence[str], *, online_first: bool) -> list[Requirement]:
