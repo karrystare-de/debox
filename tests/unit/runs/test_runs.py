@@ -250,6 +250,10 @@ def test_list_filters_on_a_history_key(s):
         more[0].run_id,
     ]
     assert [r["run_id"] for r in runs(s, where="n=3")] == [big.run_id]  # compared as text
+    # a yes/no value: true or false, in any case
+    for said in ("flag=true", "flag=True", "flag=TRUE"):
+        assert [r["run_id"] for r in runs(s, where=said)] == [big.run_id]
+    assert runs(s, where="flag=false") == [] and runs(s, where="flag=1") == []
     assert runs(s, where="text=nope") == [] and runs(s, where="runtime=default") == []
     # child runs only with --all, as for every other filter
     assert runs(s, where="text=child") == []

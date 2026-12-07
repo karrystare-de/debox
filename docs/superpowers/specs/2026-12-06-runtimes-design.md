@@ -1023,7 +1023,8 @@ Settled when it was built (Task 16a: maintenance operations, list size, recent r
     does not keep a wheel.
   - `storage.show --size` reports a scope's bytes (`fsutil.tree_size`: links and junctions
     counted as themselves, never followed; the trash uses it too). `runs.list --where
-    KEY=VALUE` filters on a key run history keeps.
+    KEY=VALUE` filters on a key run history keeps, compared as text; `true` or `false` (any
+    case) match a yes/no value, which SQLite would otherwise read as 1 or 0.
 - **How store users are dropped.** Storage does it, inside the trash of the runtime's scope:
   the runtimes module never reads or writes `store.toml`.
 - **The order of a remove.** `default` is refused first (`DEFAULT_RESET_ONLY`, from the

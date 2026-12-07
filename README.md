@@ -59,6 +59,7 @@ past its cutoff, running or not.
 uv run debox runs list                       # top-level runs, newest first, with child counts
 uv run debox runs list --all                 # child runs too
 uv run debox runs list storage --failed --since 2d   # operation prefix, filters
+uv run debox runs list runtimes.gc --where dry_run=false  # a value its history keeps
 uv run debox runs show @last-run             # params, result codes and child runs as a tree
 uv run debox runs gc --older-than 90d --dry-run
 ```
