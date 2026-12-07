@@ -1165,9 +1165,14 @@ test):
 - **The store's size** is always in the report (`store_bytes`, `store_size`; none before the
   first runtime), and a finding (`STORE_LARGE`) only past 2 GiB, so a healthy store does not
   make `debox doctor` exit 5. A runtime doctor can't check (storage refused `env_status`) is a
-  warning with storage's code and hint; the doctor itself succeeds. It changes nothing and
-  takes no lock, so it may read a runtime a step behind a change that runs; the next doctor
-  sees it.
+  finding with storage's code and hint; the doctor itself succeeds. So is each warning
+  `env_status` gives (`LOCK_UNREADABLE` for an unreadable `uv.lock` or `pyproject.toml`, fixed
+  by `reset NAME`). Every finding, the store's included (`runtime` null), is in `findings`,
+  and `found` counts them, so `--json` readers see what `debox doctor` prints. When the pins
+  can't be read (`pins_read` false) every package looks loose, so doctor gives no unpinned
+  finding: storage's warning says what to fix. When `uv.lock` names no installed version the
+  unpinned fix asks for one (`NAME==VERSION`). It changes nothing and takes no lock, so it may
+  read a runtime a step behind a change that runs; the next doctor sees it.
 - **Unpinned packages get a fix that clears them.** `storage.env_status` no longer counts a
   package given one exact version as not pinned (it cannot drift), and gives `pin_now`, so the
   fix is `debox runtimes install NAME --package 'requests==2.32.3'` with the versions installed

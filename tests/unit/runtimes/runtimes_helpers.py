@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from debox.artifacts import MODULE as ARTIFACTS
-from debox.contracts import Status
+from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runs import MODULE as RUNS
@@ -57,6 +57,11 @@ class FakeStorage:
     # what env_status reports as stale, by scope (envdef.drift); env_sync and env_reset clear it
     stale: dict[str, dict[str, dict[str, str | None]]] = field(default_factory=dict)
     sizes: dict[str, int] = field(default_factory=dict)  # storage.show --size, by scope
+    # env_status of these scopes as storage gives it when a file can't be read: its warnings,
+    # and the pins (generated pyproject.toml) or the installed versions (uv.lock) unknown
+    status_warnings: dict[str, list[Issue]] = field(default_factory=dict)
+    pins_unread: set[str] = field(default_factory=set)
+    lock_unread: set[str] = field(default_factory=set)
     trashed: list[str] = field(default_factory=list)  # scopes storage.trash moved away
     # the store's wheels for env_gc_store: wheel -> (bytes, the runtimes using it, how many
     # days ago a fetch last needed it)
@@ -95,9 +100,10 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 state.hooks[self.name]()
             if self.name in state.fail:
                 raise state.fail[self.name]
-            return Outcome(report=self.run(request.params))
+            got = self.run(request.params)
+            return got if isinstance(got, Outcome) else Outcome(report=got)
 
-        def run(self, p: Any) -> dict[str, Any]:
+        def run(self, p: Any) -> dict[str, Any] | Outcome:
             raise NotImplementedError
 
     class Ensure(_Fake):
@@ -215,8 +221,12 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
         def run(self, p):
             d = state.runtime(p.scope)
             installed = {"debox": "0.1.0", **{_name(s): "1.0" for s in d.packages}}
-            loose = [s for s in d.packages if _name(s) not in state.pinned and "==" not in s]
-            return {
+            if not d.built_at or p.scope in state.lock_unread:
+                installed = {}
+            read = p.scope not in state.pins_unread  # unread: every package counts as loose
+            pinned = state.pinned if read else set()
+            loose = [s for s in d.packages if _name(s) not in pinned and "==" not in s]
+            report = {
                 "scope": p.scope,
                 "features": list(d.features),
                 "packages": list(d.packages),
@@ -226,10 +236,13 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 "source": "/src/debox",
                 "built": d.built_at is not None,
                 "stale": dict(state.stale.get(p.scope, {})),
-                "installed": installed if d.built_at else {},
+                "installed": installed,
                 "not_pinned": loose,
-                "pin_now": {s: f"{_name(s)}==1.0" for s in loose} if d.built_at else {},
+                "pins_read": read,
+                "pin_now": {s: f"{_name(s)}=={installed[_name(s)]}" for s in loose if installed},
             }
+            warnings = tuple(state.status_warnings.get(p.scope, ()))
+            return Outcome(report=report, warnings=warnings)
 
     class EnvCheck(_Fake):
         name = "storage.env_check"

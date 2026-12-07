@@ -1437,7 +1437,7 @@ def test_env_status_reports_definition_lock_and_not_pinned(d, uv, monkeypatch):
     # pyarrow is one of the workspace lock's pins (the runtime's constraints); requests is not
     assert got["not_pinned"] == ["requests"]
     # the exact spec that pins it at the version installed now (what runtimes doctor offers)
-    assert got["pin_now"] == {"requests": "requests==2.32.3"}
+    assert got["pin_now"] == {"requests": "requests==2.32.3"} and got["pins_read"] is True
     # one exact version is pinned too, though not by the lock
     ok(rt(d, "env_add", scope=DEV, packages=["requests==2.32.3"]))
     (root() / "uv.lock").write_text(LOCK, encoding="utf-8")
@@ -1516,6 +1516,7 @@ def test_constraints_of_the_wrong_shape_are_unreadable_not_a_bug(d, uv, pins):
     res = rt(d, "env_status", scope=DEV)
     got = ok(res)
     assert got["not_pinned"] == ["requests"]  # nothing is known to be pinned
+    assert got["pins_read"] is False
     (w,) = res.warnings
     assert w.code == "LOCK_UNREADABLE" and "pyproject.toml" in w.message
     assert "debox runtimes reset dev" in w.hint

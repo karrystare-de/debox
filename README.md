@@ -453,8 +453,10 @@ uv run debox runtimes explain runtimes.list # what a call would do, without runn
   (`RUNTIME_STALE`: `reset NAME`; its next use syncs or rebuilds it first anyway) and packages
   no lock pins (`RUNTIME_UNPINNED`: `debox runtimes install NAME --package 'requests==2.32.3'`,
   the versions installed now; a package given one exact version counts as pinned, and `show`
-  marks it so). It also gives the package store's size, a finding (`STORE_LARGE`: `gc
-  --dry-run`, then `gc`) past 2 GiB. It changes nothing and takes no lock. `debox doctor` runs
+  marks it so). A file storage can't read (`LOCK_UNREADABLE`: `reset NAME`) is a finding too.
+  It also gives the package store's size, a finding (`STORE_LARGE`: `gc --dry-run`, then
+  `gc`) past 2 GiB. `--json` lists every finding in `findings`. It changes nothing and takes
+  no lock. `debox doctor` runs
   it with the other checks and exits 5 when it finds something. A temp folder a call could not
   remove is `storage.doctor`'s.
 - `explain OPERATION --params JSON` plans a call as the executor would and works out the

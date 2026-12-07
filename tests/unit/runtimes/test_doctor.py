@@ -14,7 +14,7 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
     storage_fixture,
 )
 
-from debox.contracts import Status
+from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtimes.catalog import RuntimeCatalog
@@ -63,7 +63,7 @@ def test_doctor_reports_with_fixes(d, storage):
     res = d.dispatch("runtimes.doctor")
     assert res.status is Status.SUCCESS
     got = res.report
-    found = {(f["code"], f["runtime"]): f for f in got["findings"]}
+    found = {(f["code"], f["runtime"] or ""): f for f in got["findings"]}
     assert sorted(found) == [
         ("RUNTIME_BROKEN", "bad"),
         ("RUNTIME_EXPIRED", "default"),
@@ -72,7 +72,9 @@ def test_doctor_reports_with_fixes(d, storage):
         ("RUNTIME_STALE", "dev"),
         ("RUNTIME_UNPINNED", "loose"),
         ("RUNTIME_UNUSED", "auto-1a2b"),
+        ("STORE_LARGE", ""),  # the store's, in findings like the others (--json readers)
     ]
+    assert found["STORE_LARGE", ""]["runtime"] is None
     fix = {key: f["fix"] for key, f in found.items()}
     assert "debox runtimes reset dev" in fix["RUNTIME_STALE", "dev"]
     assert "plugins/echo/pyproject.toml changed" in found["RUNTIME_STALE", "dev"]["why"]
@@ -92,15 +94,13 @@ def test_doctor_reports_with_fixes(d, storage):
     # the store's size, always; past the limit a finding with the commands that free it
     assert got["store_bytes"] == 3 * 1024**3 and got["store_size"] == "3.0 GiB"
     assert got["runtimes"] == len(names)
+    store = found["STORE_LARGE", ""]
+    assert "debox runtimes gc --dry-run" in store["fix"] and "3.0 GiB" in store["why"]
     # one warning per finding, its hint the fix; each fix runs operations that exist
-    by_code = {}
-    for w in res.warnings:
-        by_code.setdefault(w.code, []).append(w)
-    store = by_code.pop("STORE_LARGE")[0]
-    assert "debox runtimes gc --dry-run" in store.hint and "3.0 GiB" in store.message
-    assert sorted((code, len(ws)) for code, ws in by_code.items()) == sorted(
-        (code, sum(c == code for c, _ in found)) for code in {c for c, _ in found}
-    )
+    assert got["found"] == len(got["findings"]) == len(res.warnings)
+    assert [(w.code, w.hint) for w in res.warnings] == [
+        (f["code"], f["fix"]) for f in got["findings"]
+    ]
     known = {o.name for o in operations()}
     for w in res.warnings:
         assert w.hint and commands(w.hint)
@@ -133,8 +133,44 @@ def test_doctor_says_what_it_could_not_check(d, storage):
     )
     res = d.dispatch("runtimes.doctor")
     got = ok(res)  # a check that could not run is a finding, not a failed doctor
-    assert got["findings"] == [] and got["store_bytes"] is None and got["found"] == 2
-    lock, disk = res.warnings
-    assert lock.code == "LOCK_UNREADABLE" and lock.hint.startswith("fix it")
-    assert lock.message.startswith("runtime dev could not be checked: ")
-    assert disk.code == "DISK_GONE" and "package store's size is unknown" in disk.message
+    assert got["store_bytes"] is None and got["found"] == 2
+    lock, disk = got["findings"]
+    assert (lock["code"], lock["runtime"]) == ("LOCK_UNREADABLE", "dev")
+    assert lock["why"].startswith("could not be checked: ") and lock["fix"].startswith("fix it")
+    assert (disk["code"], disk["runtime"]) == ("DISK_GONE", None)
+    assert "package store's size is unknown" in disk["why"]
+    assert [w.code for w in res.warnings] == ["LOCK_UNREADABLE", "DISK_GONE"]
+    assert res.warnings[0].message.startswith("runtime dev: could not be checked: ")
+
+
+def test_doctor_passes_on_what_storage_could_not_read(d, storage):
+    for name in ("pins", "lock"):
+        ok(d.dispatch("runtimes.create", name=name))
+        ok(d.dispatch("runtimes.install", name=name, package=["requests>=2.31"]))
+        storage.status_warnings[f"runtimes/{name}"] = [
+            Issue(
+                "LOCK_UNREADABLE",
+                f"runtimes/{name}'s {name} file could not be read",
+                f"Rebuild it: debox runtimes reset {name}",
+            )
+        ]
+    storage.pins_unread.add("runtimes/pins")  # every package would look loose
+    storage.lock_unread.add("runtimes/lock")  # the installed versions are unknown
+    res = d.dispatch("runtimes.doctor")
+    got = ok(res)
+    found = {(f["code"], f["runtime"]): f for f in got["findings"]}
+    # storage's own warning, with the runtime's name and storage's own fix
+    for name in ("pins", "lock"):
+        warned = found["LOCK_UNREADABLE", name]
+        assert warned["fix"] == f"Rebuild it: debox runtimes reset {name}"
+    # unread pins: no unpinned finding, whose fix would not fix the real problem
+    assert ("RUNTIME_UNPINNED", "pins") not in found
+    # unread lock: unpinned still, but no version to pin it at
+    loose = found["RUNTIME_UNPINNED", "lock"]["fix"]
+    assert "NAME==VERSION" in loose and "uv.lock" in loose
+    assert sorted(found) == [
+        ("LOCK_UNREADABLE", "lock"),
+        ("LOCK_UNREADABLE", "pins"),
+        ("RUNTIME_UNPINNED", "lock"),
+    ]
+    assert any(w.message.startswith("runtime pins: runtimes/pins's") for w in res.warnings)

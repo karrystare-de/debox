@@ -426,8 +426,9 @@ class EnvOps:
     def status(self, scope: str) -> dict[str, Any]:
         """What the runtime is, read from its files only (no process starts): its
         definition, what makes it stale, what its lock installs, the packages added by hand
-        that neither the workspace lock nor one exact version pins (`not_pinned`), and the
-        exact spec that would pin each at the version installed now (`pin_now`)."""
+        that neither the workspace lock nor one exact version pins (`not_pinned`; every one
+        when `pins_read` is false), and the exact spec that would pin each at the version
+        installed now (`pin_now`)."""
         root = self.runtime(scope)
         d = read_runtime_toml(root / RUNTIME_TOML)
         built = venv_python(root).is_file()
@@ -436,10 +437,10 @@ class EnvOps:
             installed = {}
             if built or (root / UV_LOCK).exists():
                 self.warnings.append(_unreadable(scope, UV_LOCK, "its installed versions"))
-        pins = pinned_names(root / PYPROJECT)
-        if pins is None:
-            pins = set()  # every package added by hand counts as not pinned
+        read = pinned_names(root / PYPROJECT)
+        if read is None:
             self.warnings.append(_unreadable(scope, PYPROJECT, "which packages the lock pins"))
+        pins = read or set()  # unread: every package added by hand counts as not pinned
         loose = [s for s in d.packages if package_name(s) not in pins and not pinned(s)]
         return {
             "scope": scope,
@@ -453,6 +454,7 @@ class EnvOps:
             "stale": drift(d, checkout()),
             "installed": installed,
             "not_pinned": loose,
+            "pins_read": read is not None,
             "pin_now": {
                 s: pin_at(s, installed[package_name(s)])
                 for s in loose

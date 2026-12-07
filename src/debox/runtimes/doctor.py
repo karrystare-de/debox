@@ -28,12 +28,17 @@ GC = "See what it removes: debox runtimes gc --dry-run; then: debox runtimes gc"
 
 @dataclass(frozen=True)
 class Finding:
-    runtime: str
+    """One thing wrong, and the command that fixes it. `runtime` is None for the store's."""
+
+    runtime: str | None
     code: str
     why: str
     fix: str
 
     def issue(self) -> Issue:
+        # storage's own warnings name the runtime already
+        if self.runtime is None or self.why.startswith(f"runtime {self.runtime}"):
+            return Issue(self.code, self.why, self.fix)
         return Issue(self.code, f"runtime {self.runtime}: {self.why}", self.fix)
 
 
@@ -51,24 +56,23 @@ class Doctor(GcRules, Runtimes):
     def run(self, cat: RuntimeCatalog, p: Any) -> Outcome:
         now = datetime.now(UTC)
         found: list[Finding] = []
-        warnings: list[Issue] = []
         every = cat.all()
         for row in every:
             try:
                 found += self.findings(row, now)
             except DeboxError as exc:  # storage or artifacts could not say: kept, unjudged
-                message = f"runtime {row.name} could not be checked: {exc.message}"
-                warnings.append(Issue(exc.code, message, exc.hint))
+                why = f"could not be checked: {exc.message}"
+                found.append(Finding(row.name, exc.code, why, exc.hint))
         size, store = self.store()
+        found += store
         report: dict[str, Any] = {
             "runtimes": len(every),
             "findings": [asdict(f) for f in found],
+            "found": len(found),
             "store_bytes": size,
             "store_size": None if size is None else human_size(size),
         }
-        warnings = [f.issue() for f in found] + warnings + store
-        report["found"] = len(warnings)
-        return Outcome(report=report, warnings=tuple(warnings))
+        return Outcome(report=report, warnings=tuple(f.issue() for f in found))
 
     def findings(self, row: RuntimeRow, now: datetime) -> list[Finding]:
         """What is wrong with runtime `row`: its first problem, as a call or gc meets it."""
@@ -99,43 +103,54 @@ class Doctor(GcRules, Runtimes):
         return self.checked(row)
 
     def checked(self, row: RuntimeRow) -> list[Finding]:
-        """A ready runtime, against its files: stale, or packages no lock pins."""
-        name, out = row.name, []
-        status = self.context.dispatch("storage.env_status", scope=row.scope).report
+        """A ready runtime, against its files: what storage could not read, stale, or
+        packages no lock pins."""
+        name = row.name
+        seen = self.context.dispatch("storage.env_status", scope=row.scope)
+        status = seen.report
+        out = [Finding(name, w.code, w.message, w.hint) for w in seen.warnings]
         rebuild, sync = behind(row, status)
         if rebuild or sync:
             then = "rebuilds" if rebuild else "syncs"
             fix = f"Rebuild it: debox runtimes reset {name} (its next use {then} it first anyway)"
             out.append(Finding(name, "RUNTIME_STALE", rebuild or sync, fix))
-        if loose := list(status["not_pinned"]):
-            pins = [status.get("pin_now", {}).get(s) for s in loose]
-            it = "it" if len(loose) == 1 else "them"
-            why = f"{', '.join(loose)}: no lock pins {it}, so a rebuild can install another version"
-            install = f"debox runtimes install {name}"
-            if all(pins):
-                said = " ".join(f"--package '{p}'" for p in pins)
-                fix = f"Pin {it} at the version installed now: {install} {said}"
-            else:  # not built yet: the version it would have is unknown
-                fix = f"Pin each at one version: {install} --package 'NAME==VERSION'"
-            out.append(Finding(name, "RUNTIME_UNPINNED", why, fix))
+        # unread pins make every package look loose: storage's warning says what to fix
+        if status["pins_read"] and (loose := list(status["not_pinned"])):
+            out.append(Finding(name, "RUNTIME_UNPINNED", *_unpinned(name, loose, status)))
         return out
 
-    def store(self) -> tuple[int | None, list[Issue]]:
+    def store(self) -> tuple[int | None, list[Finding]]:
         """The package store's size (None: no runtime was ever made), and a finding when it
         is past STORE_LARGE_BYTES."""
         seen = self.context.dispatch("storage.show", check=False, scope=STORE, size=True)
         if not seen.ok:
             if seen.errors[0].code == "SCOPE_NOT_FOUND":
                 return None, []
-            why = seen.errors[0]
-            message = f"the package store's size is unknown: {why.message}"
-            return None, [Issue(why.code, message, why.hint)]
+            error = seen.errors[0]
+            why = f"the package store's size is unknown: {error.message}"
+            return None, [Finding(None, error.code, why, error.hint)]
         size = int(seen.report["bytes"])
         if size <= STORE_LARGE_BYTES:
             return size, []
         limit = human_size(STORE_LARGE_BYTES)
-        message = f"the package store takes {human_size(size)} (over {limit})"
-        return size, [Issue("STORE_LARGE", message, f"{GC} (it frees the wheels no runtime uses)")]
+        why = f"the package store takes {human_size(size)} (over {limit})"
+        fix = f"{GC} (it frees the wheels no runtime uses)"
+        return size, [Finding(None, "STORE_LARGE", why, fix)]
+
+
+def _unpinned(name: str, loose: list[str], status: dict[str, Any]) -> tuple[str, str]:
+    """Why packages `loose` of runtime `name` are a finding, and the command that pins them:
+    at the version its uv.lock installs, when the lock names one for each."""
+    it = "it" if len(loose) == 1 else "them"
+    why = f"{', '.join(loose)}: no lock pins {it}, so a rebuild can install another version"
+    install = f"debox runtimes install {name}"
+    pins = status["pin_now"]
+    if unknown := [s for s in loose if s not in pins]:  # uv.lock unread, or it lacks them
+        fix = f"Pin each at one version: {install} --package 'NAME==VERSION' "
+        fix += f"(its uv.lock gives no installed version for {', '.join(unknown)})"
+        return why, fix
+    said = " ".join(f"--package '{pins[s]}'" for s in loose)
+    return why, f"Pin {it} at the version installed now: {install} {said}"
 
 
 HANDLERS = (Doctor,)
