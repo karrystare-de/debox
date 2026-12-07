@@ -387,9 +387,10 @@ def test_closing_the_executor_raises_nothing_when_a_worker_will_not_stop(
     d._executor.close()  # nothing raised: the type is logged
     assert "OSError" in caplog.text and "access denied" not in caplog.text
     free("default")  # the runtime is freed all the same
-    stop()
+    monkeypatch.setattr(record.worker.channel, "stop", stop)  # it stops after all
+    record.worker.stop()
     (proc,) = spawns.started
-    assert proc.poll() is not None
+    assert proc.gone  # killed, reaped, and main's ends of its pipes closed
 
 
 # -- the idle timer -------------------------------------------------------------------------------
