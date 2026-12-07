@@ -17,6 +17,7 @@ from debox.core.paths import locate
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
+    ENV_KINDS,
     LEVELS,
     Cat,
     _err,
@@ -55,11 +56,15 @@ def _name_match(name: str, pattern: str) -> bool:
     return fnmatch.fnmatch(name, pattern) if any(c in pattern for c in "*?[") else pattern in name
 
 
-def _walk(root: Path):
-    """Files under root (sorted, SKIP_DIRS pruned), with the links among them; links to
-    folders are listed, not entered."""
+def _walk(root: Path, skip: frozenset[Path] = frozenset()):
+    """Files under root (sorted, SKIP_DIRS and the `skip` folders pruned), with the links
+    among them; links to folders are listed, not entered."""
     for d, dirs, fs in os.walk(root):
-        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(WORK_PREFIX))
+        dirs[:] = sorted(
+            x
+            for x in dirs
+            if x not in SKIP_DIRS and not x.startswith(WORK_PREFIX) and Path(d, x) not in skip
+        )
         links = [x for x in dirs if (Path(d) / x).is_symlink()]
         yield from (Path(d) / f for f in sorted(fs))
         yield from (Path(d) / x for x in links)
@@ -86,6 +91,12 @@ def _mtime_window(newer_than: str | None, older_than: str | None) -> tuple[float
     return low, high
 
 
+def _env_folders(cat: Cat, files: Path) -> frozenset[Path]:
+    kinds = ",".join("?" * len(ENV_KINDS))
+    rows = cat.rows(f"SELECT name FROM scopes WHERE kind IN ({kinds})", ENV_KINDS)
+    return frozenset(folder(files, r["name"]) for r in rows)
+
+
 def search(
     cat: Cat,
     tenant: TenantContext,
@@ -110,13 +121,16 @@ def search(
         root, _ = resolve(tenant, files, scope, "")
     else:
         root = files
+    # A search of the whole tenant leaves out runtimes and the package store (installed code,
+    # not data); naming one as the scope still searches it. Temp scopes live outside files/.
+    skip = frozenset() if scope else _env_folders(cat, files)
     real_root = os.path.normcase(os.path.realpath(root))
     lower = case_insensitive(files)
     needle = text.lower() if text else None
     matches: list[dict[str, Any]] = []
     skipped = {"skipped_large": 0, "skipped_binary": 0}
     truncated = False
-    for p in _walk(root):
+    for p in _walk(root, skip):
         if p.is_symlink() and not _inside(real_root, p):
             continue
         if not p.is_file():  # folder links, dangling links, FIFOs, devices, sockets

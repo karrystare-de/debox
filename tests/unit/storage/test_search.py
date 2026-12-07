@@ -5,7 +5,16 @@ from __future__ import annotations
 import sys
 
 import pytest
-from tests.unit.storage.storage_helpers import d_fixture, err, files, lake_table, make_d_fixture, ok  # noqa: F401 (pytest fixtures)
+from tests.unit.storage.storage_helpers import (  # noqa: F401 (pytest fixtures)
+    as_,
+    d_fixture,
+    err,
+    fake_module,
+    files,
+    lake_table,
+    make_d_fixture,
+    ok,
+)
 
 from debox.storage import reading
 
@@ -129,3 +138,18 @@ def test_size_and_age_filters_and_skip_counts(d):
     err(d.dispatch("storage.search", newer_than="soon"), "INVALID_PARAMS")
     rep = ok(d.dispatch("storage.search", text="x"))
     assert rep["skipped_binary"] == 1 and rep["skipped_large"] == 0
+
+
+def test_tenant_wide_search_skips_runtimes_and_the_store_but_a_scope_search_reads_them(tree):
+    tree.register(fake_module("runtimes"))
+    ok(as_(tree, "runtimes", "storage.ensure_module_scope", module="runtimes"))
+    ok(as_(tree, "runtimes", "storage.create", scope="runtimes/dev", kind="runtime"))
+    ok(as_(tree, "runtimes", "storage.create", scope="runtimes/store", kind="store"))
+    (files() / "runtimes/dev/lib.py").write_text("orders helper\n", encoding="utf-8")
+    (files() / "runtimes/store/pkg.txt").write_text("orders wheel\n", encoding="utf-8")
+    everywhere = ok(tree.dispatch("storage.search", text="orders"))["matches"]
+    assert {h["scope"] for h in everywhere} == {"notes", "work"}
+    by_name = ok(tree.dispatch("storage.search", name="*.py"))["matches"]
+    assert by_name == []
+    inside = ok(tree.dispatch("storage.search", scope="runtimes/dev", text="orders"))["matches"]
+    assert [(h["scope"], h["path"]) for h in inside] == [("runtimes/dev", "lib.py")]
