@@ -118,7 +118,11 @@ in `debox.runtime` hold them *(call on the names)*.
   never copies during `runtimes.explain` or a dry run.
 - **In the CLI,** a file can be given as one `dir/name` argument, split at the last `/`
   *(call)*: `debox files fetch-all landing 2026/12/orders.csv`. The `json` options block is
-  `--json-opts` there, because `--json` is the global flag.
+  `--json-opts` there, because `--json` is the global flag. Only an option block (a `Config`
+  field) may share a global flag's name (`json`, `tenant`, `environment`, `help`,
+  `version`): `Dispatcher.register` refuses any other param named so with
+  `PARAM_NAME_RESERVED`. An option block's lists arrive from the CLI's JSON as tuples, and
+  the blocks cross to a runtime and back unchanged.
 
 **Writing files (`FileTarget`):**
 
@@ -143,15 +147,18 @@ in `debox.runtime` hold them *(call on the names)*.
   `if_exists`, like any file that already exists.
 - **Every write goes through storage.** The processor writes into the call's temp scope.
   After the call, storage moves each file into place through a deferred `storage.write_file`
-  with a folder grant (`path_under=to_dir`). Temp scopes and `files/` share a disk, so the move
-  is an `os.replace`.
+  with a folder grant (`path_under=to_dir`), one write per file. Temp scopes and `files/`
+  share a disk, so the move is an `os.replace`.
 - **The same checks as a lake write:** the source's classification against the scope's,
-  `if_exists`, and `dry_run`.
+  `if_exists`, and `dry_run`. The write is deferred with the source's classification, so
+  storage's own gate checks it in main when the file is moved (`CLASSIFICATION_BLOCKED`, or
+  the recorded override with `allow_classification`).
 - **The report lists each file:** where it came from; where it went (`to_scope`, `to_dir`,
   `to_name`); its size and SHA-256; and what happened (`written`, `overwritten` or `skipped`).
-  Each `download` reports them as `files`: rows of `source`, `to_scope`, `to_dir`, `to_name`,
-  `size`, `sha256` and `action`, built by `download_report` from the `storage.write_file`
-  effect reports.
+  Main adds them to the report of every call that wrote files through storage, a `download`
+  included, as `files`: rows of `source`, `to_scope`, `to_dir`, `to_name`, `size`, `sha256`
+  and `action`, built by `download_report` from the `storage.write_file` effect reports when
+  it applies them.
 
 **Format options *(call)*.** Each format has a frozen options class in `debox.runtime`, passed
 per call the way db takes `oracle={...}`. At least:
@@ -234,10 +241,16 @@ under "Storage". In short:
 - **`FetchConfig`:** `max_rows=1_000_000`, `fetch_size=10_000`. Every fetching module's config
   extends it.
 - **`planner.fetch_targets(params)`:** `to` → `child("dataset.write", table=to, mode=mode,
-  keys=keys)`.
-- **`planner.download_targets(params)`:** the scope's classification (`ask storage.show`) and
-  `defer("storage.write_file", scope=to_scope, path_under=to_dir)`, with `to_dir`'s template
-  already filled in.
+  keys=keys)`. Until the fetch verbs write to the lake, `fetch_all` also refuses `to` at run
+  time (`NEEDS_DATASET`), so it never returns rows it was told to write.
+- **`planner.download_targets(params, classification=..., now=None)`:** checks that the scope
+  exists (`ask storage.show`) and that the filled `to_dir` is a folder a grant can match, then
+  `defer("storage.write_file", scope=to_scope, path=to_dir, path_under=to_dir,
+  overwrite=if_exists == "overwrite", classification=<the source's level>,
+  allow_classification=...)`. It returns the filled `to_dir`: the runtime writes under that
+  folder, never one filled again (a later `{time}` would name another folder). The run-time
+  `storage.write_file` repeats `overwrite`, `classification` and `allow_classification`
+  exactly; only `path` and `from_file` differ, per file.
 - **`planner.stage(path)`:** copy an outside file into the call's temp scope before the call.
 - **Classification.** A fetch sets `Outcome.classification` from the profile (part of the
   `vault.resolve` answer), or from the scope or the lake for internal reads. A file copied in
@@ -304,8 +317,9 @@ synonym.
 - **A child planned inside a runtime call runs in that same runtime,** for example a shortcut's
   `download` and `files.fetch_*`.
 - **A deferred write may grant a folder** (`path_under=`) instead of one path, so a `download`
-  or a kit, whose file names are known only at run time, can write any file under it. Every
-  other match is exact. *(Addition to the runtimes spec.)*
+  or a kit, whose file names are known only at run time, can write any file under it, once
+  per file. Every other match is exact, and each exact grant allows one write.
+  *(Addition to the runtimes spec.)*
 
 ## Kits: the toolkit as the second entry point *(owner)*
 

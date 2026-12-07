@@ -203,13 +203,20 @@ plugin's light part, and goes through the normal gates.
     engine feature (from the plugin's `connector_configs`), and keeps both answers;
   - `planner.ask(operation, **params)`: runs a main-side read now, as the plugin's module (so
     owner checks still apply), and keeps the answer. Examples: `storage.path(lake, table,
-    write=True)` as dataset, or `dataset.contract_rules(table)`;
+    write=True)` as dataset, or `dataset.contract_rules(table)`. It runs the operation while
+    planning, in a dry run and explain too, so it takes read-only (S0) operations only; a
+    write is planned with `defer`. The answer is a JSON value: it crosses to the runtime as
+    JSON;
   - `planner.child(operation, **params)`: the call may run this runtime operation inside the
     runtime. It plans that operation too, recursively. Example: `db.fetch_all(to=...)` plans
     `dataset.write`;
-  - `planner.defer(operation, **params)`: the call may ask main to run this main-side write
-    after it finishes. Ids the runtime needs back (an artifact id, for example) are allocated
-    now.
+  - `planner.defer(operation, allocate=(), path_under=None, **params)`: the call may ask main
+    to run this main-side write after it finishes. `allocate` names params of the deferred
+    operation that main fills now, each with a new id, for ids the runtime needs back (an
+    artifact id, for example). `defer` returns them, in a dry run too (where nothing is
+    recorded). The runtime leaves those params out: its stand-in answers with main's ids, and
+    main applies the write with them, replacing any value the runtime passed. Each `defer`
+    grants one write (see "Child calls inside a runtime").
 - **Defaults without a hook.** A field whose metadata has `complete="profile"` is planned with
   `planner.profile` automatically, and the plugin's base `run` feature is always added. A
   `dry_run=True` call is planned with no write answers and no deferred writes, so it cannot
@@ -221,6 +228,11 @@ plugin's light part, and goes through the normal gates.
   - `EXECUTOR_EXISTS`: a second module tried to provide the executor;
   - `NOT_A_RUNTIME_OPERATION`: `child` was given an operation that runs in main;
   - `PLAN_WRITE_IN_DRY_RUN`: `ask` was given `write=True` in a dry run or explain;
+  - `ASK_NOT_READ_ONLY`: `ask` was given an operation whose safety tier is not S0. The hint
+    says to plan it with `defer`. (`profile` fetches `vault.secret` itself, whatever its
+    tier.);
+  - `NOT_JSON`: an `ask` answer holds a value JSON cannot carry. The message names its type,
+    never the value;
   - `PROFILE_PLATFORM_UNOWNED`: the profile's platform is not in any plugin's
     `connector_configs`. It is raised before the secret is fetched;
   - `PLAN_CYCLE`: `child` calls loop back to an operation already being planned;
@@ -228,10 +240,19 @@ plugin's light part, and goes through the normal gates.
     (a runtime could never be granted it: use `child`);
   - `PATH_UNDER_NOT_SUPPORTED`: `defer` was given `path_under=` for an operation other than
     `storage.write_file`, the only one a folder grant can match;
+  - `INVALID_ALLOCATE`: `defer(allocate=...)` named a param the deferred operation does not
+    have (the hint suggests a close name and lists its params), or one the call also gives;
   - `STAGE_WITHOUT_TEMP`: `planner.stage` was called on a call that has no temp scope;
+  - `NO_EXECUTOR`: `planner.stage` was called and no module provides an executor, so there is
+    no temp scope to stage into. A runtime operation dispatched with no executor fails with
+    it too;
   - `NEEDS_DATASET`: `planner.fetch_targets` was given `to=` and no `dataset.write` is registered;
-  - `INVALID_PARAMS`: `planner.download_targets` was given a `to_dir` no folder grant can match
-    (`..`, a backslash, a drive or a leading `/`) or an unknown `{placeholder}`;
+  - `INVALID_PARAMS`: `defer` was given a `path_under`, or `planner.download_targets` a
+    `to_dir`, that no folder grant can match (`..`, a backslash, a drive or a leading `/`), or
+    `download_targets` an unknown `{placeholder}`;
+  - `INVALID_NAME`: a folder name in `path_under` or `to_dir` that `safe_name` would change
+    (characters Windows forbids, a dot or a space at the end). Folder names are never
+    rewritten silently;
   - `SCOPE_NOT_FOUND`: `planner.download_targets` was given a `to_scope` that does not exist
     (the hint adds `debox storage create`).
   The same child planned twice by siblings is fine. A profile planned twice is fetched once.
@@ -427,6 +448,15 @@ How matching works:
   as a separator, but POSIX storage writes it into one file name beside the folder. A
   `from_file` must be a file staged inside the ticket's own temp scope. Every other param must
   match the plan.
+- **Each deferred grant allows one write.** A second write that matches only a used grant is
+  `NOT_GRANTED`, and the hint says the grant was already used: plan one `defer` per write. A
+  folder grant allows one write per file path, so a download that writes `a.csv` twice is
+  refused the second time. Two identical `defer` calls are two grants, so the call may make
+  that write twice: each `defer` counts. Main checks the effects against the ticket the same
+  way when it applies them, so an effect without a free grant is never applied.
+- **Allocated params are main's.** A deferred write matches with the grant's allocated ids
+  filled in, so the runtime leaves those params out; a value it passes is replaced with
+  main's id.
 - An operation the runtime has no handler for is `NOT_GRANTED` too, never
   `UNKNOWN_OPERATION`.
 - A deferred write cannot carry an in-process value (`VALUE_NOT_DEFERRABLE`): the runtime
@@ -443,6 +473,12 @@ The result envelope (`debox.contracts.RuntimeResult`, schema version 1) holds:
 - the child runs' records, already sanitized in the runtime with `core.params.sanitize`;
 - `effects`, in order.
 
+The report and every other value in the envelope are JSON values. A report that holds a value
+JSON cannot carry (a datetime, a Decimal) fails the call with `NOT_JSON`: the message names
+"the report of <operation>" and the value's type, never the value. The envelope still carries
+the effects and the child runs, since the runtime already accepted those writes, so main
+applies and records them as for any failed call.
+
 When the worker exits, main:
 1. **Checks the envelope.** It accepts exactly one envelope per ticket, only from the process
    it started for it. Anything else is refused with `TICKET_MISMATCH`.
@@ -452,7 +488,10 @@ When the worker exits, main:
    depend on it; an `EFFECTS_SKIPPED` warning says how many. A call that failed still gets
    the effects it asked for before it failed: the runtime recorded them, so main applies them,
    and the call stays FAILED with its own error first. The applied effects' reports go
-   in the call's report as `effects`, in order. The existing `ARTIFACT_MISSING` /
+   in the call's report as `effects`, in order. When any of them is a `storage.write_file`,
+   the report also gets `files` (`download_report`): one row per file written, with
+   `source`, `to_scope`, `to_dir`, `to_name`, `size`, `sha256` and `action`. So every call
+   that writes files lists them, whichever module made it. The existing `ARTIFACT_MISSING` /
    `artifacts.doctor` path covers a registration that failed after a Delta commit.
 3. **Records the child runs** under the parent run, with `caller` and `parent_run_id`, as if
    they had run in main.
@@ -465,6 +504,8 @@ Failures:
   `RUNTIME_CRASHED`, the exit code, and the hint
   `debox runtimes check NAME, then debox runtimes reset NAME`.
 - **Ctrl-C in main** kills the worker, and the run is recorded as cancelled.
+- **A temp scope that cannot be removed** (on Windows, a file still open in it) is a
+  `TEMP_NOT_REMOVED` warning, naming the folder to delete. The call keeps its result.
 
 Run history keeps `runtime` and `ticket_id` (in `history_keys`), never the ticket.
 
@@ -498,8 +539,14 @@ cursor must keep its place between calls, and it does so in the worker *(call)*:
 
   Then the worker sends the final envelope and exits, and storage discards the temp scope.
   Closing twice, or after the cursor ran out, does nothing. If the source fails in a batch,
-  the cursor closes as FAILED, and the effects deferred until then are still applied. An
-  open cursor object keeps its session alive.
+  the cursor closes as FAILED, and the effects deferred until then are still applied. A later
+  batch that asks for a call the ticket did not grant fails the same way, with
+  `NOT_GRANTED`. A source whose own cleanup fails is a `SOURCE_NOT_CLOSED` warning (its type
+  only): the rows already read are complete. An open cursor object keeps its session alive.
+- **One thread per cursor.** A `Cursor` takes no lock. Two threads using one cursor race: a
+  `close()` in one can run while the other's batch is being read, and the cursor's
+  `to_arrow()`, rows and batches can mix steps from both. Use each cursor from one thread, or
+  hold a lock around every call on it.
 - **Run history.** A cursor is one run. It is recorded when it opens and finished when it
   closes, with rows and batches in its metrics. Next-batch requests are not separate runs.
   Ctrl-C during a batch records the run as cancelled and drops its effects.

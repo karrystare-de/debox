@@ -503,18 +503,19 @@ fake `vault` and a fake `storage` module).
   - **Planner helpers:**
     - `fetch_targets(params)`: when `to` is set, `child("dataset.write", table=to, mode=mode,
       keys=keys)`.
-    - `download_targets(params) -> str`:
-      - `ask("storage.show", scope=to_scope)` for its classification; a missing scope gives
-        `SCOPE_NOT_FOUND` with the hint `debox storage create`;
+    - `download_targets(params: FileTarget, *, classification, now=None) -> str`:
+      - `ask("storage.show", scope=to_scope)`; a missing scope gives `SCOPE_NOT_FOUND` with
+        the hint `debox storage create`;
       - unless dry run, `defer("storage.write_file", scope=to_scope, path_under=<filled
-        to_dir>)`;
+        to_dir>, overwrite=..., classification=<the source's level>,
+        allow_classification=...)`, so storage's own classification gate runs in main;
       - returns the filled `to_dir`.
     - `stage(path: str) -> str`: unless explain or dry run, dispatches `storage.copy_in` into
       the call's temp scope; returns the path inside it.
   - **`download_report(outcome) -> list[dict]`:** one row per file, built from the
     `storage.write_file` effect reports. Each row holds the source name, `to_scope`,
-    `to_dir`, `to_name`, size, SHA-256 and `written|overwritten|skipped`. Every `download`
-    puts it in its report as `files`.
+    `to_dir`, `to_name`, size, SHA-256 and `written|overwritten|skipped`. `apply_result`
+    puts it in the report of every call that wrote files (a `download` included) as `files`.
   - **CLI:** a single `DIR/NAME` positional for a `FileSource` is split at the last `/`.
 
 - [x] Step 1: Write the tests.

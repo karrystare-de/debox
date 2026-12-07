@@ -69,15 +69,26 @@ In the runtime, a call gets only what its plan declared. Plugin code still calls
 `context.dispatch(...)`, and each child call is handled by the plan:
 
 - `planner.ask(op, ...)`: a main-side read, run now; the runtime gets the same report back.
+  It runs while planning, in a dry run too, so it takes read-only (S0) operations only
+  (`ASK_NOT_READ_ONLY`): plan a write with `defer`.
 - `planner.child(op, ...)`: a runtime operation the call may run in the runtime.
 - `planner.defer(op, ...)`: a main-side write. In the runtime it returns
   `{"deferred": True}` (plus any ids it allocated) at once; main applies it after the call,
   in order, even if the call then failed. A failed write makes the call `partial` and skips
   the writes after it.
+- `planner.defer(op, allocate=("id",), ...)`: main fills the param `id` of `op` with a new
+  id now. `defer` returns `{"id": ...}`, and in the runtime the call returns
+  `{"deferred": True, "id": ...}`; leave `id` out there, main applies the write with its own.
+  A name that is not a param of `op`, or one you also pass, is refused (`INVALID_ALLOCATE`).
 - `planner.defer("storage.write_file", scope=..., path=..., path_under="out")`: any file
   under `out/`, for names known only at run time. Stage the file in
   `self.context.tenant.temp` and pass it as `from_file`. Use `/` in the path: a path with a
-  backslash never matches.
+  backslash never matches. `path_under` must be a relative folder with `/` between names
+  (`INVALID_PARAMS`, or `INVALID_NAME` for a name Windows forbids).
+
+**Each grant allows one write.** A `defer` allows its write once, and a `path_under` grant
+once per file path; a second write is `NOT_GRANTED` ("already used"). Plan one `defer` per
+write: two identical `defer` calls allow the write twice.
 
 `ask` and `defer` take main-side operations only (`NOT_A_MAIN_OPERATION`), and `path_under`
 works only for `storage.write_file` (`PATH_UNDER_NOT_SUPPORTED`). Any other child call fails
@@ -86,6 +97,81 @@ planned call; a param left out matches its default. A field with `complete="prof
 planned for you: its `vault.resolve` and `vault.secret` answers are in the ticket. A runtime
 handler sees the same `request.caller` as it would in main, and internal fields set by the
 calling module arrive with the call.
+
+**Reports and answers are JSON values.** A report a runtime call returns, and every `ask`
+answer, crosses between main and the runtime as JSON: text, numbers, booleans, `None`, lists
+and dicts. A `Path` arrives as text; a datetime, a `Decimal` or bytes is refused with
+`NOT_JSON`, naming its type. An answer like that fails the plan; a report like that fails
+the call, though the writes it already asked for are still applied. Turn them into text
+yourself.
+
+A params field may not be named like a global CLI flag (`json`, `tenant`, `environment`,
+`help`, `version`): registration refuses it (`PARAM_NAME_RESERVED`). Only an option block
+may, as `FileSource.json` does; the CLI shows it as `--json-opts`.
+
+## Files: `FileSource` and `FileTarget`
+
+An operation that reads a file takes `FileSource` params; one that writes files (a
+`download`) takes `FileTarget`. Extend them, and plan with the planner's helpers:
+
+```python
+from dataclasses import dataclass
+
+from debox.runtime import FileSource, FileTarget, Handler
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReadParams(FileSource):
+    pass
+
+
+class Read(Handler):
+    ...
+
+    @classmethod
+    def plan(cls, params, planner):
+        params.check()  # nothing checks the combination for you
+        if params.outside is not None:
+            planner.stage(params.outside)  # copied into the call's temp scope first
+        else:
+            # the folder: `name` may be a pattern (orders_*.csv)
+            planner.ask("storage.path", scope=params.scope, relative=params.dir)
+
+    def on_handle(self, request):
+        request.params.check()
+        options = request.params.options()  # the format's block, e.g. a CsvOptions
+        ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class GetParams(FileTarget):
+    remote_dir: str  # what to download: the source params
+
+
+class Get(Handler):
+    ...
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.download_targets(params, classification="internal")  # the source's level
+```
+
+- **Call `FileSource.check()` yourself,** in `plan()` and in the handler: parsing the params
+  does not run it. It refuses a source that names no file, names two, or carries the options
+  of another format.
+- **`stage(path)`** copies a file from outside debox into the call's temp scope (never in a
+  dry run or explain) and returns its path inside that scope.
+- **`download_targets(params, classification=...)`** checks that the scope exists and fills
+  `to_dir`'s template, then grants `storage.write_file` under that folder, with the source's
+  classification, so storage's own gate runs in main. It returns the filled folder: write
+  under exactly that folder. Never fill `to_dir` again in the runtime: a later `{time}` names
+  another folder, which the grant does not match.
+- **Each file is one `storage.write_file`** from the runtime, with `path` under that folder
+  and `from_file` staged in the call's temp scope. Repeat the planned params exactly:
+  `overwrite=if_exists == "overwrite"`, the same `classification` and the same
+  `allow_classification`. A call that differs is `NOT_GRANTED`.
+- **The call's report gets `files`,** one row per file written (`download_report`), added by
+  main when it applies the writes.
 
 ## The same verbs for every module that connects to something
 
@@ -146,7 +232,12 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the
   Dispatcher, the result's report holds the cursor's id (`cursor`) and whether it is `done`;
   `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it. `fetch_all(to=...)` needs
-  the dataset plugin, which is not in debox yet (`NEEDS_DATASET`).
+  the dataset plugin, which is not in debox yet (`NEEDS_DATASET`, when planned and when run).
+- **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
+  `close()` in one could run while the other's batch is read). Hold your own lock if you must.
+- **A later batch gets only what the plan granted,** like the first: a child call `plan()`
+  did not declare fails the cursor with `NOT_GRANTED`. A source whose own cleanup raises is a
+  `SOURCE_NOT_CLOSED` warning; the rows already read are complete.
 
 ## Tests
 

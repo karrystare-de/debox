@@ -44,7 +44,9 @@ class Cursor:
     an empty table with the columns; after `close()` they raise CURSOR_CLOSED. A cursor
     dropped without `close()` is closed at its session's next call, or when it ends.
 
-    Use a cursor from one thread only: its steps are not ordered between threads."""
+    Use a cursor from one thread only. It takes no lock, so two threads race: a `close()` in
+    one can run while the other's batch is being read, and `to_arrow()`, the row count and
+    the batch count can mix steps from both. Share it only behind your own lock."""
 
     def __init__(
         self, dispatcher: Dispatcher, result: DispatchResult, owner: object = None
