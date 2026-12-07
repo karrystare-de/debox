@@ -107,11 +107,12 @@ class Doctor(GcRules, Runtimes):
             out.append(Finding(name, "RUNTIME_STALE", rebuild or sync, fix))
         if loose := list(status["not_pinned"]):
             pins = [status.get("pin_now", {}).get(s) for s in loose]
-            why = f"{', '.join(loose)}: no lock pins it, so a rebuild can install another version"
+            it = "it" if len(loose) == 1 else "them"
+            why = f"{', '.join(loose)}: no lock pins {it}, so a rebuild can install another version"
             install = f"debox runtimes install {name}"
             if all(pins):
                 said = " ".join(f"--package '{p}'" for p in pins)
-                fix = f"Pin it at the version installed now: {install} {said}"
+                fix = f"Pin {it} at the version installed now: {install} {said}"
             else:  # not built yet: the version it would have is unknown
                 fix = f"Pin each at one version: {install} --package 'NAME==VERSION'"
             out.append(Finding(name, "RUNTIME_UNPINNED", why, fix))
