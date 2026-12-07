@@ -4,7 +4,8 @@ catalog, and runtimes made by hand (create, install, uninstall, list, show).
 The module never touches a runtime's folder, runs uv or starts a process: every change is a
 storage environment operation, dispatched as a child run (the scope `runtimes/<name>`, the
 package store `runtimes/store`). Its own record is a row in the runtimes catalog, which it
-reads back from storage (`storage.env_status`) after each change."""
+reads back from storage (`storage.env_status`) after each change. Each change holds the
+runtime's change lock (`locks`), so none runs while a call or another change uses it."""
 
 from __future__ import annotations
 
@@ -19,9 +20,11 @@ from debox.core.checkout import checkout
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.names import SEGMENT, is_reserved, slug
 from debox.core.params import Params
-from debox.runtime import Handler, Outcome, Request
+from debox.core.tenant import TenantContext
+from debox.runtime import Handler, HandlerContext, Outcome, Request
 from debox.runtime.planner import debox_version
-from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
+from debox.runtimes import locks
+from debox.runtimes.catalog import MadeBy, RuntimeCatalog, RuntimeRow
 from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.plugins import Catalog, normalized, plugin_catalog, wanted
 
@@ -95,8 +98,8 @@ class CreateParams(Params):
     expires_after: int | None = field(
         default=None,
         metadata={
-            "help": "Days from its last build to its expiry (1 or more). Default: the "
-            "expire_after_days config, which is no expiry."
+            "help": "Days from its last build to its expiry (1 or more; 0: it never expires). "
+            "Default: the expire_after_days config, which is no expiry."
         },
     )
 
@@ -114,6 +117,17 @@ class ChangeParams(Params):
         metadata={
             "help": "Plain libraries from the index, e.g. 'requests>=2.31'. They mark nothing "
             "as runnable and are not pinned by the lock."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class InstallParams(ChangeParams):
+    expires_after: int | None = field(
+        default=None,
+        metadata={
+            "help": "Set its expiry: days from its last build (1 or more), or 0: it never "
+            "expires. Default: keep the expiry it has."
         },
     )
 
@@ -142,16 +156,12 @@ class Changed:
     artifact_id: str | None
 
 
-class _Runtimes(Handler):
-    module = MODULE_NAME
+class RuntimeChanges:
+    """The one place a runtime changes (`change`) and is made (`make`), shared by the
+    operations below and by `ensure.ensure_runtime`, which makes a runtime ready for a call.
+    It needs only `context`: a handler's, or the executor's."""
 
-    def on_handle(self, request: Request) -> Outcome:
-        with RuntimeCatalog.for_tenant(self.context.tenant) as cat:
-            got = self.run(cat, request.params)
-        return got if isinstance(got, Outcome) else Outcome(report=got)
-
-    def run(self, cat: RuntimeCatalog, p: Any) -> dict[str, Any] | Outcome:
-        raise NotImplementedError
+    context: HandlerContext
 
     @property
     def config(self) -> RuntimesConfig:
@@ -163,12 +173,19 @@ class _Runtimes(Handler):
             raise _not_found(cat, name)
         return row
 
+    def change_lock(self, name: str) -> locks.ChangeLock:
+        """Runtime `name`'s change lock: no other change and no new call until it is
+        released. Waits up to `busy_wait_s` for another change to end (RUNTIME_BUSY)."""
+        where = locks.folder(cast(TenantContext, self.context.tenant), name)
+        return locks.for_change(where, wait_s=self.config.busy_wait_s)
+
     def change(
         self,
         cat: RuntimeCatalog,
         row: RuntimeRow,
         op: str,
         *,
+        lock: locks.ChangeLock | None = None,
         artifact_id: str | None = None,
         **params: Any,
     ) -> Changed:
@@ -176,12 +193,20 @@ class _Runtimes(Handler):
         runtime now holds (`storage.env_status`) into its row, and register its artifact
         when it has none (a create that failed before it could).
 
+        It runs under the runtime's change lock: `lock` when the caller holds it already,
+        else taken here. Calls and cursors using the runtime end first (RUNTIME_BUSY after
+        `busy_wait_s`), and the row is read again under the lock.
+
         The row is `building` meanwhile. When `op` fails, however it fails (Ctrl-C too), the
         row keeps its status if storage refused before changing anything (KEEPS), else it is
         `broken`; either way it records the code (`failure_code`). When `op` worked but the
         read-back fails, the runtime is `ready` with what `op` reported, and a RUNTIME_UNREAD
-        warning says why the rest is not up to date. Task 15 puts the runtime's lock
-        (RUNTIME_BUSY) around this, the one place a runtime changes."""
+        warning says why the rest is not up to date."""
+        if lock is None:
+            with self.change_lock(row.name) as taken:
+                return self.change(cat, row, op, lock=taken, artifact_id=artifact_id, **params)
+        lock.drain()
+        row = self.row(cat, row.name)  # as it is now: another process may have changed it
         cat.update(row.name, status="building")
         try:
             done = dict(self.context.dispatch(op, scope=row.scope, **params).report)
@@ -263,6 +288,122 @@ class _Runtimes(Handler):
         )
         return new, (note,)
 
+    def expiry_days(self, given: int | None) -> int | None:
+        """A new runtime's expiry: `given` (0: none), else the expire_after_days config."""
+        if given is not None:
+            return _days(given)
+        days = self.config.expire_after_days
+        if days is not None and days < 1:
+            raise _invalid(
+                f"a runtime expires 1 or more days after its build, not {days}",
+                "Set the expire_after_days config to 1 or more days, or leave it out: no expiry.",
+            )
+        return days
+
+    def make(
+        self,
+        cat: RuntimeCatalog,
+        name: str,
+        *,
+        lock: locks.ChangeLock,
+        made_by: MadeBy,
+        made_for: str | None = None,
+        features: Sequence[str] = (),
+        days: int | None = None,
+    ) -> tuple[Changed, tuple[Issue, ...]]:
+        """Make runtime `name`, which has no row, under its change lock: the package store if
+        it is missing, its scope, its row (`building`), its artifact, then `env_add` with
+        `features`. Returns the change and the warnings about what it took over. When it
+        fails, the row stays, broken."""
+        self.context.dispatch("storage.ensure_module_scope", module=MODULE_NAME)
+        self.make_store()
+        scope = f"{MODULE_NAME}/{name}"
+        adopted = self.make_scope(scope)
+        row = RuntimeRow(
+            name=name,
+            scope=scope,
+            status="building",
+            made_by=made_by,
+            made_for=made_for,
+            debox_version=debox_version(),
+            created_at=_now(),
+        )
+        cat.add(row)
+        try:
+            # registered first, so a runtime kept broken is still found (and @last works)
+            artifact_id, replaced = self.register(name)
+            changed = self.change(
+                cat,
+                row,
+                "storage.env_add",
+                lock=lock,
+                artifact_id=artifact_id,
+                features=list(features),
+                packages=[],
+                expires_after_days=days,
+            )
+        except BaseException as exc:  # Ctrl-C too: no row is left building
+            if (left := cat.get(name)) is not None and left.status == "building":
+                cat.update(name, status="broken", last_error_code=failure_code(exc))
+            raise
+        return changed, adopted + replaced
+
+    def make_store(self) -> None:
+        """The package store, made with the first runtime."""
+        seen = self.context.dispatch("storage.show", check=False, scope=STORE)
+        if seen.ok:
+            return
+        if seen.errors[0].code != "SCOPE_NOT_FOUND":
+            seen.raise_for_error()
+        try:
+            self.context.dispatch("storage.create", scope=STORE, kind="store")
+        except DeboxError as exc:
+            if exc.code != "SCOPE_EXISTS":  # else another create made it meanwhile
+                raise
+
+    def make_scope(self, scope: str) -> tuple[Issue, ...]:
+        """The runtime's scope. One left by a create that stopped before its catalog row was
+        written (the catalog said there is none) is taken over, with a warning."""
+        try:
+            self.context.dispatch("storage.create", scope=scope, kind=ARTIFACT_TYPE)
+            return ()
+        except DeboxError as exc:
+            if exc.code != "SCOPE_EXISTS":
+                raise
+            seen = self.context.dispatch("storage.show", check=False, scope=scope)
+            if not seen.ok or seen.report.get("kind") != ARTIFACT_TYPE:
+                raise
+        name = scope.split("/", 1)[1]
+        return (
+            Issue(
+                "RUNTIME_ADOPTED",
+                f"{scope} was left by a create that stopped; runtime {name} takes it over, with "
+                "what it already holds",
+                f"Nothing to do. If it misbehaves, rebuild it: debox runtimes reset {name}",
+            ),
+        )
+
+
+def _days(given: int) -> int:
+    if given < 0:
+        raise _invalid(
+            f"a runtime expires 1 or more days after its build, not {given}",
+            "Give --expires-after 1 or more days, or 0: it never expires.",
+        )
+    return given
+
+
+class _Runtimes(RuntimeChanges, Handler):
+    module = MODULE_NAME
+
+    def on_handle(self, request: Request) -> Outcome:
+        with RuntimeCatalog.for_tenant(self.context.tenant) as cat:
+            got = self.run(cat, request.params)
+        return got if isinstance(got, Outcome) else Outcome(report=got)
+
+    def run(self, cat: RuntimeCatalog, p: Any) -> dict[str, Any] | Outcome:
+        raise NotImplementedError
+
 
 def _catalog() -> Catalog:
     """The checkout's processors, internal ones too: a runtime may install any of them."""
@@ -307,101 +448,49 @@ class Create(_Runtimes):
         _check_name(p.name)
         days = self.expiry_days(p.expires_after)
         if cat.get(p.name) is not None:
-            raise DeboxError(
-                ErrorCategory.CONFLICT,
-                "RUNTIME_EXISTS",
-                f"runtime {p.name!r} already exists",
-                f"Install into it: debox runtimes install {p.name} FEATURE; or pick another name.",
-            )
+            raise _exists(p.name)
         found = _catalog()
         feats = wanted(found, list(p.features), ())
-        self.context.dispatch("storage.ensure_module_scope", module=MODULE_NAME)
-        self.make_store()
-        scope = f"{MODULE_NAME}/{p.name}"
-        adopted = self.make_scope(scope)
-        row = RuntimeRow(
-            name=p.name,
-            scope=scope,
-            status="building",
-            made_by="manual",
-            debox_version=debox_version(),
-            created_at=_now(),
-        )
-        cat.add(row)
-        try:
-            # registered first, so a runtime kept broken is still found (and @last works)
-            artifact_id, replaced = self.register(p.name)
-            changed = self.change(
-                cat,
-                row,
-                "storage.env_add",
-                artifact_id=artifact_id,
-                features=feats,
-                packages=[],
-                expires_after_days=days,
-            )
-        except BaseException as exc:  # Ctrl-C too: no row is left building
-            if (left := cat.get(p.name)) is not None and left.status == "building":
-                cat.update(p.name, status="broken", last_error_code=failure_code(exc))
-            if isinstance(exc, DeboxError):
-                exc.hint = (
-                    f"{exc.hint or ''} Runtime {p.name} is kept, marked broken: once that is "
-                    f"fixed, finish it with: {_install_command(p.name, feats)}"
-                    + (f". Its expiry ({days} days) was not set." if days is not None else "")
-                ).strip()
-            raise
+        with self.change_lock(p.name) as lock:
+            if cat.get(p.name) is not None:  # made meanwhile, by another process
+                raise _exists(p.name)
+            try:
+                changed, taken = self.make(
+                    cat, p.name, lock=lock, made_by="manual", features=feats, days=days
+                )
+            except DeboxError as exc:
+                if cat.get(p.name) is not None:  # kept, broken
+                    exc.hint = _finish_hint(exc.hint, p.name, feats, days)
+                raise
         report = {
             **_summary(changed.row),
-            "artifact_id": artifact_id,
+            "artifact_id": changed.artifact_id,
             "fetched": changed.done.get("fetched", 0),
         }
-        warnings = found.warnings() + adopted + replaced + changed.warnings
-        return Outcome(report=report, warnings=warnings, artifacts=(artifact_id,))
+        warnings = found.warnings() + taken + changed.warnings
+        return Outcome(report=report, warnings=warnings, artifacts=(changed.artifact_id,))
 
-    def expiry_days(self, given: int | None) -> int | None:
-        days = given if given is not None else self.config.expire_after_days
-        if days is not None and days < 1:
-            where = "--expires-after" if given is not None else "the expire_after_days config"
-            raise _invalid(
-                f"a runtime expires 1 or more days after its build, not {days}",
-                f"Set {where} to 1 or more days, or leave it out: no expiry.",
-            )
-        return days
 
-    def make_store(self) -> None:
-        """The package store, made with the first runtime."""
-        seen = self.context.dispatch("storage.show", check=False, scope=STORE)
-        if seen.ok:
-            return
-        if seen.errors[0].code != "SCOPE_NOT_FOUND":
-            seen.raise_for_error()
-        try:
-            self.context.dispatch("storage.create", scope=STORE, kind="store")
-        except DeboxError as exc:
-            if exc.code != "SCOPE_EXISTS":  # else another create made it meanwhile
-                raise
+def _exists(name: str) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.CONFLICT,
+        "RUNTIME_EXISTS",
+        f"runtime {name!r} already exists",
+        f"Install into it: debox runtimes install {name} FEATURE; or pick another name.",
+    )
 
-    def make_scope(self, scope: str) -> tuple[Issue, ...]:
-        """The runtime's scope. One left by a create that stopped before its catalog row was
-        written (the catalog said there is none) is taken over, with a warning."""
-        try:
-            self.context.dispatch("storage.create", scope=scope, kind=ARTIFACT_TYPE)
-            return ()
-        except DeboxError as exc:
-            if exc.code != "SCOPE_EXISTS":
-                raise
-            seen = self.context.dispatch("storage.show", check=False, scope=scope)
-            if not seen.ok or seen.report.get("kind") != ARTIFACT_TYPE:
-                raise
-        name = scope.split("/", 1)[1]
-        return (
-            Issue(
-                "RUNTIME_ADOPTED",
-                f"{scope} was left by a create that stopped; runtime {name} takes it over, with "
-                "what it already holds",
-                f"Nothing to do. If it misbehaves, rebuild it: debox runtimes reset {name}",
-            ),
-        )
+
+def _finish_hint(hint: str | None, name: str, features: Sequence[str], days: int | None) -> str:
+    """A failed create's hint: storage's fix, then the install command that finishes the
+    runtime kept broken, with the expiry it asked for (which was not set)."""
+    finish = _install_command(name, features)
+    if days is not None:
+        finish += f" --expires-after {days}"
+    note = f" Its expiry ({days} days) was not set." if days else ""
+    return (
+        f"{hint or ''} Runtime {name} is kept, marked broken.{note} Once that is fixed, "
+        f"finish it with: {finish}"
+    ).strip()
 
 
 NAME_RULE = (
@@ -453,14 +542,15 @@ def _outcome(changed: Changed, report: dict[str, Any], warnings: tuple[Issue, ..
 
 
 class Install(_Runtimes):
-    """Install features, kits or plain libraries into a runtime."""
+    """Install features, kits or plain libraries into a runtime, or set its expiry."""
 
     name = "runtimes.install"
-    params_cls = ChangeParams
+    params_cls = InstallParams
     safety_tier = "S1"
     history_keys = ("name", "status", "fetched")
 
     def run(self, cat, p):
+        days = None if p.expires_after is None else _days(p.expires_after)  # None: keep it
         row = self.row(cat, p.name)
         found = _catalog()
         feats = wanted(found, list(p.features), list(p.kit))
@@ -470,7 +560,7 @@ class Install(_Runtimes):
             "storage.env_add",
             features=feats,
             packages=list(p.package),
-            expires_after_days=None,
+            expires_after_days=days,
         )
         done = changed.done
         report = {"added": done.get("added", []), "fetched": done.get("fetched", 0)}

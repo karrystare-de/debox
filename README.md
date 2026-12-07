@@ -247,8 +247,50 @@ fails keeps the runtime, broken, and its hint gives the `runtimes install` comma
 it (and says when the expiry it asked for was not set); one stopped before it was recorded is
 taken over by the next `create` of that name (`RUNTIME_ADOPTED`). `create --expires-after DAYS`
 (or the `expire_after_days` config; none by default) sets its expiry, counted from its last
-build. Each runtime is a `runtime` artifact, so `debox runtimes show @last` works; a change
-registers the artifact when a failed `create` could not.
+build; `install NAME --expires-after DAYS` sets it later, with or without features to install,
+and `0` means it never expires (`create --expires-after 0` too, whatever the config says). Each
+runtime is a `runtime` artifact, so `debox runtimes show @last` works; a change registers the
+artifact when a failed `create` could not.
+
+A runtime operation runs in a runtime, which debox chooses and makes ready for the call
+(`runtimes/ensure.py`; the executor that then starts the call there comes with the plan's Task
+15b). It takes one that already has every feature the call needs: ready, not past its expiry,
+built for main's debox version and not a pipeline's own; `default` first, then the one with
+the fewest extra features, then the most recently used. Otherwise it installs what is missing
+into `default`, which the first runtime call makes, with debox alone. When uv can't install
+them next to what `default` holds (`ENV_CONFLICT`), they get a runtime of their own, made with
+exactly those features and named `auto-` and 8 hex digits of their SHA-256 (sorted, one per
+line), for example `auto-3f2a9c1b`; missing packages (`PACKAGES_UNAVAILABLE`) never make one.
+Before a call uses it, a runtime is rebuilt (`env_reset`) when its last change failed or was
+interrupted, when it is past its expiry, or when it was built from another checkout, and synced
+(`env_sync`) when it was built for another debox version or a plugin's `pyproject.toml`
+changed. Each step says what it does and why, on stderr:
+
+```text
+runtime default: creating it with debox only (first runtime call)
+runtime default: installing db[oracle] (first use)
+runtime default: rebuilding it, as it expired on 2026-01-31
+runtime default: syncing it, as plugins/db/pyproject.toml changed
+```
+
+With the `auto_install` config off a call installs nothing into a runtime that exists, and
+with `auto_create` off it makes no runtime: it fails with `FEATURE_MISSING`, whose hint is the
+command that would (`debox runtimes install default db[oracle]`, or `debox runtimes create
+default --features db[oracle]`). A pipeline's plan names a runtime of its own, made and filled
+with exactly the pipeline's features and never chosen for another call; a plan that names a
+runtime it does not make for itself gets `FEATURE_MISSING` when that runtime lacks a feature.
+
+A runtime never changes while a call runs in it. Each call, and each cursor it leaves open,
+holds a use lock on its runtime; a change (`create`, `install`, `uninstall`, and the builds
+above) holds the runtime's change lock, which lets no new call in and waits for the running
+ones to end. Both wait up to the `busy_wait_s` config (60 s), then fail with `RUNTIME_BUSY`:
+close the notebook or cursor using the runtime, or let its calls end, then run it again. Two
+first calls at once build `default` once: the second waits for the first, then uses what it
+built. The locks are OS locks, which the OS drops when a process dies, in the tenant's
+`temp/runtimes/NAME/` (`change.lock`, and one `use-<id>.lock` per holder, removed when it is
+released); they hold between threads of one process as they do between processes. When the
+lock can't be taken at all (a full disk, a permission), the error is `RUNTIME_LOCK_FAILED`,
+naming that folder.
 
 A scope can be a **project**, a git-versioned folder with its own uv runtime:
 
@@ -546,7 +588,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/api.py` | `debox.run()` and `debox.session()` for notebooks and scripts |
 | `src/debox/cli.py` | `debox` command entry point, which dispatches every command |
 | `src/debox/registry/` | Lookup registry (`registry.*`) in `state/registry.sqlite` |
-| `src/debox/runtimes/` | Runtimes (`runtimes.*`): the processor catalog (`plugins.py`: plugins and kits from the checkout), the runtimes catalog and runtimes made by hand, every change through storage's environment operations |
+| `src/debox/runtimes/` | Runtimes (`runtimes.*`): the processor catalog (`plugins.py`: plugins and kits from the checkout), the runtimes catalog and runtimes made by hand, every change through storage's environment operations; choosing a runtime for a call (`select.py`), making it ready (`ensure.py`) and the runtime locks (`locks.py`) |
 | `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |

@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,8 @@ class FakeStorage:
     hooks: dict[str, Callable[[], None]] = field(default_factory=dict)
     fail: dict[str, DeboxError] = field(default_factory=dict)
     pinned: set[str] = field(default_factory=lambda: {"pyarrow"})
+    # what env_status reports as stale, by scope (envdef.drift); env_sync and env_reset clear it
+    stale: dict[str, dict[str, dict[str, str | None]]] = field(default_factory=dict)
 
     def ops(self) -> list[str]:
         return [op for op, _, _ in self.calls]
@@ -140,8 +143,8 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
             added += [s for s in p.packages if s not in d.packages]
             d.features = sorted({*d.features, *p.features})
             d.packages = sorted({*d.packages, *p.packages})
-            if p.expires_after_days is not None:
-                d.expires_after_days = p.expires_after_days
+            if p.expires_after_days is not None:  # 0 clears it, as storage does
+                d.expires_after_days = p.expires_after_days or None
             d.built_at = d.built_at or BUILT_AT
             return {
                 "scope": p.scope,
@@ -174,6 +177,28 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 "removed": [*p.features, *p.packages],
             }
 
+    class EnvSync(_Fake):
+        name = "storage.env_sync"
+        params_cls = real.EnvScopeParams
+
+        def run(self, p):
+            d = state.runtime(p.scope)
+            state.stale.pop(p.scope, None)
+            return {"scope": p.scope, "features": list(d.features), "fetched": 0}
+
+    class EnvReset(_Fake):
+        name = "storage.env_reset"
+        params_cls = real.EnvResetParams
+
+        def run(self, p):
+            d = state.runtime(p.scope)
+            report = {"scope": p.scope, "features": list(d.features), "packages": list(d.packages)}
+            if p.dry_run:
+                return {**report, "dry_run": True, "would_delete": [".venv"]}
+            state.stale.pop(p.scope, None)
+            d.built_at = datetime.now(UTC).isoformat(timespec="seconds")  # its expiry restarts
+            return {**report, "dry_run": False, "deleted": [".venv"], "fetched": 0}
+
     class EnvStatus(_Fake):
         name = "storage.env_status"
         params_cls = real.EnvScopeParams
@@ -191,12 +216,12 @@ def fake_storage(state: FakeStorage) -> ModuleSpec:
                 "python": "3.12",
                 "source": "/src/debox",
                 "built": d.built_at is not None,
-                "stale": {},
+                "stale": dict(state.stale.get(p.scope, {})),
                 "installed": installed if d.built_at else {},
                 "not_pinned": [s for s in d.packages if _name(s) not in state.pinned],
             }
 
-    handlers = (Ensure, Show, Create, EnvAdd, EnvRemove, EnvStatus)
+    handlers = (Ensure, Show, Create, EnvAdd, EnvRemove, EnvSync, EnvReset, EnvStatus)
     return ModuleSpec("storage", StorageConfig, handlers)
 
 

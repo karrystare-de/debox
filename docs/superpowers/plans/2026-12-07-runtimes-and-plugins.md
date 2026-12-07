@@ -956,6 +956,26 @@ that runs `TicketRun` on a thread over OS pipes.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
   -q`, then commit `Select, build and run in runtimes through storage`.
 
+**Built in two halves.** *15a landed* (commit `Select and build runtimes through storage`):
+`select.py`, `locks.py` and `ensure.py`, whose `ensure_runtime(context, features, *,
+runtime=None, made_for=None) -> Ready(row, lock, installed, warnings)` is the executor's step 3,
+returning the runtime held by a use lock (`Ready.lock`, released once); `runtimes install
+--expires-after DAYS` (`env_add` now takes `0` to clear the expiry); and `debox.core.locks`
+(`try_lock`, moved out of storage). It has the first 12 tests above and
+`test_expiry_set_after_a_failed_create` (`test_select.py`), plus `test_locks.py` (threads and
+processes). Its decisions are in the spec, "Settled when it was built (Task 15a)". *15b owes*
+the rest: `executor.py` (`RuntimeExecutor(context)`: the temp scope, the plan,
+`ensure_runtime`, `env_spawn`, the channel, `apply_result`, values and the temp-holding
+finalizer), `__init__`'s `executor=`, the report's `runtime` and `installed` and the
+`history_keys`, Ctrl-C, cursors that keep `Ready.lock` until they close and their idle timer,
+crashed workers, the Session finalizer carry, and the tests
+`test_crashed_worker_runtime_crashed_hint`, `test_ctrl_c_kills_worker_and_cancels_run`,
+`test_idle_cursor_closed_and_effects_applied`, `test_abandoned_cursor_frees_runtime` and
+`test_history_has_runtime_and_ticket_id_not_ticket` (`test_executor.py`). The boxes above are
+ticked when 15b lands. For Task 16: `reset` and `remove` change a runtime through
+`RuntimeChanges.change`, which takes its change lock, and `remove` also deletes its lock
+folder, `temp/runtimes/NAME/`.
+
 ### Task 16: Maintenance operations, explain, doctor, QoL and the end-to-end test
 
 **Files:** Modify `src/debox/runtimes/handlers.py`; Create `tests/e2e/test_runtime_e2e.py`

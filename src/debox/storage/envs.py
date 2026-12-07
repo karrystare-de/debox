@@ -191,11 +191,12 @@ class EnvOps:
     def add(
         self, scope: str, features: Sequence[str], packages: Sequence[str], expires: int | None
     ) -> dict[str, Any]:
-        if expires is not None and expires < 1:
+        if expires is not None and expires < 0:
             raise invalid(
-                f"expires_after_days must be a whole number of days, 1 or more (not {expires})",
-                "Give 1 or more: the runtime expires that many days after its last build. "
-                "Leave it out to keep the runtime's expiry (none by default).",
+                f"expires_after_days must be a whole number of days, 0 or more (not {expires})",
+                "Give 1 or more: the runtime expires that many days after its last build; 0 "
+                "clears it (no expiry). Leave it out to keep the runtime's expiry (none by "
+                "default).",
             )
         root, store, ck = self.runtime(scope), self.store(), checkout()
         old = read_runtime_toml(root / RUNTIME_TOML)
@@ -208,7 +209,8 @@ class EnvOps:
             old,
             features=tuple(f.text for f in feats.values()),
             packages=pkgs,
-            expires_after_days=old.expires_after_days if expires is None else expires,
+            # None keeps the expiry; 0 clears it
+            expires_after_days=old.expires_after_days if expires is None else expires or None,
         )
         report: dict[str, Any] = {
             "scope": scope,

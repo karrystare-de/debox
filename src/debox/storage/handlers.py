@@ -1296,7 +1296,10 @@ class EnvAddParams(Params):
     packages: list[str] = field(default_factory=list, metadata=_PACKAGES)
     expires_after_days: int | None = field(
         default=None,
-        metadata={"help": "Set the runtime's expiry in days (1 or more), from its last build."},
+        metadata={
+            "help": "Set the runtime's expiry in days (1 or more), from its last build; 0 "
+            "clears it. Default: keep it."
+        },
     )
 
 

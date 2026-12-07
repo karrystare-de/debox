@@ -411,7 +411,7 @@ exception: storage itself may call `env_fetch`, as the child run its own `env_ad
 | Operation | What it does |
 |---|---|
 | `storage.env_fetch(store, features, packages=(), runtime=None, refresh=False)` | **The only operation that downloads packages for runtimes.** It resolves the features against the pins (see "Pins") with `uv pip compile --generate-hashes`, and downloads the wheels into the store. It resolves from the store first, so a store that holds everything needs no network; `refresh=True` asks the index first, for newer releases of packages without an exact `==` version (`env_reset` sets it, and so does `env_add` when it adds such a package). That includes the build backend's wheels (hatchling, and `editables`, which hatchling's editable builds ask for), which offline editable installs need. It ports `debox_kit/runtimes.py`'s wheel fetch. It does not import the toolkit. With `runtime`, `store.toml` lists that runtime as a user of what it fetched. Operations still reach their own external systems (a database, an API, an SFTP server) from a runtime: that is what they are for. |
-| `storage.env_add(scope, features=(), packages=(), expires_after_days=None)` / `env_remove(scope, features=(), packages=())` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. A plugin is one requirement with all its extras, as uv merges them; removing some of its extras rewrites the project and syncs, and so does removing anything from a stale runtime (see "Stale runtimes"), since `uv remove` would keep the old checkout's project. `env_add` with nothing new builds a runtime whose venv is gone (a reset that failed mid-sync). `expires_after_days` takes 1 or more (`INVALID_PARAMS` otherwise). A package is a plain requirement: a path, a URL or an option (a token starting with `-`) is `INVALID_PARAMS`. |
+| `storage.env_add(scope, features=(), packages=(), expires_after_days=None)` / `env_remove(scope, features=(), packages=())` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. A plugin is one requirement with all its extras, as uv merges them; removing some of its extras rewrites the project and syncs, and so does removing anything from a stale runtime (see "Stale runtimes"), since `uv remove` would keep the old checkout's project. `env_add` with nothing new builds a runtime whose venv is gone (a reset that failed mid-sync). `expires_after_days` sets the expiry (1 or more days), `0` clears it and `None` (the default) keeps it; a negative one is `INVALID_PARAMS`. A package is a plain requirement: a path, a URL or an option (a token starting with `-`) is `INVALID_PARAMS`. |
 | `storage.env_sync(scope)` | `uv sync` offline from the store. |
 | `storage.env_reset(scope, dry_run=False)` | Checks `runtime.toml` and fetches what it needs first, then deletes `.venv`, `pyproject.toml` and `uv.lock` and rebuilds from `runtime.toml`. A failed check or fetch deletes nothing. A file it can't delete leaves the runtime half-deleted until a reset succeeds: a busy one (`RESOURCE_BUSY`) says to close the session or notebook kernel using the runtime, then reset it again; anything else is `RESET_FAILED`. |
 | `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. It reports what is stale (see "Stale runtimes") with a `RUNTIME_STALE` warning. A Python whose path is too long to start is `PATH_TOO_LONG`. |
@@ -694,8 +694,9 @@ pipeline's name), features and packages (JSON), debox version, built_at, expires
 created_at, last_used_at and last_error_code.
 
 **Expiry *(owner)*.** A runtime's expiry comes from `runtimes create --expires-after DAYS`, or
-else `expire_after_days`; none by default. It counts from the last build, so a reset starts it
-again.
+else `expire_after_days`; none by default. `runtimes install NAME --expires-after DAYS` sets it
+later, and `0` means it never expires (at create too). It counts from the last build, so a
+reset starts it again.
 - **Past it, the runtime is never selected.** Its status becomes `expired`, and a call that
   needs its features installs them elsewhere, as if it didn't exist.
 - **`default` and pipeline runtimes are rebuilt instead** (`env_reset`) before their next
@@ -741,8 +742,8 @@ Settled when it was built (Task 14):
   but the read-back failed, the runtime is `ready` with the features and packages the change
   reported, and a `RUNTIME_UNREAD` warning says why. A failed `create` keeps the runtime
   (broken); its hint names the `runtimes install` command that finishes it, and says when the
-  expiry it asked for was not set (Task 15 gives a later way to set it). The runtime's lock
-  (Task 15) goes around this one place where a runtime changes.
+  expiry it asked for was not set (`runtimes install NAME --expires-after DAYS` sets it). The
+  runtime's change lock (Task 15a, below) goes around this one place where a runtime changes.
 - **Kits.** A kit's feature is `toolkit[<kit>]`. Until the checkout has the toolkit plugin,
   installing one is `KIT_NOT_READY` (the hint says how to run the kit on its own).
 - **A broken plugin or kit.** One whose `pyproject.toml` can't be read or has no `[tool.debox]`
@@ -750,6 +751,57 @@ Settled when it was built (Task 14):
   `create` and `install` pass it on); only installing that one fails, with `BAD_PROCESSOR`.
 - **`show`** reads `storage.env_status` (no process starts). When storage can't answer, it
   shows the catalog row as a `PARTIAL` result with storage's error as the warning.
+
+Settled when it was built (Task 15a: choosing a runtime and making it ready; 15b runs the call):
+- **Locks.** A shared lock built from exclusive OS locks (`debox.core.locks.try_lock`, moved
+  out of storage so storage and runtimes both use it; the OS drops it when a process dies).
+  Runtime NAME's lock folder is `tenants/<t>/temp/runtimes/NAME/`: the module's own, in the
+  tenant's temp folder like storage's `temp/sessions/`, never in a runtime or store scope,
+  where storage alone writes; missing folders are made at 0700. A change holds `change.lock`
+  from start to end. A use lock takes it for a moment, locks its own `use-<ulid>.lock`, then
+  releases it, so no call starts while a change waits or runs. Before a change touches the
+  runtime it waits until no `use-*` file is held, removing the ones nobody holds (their
+  process died). Windows locks per handle and POSIX `flock` per open file description, so the
+  locks hold between threads of one process too (an `fcntl` record lock would not; checked
+  on Linux). A use lock is released once: `release()`, the end of a `with` block, or garbage
+  collection (`weakref.finalize`), so a call can hand it to the cursor it opens. Both waits
+  end at `busy_wait_s` with `RUNTIME_BUSY`, whose message says whether a change or calls (how
+  many) hold it and whose hint says what to close; a folder that can't be written is
+  `RUNTIME_LOCK_FAILED`, naming it.
+- **`ensure_runtime(context, features, *, runtime=None, made_for=None) -> Ready`**
+  (`ensure.py`), which the executor calls with the module's context; `Ready` holds the row,
+  the use lock, what was installed and the warnings. Ready rows past their expiry are marked
+  `expired` first (only while their expiry is the one read, so a runtime another process
+  rebuilt meanwhile stays ready). Then: the plan's runtime (with `made_for`, a pipeline's own: made with
+  exactly its features, filled when a revision needs more; without, it must exist,
+  `RUNTIME_NOT_FOUND`, and have every feature, else `FEATURE_MISSING` with nothing
+  installed), else `select`, else `default`. The runtime's change lock is taken, the runtime
+  looked at again under it (a selected one that changed meanwhile gives way to `default`),
+  calls waited for only when something must change, so a call that waited for another's
+  build changes nothing, then the lock is turned into the call's use lock with no change in
+  between. `ENV_CONFLICT` on `default` makes `auto-<hash>` in one build with exactly the
+  features; on any other runtime it is the call's error.
+- **Rebuild and sync,** for any runtime `ensure` uses, each one change with a line on stderr.
+  Rebuilt (`env_reset`): a row still `building` once its lock is free (its builder died; it
+  is marked broken, `INTERRUPTED`, first), a `broken` one, one past its expiry, one built from
+  another checkout (`env_status`'s `source` drift). Synced (`env_sync`): one built for another
+  debox version, whose plugins' `pyproject.toml` changed, or whose venv is gone. A selected
+  runtime is never expired (it is not chosen); an expired `auto-*` runtime needed again after
+  an `ENV_CONFLICT` is rebuilt like `default`, rather than failing.
+- **Auto flags.** `auto_install` governs installing into a runtime that exists, `auto_create`
+  making one; a runtime a call makes (`auto-*`, a pipeline's) gets the features it is made for
+  either way. `FEATURE_MISSING` (category NOT_FOUND) says which flag stopped it, then gives
+  the command, which the CLI parses as it is: `debox runtimes install NAME F...` or `debox
+  runtimes create NAME --features F ...`.
+- **Progress** (stderr, also in a notebook): `runtime NAME: creating it with debox only
+  (first runtime call)` / `... for F, which runtime default can't take (ENV_CONFLICT)` /
+  `... for pipeline:P`, `installing F (first use)`, `rebuilding it, as <why>`, `syncing it, as
+  <why>`. A runtime handed to a call gets `last_used_at`.
+- **Expiry after create.** `runtimes install NAME [--expires-after DAYS]`, passed on to
+  `env_add(expires_after_days=...)`: `None` keeps it, `0` clears it (storage used to refuse 0),
+  1 or more sets it. One typed `int | None` was chosen over a separate `runtimes expire`
+  operation (a handler and a CLI verb for one field) and over a `clear_expiry` flag (two
+  params for one value). `create --expires-after 0` overrides the config: no expiry.
 
 Operations:
 
@@ -760,7 +812,7 @@ Operations:
 | `runtimes.plugins` | S0 | the processor catalog: plugins and kits, their features, one-line help |
 | `runtimes.explain OPERATION [--param value ...]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
 | `runtimes.create NAME [--features ...] [--expires-after DAYS]` | S1 | a new runtime, made by hand |
-| `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth` |
+| `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...] [--expires-after DAYS]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth`; `--expires-after` sets the expiry (`0`: none) |
 | `runtimes.uninstall NAME [FEATURES...] [--kit ...] [--package ...]` | S1 | |
 | `runtimes.reset NAME [--dry-run]` | S1 | delete and rebuild from `runtime.toml` |
 | `runtimes.check NAME` / `runtimes.test NAME PLUGIN` | S0 / S1 | `storage.env_check` / `env_test` |
@@ -914,7 +966,9 @@ Operations:
   (`env_remove` without one keeps the build wheels the runtime had); `env_fetch(runtime=...)`
   adds the runtime to what it fetched for it. A recorded wheel is used only while its recorded
   hash is one the requirement allows; otherwise it is fetched again.
-- The lock that keeps a runtime from changing during a call.
+- The lock that keeps a runtime from changing during a call. *Decided:* see "The `runtimes`
+  module", "Settled when it was built (Task 15a)": a gate and one use file per holder, built
+  from exclusive OS locks.
 - Error codes beyond those named here.
 - Which operations of each plugin run in main, following the rule under "What runs where".
 - Whether a warm worker pool is worth it: measure start-up time first (a cold `db.fetch_all`

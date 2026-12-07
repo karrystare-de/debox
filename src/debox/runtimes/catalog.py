@@ -84,6 +84,15 @@ class RuntimeCatalog(Catalog):
             [_db_value(n, getattr(row, n)) for n in names],
         )
 
+    def mark_expired(self, name: str, expires_at: str) -> None:
+        """Mark ready runtime `name` expired, if its expiry is still `expires_at` (the one the
+        caller saw): one being changed, or rebuilt meanwhile, keeps its status."""
+        self.execute(
+            "UPDATE runtimes SET status = 'expired'"
+            " WHERE name = ? AND status = 'ready' AND expires_at = ?",
+            (name, expires_at),
+        )
+
     def update(self, name: str, **changes: Any) -> None:
         """Set `changes` (column -> value) on runtime `name`."""
         known = {f.name for f in fields(RuntimeRow)} - {"name"}

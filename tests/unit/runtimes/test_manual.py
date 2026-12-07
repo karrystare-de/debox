@@ -234,16 +234,18 @@ def test_all_changes_go_through_storage(d, storage, checkout, monkeypatch):
     assert removed[0] == {"scope": DEV, "features": ["db[oracle]"], "packages": ["requests"]}
     assert removed[1] == {"scope": DEV, "features": ["toolkit[csvdoctor]"], "packages": []}
     assert row("dev").features == ("dataset",) and row("dev").packages == ()
-    # outside the catalogs (its own and the artifact registry), nothing in DEBOX_HOME and
-    # nothing in the checkout changed: every change is the fake storage's, recorded above
+    # outside the catalogs (its own and the artifact registry) and its lock folder, nothing
+    # in DEBOX_HOME and nothing in the checkout changed: every change is the fake storage's,
+    # recorded above
     home_after = files_of(debox_home())
     changed = {
         k for k in home_before.keys() | home_after.keys() if home_before.get(k) != home_after.get(k)
     }
-    catalogs = "tenants/acme/catalogs/"
-    assert changed and all(
-        k.startswith((catalogs + "runtimes.sqlite", catalogs + "artifacts.sqlite")) for k in changed
-    ), sorted(changed)
+    catalogs, lock_folder = "tenants/acme/catalogs/", "tenants/acme/temp/runtimes/"
+    own = (catalogs + "runtimes.sqlite", catalogs + "artifacts.sqlite", lock_folder)
+    assert changed and all(k.startswith(own) for k in changed), sorted(changed)
+    locks = sorted(k for k in changed if k.startswith(lock_folder))
+    assert locks == [lock_folder + "dev/change.lock"]  # empty, and no use lock is left
     assert files_of(checkout) == checkout_before
 
 
@@ -463,8 +465,12 @@ def test_expiry_from_create_or_the_config(make_d, storage):
     assert storage.last("storage.env_add")["expires_after_days"] == 7
     assert got["expires_at"] == (built + timedelta(days=7)).isoformat()
     calls = len(storage.calls)
-    e = err(d.dispatch("runtimes.create", name="bad", expires_after=0), "INVALID_PARAMS")
-    assert "1 or more" in e.hint and len(storage.calls) == calls
+    e = err(d.dispatch("runtimes.create", name="bad", expires_after=-1), "INVALID_PARAMS")
+    assert "1 or more" in e.hint and "or 0" in e.hint and len(storage.calls) == calls
+    # 0: it never expires, whatever the config says
+    got = ok(d.dispatch("runtimes.create", name="kept", expires_after=0))
+    assert storage.last("storage.env_add")["expires_after_days"] == 0
+    assert got["expires_at"] is None
 
 
 def test_create_takes_over_what_a_lost_row_left(d, storage):

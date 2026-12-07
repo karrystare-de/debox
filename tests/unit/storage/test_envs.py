@@ -790,13 +790,26 @@ def test_env_spawn_ignores_modules_in_the_temp_folder(d, monkeypatch):
     assert Path(out.decode()).parent != Path(temp["path"])
 
 
-@pytest.mark.parametrize("days", [0, -3])
-def test_env_add_refuses_expiry_below_one_day(d, uv, days):
+@pytest.mark.parametrize("days", [-1, -3])
+def test_env_add_refuses_a_negative_expiry(d, uv, days):
     make_envs(d)
     res = rt(d, "env_add", scope=DEV, features=["echo"], expires_after_days=days)
     e = err(res, "INVALID_PARAMS")
-    assert "expires_after_days" in e.message and "1 or more" in e.hint
+    assert "expires_after_days" in e.message and "1 or more" in e.hint and "0" in e.hint
     assert uv.calls == [] and not (root() / "runtime.toml").exists()
+
+
+def test_env_add_sets_keeps_and_clears_the_expiry(d, uv):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], expires_after_days=30))
+    assert read_runtime_toml(root() / "runtime.toml").expires_after_days == 30
+    calls = len(uv.calls)
+    ok(rt(d, "env_add", scope=DEV))  # None keeps it
+    assert read_runtime_toml(root() / "runtime.toml").expires_after_days == 30
+    got = ok(rt(d, "env_add", scope=DEV, expires_after_days=0))  # 0 clears it: no expiry
+    assert read_runtime_toml(root() / "runtime.toml").expires_after_days is None
+    assert "expires_after_days" not in (root() / "runtime.toml").read_text(encoding="utf-8")
+    assert got["note"] and len(uv.calls) == calls  # only the definition changed
 
 
 @pytest.mark.parametrize(
