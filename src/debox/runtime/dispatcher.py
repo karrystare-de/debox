@@ -30,8 +30,9 @@
 - `in_call()` says whether any Dispatcher is running a call on this thread: a finalizer that
   would dispatch (a released value's temp scope) waits for a safe point while it is true.
 - `close_dropped(dispatcher)` closes a Dispatcher whose session was dropped (a finalizer): at
-  once outside any call, else at the next top-level dispatch of any Dispatcher (or when the
-  process exits), never inside another session's call when the cyclic GC runs there.
+  once outside any call on main's thread, else at the next top-level dispatch of any
+  Dispatcher (or when the process exits), never inside another session's call or on another
+  thread when the cyclic GC runs there.
 """
 
 from __future__ import annotations
@@ -106,15 +107,18 @@ def debug_on() -> None:
     _DEBUG.set()
 
 
-# dispatchers whose session was dropped in the middle of a call: closing one there would apply
-# its cursors' effects and shut its handlers down inside that call
+# dispatchers whose session was dropped in the middle of a call, or on a thread other than
+# main's: closing one there would apply its cursors' effects and shut its handlers down
+# inside that call, or stall a helper thread
 _ORPHANS: queue.SimpleQueue[Dispatcher] = queue.SimpleQueue()
 
 
 def close_dropped(dispatcher: Dispatcher) -> None:
     """Close a Dispatcher whose owner was dropped (call it from a finalizer): now when no call
-    runs on this thread, else at the next top-level dispatch, or when the process exits."""
-    if in_call():
+    runs on this thread and it is main's, else at the next top-level dispatch, or when the
+    process exits. The cyclic GC can run on a debox helper thread (a stderr copier), which a
+    cursor's close could stall for as long as the source takes."""
+    if in_call() or threading.current_thread() is not threading.main_thread():
         _ORPHANS.put(dispatcher)
     else:
         _close_quietly(dispatcher)

@@ -274,3 +274,24 @@ def test_opens_cursor_is_a_handler_class_variable():
     # the Dispatcher reads it from the handler: it never imports the fetch verbs
     source = Path(debox.runtime.dispatcher.__file__).read_text(encoding="utf-8")
     assert "debox.runtime.fetch" not in source
+
+
+def test_a_session_dropped_on_another_thread_closes_at_the_next_top_level_dispatch():
+    """The cyclic GC can run on any thread, a debox helper thread too: closing the dropped
+    session's cursors there could stall that thread, so the close waits for a safe point."""
+    import gc
+    import threading
+
+    session = inline_session(modules=(debox_echo.MODULE,))
+    opened = session.dispatch("echo.fetch_many", n=9, size=2)
+    assert opened.status is Status.SUCCESS, opened.errors
+    dispatcher = session.dispatcher
+    session.cycle = session  # only the cyclic GC can collect it now
+    del session, opened
+    other = threading.Thread(target=gc.collect)
+    other.start()
+    other.join(10)
+    assert len(dispatcher._cursors) == 1  # still open: the GC thread only queued it
+    with inline_session(modules=(debox_echo.MODULE,)) as later:
+        assert later.dispatch("echo.fetch_all", n=1).status is Status.SUCCESS
+    assert dispatcher._cursors == {}  # the next top-level dispatch closed it
