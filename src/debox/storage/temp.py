@@ -127,8 +127,18 @@ def _take(path: Path, session: str) -> Any:
 def _lock(path: Path) -> Any:
     """The lock on `path`, or None when someone holds it. The file is checked to still be
     the one at `path` (a sweep may have removed it meanwhile), else it counts as held."""
-    _mkdirs(path.parent.parent, path.parent)
-    fh = try_lock(path)
+    try:
+        _ensure_dir(path.parent.parent)  # a user may have deleted the tenant's temp/ folder
+        _mkdirs(path.parent.parent, path.parent)
+        fh = try_lock(path)
+    except OSError as exc:
+        raise _err(
+            ErrorCategory.RESOURCE,
+            "TEMP_LOCK_FAILED",
+            f"the session lock could not be opened ({type(exc).__name__})",
+            f"Check free disk space and the permissions of {path.parent}, then run the "
+            "command again.",
+        ) from None
     if fh is None:
         return None
     try:
@@ -139,6 +149,14 @@ def _lock(path: Path) -> Any:
         unlock(fh)
         return None
     return fh
+
+
+def _ensure_dir(path: Path) -> None:
+    """The tenant's temp/ folder, made again (0700) when it was deleted: `_mkdirs` only
+    makes what is below an existing root."""
+    if not path.is_dir():
+        path.mkdir(mode=0o700, exist_ok=True)
+        path.chmod(0o700)  # mkdir's mode is masked by umask
 
 
 def _drop(fh: Any, path: Path) -> None:
@@ -174,6 +192,7 @@ def create(cat: Cat, tenant: TenantContext, purpose: str, session: str, caller: 
     )
     path = temp_root(tenant) / name
     try:
+        _ensure_dir(tenant.temp)
         _mkdirs(tenant.temp, path)
     except OSError as exc:
         cat.execute("DELETE FROM scopes WHERE name = ?", (name,))

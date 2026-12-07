@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -757,3 +758,34 @@ def test_sweep_removes_leftover_folders(d, tmp_path):
     assert not orphan.exists() and not (root / "inline").exists()
     assert not os.path.lexists(link) and (outside / "keep.txt").is_file()
     assert stray.is_dir() and Path(kept["path"]).is_dir() and temp_rows(d) == [kept["scope"]]
+
+
+# -- a tenant's temp folder that is gone -------------------------------------------------------
+
+
+def test_deleted_temp_folder_is_made_again_by_a_session_and_a_runtime_call():
+    """A user frees space by deleting the tenant's temp/ folder: the next session opens and
+    the next runtime call works. (Windows cannot delete it while a session holds a lock.)"""
+    with inline_session("acme", modules=(debox_echo.MODULE,)):
+        pass
+    shutil.rmtree(acme() / "temp")
+    with inline_session("acme", modules=(debox_echo.MODULE,)) as s:
+        assert s.dispatch("echo.say", text="hi").raise_for_error().report["text"] == "hi"
+        assert (acme() / "temp").is_dir()
+
+
+def test_temp_create_makes_a_missing_temp_folder(d):
+    shutil.rmtree(acme() / "temp")
+    made = make(d)
+    assert Path(made["path"]).is_dir()
+
+
+def test_lock_that_cannot_be_opened_is_hinted(d, monkeypatch):
+    def denied(path):
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as m:
+        m.setattr(temp, "try_lock", denied)
+        res = by(d, "runtimes", "storage.temp_create", purpose="p", session=d.session_id)
+        e = err(res, "TEMP_LOCK_FAILED")
+        assert "PermissionError" in e.message and str(acme()) not in e.message
