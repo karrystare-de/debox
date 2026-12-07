@@ -441,6 +441,44 @@ def test_concurrent_first_calls_build_default_once(make_d, storage):
     assert row("default").status == "ready"
 
 
+def test_calls_with_no_drift_look_at_the_runtime_side_by_side(make_d, storage):
+    """The drift check runs before the change lock, so calls that find nothing to change
+    never queue on it just to look: both are inside env_status at once here, and neither
+    looks again under the lock (the Task 15a review, carry 10)."""
+    sessions = [make_d(), make_d()]
+    ensure(sessions[0], "db")  # default exists with db: nothing left to change
+    calls = len(storage.calls)
+    inside = threading.Barrier(2, timeout=5)  # broken unless both look at the same time
+    storage.hooks["storage.env_status"] = inside.wait
+    start = threading.Barrier(2)
+
+    def call(disp):
+        start.wait()
+        return ensure(disp, "db")
+
+    with ThreadPoolExecutor(2) as pool:
+        got = [f.result(timeout=60) for f in [pool.submit(call, s) for s in sessions]]
+    assert [g.row.name for g in got] == ["default", "default"]
+    assert storage.ops()[calls:] == ["storage.env_status", "storage.env_status"]
+
+
+def test_drift_found_before_the_lock_is_looked_at_again_under_it(d, storage, capsys):
+    """A look before the lock that finds drift is only a hint: under the lock the runtime
+    is looked at again (another call may have synced it meanwhile), then synced."""
+    ensure(d, "db")
+    storage.stale[DEFAULT] = {"plugins/db/pyproject.toml": {"runtime": "a" * 12, "main": "b" * 12}}
+    progress(capsys)
+    calls = len(storage.calls)
+    ensure(d, "db")
+    assert storage.ops()[calls:] == [
+        "storage.env_status",  # before the lock: drift
+        "storage.env_status",  # under it: still there
+        "storage.env_sync",
+        "storage.env_status",  # read back into the row after the change
+    ]
+    assert progress(capsys) == ["runtime default: syncing it, as plugins/db/pyproject.toml changed"]
+
+
 def test_interrupted_build_recovered(make_d, storage, capsys):
     """A change stopped by a crash leaves its row building with nobody holding the lock: the
     next call rebuilds it, and never waits on it forever (Review Focus 2)."""

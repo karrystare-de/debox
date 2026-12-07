@@ -5,7 +5,9 @@ executor's step 3). `ensure_runtime` is what the executor calls before it runs a
    one that has every feature (`select.select`), else `default`.
 2. It takes that runtime's change lock, so no other process changes it meanwhile, and looks
    at it again under the lock: a second call that waited for the first one's build finds it
-   built and changes nothing.
+   built and changes nothing. A ready runtime's drift check (`storage.env_status`) runs
+   before the lock, so calls that find nothing to change never queue on it just to look;
+   under the lock it runs again only when it found drift or the runtime changed meanwhile.
 3. It makes the runtime what the call needs, each step one change through storage
    (`RuntimeChanges.change`), with a line on stderr saying what and why:
    - a missing runtime is created (`default` with nothing but debox, `auto-*` with the
@@ -29,10 +31,10 @@ executor's step 3). `ensure_runtime` is what the executor calls before it runs a
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
@@ -90,11 +92,27 @@ def ensure_runtime(
     return _Ensure(context, features).run(runtime, made_for)
 
 
+@dataclass(frozen=True)
+class _Look:
+    """A drift check that found none, made before the change lock, and the runtime's row as
+    it was then: it stands under the lock while the row is the same."""
+
+    key: tuple[Any, ...]
+    status: Mapping[str, Any]
+
+
+def _key(row: RuntimeRow) -> tuple[Any, ...]:
+    """What a change of the runtime changes in its row (not `last_used_at`: every call sets
+    it, so another call running in it would void the look)."""
+    return (row.scope, row.status, row.built_at, row.debox_version, row.features, row.packages)
+
+
 class _Ensure(RuntimeChanges):
     def __init__(self, context: HandlerContext, features: Iterable[str]) -> None:
         self.context = context
         self.needed = features_of(units(features))  # INVALID_PARAMS for a malformed one
         self.warnings: list[Issue] = []
+        self.looked: _Look | None = None
 
     def run(self, runtime: str | None, made_for: str | None) -> Ready:
         now = datetime.now(UTC)
@@ -135,6 +153,7 @@ class _Ensure(RuntimeChanges):
         try instead."""
         if target.kind == "named" and cat.get(target.name) is None:
             raise not_found(cat, target.name)  # before its lock: a typo leaves no lock folder
+        self.look(cat, target.name, now)
         gate = self.change_lock(target.name)
         try:
             row = cat.get(target.name)
@@ -243,6 +262,25 @@ class _Ensure(RuntimeChanges):
             done = self.change(cat, row, "storage.env_sync", lock=gate)
         self.warnings += done.warnings
 
+    def look(self, cat: RuntimeCatalog, name: str, now: datetime) -> None:
+        """Check a ready runtime for drift before its change lock. Only a look that finds no
+        drift is kept: drift is looked at again under the lock (another call may have synced
+        it meanwhile), and a failed look leaves the check to the lock's."""
+        self.looked = None
+        row = cat.get(name)
+        if row is None or row.status != "ready" or expired(row, now):
+            return
+        status = self.context.dispatch("storage.env_status", scope=row.scope)
+        if status.ok and status.report["built"] and not status.report["stale"]:
+            self.looked = _Look(_key(row), status.report)
+
+    def status(self, row: RuntimeRow) -> Mapping[str, Any]:
+        """The runtime's env_status: the look before the lock while the row is the same,
+        else a fresh one."""
+        if self.looked is not None and self.looked.key == _key(row):
+            return self.looked.status
+        return self.context.dispatch("storage.env_status", scope=row.scope).raise_for_error().report
+
     def needs(self, cat: RuntimeCatalog, row: RuntimeRow, now: datetime) -> tuple[str, str]:
         """Why the runtime must be rebuilt, else why it must be synced ("" for neither).
         Under the change lock, a row still `building` has lost its builder (its process
@@ -258,7 +296,7 @@ class _Ensure(RuntimeChanges):
             return f"its last change failed ({row.last_error_code or 'UNEXPECTED_ERROR'})", ""
         if expired(row, now):
             return "it expired" + (f" on {row.expires_at[:10]}" if row.expires_at else ""), ""
-        status = self.context.dispatch("storage.env_status", scope=row.scope).report
+        status = self.status(row)
         stale = status["stale"]
         if "source" in stale:
             return "it was built from another checkout", ""
