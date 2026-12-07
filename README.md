@@ -470,10 +470,11 @@ uv run debox runtimes explain runtimes.install dev --package requests  # what it
   warning is the error the call would give, with its fix), the `auto-*` runtime an
   `ENV_CONFLICT` would make instead (`on_conflict`), and the profiles, scopes and operations
   the call would be allowed. Names only, never values: the params are kept out of its result
-  and of the run history. The words after OPERATION are its own flags, as its own command
-  takes them (`debox runtimes explain OPERATION --help` lists them), so the line needs no
-  quotes and runs the same in bash, cmd.exe and PowerShell; a bad or misspelled flag is the
-  operation's own `INVALID_PARAMS`, with the close name. `--params JSON` is the fallback (one
+  and of the run history. The words after OPERATION are its own flags and words, read
+  exactly as its own command reads them, `@last` included (`debox runtimes explain OPERATION
+  --help` lists them), so the line needs no quotes and runs the same in bash, cmd.exe and
+  PowerShell; what its command refuses (a misspelled flag: the close one is named) is the
+  operation's own `INVALID_PARAMS`, and a word it does not take is never shown. `--params JSON` is the fallback (one
   JSON value, quoted as your shell needs); Python passes a dict:
   `runtimes.explain(operation, params={"name": "x"})`. For the echo test plugin on a new
   tenant (made with echo registered: the CLI does not load plugins yet):

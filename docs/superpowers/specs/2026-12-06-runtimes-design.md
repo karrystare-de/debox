@@ -1157,7 +1157,9 @@ test):
   with no value, a flag it does not know (only the first unknown `--flag` is named, with the
   close one: `--expires_after`: "Did you mean `--expires-after`?"; any other word may be a
   value, so it is counted, never shown), a positional field given as a flag. The CLI then
-  types them as the call would (`parse(..., from_cli=True)`). A required param it lacks is
+  types them as the call would (`parse(..., from_cli=True)`). `@last` in them resolves as in
+  OPERATION's own call: `Session._shortcuts` goes into a `params_of` field's dict with the
+  named operation's fields (the CLI and the Python API alike). A required param it lacks is
   asked for in a terminal. Plain words need no quotes, so one line runs in bash, cmd.exe and PowerShell 5.1.
   `--params JSON` stays the fallback (as Task 14 kept JSON next to the portable forms), before
   or after OPERATION but not with its flags (`INVALID_ARGS`). The Python API takes the dict:

@@ -34,6 +34,7 @@ from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.select import auto_name
+from debox.session import session
 from debox.tenants import service
 
 MARKER = "EXPLAIN-S3CRET-MARKER-41"
@@ -151,6 +152,7 @@ class LoadParams(Params):
     limit: int = field(default=10, metadata={"help": "Rows per table."})
     token: str = field(default="", metadata={"help": "A token (never shown).", "secret": True})
     mode: Literal["full", "delta"] = field(default="full", metadata={"help": "How to load."})
+    to_scope: str = field(default="", metadata={"help": "Where to.", "complete": "scope"})
 
 
 class Load(Handler):
@@ -459,6 +461,19 @@ def test_explain_in_the_cli_parses_the_words_as_the_operations_own_command(cli, 
     if near is not None:
         assert f"Did you mean `{near}`?" in e["hint"] and f"Did you mean `{near}`?" in own["hint"]
     assert f"Run: debox runtimes explain {words[0]} --help" in e["hint"]
+
+
+def test_last_in_the_operations_params_names_what_it_would_in_its_own_call(cli):
+    assert cli("storage", "create", "landing")[0] == 0
+    code, out, err = cli(
+        "runtimes", "explain", "fakeload.load", "--tables", "a", "--to-scope", "@last"
+    )
+    assert code == 0, err
+    assert PLANNED[-1].to_scope == "landing"  # resolved, as `fakeload load` resolves it
+    with session("acme") as s:  # the Python API's dict too
+        params = {"tables": ["a"], "to_scope": "@last"}
+        ok(s.dispatch("runtimes.explain", operation="fakeload.load", params=params))
+    assert PLANNED[-1].to_scope == "landing"
 
 
 def test_explain_in_the_cli_takes_a_positional_field_positionally(cli):

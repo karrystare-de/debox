@@ -271,6 +271,10 @@ class Session:
                         "pass the name instead.",
                     )
                 out[key] = resolve(self, fields[key].complete)
+        for f in fields.values():  # explain's params: resolved as the operation's own call
+            inner, of = out.get(f.name), out.get(f.params_of or "")
+            if f.params_of and isinstance(inner, Mapping) and isinstance(of, str):
+                out[f.name] = self._shortcuts(of, dict(inner))
         return out
 
     # -- facades and lifecycle --------------------------------------------------------
