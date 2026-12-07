@@ -351,29 +351,23 @@ def _take_flag(words: list[str], name: str, raw: dict, key: str) -> list[str]:
 
 
 def _unknown_params(extra: list[str], target: OperationInfo, prog: str) -> dict[str, Any]:
-    """Flags the operation does not take, as unknown params: its own INVALID_PARAMS then
-    names each with the close one (`--limt` -> `limit`). Never their values. A word no flag
-    takes is refused here, by its count only (it may be a value)."""
-    unknown: dict[str, Any] = {}
-    strays, after_flag = 0, False
-    for w in extra:
-        if w.startswith("-") and w != "-":
-            name, eq, _ = w.lstrip("-").partition("=")
-            unknown[name.replace("-", "_")] = True
-            after_flag = not eq
-        elif after_flag:  # the unknown flag's value: never shown
-            after_flag = False
-        else:
-            strays += 1
-    if strays:
+    """The first flag the operation does not take, as an unknown param: its own
+    INVALID_PARAMS then names it with the close one (`--limt` -> `limit`). Any other word
+    may be a value (a password), so none is shown: a word after it, a `-x` word and a bare
+    word are refused by their count only."""
+    first = next((w for w in extra if w.startswith("-")), "")
+    if first.startswith("--"):
+        return {first[2:].split("=", 1)[0].replace("-", "_"): True}
+    if extra:
         cls = target.params_cls.__name__
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
-            f"{cls}: {strays} word(s) that no parameter of {target.name} takes",
+            f"{cls}: {len(extra)} word(s) that no parameter of {target.name} takes (not "
+            "shown: they may be values)",
             f"Give each value after its flag (e.g. --name x); its flags: {prog} --help",
         )
-    return unknown
+    return {}
 
 
 def _ask_missing(raw: dict, fields: list[FieldInfo]) -> None:

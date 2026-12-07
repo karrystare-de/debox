@@ -423,10 +423,10 @@ def test_explain_in_the_cli_refuses_a_bad_flag_as_the_operation_would(cli):
     assert code != 0 and e["code"] == "INVALID_PARAMS"
     assert "LoadParams" in e["message"] and "`limt`" in e["message"]
     assert "Did you mean `limit`?" in e["hint"]
-    # two misspelled flags in a row: each named, neither taken as the other's value
+    # two misspelled flags in a row: the first is named; the second may be its value, so not
     code, out, _ = cli("runtimes", "explain", "fakeload.load", "--tabels", "--limt", "--json")
     (e,) = json.loads(out)["errors"]
-    assert "`tabels`" in e["message"] and "`limt`" in e["message"]
+    assert "tabels`" in e["message"] and "limt" not in e["message"]
     code, out, _ = cli("runtimes", "explain", "fakeload.load", "--limit", "x", "--json")
     (e,) = json.loads(out)["errors"]
     assert e["code"] == "INVALID_PARAMS" and "`limit`: expected int" in e["message"]
@@ -435,6 +435,30 @@ def test_explain_in_the_cli_refuses_a_bad_flag_as_the_operation_would(cli):
     (e,) = json.loads(out)["errors"]
     assert e["code"] == "INVALID_PARAMS" and "--help" in e["hint"]
     assert MARKER not in out and home_holds(MARKER) == [] and PLANNED == []
+
+
+PASSWORD = "Hunter2pwS3CRET"  # no dash: a flag-looking word keeps its spelling in errors
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["runtimes.install", "dev", "--pakage", f"-{PASSWORD}"],
+        ["runtimes.install", "dev", "--pakage", f"--{PASSWORD}"],
+        ["runtimes.install", "dev", "--pakage", f"--{PASSWORD}", "-x"],
+        ["fakeload.load", "--tables", "a", "--limt", f"-{PASSWORD}"],
+        ["fakeload.load", "--tables", "a", f"--limt={PASSWORD}"],
+    ],
+)
+def test_explain_in_the_cli_never_names_a_word_after_a_misspelled_flag(cli, words):
+    # a word after an unknown flag may be its value (a password): only the flag is named
+    for json_ in ([], ["--json"]):
+        code, out, err = cli("runtimes", "explain", *words, *json_)
+        said = out + err
+        assert code == 2 and PASSWORD.lower() not in said.lower(), said
+        assert "INVALID_PARAMS" in said and "Did you mean `" in said
+        assert ("pakage`" in said) == ("--pakage" in words)
+    assert home_holds(PASSWORD) == [] and PLANNED == []
 
 
 @pytest.mark.parametrize(
