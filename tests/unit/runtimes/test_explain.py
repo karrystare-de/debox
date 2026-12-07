@@ -422,6 +422,10 @@ def test_explain_in_the_cli_refuses_a_bad_flag_as_the_operation_would(cli):
     assert code != 0 and e["code"] == "INVALID_PARAMS"
     assert "LoadParams" in e["message"] and "`limt`" in e["message"]
     assert "Did you mean `limit`?" in e["hint"]
+    # two misspelled flags in a row: each named, neither taken as the other's value
+    code, out, _ = cli("runtimes", "explain", "fakeload.load", "--tabels", "--limt", "--json")
+    (e,) = json.loads(out)["errors"]
+    assert "`tabels`" in e["message"] and "`limt`" in e["message"]
     code, out, _ = cli("runtimes", "explain", "fakeload.load", "--limit", "x", "--json")
     (e,) = json.loads(out)["errors"]
     assert e["code"] == "INVALID_PARAMS" and "`limit`: expected int" in e["message"]

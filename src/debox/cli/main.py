@@ -329,15 +329,16 @@ def _unknown_params(extra: list[str], target: OperationInfo, prog: str) -> dict[
     names each with the close one (`--limt` -> `limit`). Never their values. A word no flag
     takes is refused here, by its count only (it may be a value)."""
     unknown: dict[str, Any] = {}
-    strays, words = 0, iter(extra)
-    for w in words:
-        if not w.startswith("-") or w == "-":
+    strays, after_flag = 0, False
+    for w in extra:
+        if w.startswith("-") and w != "-":
+            name, eq, _ = w.lstrip("-").partition("=")
+            unknown[name.replace("-", "_")] = True
+            after_flag = not eq
+        elif after_flag:  # the unknown flag's value: never shown
+            after_flag = False
+        else:
             strays += 1
-            continue
-        name, eq, _ = w.lstrip("-").partition("=")
-        unknown[name.replace("-", "_")] = True
-        if not eq:
-            next(words, None)  # its value, if any: never shown
     if strays:
         cls = target.params_cls.__name__
         raise DeboxError(
@@ -500,14 +501,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         ask, had = not args.json and _interactive(), set(raw)
         if ask:
             _ask_missing(raw, fields)
-        if nested is None and set(raw) != had:  # OPERATION was typed in just now
-            nested = _nested(args, raw, fields, ops)
-        if nested is not None:
-            try:
+        try:
+            if nested is None and set(raw) != had:  # OPERATION was typed in just now
+                nested = _nested(args, raw, fields, ops)
+            if nested is not None:
                 raw[nested.field.name] = _typed(nested, ask)
-            except DeboxError as exc:
-                own = describe(nested.info.params_cls)  # its flags in the fix, not ours
-                return render(_failed(info.name, exc), as_json=args.json, fields=own)
+        except DeboxError as exc:
+            own = describe(nested.info.params_cls) if nested else fields  # its flags in the fix
+            return render(_failed(info.name, exc), as_json=args.json, fields=own)
         result = active.dispatch(info.name, from_cli=True, **raw)
         if args.tenant and not info.needs_tenant:
             result = dataclasses.replace(result, warnings=(TENANT_IGNORED, *result.warnings))

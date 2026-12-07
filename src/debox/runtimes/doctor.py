@@ -6,6 +6,7 @@ The temp scopes a call could not discard are storage's to report (`storage.docto
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -139,7 +140,7 @@ class Doctor(GcRules, Runtimes):
         return size, [Finding(None, "STORE_LARGE", why, fix)]
 
 
-def _unpinned(name: str, loose: list[str], status: dict[str, Any]) -> tuple[str, str]:
+def _unpinned(name: str, loose: list[str], status: Mapping[str, Any]) -> tuple[str, str]:
     """Why packages `loose` of runtime `name` are a finding, and the command that pins them:
     at the version its uv.lock installs, when the lock names one for each."""
     it = "it" if len(loose) == 1 else "them"
