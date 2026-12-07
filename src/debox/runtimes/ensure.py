@@ -28,7 +28,9 @@ executor's step 3). `ensure_runtime` is what the executor calls before it runs a
    made and filled either way.
 4. It turns the change lock into a use lock (no change can slip in between) and returns the
    runtime with it, in `Ready`. The call keeps the lock while it runs, or hands it to the
-   cursor it opens; releasing it lets changes in again."""
+   cursor it opens; releasing it lets changes in again.
+
+`foresee` works the same steps out without taking them, for `runtimes explain`."""
 
 from __future__ import annotations
 
@@ -72,6 +74,23 @@ class _Target:
     why: str = ""  # what it is made for: "creating it <why>"
 
 
+@dataclass(frozen=True)
+class Foreseen:
+    """What `ensure_runtime` would do for a call, worked out without doing it (`runtimes
+    explain`): the runtime; `create`, why it would be made ("" when it exists), with
+    `create_with`; a rebuild, sync or build `first`, as (verb, why); what it would `install`
+    then; the `auto-*` runtime an ENV_CONFLICT would make instead (`conflict`); and the error
+    the call would stop with (`refused`; then the rest says how far it would get)."""
+
+    runtime: str
+    create: str = ""
+    create_with: tuple[str, ...] = ()
+    first: tuple[str, str] | None = None
+    install: tuple[str, ...] = ()
+    conflict: str | None = None
+    refused: DeboxError | None = None
+
+
 def ensure_runtime(
     context: HandlerContext,
     features: Iterable[str],
@@ -84,6 +103,19 @@ def ensure_runtime(
     with `made_for` it is made and filled for the plan; without, it must have every feature.
     `context` is the runtimes module's (the executor's): every change is its child run."""
     return _Ensure(context, features).run(runtime, made_for)
+
+
+def foresee(
+    context: HandlerContext,
+    features: Iterable[str],
+    *,
+    runtime: str | None = None,
+    made_for: str | None = None,
+) -> Foreseen:
+    """What `ensure_runtime` would do with the same arguments, by the same rules, doing none
+    of it: nothing is made, changed, marked or locked. It reads the catalog, and the chosen
+    runtime's `storage.env_status` when it would check it for drift."""
+    return _Ensure(context, features).foresee(runtime, made_for)
 
 
 @dataclass(frozen=True)
@@ -120,6 +152,50 @@ class _Ensure(RuntimeChanges):
                 if isinstance(got, Ready):
                     return got
                 target = got
+
+    def foresee(self, runtime: str | None, made_for: str | None) -> Foreseen:
+        now = datetime.now(UTC)
+        with RuntimeCatalog.for_tenant(self.context.tenant) as cat:
+            target: _Target | None = None
+            try:
+                target = self.first(cat, runtime, made_for, now)
+                return self.foreseen(cat, target, cat.get(target.name), now)
+            except DeboxError as exc:
+                name = target.name if target is not None else runtime or self.config.default
+                return Foreseen(name, refused=exc)
+
+    def foreseen(
+        self, cat: RuntimeCatalog, target: _Target, row: RuntimeRow | None, now: datetime
+    ) -> Foreseen:
+        """`attempt` and `prepare` for `target`, as far as a call would get, read only; an
+        error the call would stop with is raised."""
+        conflict = auto_name(self.needed) if target.kind == "default" else None
+        if row is None:
+            if target.kind == "named":
+                raise not_found(cat, target.name)
+            if not self.config.auto_create and target.kind != "dedicated":
+                raise _missing(target, self.needed, exists=False, flag="auto_create")
+            made_with = () if target.kind == "default" else self.needed
+            todo = lacking(self.needed, made_with)
+            self.may_install(target, todo)
+            return Foreseen(
+                target.name,
+                create=target.why,
+                create_with=made_with,
+                install=todo,
+                conflict=conflict if todo else None,
+            )
+        not_being_removed(row)
+        todo = lacking(self.needed, row.features)
+        self.may_install(target, todo)
+        step: tuple[str, str] | None = None
+        if row.status == "building":  # its builder may still run: the call waits for it
+            step = ("rebuild", "a change of it stopped part-way (or runs: the call waits)")
+        elif (renew := self.renewal(row, now)) != ("", ""):
+            step = ("rebuild", renew[0]) if renew[0] else ("sync", renew[1])
+        elif row.status == "broken":  # a first build storage refused: built again
+            step = ("build", f"its first build was refused ({row.last_error_code})")
+        return Foreseen(target.name, first=step, install=todo, conflict=conflict if todo else None)
 
     def first(
         self, cat: RuntimeCatalog, runtime: str | None, made_for: str | None, now: datetime
@@ -284,12 +360,16 @@ class _Ensure(RuntimeChanges):
     def needs(self, cat: RuntimeCatalog, row: RuntimeRow, now: datetime) -> tuple[str, str]:
         """Why the runtime must be rebuilt, else why it must be synced ("" for neither).
         Under the change lock, a row still `building` has lost its builder (its process
-        died): it is marked broken (INTERRUPTED) here, then rebuilt. A broken one that was
-        never built, whose build storage refused before it changed anything (KEEPS), is not
-        rebuilt: `prepare` runs that build again."""
+        died): it is marked broken (INTERRUPTED) here, then rebuilt."""
         if row.status == "building":
             cat.update(row.name, status="broken", last_error_code="INTERRUPTED")
             return "an earlier change of it was interrupted", ""
+        return self.renewal(row, now)
+
+    def renewal(self, row: RuntimeRow, now: datetime) -> tuple[str, str]:
+        """`needs` for a runtime that is not `building`, read only (it reads env_status). A
+        broken one that was never built, whose build storage refused before it changed
+        anything (KEEPS), is not rebuilt: `prepare` runs that build again."""
         if row.status == "broken" and row.built_at is None and row.last_error_code in KEEPS:
             return "", ""
         if row.status == "broken":

@@ -90,6 +90,7 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         r["name"]
         for r in _report("artifacts.find", values, type="runtime", limit=500).get("artifacts", [])
     ),
+    "operation": lambda values, prefix: [o.name for o in operations()],
     "trash": lambda values, prefix: [
         r["trash_id"]
         for r in _report("storage.trash_list", values).get("trash", [])

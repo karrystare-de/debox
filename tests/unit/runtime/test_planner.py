@@ -19,6 +19,7 @@ from debox.runtime import (
     Outcome,
     Request,
 )
+from debox.runtime.calls import explain_plan
 from debox.runtime.planner import Plan, Planner, call_of
 
 SEEN: list[tuple[str, str | None]] = []  # (operation, caller)
@@ -311,6 +312,46 @@ def test_explain_never_fetches_secrets():
     assert report["platform"] == "oracle"
     assert ("vault.secret", "fake") not in SEEN
     assert [a.call.operation for a in p.finish().answers] == ["vault.resolve"]
+
+
+def test_explain_names_what_it_would_grant_and_grants_nothing():
+    d = make()
+    p = Planner.for_explain(HandlerContext(d.tenant, ModuleConfig(), "fake", d))
+    p.profile("prod")
+    p.profile("prod")  # planned twice, named once
+    ids = p.defer("storage.keep", name="a", allocate=("id",))
+    plan = p.finish()
+    assert set(ids) == {"id"}  # the ids a plan hook needs, as in a dry run
+    assert plan.deferred == () and [a.call.operation for a in plan.answers] == ["vault.resolve"]
+    assert plan.profiles == ("prod",)
+    assert [(c.module, c.operation, dict(c.params)) for c in plan.would_ask] == [
+        ("fake", "vault.secret", {"name": "prod"})
+    ]
+    assert [g.call.operation for g in plan.would_defer] == ["storage.keep"]
+    assert ("vault.secret", "fake") not in SEEN  # named, never fetched
+    assert SECRET not in repr(plan)
+    # a plan that may run names nothing it leaves out: it grants what it plans
+    for real in (planner(d), planner(d, dry_run=True)):
+        real.profile("prod")
+        real.defer("storage.keep", name="a")
+        done = real.finish()
+        assert (done.would_ask, done.would_defer, done.profiles) == ((), (), ("prod",))
+
+
+def test_explain_plan_is_the_executor_modules_only():
+    d = make()
+
+    def ctx(module):
+        return HandlerContext(d.tenant, ModuleConfig(), module, d)
+
+    with pytest.raises(DeboxError) as ei:  # it plans as any plugin: not for any module
+        explain_plan(ctx("fake"), "fake.query", {"conn": "prod"})
+    assert ei.value.code == "NOT_EXECUTOR" and "exec" in ei.value.hint
+    handler, plan = explain_plan(ctx("exec"), "fake.query", {"conn": "prod"})
+    assert handler is Query and plan is not None and plan.profiles == ("prod",)
+    assert [c.operation for c in plan.would_ask] == ["vault.secret"]
+    assert ("vault.secret", "fake") not in SEEN and ("storage.path", "fake") in SEEN
+    assert explain_plan(ctx("exec"), "fake.mainop", {}) == (MainOp, None)
 
 
 def test_defer_allocates_ids():

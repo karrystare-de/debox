@@ -11,7 +11,9 @@ the same folder however long after midnight it runs (`files.planned_dir`).
 
 Secrets: `profile` fetches a connection's secret as an `Answer` for the ticket. No `repr`
 here shows answers, params or reports, and error messages never carry values. Explain mode
-(`Planner.for_explain`) plans without fetching secrets and without side effects.
+(`Planner.for_explain`) plans without fetching secrets and without side effects: what it
+leaves out of the plan, it names instead (`Plan.would_ask`, `Plan.would_defer`), so
+`runtimes explain` can say what the call would be granted.
 """
 
 from __future__ import annotations
@@ -99,6 +101,11 @@ class Plan:
     run_id: str = ""
     temp: str = ""
     planned_at: datetime | None = None  # when it was planned, main's local time
+    profiles: tuple[str, ...] = ()  # the connection profiles it planned, by name
+    # explain only, never in a ticket: the secret answers it did not fetch and the writes it
+    # did not defer, which the call would be granted
+    would_ask: tuple[Call, ...] = field(default=(), repr=False)
+    would_defer: tuple[DeferredGrant, ...] = field(default=(), repr=False)
 
     def __repr__(self) -> str:  # answers can hold secrets: counts only
         return (
@@ -152,6 +159,8 @@ class _State:
     runtime: str | None = None
     made_for: str | None = None
     profiles: set[str] = field(default_factory=set)
+    would_ask: dict[str, Call] = field(default_factory=dict)  # explain: by Call.key()
+    would_defer: list[DeferredGrant] = field(default_factory=list)  # explain
     chain: list[str] = field(default_factory=list)  # operations being planned, outermost first
     # one time per plan; looked up at call time, so a test can stand in for the clock
     planned_at: datetime = field(default_factory=lambda: _local_now())
@@ -213,6 +222,9 @@ class Planner:
             run_id=self.run_id,
             temp=self.temp_scope or "",
             planned_at=s.planned_at,
+            profiles=tuple(sorted(s.profiles)),
+            would_ask=tuple(s.would_ask.values()),
+            would_defer=tuple(s.would_defer),
         )
 
     def _plan_handler(self, handler: type[Handler], params: Params) -> None:
@@ -254,8 +266,9 @@ class Planner:
         self._state.features.setdefault(name, None)
 
     def profile(self, name: str) -> Mapping[str, Any]:
-        """Resolve a connection profile (and fetch its secret, except when explaining); adds
-        the `<module>[<platform>]` feature. Returns the profile's report (never the secret)."""
+        """Resolve a connection profile and fetch its secret; adds the `<module>[<platform>]`
+        feature. Returns the profile's report (never the secret). Explaining, the secret is
+        named (`would_ask`), never fetched."""
         report = self.ask("vault.resolve", name=name)
         if name in self._state.profiles:
             return report
@@ -275,8 +288,11 @@ class Planner:
             )
         for spec in owners:
             self.feature(f"{spec.name}[{platform}]")
-        if not self.explain:  # the planner's own read: whatever tier the vault gives it
-            _, parsed = self._parse("vault.secret", {"name": name}, main_side="ask")
+        _, parsed = self._parse("vault.secret", {"name": name}, main_side="ask")
+        if self.explain:
+            call = call_of(self.context.module, "vault.secret", parsed)
+            self._state.would_ask.setdefault(call.key(), call)
+        else:  # the planner's own read: whatever tier the vault gives it
             self._answer("vault.secret", {"name": name}, parsed)
         self._state.profiles.add(name)
         return report
@@ -355,9 +371,11 @@ class Planner:
             )
         if path_under is not None:
             check_folder(path_under, "path_under")
-        if not self.dry_run:
-            call = call_of(self.context.module, operation, parsed)
-            self._state.deferred.append(DeferredGrant(call, path_under, ids))
+        grant = DeferredGrant(call_of(self.context.module, operation, parsed), path_under, ids)
+        if self.explain:
+            self._state.would_defer.append(grant)
+        elif not self.dry_run:
+            self._state.deferred.append(grant)
         return ids
 
     def fetch_targets(self, params: LakeTarget) -> None:

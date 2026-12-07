@@ -1,0 +1,324 @@
+"""`runtimes explain` (Task 16b): a call planned without running it. It names the features,
+the runtime the call would use, what it would install and what it would be granted, and
+changes nothing. Storage is the fake one of `runtimes_helpers`, which records every call."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixtures)
+    BUILT_AT,
+    Defined,
+    checkout_fixture,
+    err,
+    fake_storage,
+    ok,
+    storage_fixture,
+)
+from tests.unit.runtimes.test_manual import files_of
+
+from debox.artifacts import MODULE as ARTIFACTS
+from debox.cli import main
+from debox.contracts import Status
+from debox.core.config import ConnectorConfig, ModuleConfig
+from debox.core.params import Params
+from debox.core.tenant import debox_home, resolve_tenant
+from debox.runs import MODULE as RUNS
+from debox.runs.catalog import RunCatalog
+from debox.runtime import Dispatcher, Handler, ModuleSpec, Outcome, Request
+from debox.runtime.planner import debox_version
+from debox.runtimes import MODULE as RUNTIMES
+from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
+from debox.runtimes.configs import RuntimesConfig
+from debox.runtimes.select import auto_name
+from debox.tenants import service
+
+MARKER = "EXPLAIN-S3CRET-MARKER-41"
+FETCHED: list[str] = []  # the profiles whose secret the fake vault gave out
+
+
+@dataclass(frozen=True, kw_only=True)
+class NameParams(Params):
+    name: str
+
+
+class Resolve(Handler):
+    """Resolve a profile (a fake vault): its settings hold the marker."""
+
+    name = "vault.resolve"
+    module = "vault"
+    params_cls = NameParams
+    safety_tier = "S0"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome(report={"platform": "fakeplat", "settings": {"token": MARKER}})
+
+
+class VaultSecret(Handler):
+    """Return a profile's secret (a fake vault)."""
+
+    name = "vault.secret"
+    module = "vault"
+    params_cls = NameParams
+    safety_tier = "S2"
+
+    def on_handle(self, request: Request) -> Outcome:
+        FETCHED.append(request.params.name)
+        return Outcome(report={"secret": MARKER})
+
+
+@dataclass(frozen=True, kw_only=True)
+class QueryParams(Params):
+    profile: str = field(metadata={"complete": "profile"})
+    sql: str
+    binds: dict[str, Any] = field(default_factory=dict)
+    to_scope: str = field(default="raw", metadata={"complete": "scope"})
+
+
+class Query(Handler):
+    """Read rows, run a child, and register what it made (a fake plugin)."""
+
+    name = "fakedb.query"
+    module = "fakedb"
+    params_cls = QueryParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.ask("storage.show", scope=params.to_scope)
+        planner.child("fakedb.inner", profile=params.profile)
+        planner.defer("artifacts.register", type="fakedb", name="rows")
+
+    def on_handle(self, request: Request) -> Outcome:
+        raise AssertionError("explain never runs the call")
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProfileParams(Params):
+    profile: str = field(metadata={"complete": "profile"})
+
+
+class Inner(Handler):
+    """A child the query runs in the runtime."""
+
+    name = "fakedb.inner"
+    module = "fakedb"
+    params_cls = ProfileParams
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+    def on_handle(self, request: Request) -> Outcome:
+        raise AssertionError("explain never runs the call")
+
+
+class Count(Handler):
+    """A main-side read (runs in main)."""
+
+    name = "fakedb.count"
+    module = "fakedb"
+    params_cls = ProfileParams
+    safety_tier = "S0"
+
+    def on_handle(self, request: Request) -> Outcome:
+        raise AssertionError("explain never runs the call")
+
+
+class FakeConnection(ConnectorConfig):
+    pass
+
+
+VAULT = ModuleSpec("vault", ModuleConfig, (Resolve, VaultSecret))
+FAKEDB = ModuleSpec(
+    "fakedb",
+    ModuleConfig,
+    (Query, Inner, Count),
+    artifact_types=("fakedb",),
+    connector_configs={"fakeplat": FakeConnection},
+)
+QUERY = {"profile": "prod", "sql": "select :x from t", "binds": {"x": MARKER}}
+NEEDED = "fakedb[fakeplat]"
+
+
+def tenant():
+    return resolve_tenant(debox_home(), "acme")
+
+
+def add_runtime(storage, name: str, *features: str, **fields) -> None:
+    """A ready runtime `name` with `features`: its row, and its scope in the fake storage."""
+    base = {
+        "status": "ready",
+        "made_by": "manual",
+        "debox_version": debox_version(),
+        "created_at": BUILT_AT,
+        "built_at": BUILT_AT,
+    }
+    scope = f"runtimes/{name}"
+    row = RuntimeRow(name=name, scope=scope, features=features, **base | fields)
+    with RuntimeCatalog.for_tenant(tenant()) as cat:
+        cat.add(row)
+    storage.scopes[scope] = "runtime"
+    storage.defs[scope] = Defined(features=list(features), built_at=BUILT_AT)
+
+
+def rows() -> list[RuntimeRow]:
+    with RuntimeCatalog.for_tenant(tenant()) as cat:
+        return cat.all()
+
+
+@pytest.fixture(name="make_x")
+def make_x_fixture(storage, checkout):
+    """make_x(**configs): a dispatcher for tenant acme that records runs, with the runtimes
+    module, the fake storage (it has a scope `raw`), artifacts, a fake vault and a fake
+    database plugin."""
+    FETCHED.clear()
+    storage.scopes["raw"] = "folder"
+    made = []
+
+    def make(**configs):
+        if not (debox_home() / "tenants" / "acme").exists():
+            service.create(debox_home(), "acme")
+        disp = Dispatcher(tenant(), configs, RUNS.run_store(tenant()))
+        for spec in (fake_storage(storage), RUNTIMES, ARTIFACTS, RUNS, VAULT, FAKEDB):
+            disp.register(spec)
+        made.append(disp)
+        return disp
+
+    yield make
+    for disp in made:
+        disp.close()
+
+
+@pytest.fixture(name="x")
+def x_fixture(make_x):
+    return make_x()
+
+
+def explain(d, operation: str, params: dict | None = None):
+    return d.dispatch("runtimes.explain", operation=operation, params=params or {})
+
+
+def test_explain_shows_names_never_values(x, storage):
+    res = explain(x, "fakedb.query", QUERY)
+    got = ok(res)
+    assert got["operation"] == "fakedb.query" and got["runs_in"] == "runtime"
+    assert got["features"] == ["fakedb", NEEDED]
+    assert (got["runtime"], got["install"]) == ("default", [NEEDED])
+    assert got["profiles"] == ["prod"] and got["scopes"] == ["raw"]
+    assert got["reads"] == ["storage.show", "vault.resolve", "vault.secret"]
+    assert (got["children"], got["writes"]) == (["fakedb.inner"], ["artifacts.register"])
+    assert FETCHED == []  # the secret is named, never fetched
+    # no value reaches the result: not the params, not the answers (the profile's settings)
+    for text in (res.to_json(), repr(res), *(f"{i.message} {i.hint}" for i in res.warnings)):
+        assert MARKER not in text and "select :x" not in text
+    with RunCatalog.for_tenant(tenant()) as cat:
+        history = cat.rows("SELECT * FROM runs")
+    assert {r["operation"] for r in history} >= {"runtimes.explain", "vault.resolve"}
+    assert MARKER not in json.dumps(history, default=str)  # explain's params are redacted
+    # a bad param is the operation's own error, without its value
+    bad = explain(x, "fakedb.query", {**QUERY, "sql": 7, "limt": MARKER})
+    e = err(bad, "INVALID_PARAMS")
+    assert "QueryParams" in e.message and "`limt`" in e.message and "`sql`" in e.message
+    assert MARKER not in f"{e.message} {e.hint}"
+    assert FETCHED == []
+
+
+def artifacts(d) -> list:
+    return list(ok(d.dispatch("artifacts.find", status="all"))["artifacts"])
+
+
+def test_explain_changes_nothing(make_x, storage):
+    x = make_x()
+    add_runtime(storage, "default", "fakedb")  # lacks fakedb[fakeplat]
+    add_runtime(storage, "old", NEEDED, expires_at="2026-01-31T00:00:00+00:00")
+    made_before, rows_before = artifacts(x), rows()  # first: reading makes its catalog
+    home_before = files_of(debox_home())
+    start = len(storage.calls)
+    for config in ({}, {"auto_install": False}, {"auto_create": False}):
+        d = make_x(runtimes=RuntimesConfig(**config))
+        for operation, params in (("fakedb.query", QUERY), ("fakedb.count", {"profile": "p"})):
+            assert ok(explain(d, operation, params))["operation"] == operation
+    assert rows() == rows_before and artifacts(x) == made_before
+    # storage was only read: no runtime made, installed or rebuilt, and no temp scope
+    seen = {op for op, _, _ in storage.calls[start:]}
+    assert seen == {"storage.show", "storage.env_status"}
+    # no lock folder and nothing else on disk: only the catalogs changed (the run history)
+    home_after = files_of(debox_home())
+    every = home_before.keys() | home_after.keys()
+    changed = {k for k in every if home_before.get(k) != home_after.get(k)}
+    assert all(k.startswith("tenants/acme/catalogs/runs.sqlite") for k in changed), changed
+    assert not (tenant().temp / "runtimes").exists()
+    assert FETCHED == []
+
+
+def test_explain_says_which_runtime_and_what_it_would_install(make_x, storage):
+    x = make_x()
+    first = ok(explain(x, "fakedb.query", QUERY))
+    assert first["runtime"] == "default" and first["install"] == [NEEDED]
+    assert "create runtime default" in first["would"] and NEEDED in first["would"]
+    assert first["on_conflict"] == auto_name([NEEDED])
+    add_runtime(storage, "default")
+    into = ok(explain(x, "fakedb.query", QUERY))
+    assert into["would"] == f"install {NEEDED} into runtime default"
+    storage.stale["runtimes/default"] = {"plugins/fakedb/pyproject.toml": {"runtime": "a"}}
+    synced = ok(explain(x, "fakedb.query", QUERY))
+    assert synced["would"] == (
+        "sync runtime default first, as plugins/fakedb/pyproject.toml changed; "
+        f"then install {NEEDED} into it"
+    )
+    add_runtime(storage, "dev", NEEDED, "dataset")
+    used = ok(explain(x, "fakedb.query", QUERY))
+    assert (used["runtime"], used["install"], used["would"]) == ("dev", [], "use runtime dev")
+    assert "on_conflict" not in used
+
+
+def test_explain_says_when_a_runtime_would_be_rebuilt(x, storage):
+    add_runtime(storage, "default", NEEDED, expires_at="2026-01-31T00:00:00+00:00")
+    assert ok(explain(x, "fakedb.query", QUERY))["would"] == (
+        "rebuild runtime default first, as it expired on 2026-01-31"
+    )
+    with RuntimeCatalog.for_tenant(tenant()) as cat:
+        cat.update("default", status="building")
+    got = ok(explain(x, "fakedb.query", QUERY))
+    assert got["would"].startswith("rebuild runtime default first, as a change of it stopped")
+    assert rows()[0].status == "building"  # explaining marks nothing
+
+
+def test_explain_says_when_the_call_would_stop(make_x, storage):
+    d = make_x(runtimes=RuntimesConfig(auto_create=False))
+    res = explain(d, "fakedb.query", QUERY)
+    got = ok(res)
+    assert got["runtime"] == "default" and got["would"].startswith("stop: ")
+    (w,) = res.warnings
+    assert w.code == "FEATURE_MISSING" and "debox runtimes create default" in w.hint
+    add_runtime(storage, "default", NEEDED, status="broken", last_error_code="REMOVING")
+    res = explain(d, "fakedb.query", QUERY)
+    assert ok(res)["would"].startswith("stop: RUNTIME_BEING_REMOVED: ")
+    assert [w.code for w in res.warnings] == ["RUNTIME_BEING_REMOVED"]
+
+
+def test_explain_of_a_main_side_operation_says_so(x, storage):
+    start = len(storage.calls)
+    got = ok(explain(x, "fakedb.count", {"profile": "prod"}))
+    assert got["runs_in"] == "main" and "runs in main" in got["note"]
+    assert set(got) == {"operation", "runs_in", "note"}
+    assert storage.calls[start:] == [] and FETCHED == []
+    assert ok(explain(x, "runtimes.list"))["runs_in"] == "main"
+
+
+def test_explain_of_an_unknown_operation_names_a_close_one(x):
+    e = err(explain(x, "fakedb.qeury"), "UNKNOWN_OPERATION")
+    assert "fakedb.query" in e.hint
+    res = x.dispatch("runtimes.explain", operation="fakedb.query", params={"x": 1})
+    assert res.status is Status.FAILED and res.errors[0].code == "INVALID_PARAMS"
+
+
+def test_explain_completes_operation_names(capsys):
+    assert main(["_complete", "runtimes", "explain", "runtimes.ex"]) == 0
+    assert capsys.readouterr().out.split() == ["runtimes.explain"]
+    assert main(["_complete", "runtimes", "explain", ""]) == 0
+    offered = capsys.readouterr().out.split()
+    assert {"runtimes.list", "storage.show"} <= set(offered) and "@last" not in offered

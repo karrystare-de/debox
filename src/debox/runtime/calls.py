@@ -1,6 +1,7 @@
 """Main's side of a runtime call, shared by every executor (the inline one and the runtimes
 module's): the call's temp scope and who still holds it, its plan and ticket, and the check
-that what crosses to a runtime is JSON.
+that what crosses to a runtime is JSON. `explain_plan` plans a call without running it
+(`runtimes explain`).
 
 A call's temp scope (`storage.temp_create`) is held by the call itself until it ends (or its
 cursor closes) and by the value main read from it until that value is released: an Arrow
@@ -31,9 +32,10 @@ from typing import Any
 
 from debox.contracts import Issue, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import parse
 from debox.runtime.dispatcher import in_call
 from debox.runtime.executor import RuntimeCall
-from debox.runtime.handler import HandlerContext, Outcome, Request
+from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
 from debox.runtime.planner import Plan, Planner, ticket_params
 from debox.runtime.values import read_value, value_path, write_value
 from debox.runtime.wire import fields_to_json
@@ -195,6 +197,33 @@ def plan_call(context: HandlerContext, call: RuntimeCall, temp: Temp) -> Plan:
         dry_run=getattr(request.params, "dry_run", False) is True,
     )
     return dataclasses.replace(planner.plan(call.handler, request.params), temp=str(temp.path))
+
+
+def explain_plan(
+    context: HandlerContext, operation: str, params: Mapping[str, Any]
+) -> tuple[type[Handler], Plan | None]:
+    """The handler of `operation`, and the plan a top-level call of it with `params` would
+    get, made in explain mode (`Planner.for_explain`): as its own module, with no secret
+    fetched and nothing granted (`Plan.would_ask` and `Plan.would_defer` name what would
+    be). No plan for an operation that runs in main: it never gets one. Raises what the call
+    would: UNKNOWN_OPERATION (with a close name), its own INVALID_PARAMS, a planner error.
+    Only the executor's module may: planning asks main's questions as the plugin."""
+    dispatcher = context.dispatcher
+    holder = dispatcher.executor_module()
+    if holder != context.module:
+        raise DeboxError(
+            ErrorCategory.PERMISSION,
+            "NOT_EXECUTOR",
+            f"module {context.module!r} cannot plan a call on behalf of a plugin",
+            "Only the module that provides the executor plans calls; see what a call would "
+            "do with: debox runtimes explain OPERATION"
+            + (f" (the executor is `{holder}`)." if holder else "."),
+        )
+    cls = dispatcher.handler_for(operation)
+    parsed = parse(cls.params_cls, params)  # as a top-level call: its internal fields refused
+    if cls.runs_in != "runtime":
+        return cls, None
+    return cls, Planner.for_explain(dispatcher._context_for(cls.module)).plan(cls, parsed)
 
 
 def ticket_for(context: HandlerContext, call: RuntimeCall, plan: Plan, temp: Temp) -> Ticket:

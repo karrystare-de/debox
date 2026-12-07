@@ -489,7 +489,8 @@ def plan_download_targets(
             exc.message,
             f"{exc.hint or ''} To make it: debox storage create {params.to_scope}".strip(),
         ) from exc
-    if not (planner.dry_run or params.dry_run):
+    # a dry run grants no write; explaining one that would run names the write it would get
+    if not params.dry_run and (planner.explain or not planner.dry_run):
         planner.defer(
             "storage.write_file",
             scope=params.to_scope,

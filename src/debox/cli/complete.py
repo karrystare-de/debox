@@ -20,6 +20,7 @@ NOT_ARTIFACTS = {
     "trash",
     "task",
     "run",
+    "operation",
 }  # `complete` types that @last does not apply to
 SHELLS = ("bash", "zsh", "powershell")
 
