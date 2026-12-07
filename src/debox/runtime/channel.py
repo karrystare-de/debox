@@ -14,6 +14,10 @@ Main sends one ticket, then (for a cursor) requests; the worker answers with bat
 one final result and exits. `WorkerChannel` is main's end: it refuses a result for another
 ticket or a second one (TICKET_MISMATCH), and a worker that exits or dies before its result
 is RUNTIME_CRASHED. Frames are never logged: a ticket carries secrets.
+
+A payload over `MAX_FRAME` is refused both ways, when it is written and when it is read
+(FRAME_TOO_LARGE). The worker checks its result first (`check_frame_size`): one over the
+limit goes back as a failed result carrying that error instead.
 """
 
 from __future__ import annotations
@@ -31,7 +35,6 @@ _MAGIC = b"DBX"
 _HEADER = struct.Struct(">3scI")  # magic, kind, payload length
 _CODES: dict[str, bytes] = {"ticket": b"T", "request": b"Q", "batch": b"B", "result": b"R"}
 _KINDS = {code: kind for kind, code in _CODES.items()}
-_CHECK = "debox runtimes check {name}, then debox runtimes reset {name}"
 
 
 def write_frame(stream: IO[bytes], kind: FrameKind, payload: bytes) -> None:
@@ -44,19 +47,20 @@ def write_frame(stream: IO[bytes], kind: FrameKind, payload: bytes) -> None:
             f"{kind!r} is not a frame kind",
             f"Frames are one of: {', '.join(_CODES)}.",
         )
-    _check_size(len(payload))
+    check_frame_size(len(payload))
     stream.write(_HEADER.pack(_MAGIC, code, len(payload)) + payload)
     stream.flush()
 
 
-def read_frame(stream: IO[bytes]) -> tuple[str, bytes]:
+def read_frame(stream: IO[bytes], *, runtime: str | None = None) -> tuple[str, bytes]:
     """The next frame's kind and payload. EOFError when the stream ends before a whole frame
-    (the writer exited or died); CHANNEL_CORRUPT for bytes that are not a debox frame."""
+    (the writer exited or died); CHANNEL_CORRUPT for bytes that are not a debox frame (its hint
+    names `runtime`, the runtime the stream comes from)."""
     magic, code, size = _HEADER.unpack(_read_exactly(stream, _HEADER.size))
     kind = _KINDS.get(code)
     if magic != _MAGIC or kind is None:
-        raise _corrupt("bytes that are not a debox frame")
-    _check_size(size)
+        raise _corrupt("bytes that are not a debox frame", runtime)
+    check_frame_size(size)
     return kind, _read_exactly(stream, size)
 
 
@@ -104,25 +108,29 @@ class WorkerChannel:
         is in, the worker must exit with nothing more on stdout (TICKET_MISMATCH)."""
         self._check_open()
         try:
-            kind, payload = read_frame(self._stdout())
+            kind, payload = read_frame(self._stdout(), runtime=self._runtime)
         except EOFError:
             raise self._crashed() from None
         if kind == "batch":
             return BatchMessage.from_bytes(payload)
         if kind != "result":
-            raise _corrupt(f"a {kind} frame, which only main sends")
-        result = RuntimeResult.from_bytes(payload)
-        self._done = True
-        extra = self._finish()
+            raise _corrupt(f"a {kind} frame, which only main sends", self._runtime)
+        self._done = True  # the worker's one result is in, readable or not
+        try:
+            result = RuntimeResult.from_bytes(payload)
+        finally:  # reap the worker even when its result is unreadable
+            extra = self._finish()
         if result.ticket_id != self._ticket_id:
             raise _mismatch(
                 f"the worker sent a result for ticket {result.ticket_id}, but it was given "
-                f"ticket {self._ticket_id}"
+                f"ticket {self._ticket_id}",
+                self._runtime,
             )
         if extra:
             raise _mismatch(
                 f"the worker sent more after its result for ticket {self._ticket_id}; main "
-                "accepts one result per ticket"
+                "accepts one result per ticket",
+                self._runtime,
             )
         return result
 
@@ -153,12 +161,11 @@ class WorkerChannel:
 
     def _crashed(self) -> DeboxError:
         code = self._process.wait()
-        name = self._runtime or "NAME"
         return DeboxError(
             ErrorCategory.EXTERNAL,
             "RUNTIME_CRASHED",
             f"the runtime's worker exited with code {code} before it sent a result",
-            _CHECK.format(name=name),
+            check_hint(self._runtime),
         )
 
     def _check_open(self) -> None:
@@ -171,6 +178,27 @@ class WorkerChannel:
             )
 
 
+def check_hint(runtime: str | None) -> str:
+    """The hint for a runtime that may be broken: check it, then rebuild it."""
+    name = _name(runtime)
+    return f"debox runtimes check {name}, then debox runtimes reset {name}"
+
+
+def check_frame_size(size: int) -> None:
+    """Refuse a frame payload of `size` bytes if it is over `MAX_FRAME` (FRAME_TOO_LARGE)."""
+    if size > MAX_FRAME:
+        raise DeboxError(
+            ErrorCategory.RESOURCE,
+            "FRAME_TOO_LARGE",
+            f"a channel frame of {size} bytes is over the {MAX_FRAME} byte limit",
+            "Return large data as the call's value (an Arrow table), not in its report.",
+        )
+
+
+def _name(runtime: str | None) -> str:
+    return runtime or "NAME"  # not known here: the person fills in the runtime's name
+
+
 def _read_exactly(stream: IO[bytes], size: int) -> bytes:
     data = bytearray()
     while len(data) < size:
@@ -181,33 +209,23 @@ def _read_exactly(stream: IO[bytes], size: int) -> bytes:
     return bytes(data)
 
 
-def _check_size(size: int) -> None:
-    if size > MAX_FRAME:
-        raise DeboxError(
-            ErrorCategory.RESOURCE,
-            "FRAME_TOO_LARGE",
-            f"a channel frame of {size} bytes is over the {MAX_FRAME} byte limit",
-            "Return large data as the call's value (an Arrow table), not in its report.",
-        )
-
-
-def _corrupt(what: str) -> DeboxError:
+def _corrupt(what: str, runtime: str | None) -> DeboxError:
     return DeboxError(
         ErrorCategory.INTERNAL,
         "CHANNEL_CORRUPT",
         f"the worker's channel carried {what}",
-        "Something wrote into the channel. Run debox runtimes check NAME; if it repeats, "
-        "report it as a debox bug.",
+        f"Something wrote into the channel. Run debox runtimes check {_name(runtime)}; if it "
+        "repeats, report it as a debox bug.",
     )
 
 
-def _mismatch(message: str) -> DeboxError:
+def _mismatch(message: str, runtime: str | None) -> DeboxError:
     return DeboxError(
         ErrorCategory.PERMISSION,
         "TICKET_MISMATCH",
         message,
         "Main accepts one result per ticket, from the worker it started for it. Run the call "
-        "again; if it repeats, check the runtime: debox runtimes check NAME.",
+        f"again; if it repeats, check the runtime: debox runtimes check {_name(runtime)}.",
     )
 
 

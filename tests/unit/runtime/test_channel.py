@@ -208,6 +208,52 @@ def test_crash_hint_names_the_runtime_when_known():
     assert e.value.hint == "debox runtimes check default, then debox runtimes reset default"
 
 
+@pytest.mark.parametrize("out", [b"hello world!", frames(("ticket", b"{}"))])
+def test_corrupt_hint_names_the_runtime(out):
+    channel = WorkerChannel(FakeProcess(out), runtime="default")
+    channel.send_ticket(ticket())
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert e.value.code == "CHANNEL_CORRUPT"
+    assert "debox runtimes check default" in e.value.hint and "NAME" not in e.value.hint
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        frames(("result", result("OTHER").to_bytes())),
+        frames(("result", result().to_bytes()), ("result", result().to_bytes())),
+    ],
+)
+def test_mismatch_hint_names_the_runtime(out):
+    channel = WorkerChannel(FakeProcess(out), runtime="default")
+    channel.send_ticket(ticket())
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert e.value.code == "TICKET_MISMATCH"
+    assert "debox runtimes check default" in e.value.hint and "NAME" not in e.value.hint
+
+
+@pytest.mark.parametrize(
+    ("payload", "code"),
+    [
+        (b"not json", "INVALID_CONTRACT"),
+        (b'{"schema_version": 99, "ticket_id": "T1", "outcome": {}}', "RESULT_VERSION"),
+    ],
+)
+def test_an_unreadable_result_still_reaps_the_worker(payload, code):
+    process = FakeProcess(frames(("result", payload)))
+    channel = WorkerChannel(process)
+    channel.send_ticket(ticket())
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert e.value.code == code
+    assert process.waited and process.stdin.closed_by_channel  # reaped, not left running
+    with pytest.raises(DeboxError) as e:
+        channel.receive()
+    assert e.value.code == "CHANNEL_CLOSED"
+
+
 def test_a_broken_pipe_on_send_is_runtime_crashed():
     channel = WorkerChannel(FakeProcess(code=1, stdin=Broken()))
     with pytest.raises(DeboxError) as e:
