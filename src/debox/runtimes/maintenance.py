@@ -22,22 +22,21 @@ from debox.core.tenant import TenantContext
 from debox.runtime import Outcome
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
-from debox.runtimes.handlers import (
-    _FEATURES_HELP,
-    _RUNTIME,
+from debox.runtimes.common import (
     ARTIFACT_TYPE,
+    FEATURES_HELP,
     MODULE_NAME,
+    RUNTIME_ARG,
     STORE,
     NameParams,
     Names,
-    _catalog,
-    _outcome,
-    _Runtimes,
-    _summary,
     failure_code,
     human_size,
+    plugins,
     progress,
+    summary,
 )
+from debox.runtimes.handlers import Runtimes, outcome
 from debox.runtimes.plugins import wanted
 from debox.runtimes.select import AUTO, expired
 
@@ -53,7 +52,7 @@ GC_NOTE = "debox storage gc empties the tenant's trash and frees the disk"
 
 @dataclass(frozen=True, kw_only=True)
 class ResetParams(Params):
-    name: str = field(metadata=_RUNTIME)
+    name: str = field(metadata=RUNTIME_ARG)
     dry_run: bool = field(
         default=False, metadata={"help": "Only show what a reset would delete and rebuild."}
     )
@@ -61,7 +60,7 @@ class ResetParams(Params):
 
 @dataclass(frozen=True, kw_only=True)
 class PluginTestParams(Params):
-    name: str = field(metadata=_RUNTIME)
+    name: str = field(metadata=RUNTIME_ARG)
     plugin: str = field(
         metadata={
             "help": "The plugin whose tests run, e.g. echo (one the runtime has).",
@@ -72,7 +71,7 @@ class PluginTestParams(Params):
 
 @dataclass(frozen=True, kw_only=True)
 class FetchParams(Params):
-    features: Names = field(default=(), metadata={"help": _FEATURES_HELP, "positional": True})
+    features: Names = field(default=(), metadata={"help": FEATURES_HELP, "positional": True})
     kit: Names = field(
         default=(), metadata={"help": "Kits, e.g. fixedwidth (debox runtimes plugins --kind kit)."}
     )
@@ -83,7 +82,7 @@ class FetchParams(Params):
 
 @dataclass(frozen=True, kw_only=True)
 class RemoveParams(Params):
-    name: str = field(metadata=_RUNTIME)
+    name: str = field(metadata=RUNTIME_ARG)
     dry_run: bool = field(default=False, metadata={"help": "Only show what would be removed."})
 
 
@@ -97,7 +96,7 @@ class GcParams(Params):
 # -- handlers ---------------------------------------------------------------------------------
 
 
-class _Maintenance(_Runtimes):
+class _Maintenance(Runtimes):
     def use(self, name: str) -> locks.UseLock:
         """A use lock on runtime `name`, as a call takes one: no change runs while it is
         held. Waits up to `busy_wait_s` for a change to end (RUNTIME_BUSY)."""
@@ -122,7 +121,7 @@ class Reset(_Maintenance):
         if p.dry_run:
             seen = self.context.dispatch("storage.env_reset", scope=row.scope, dry_run=True)
             return {
-                **_summary(row),
+                **summary(row),
                 "dry_run": True,
                 "would_delete": seen.report["would_delete"],
                 "note": "a reset deletes these once the calls using the runtime end, then "
@@ -131,7 +130,7 @@ class Reset(_Maintenance):
         changed = self.change(cat, row, "storage.env_reset", dry_run=False)
         done = changed.done
         report = {"dry_run": False, "deleted": done.get("deleted", [])}
-        return _outcome(changed, report | {"fetched": done.get("fetched", 0)})
+        return outcome(changed, report | {"fetched": done.get("fetched", 0)})
 
 
 class Check(_Maintenance):
@@ -191,7 +190,7 @@ class Fetch(_Maintenance):
     history_keys = ("wheels", "fetched")
 
     def run(self, cat, p):
-        found = _catalog()
+        found = plugins()
         feats = wanted(found, list(p.features), list(p.kit))
         self.context.dispatch("storage.ensure_module_scope", module=MODULE_NAME)
         self.make_store()

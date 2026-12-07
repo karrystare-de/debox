@@ -18,7 +18,7 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
 
 from debox.core.checkout import checkout as real_checkout
 from debox.core.errors import DeboxError
-from debox.runtimes import handlers as runtimes_handlers
+from debox.runtimes import common as runtimes_common
 from debox.runtimes.plugins import ProcessorInfo, plugin_catalog, wanted
 
 
@@ -143,7 +143,7 @@ def test_a_broken_processor_is_skipped_with_a_warning(d, storage, checkout, wher
 
 def test_kits_need_the_toolkit_plugin(d, storage, tmp_path, monkeypatch):
     bare = make_checkout(tmp_path / "bare", toolkit=False)
-    monkeypatch.setattr(runtimes_handlers, "checkout", lambda start=None: bare)
+    monkeypatch.setattr(runtimes_common, "checkout", lambda start=None: bare)
     assert "toolkit[fixedwidth]" in features(d, kind="kit")  # listed all the same
     ok(d.dispatch("runtimes.create", name="dev"))
     calls = len(storage.calls)

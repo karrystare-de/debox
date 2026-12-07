@@ -41,15 +41,8 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime import HandlerContext
 from debox.runtime.planner import debox_version
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
-from debox.runtimes.handlers import (
-    KEEPS,
-    RuntimeChanges,
-    check_name,
-    install_command,
-    not_found,
-    progress,
-    timestamp,
-)
+from debox.runtimes.common import not_found, progress, timestamp
+from debox.runtimes.handlers import KEEPS, RuntimeChanges, check_name, install_command
 from debox.runtimes.locks import ChangeLock, UseLock
 from debox.runtimes.select import auto_name, expired, features_of, fits, lacking, select, units
 

@@ -20,7 +20,7 @@ from debox.core.tenant import debox_home, resolve_tenant
 from debox.runs import MODULE as RUNS
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runtimes import MODULE as RUNTIMES
-from debox.runtimes import handlers as runtimes_handlers
+from debox.runtimes import common as runtimes_common
 from debox.runtimes import locks
 from debox.storage import handlers as real
 from debox.storage.configs import StorageConfig
@@ -439,7 +439,7 @@ def storage_fixture() -> FakeStorage:
 @pytest.fixture(name="checkout")
 def checkout_fixture(tmp_path, monkeypatch) -> Path:
     ck = make_checkout(tmp_path / "checkout")
-    monkeypatch.setattr(runtimes_handlers, "checkout", lambda start=None: ck)
+    monkeypatch.setattr(runtimes_common, "checkout", lambda start=None: ck)
     return ck
 
 

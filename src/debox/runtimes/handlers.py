@@ -9,15 +9,12 @@ runtime's change lock (`locks`), so none runs while a call or another change use
 
 from __future__ import annotations
 
-import difflib
-import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
 from debox.contracts import Issue, Status
-from debox.core.checkout import checkout
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.names import SEGMENT, is_reserved, slug
 from debox.core.params import Params
@@ -26,31 +23,30 @@ from debox.runtime import Handler, HandlerContext, Outcome, Request
 from debox.runtime.planner import debox_version
 from debox.runtimes import locks
 from debox.runtimes.catalog import MadeBy, RuntimeCatalog, RuntimeRow
+from debox.runtimes.common import (
+    ARTIFACT_TYPE,
+    FEATURES_HELP,
+    MODULE_NAME,
+    RUNTIME_ARG,
+    STORE,
+    NameParams,
+    Names,
+    failure_code,
+    human_size,
+    not_found,
+    plugins,
+    progress,
+    summary,
+    timestamp,
+)
 from debox.runtimes.configs import RuntimesConfig
-from debox.runtimes.plugins import Catalog, normalized, plugin_catalog, wanted
+from debox.runtimes.plugins import normalized, wanted
 
-MODULE_NAME = "runtimes"
-STORE = f"{MODULE_NAME}/store"  # the package store every runtime installs from
-ARTIFACT_TYPE = "runtime"
 # Storage refuses these before it changes a runtime's environment, so a runtime that was
 # ready stays ready; any other failure may have left it half-changed, so it is broken.
 KEEPS = frozenset(
     {"ENV_CONFLICT", "PACKAGES_UNAVAILABLE", "INVALID_PARAMS", "FEATURE_UNKNOWN", "NOT_IN_RUNTIME"}
 )
-
-# Several names: on the CLI one word each (FEATURES) or a repeated flag (--kit a --kit b).
-Names = tuple[str, ...] | list[str]
-
-
-def timestamp() -> str:
-    """Now, as the catalog records it."""
-    return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-def progress(name: str, what: str) -> None:
-    """One line on stderr saying what is done to runtime `name`, and why, or what it waits
-    for: `runtime default: installing db[oracle] (first use)`."""
-    print(f"runtime {name}: {what}", file=sys.stderr, flush=True)
 
 
 def _invalid(message: str, hint: str) -> DeboxError:
@@ -68,45 +64,7 @@ def _expiry(built_at: str | None, days: int | None) -> str | None:
     return (datetime.fromisoformat(built_at) + timedelta(days=days)).isoformat()
 
 
-UNITS = ("B", "KiB", "MiB", "GiB", "TiB")
-
-
-def human_size(count: int) -> str:
-    """Bytes as people read them: 512 B, 3.0 MiB, 1.2 GiB."""
-    size, unit = float(count), 0
-    while size >= 1024 and unit < len(UNITS) - 1:
-        size, unit = size / 1024, unit + 1
-    return f"{count} B" if unit == 0 else f"{size:.1f} {UNITS[unit]}"
-
-
-def failure_code(exc: BaseException) -> str:
-    """The code a runtime's row records for a change that failed with `exc`: the error's own
-    code, the one its run records for a bug (UNEXPECTED_ERROR), or INTERRUPTED (Ctrl-C)."""
-    if isinstance(exc, DeboxError):
-        return exc.code
-    return "UNEXPECTED_ERROR" if isinstance(exc, Exception) else "INTERRUPTED"
-
-
-def not_found(cat: RuntimeCatalog, name: str) -> DeboxError:
-    near = difflib.get_close_matches(name, [r.name for r in cat.all()], n=1)
-    return DeboxError(
-        ErrorCategory.NOT_FOUND,
-        "RUNTIME_NOT_FOUND",
-        f"no runtime {name!r}",
-        (f"Did you mean {near[0]}? " if near else "")
-        + f"Make it: debox runtimes create {name}; see them all: debox runtimes list",
-    )
-
-
 # -- params -----------------------------------------------------------------------------------
-
-_RUNTIME = {"help": "The runtime's name.", "positional": True, "complete": ARTIFACT_TYPE}
-_FEATURES_HELP = "Features to install, e.g. db[oracle] dataset (see debox runtimes plugins)."
-
-
-@dataclass(frozen=True, kw_only=True)
-class NameParams(Params):
-    name: str = field(metadata=_RUNTIME)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,7 +72,7 @@ class CreateParams(Params):
     name: str = field(
         metadata={"help": "A new runtime's name (its folder is runtimes/NAME).", "positional": True}
     )
-    features: Names = field(default=(), metadata={"help": _FEATURES_HELP})
+    features: Names = field(default=(), metadata={"help": FEATURES_HELP})
     expires_after: int | None = field(
         default=None,
         metadata={
@@ -126,8 +84,8 @@ class CreateParams(Params):
 
 @dataclass(frozen=True, kw_only=True)
 class ChangeParams(Params):
-    name: str = field(metadata=_RUNTIME)
-    features: Names = field(default=(), metadata={"help": _FEATURES_HELP, "positional": True})
+    name: str = field(metadata=RUNTIME_ARG)
+    features: Names = field(default=(), metadata={"help": FEATURES_HELP, "positional": True})
     kit: Names = field(
         default=(),
         metadata={"help": "Kits, e.g. fixedwidth (debox runtimes plugins --kind kit)."},
@@ -424,7 +382,7 @@ def _days(given: int) -> int:
     return given
 
 
-class _Runtimes(RuntimeChanges, Handler):
+class Runtimes(RuntimeChanges, Handler):
     module = MODULE_NAME
 
     def on_handle(self, request: Request) -> Outcome:
@@ -434,11 +392,6 @@ class _Runtimes(RuntimeChanges, Handler):
 
     def run(self, cat: RuntimeCatalog, p: Any) -> dict[str, Any] | Outcome:
         raise NotImplementedError
-
-
-def _catalog() -> Catalog:
-    """The checkout's processors, internal ones too: a runtime may install any of them."""
-    return plugin_catalog(checkout(), internal=True)
 
 
 class Plugins(Handler):
@@ -451,7 +404,7 @@ class Plugins(Handler):
 
     def on_handle(self, request: Request) -> Outcome:
         p = request.params
-        found = plugin_catalog(checkout(), internal=p.internal)
+        found = plugins(internal=p.internal)
         rows = [
             {
                 "feature": feature,
@@ -467,7 +420,7 @@ class Plugins(Handler):
         return Outcome(report={"features": rows}, warnings=found.warnings())
 
 
-class Create(_Runtimes):
+class Create(Runtimes):
     """Make a runtime by hand, with the features it should run."""
 
     name = "runtimes.create"
@@ -480,7 +433,7 @@ class Create(_Runtimes):
         days = self.expiry_days(p.expires_after)
         if cat.get(p.name) is not None:
             raise _exists(p.name)
-        found = _catalog()
+        found = plugins()
         feats = wanted(found, list(p.features), ())
         with self.change_lock(p.name) as lock:
             if cat.get(p.name) is not None:  # made meanwhile, by another process
@@ -494,7 +447,7 @@ class Create(_Runtimes):
                     exc.hint = _finish_hint(exc.hint, p.name, feats, days)
                 raise
         report = {
-            **_summary(changed.row),
+            **summary(changed.row),
             "artifact_id": changed.artifact_id,
             "fetched": changed.done.get("fetched", 0),
         }
@@ -557,22 +510,17 @@ def check_name(name: str) -> None:
     )
 
 
-def _summary(row: RuntimeRow) -> dict[str, Any]:
-    keep = ("name", "scope", "status", "features", "packages", "built_at", "expires_at")
-    return {k: v for k, v in row.to_dict().items() if k in keep}
-
-
-def _outcome(changed: Changed, report: dict[str, Any], warnings: tuple[Issue, ...] = ()) -> Outcome:
+def outcome(changed: Changed, report: dict[str, Any], warnings: tuple[Issue, ...] = ()) -> Outcome:
     """A change's outcome: the runtime now, `report`, and its artifact (so @last finds it)."""
     art = changed.artifact_id
     return Outcome(
-        report={**_summary(changed.row), **report, "artifact_id": art},
+        report={**summary(changed.row), **report, "artifact_id": art},
         warnings=warnings + changed.warnings,
         artifacts=(art,) if art else (),
     )
 
 
-class Install(_Runtimes):
+class Install(Runtimes):
     """Install features, kits or plain libraries into a runtime, or set its expiry."""
 
     name = "runtimes.install"
@@ -583,7 +531,7 @@ class Install(_Runtimes):
     def run(self, cat, p):
         days = None if p.expires_after is None else _days(p.expires_after)  # None: keep it
         row = self.row(cat, p.name)
-        found = _catalog()
+        found = plugins()
         feats = wanted(found, list(p.features), list(p.kit))
         changed = self.change(
             cat,
@@ -596,10 +544,10 @@ class Install(_Runtimes):
         done = changed.done
         report = {"added": done.get("added", []), "fetched": done.get("fetched", 0)}
         report |= {"note": done["note"]} if "note" in done else {}
-        return _outcome(changed, report, found.warnings())
+        return outcome(changed, report, found.warnings())
 
 
-class Uninstall(_Runtimes):
+class Uninstall(Runtimes):
     """Uninstall features, kits or plain libraries from a runtime."""
 
     name = "runtimes.uninstall"
@@ -619,10 +567,10 @@ class Uninstall(_Runtimes):
                 f"debox runtimes show {p.name}",
             )
         changed = self.change(cat, row, "storage.env_remove", features=feats, packages=pkgs)
-        return _outcome(changed, {"removed": changed.done.get("removed", [])})
+        return outcome(changed, {"removed": changed.done.get("removed", [])})
 
 
-class ListRuntimes(_Runtimes):
+class ListRuntimes(Runtimes):
     """List runtimes: status, features, packages, size on disk, when built and last used."""
 
     name = "runtimes.list"
@@ -667,7 +615,7 @@ class ListRuntimes(_Runtimes):
 RECENT_RUNS = 10  # the runs `runtimes show` lists
 
 
-class Show(_Runtimes):
+class Show(Runtimes):
     """Show a runtime: definition, installed versions, unpinned packages, recent runs."""
 
     name = "runtimes.show"

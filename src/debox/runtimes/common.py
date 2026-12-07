@@ -1,0 +1,85 @@
+"""What the runtimes module's operations share (`handlers`, `maintenance`, `ensure`): its
+names, the params every runtime operation takes, the plugin catalog, and how a runtime is said
+to a person (its size, a progress line, a row's summary, a failure's code)."""
+
+from __future__ import annotations
+
+import difflib
+import sys
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from debox.core.checkout import checkout
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import Params
+from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
+from debox.runtimes.plugins import Catalog, plugin_catalog
+
+MODULE_NAME = "runtimes"
+STORE = f"{MODULE_NAME}/store"  # the package store every runtime installs from
+ARTIFACT_TYPE = "runtime"
+
+# Several names: on the CLI one word each (FEATURES) or a repeated flag (--kit a --kit b).
+Names = tuple[str, ...] | list[str]
+
+RUNTIME_ARG = {"help": "The runtime's name.", "positional": True, "complete": ARTIFACT_TYPE}
+FEATURES_HELP = "Features to install, e.g. db[oracle] dataset (see debox runtimes plugins)."
+
+
+@dataclass(frozen=True, kw_only=True)
+class NameParams(Params):
+    name: str = field(metadata=RUNTIME_ARG)
+
+
+def timestamp() -> str:
+    """Now, as the catalog records it."""
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def progress(name: str, what: str) -> None:
+    """One line on stderr saying what is done to runtime `name`, and why, or what it waits
+    for: `runtime default: installing db[oracle] (first use)`."""
+    print(f"runtime {name}: {what}", file=sys.stderr, flush=True)
+
+
+UNITS = ("B", "KiB", "MiB", "GiB", "TiB")
+
+
+def human_size(count: int) -> str:
+    """Bytes as people read them: 512 B, 3.0 MiB, 1.2 GiB."""
+    size, unit = float(count), 0
+    while size >= 1024 and unit < len(UNITS) - 1:
+        size, unit = size / 1024, unit + 1
+    return f"{count} B" if unit == 0 else f"{size:.1f} {UNITS[unit]}"
+
+
+def failure_code(exc: BaseException) -> str:
+    """The code a runtime's row records for a change that failed with `exc`: the error's own
+    code, the one its run records for a bug (UNEXPECTED_ERROR), or INTERRUPTED (Ctrl-C)."""
+    if isinstance(exc, DeboxError):
+        return exc.code
+    return "UNEXPECTED_ERROR" if isinstance(exc, Exception) else "INTERRUPTED"
+
+
+def not_found(cat: RuntimeCatalog, name: str) -> DeboxError:
+    near = difflib.get_close_matches(name, [r.name for r in cat.all()], n=1)
+    return DeboxError(
+        ErrorCategory.NOT_FOUND,
+        "RUNTIME_NOT_FOUND",
+        f"no runtime {name!r}",
+        (f"Did you mean {near[0]}? " if near else "")
+        + f"Make it: debox runtimes create {name}; see them all: debox runtimes list",
+    )
+
+
+def summary(row: RuntimeRow) -> dict[str, Any]:
+    """What a report says about runtime `row`."""
+    keep = ("name", "scope", "status", "features", "packages", "built_at", "expires_at")
+    return {k: v for k, v in row.to_dict().items() if k in keep}
+
+
+def plugins(*, internal: bool = True) -> Catalog:
+    """The checkout's processors; by default internal ones too: a runtime may install any of
+    them."""
+    return plugin_catalog(checkout(), internal=internal)

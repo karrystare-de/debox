@@ -35,6 +35,7 @@ from debox.runs import MODULE as RUNS
 from debox.runtime import Dispatcher, NullRunStore
 from debox.runtime.planner import debox_version
 from debox.runtimes import MODULE as RUNTIMES
+from debox.runtimes import common as runtimes_common
 from debox.runtimes import handlers as runtimes_handlers
 from debox.runtimes.catalog import RuntimeCatalog
 from debox.runtimes.configs import RuntimesConfig
@@ -373,7 +374,7 @@ def test_a_bug_in_storage_marks_the_runtime_broken(d, storage):
     ],
 )
 def test_the_code_a_failed_change_records(exc, code):
-    assert runtimes_handlers.failure_code(exc) == code
+    assert runtimes_common.failure_code(exc) == code
 
 
 def test_a_change_storage_made_but_could_not_read_back_is_not_broken(d, storage):
