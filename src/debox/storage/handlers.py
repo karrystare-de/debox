@@ -22,9 +22,10 @@ from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
 from debox.runtime import SESSION_CALLER, Handler, Outcome, Request
 from debox.runtime.files import IfExists
-from debox.storage import projects, reading, scopes, temp, trash
+from debox.storage import envs, projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
+from debox.storage.uv import SubprocessUv, UvRunner
 
 _SCOPE = {"help": "Scope name, e.g. work/2026-q3.", "positional": True, "complete": "scope"}
 _PATH = {
@@ -297,8 +298,9 @@ class _Storage(Handler):
                 ResultStatus.FAILED, errors=(Issue.from_error(exc),), warnings=tuple(left)
             )
         warnings = tuple(report.pop(WARNINGS, ()))
+        value = report.pop(VALUE, None)
         touched = (report["artifact_id"],) if "artifact_id" in report else ()
-        return Outcome(report=report, warnings=warnings, artifacts=touched)
+        return Outcome(report=report, warnings=warnings, artifacts=touched, value=value)
 
     # -- the artifact registry: a scope's artifact id is its scope id --------------------
 
@@ -982,24 +984,13 @@ class TempDiscard(_Temp):
         row = cat.one("SELECT * FROM scopes WHERE name = ?", (p.scope,))
         if row is None:
             return {"scope": p.scope, "discarded": False, "note": "it was gone already"}
-        if row["kind"] != "temp":
-            raise DeboxError(
-                ErrorCategory.INVALID_INPUT,
-                "NOT_A_TEMP_SCOPE",
-                f"{p.scope} is a {row['kind']}, not a temp scope",
-                f"temp_discard removes temp scopes only; trash a scope with: debox storage "
-                f"trash {p.scope}",
-            )
-        if row["made_for"] != r.caller:
-            raise DeboxError(
-                ErrorCategory.PERMISSION,
-                "SCOPE_OWNED",
-                f"temp scope {p.scope} was made for the {row['made_for']} module",
-                "Only the module a temp scope was made for discards it; the session's sweep "
-                "removes the rest.",
-            )
-        if row["session_id"] != self.context.dispatcher.session_id:
-            raise scopes.not_this_session(f"temp scope {p.scope} belongs to another session")
+        temp.check_use(
+            row,
+            r.caller,
+            self.context.dispatcher.session_id,
+            f"temp_discard removes temp scopes only; trash a scope with: debox storage "
+            f"trash {p.scope}",
+        )
         problem = temp.discard(cat, self.context.tenant, row)
         report: dict[str, Any] = {"scope": p.scope, "discarded": problem is None}
         if problem is not None:
@@ -1136,12 +1127,7 @@ class _Project(_Storage):
         return env
 
     def uv(self) -> str:
-        uv = projects.find_uv()
-        if uv is None:
-            raise DeboxError(
-                ErrorCategory.UNSUPPORTED, "NOT_INSTALLED", "uv is not installed", projects.UV_HINT
-            )
-        return uv
+        return _uv_exe()
 
 
 class ApproveSecrets(_Project):
@@ -1273,11 +1259,211 @@ class ProjectNotebook(_Project):
         return {**jupyter.public(info), "log": info["log"]}
 
 
+# -- runtime environments (envs.py): for the runtimes module only ---------------------------
+
+_RUNTIME = {"help": "The runtime's scope, e.g. runtimes/dev.", "positional": True,
+            "complete": "scope"}  # fmt: skip
+_FEATURES = {"help": 'Plugins with their extras, e.g. ["echo", "db[oracle]"].'}
+_PACKAGES = {"help": 'Plain libraries from the index, e.g. ["requests>=2.31"].'}
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvFetchParams(Params):
+    store: str = field(metadata={"help": f"The package store's scope ({scopes.STORE_NAME}).",
+                                 "positional": True, "complete": "scope"})  # fmt: skip
+    features: list[str] = field(default_factory=list, metadata=_FEATURES)
+    packages: list[str] = field(default_factory=list, metadata=_PACKAGES)
+    runtime: str | None = field(
+        default=None,
+        metadata={
+            "help": "The runtime they are for: store.toml lists it as a user.",
+            "complete": "scope",
+        },
+    )
+    refresh: bool = field(
+        default=False,
+        metadata={
+            "help": "Resolve from the index first (newer releases of packages without an "
+            "exact version), not from the store."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvAddParams(Params):
+    scope: str = field(metadata=_RUNTIME)
+    features: list[str] = field(default_factory=list, metadata=_FEATURES)
+    packages: list[str] = field(default_factory=list, metadata=_PACKAGES)
+    expires_after_days: int | None = field(
+        default=None,
+        metadata={"help": "Set the runtime's expiry in days (1 or more), from its last build."},
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvRemoveParams(Params):
+    scope: str = field(metadata=_RUNTIME)
+    features: list[str] = field(default_factory=list, metadata=_FEATURES)
+    packages: list[str] = field(default_factory=list, metadata=_PACKAGES)
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvScopeParams(Params):
+    scope: str = field(metadata=_RUNTIME)
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvResetParams(Params):
+    scope: str = field(metadata=_RUNTIME)
+    dry_run: bool = field(default=False, metadata={"help": "Only show what would be deleted."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvTestParams(Params):
+    scope: str = field(metadata=_RUNTIME)
+    plugin: str = field(metadata={"help": "The plugin whose tests run, e.g. echo."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class EnvSpawnParams(Params):
+    scope: str = field(metadata=_RUNTIME)
+    argv: list[str] = field(metadata={"help": 'Arguments for its Python: ["-m", "debox.worker"].'})
+    temp: str = field(metadata={"help": "The call's temp scope (made for the runtimes module)."})
+
+
+class _Env(_Storage):
+    """Runtime environments: hidden, and for the runtimes module only (the runtimes spec,
+    "Environment operations"). The work is in `envs.EnvOps`."""
+
+    hidden = True
+    params_cls = EnvScopeParams
+    callers: tuple[str, ...] = (scopes.ENV_OWNER,)
+
+    def run(self, cat, files, p, r):
+        if r.caller not in self.callers:
+            raise envs.not_for(self.name, r.caller)
+        ops = envs.EnvOps(cat, self.context.tenant, files, self.runner, self.context.dispatch)
+        report = self.env(ops, p)
+        if ops.warnings:
+            report[WARNINGS] = ops.warnings
+        return report
+
+    def env(self, ops: envs.EnvOps, p: Any) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def runner(self) -> UvRunner:
+        """The configured runner (a test's fake), else uv from PATH."""
+        return self.context.config.uv or SubprocessUv(_uv_exe())
+
+
+class EnvFetch(_Env):
+    """Download what runtimes need into the package store: the lock's versions, checked
+    against their hashes. The only operation that downloads packages for runtimes."""
+
+    name = "storage.env_fetch"
+    params_cls = EnvFetchParams
+    # storage itself, too: its env_add, env_remove, env_sync, env_reset and env_test fetch
+    # what they need as a child run
+    callers = (scopes.ENV_OWNER, "storage")
+    history_keys = ("store", "runtime", "refresh", "wheels", "present", "fetched")
+
+    def env(self, ops, p):
+        return ops.fetch(p.store, p.features, p.packages, p.runtime, p.refresh)
+
+
+class EnvAdd(_Env):
+    """Install features and packages in a runtime, offline from the package store."""
+
+    name = "storage.env_add"
+    params_cls = EnvAddParams
+    history_keys = ("scope", "fetched")
+
+    def env(self, ops, p):
+        return ops.add(p.scope, p.features, p.packages, p.expires_after_days)
+
+
+class EnvRemove(_Env):
+    """Remove features and packages from a runtime."""
+
+    name = "storage.env_remove"
+    params_cls = EnvRemoveParams
+    history_keys = ("scope",)
+
+    def env(self, ops, p):
+        return ops.remove(p.scope, p.features, p.packages)
+
+
+class EnvSync(_Env):
+    """Bring a runtime in line with its runtime.toml and the checkout, offline."""
+
+    name = "storage.env_sync"
+    history_keys = ("scope", "fetched")
+
+    def env(self, ops, p):
+        return ops.sync(p.scope)
+
+
+class EnvReset(_Env):
+    """Delete everything in a runtime but runtime.toml, then rebuild it from that."""
+
+    name = "storage.env_reset"
+    params_cls = EnvResetParams
+    history_keys = ("scope", "dry_run", "fetched")
+
+    def env(self, ops, p):
+        return ops.reset(p.scope, p.dry_run)
+
+
+class EnvCheck(_Env):
+    """The worker's self-test in a runtime: imports, and versions against main's."""
+
+    name = "storage.env_check"
+    safety_tier = "S0"
+    history_keys = ("scope", "ok", "python", "debox")
+
+    def env(self, ops, p):
+        return ops.check(p.scope)
+
+
+class EnvTest(_Env):
+    """Run a plugin's tests from the checkout inside a runtime (not integration)."""
+
+    name = "storage.env_test"
+    params_cls = EnvTestParams
+    history_keys = ("scope", "plugin", "exit_code", "passed")
+
+    def env(self, ops, p):
+        return ops.test(p.scope, p.plugin)
+
+
+class EnvSpawn(_Env):
+    """Start a process in a runtime; its handle (subprocess.Popen) is the value."""
+
+    name = "storage.env_spawn"
+    params_cls = EnvSpawnParams
+    safety_tier = "S0"
+    history_keys = ("scope", "pid")
+
+    def env(self, ops, p):
+        report, proc = ops.spawn(p.scope, p.argv, p.temp, self.context.dispatcher.session_id)
+        return {**report, VALUE: proc}
+
+
+def _uv_exe() -> str:
+    uv = projects.find_uv()
+    if uv is None:
+        raise DeboxError(
+            ErrorCategory.UNSUPPORTED, "NOT_INSTALLED", "uv is not installed", projects.UV_HINT
+        )
+    return uv
+
+
 def _invalid(message: str, hint: str) -> DeboxError:
     return DeboxError(ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", message, hint)
 
 
 WARNINGS = "_warnings"  # popped from the report (or a failed run's error) into warnings
+VALUE = "_value"  # popped from the report into the result's in-process value (env_spawn)
 
 
 def _left_behind(ids: list[str]) -> Issue:
@@ -1340,4 +1526,12 @@ HANDLERS = (
     ApproveSecrets,
     Run,
     ProjectNotebook,
+    EnvFetch,
+    EnvAdd,
+    EnvRemove,
+    EnvSync,
+    EnvReset,
+    EnvCheck,
+    EnvTest,
+    EnvSpawn,
 )

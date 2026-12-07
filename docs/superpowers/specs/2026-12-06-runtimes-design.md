@@ -327,7 +327,10 @@ A runtime scope holds:
   - `packages`: plain libraries added by hand (`requests`). They mark nothing as runnable;
   - `expires_after_days` (none by default) and when it was last built;
   - Python `3.12`, and the debox source it was built from;
-- a generated `pyproject.toml` (`package = false`) and `uv.lock`;
+- a generated `pyproject.toml` (`package = false`) and `uv.lock`. It locks for this system
+  only (`[tool.uv] environments`: main's `sys_platform`, `platform_machine` and
+  `implementation_name`), because the store holds only this system's wheels: a package only
+  another system needs (`tzdata ; sys_platform == 'win32'` on Linux) is never fetched;
 - `.venv/`.
 
 `runtime.toml` is the whole definition: reset deletes everything else and rebuilds from it.
@@ -401,18 +404,35 @@ away after it.
 #### Environment operations
 
 New storage operations for runtimes. All are hidden, all are callable only with
-`caller == "runtimes"` (`SCOPE_OWNED` otherwise), and all are recorded in run history:
+`caller == "runtimes"` (`SCOPE_OWNED` otherwise), and all are recorded in run history. One
+exception: storage itself may call `env_fetch`, as the child run its own `env_add`,
+`env_remove`, `env_sync`, `env_reset` and `env_test` make to fetch what they need.
 
 | Operation | What it does |
 |---|---|
-| `storage.env_fetch(store, features, packages=())` | **The only operation that downloads packages for runtimes.** It resolves the features against the pins (see "Pins") with `uv pip compile --generate-hashes`, and downloads the wheels into the store. That includes the build backend's wheels (hatchling), which offline editable installs need. It ports `debox_kit/runtimes.py`'s wheel fetch. It does not import the toolkit. Operations still reach their own external systems (a database, an API, an SFTP server) from a runtime: that is what they are for. |
-| `storage.env_add(scope, features, packages=())` / `env_remove` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. |
+| `storage.env_fetch(store, features, packages=(), runtime=None, refresh=False)` | **The only operation that downloads packages for runtimes.** It resolves the features against the pins (see "Pins") with `uv pip compile --generate-hashes`, and downloads the wheels into the store. It resolves from the store first, so a store that holds everything needs no network; `refresh=True` asks the index first, for newer releases of packages without an exact `==` version (`env_reset` sets it, and so does `env_add` when it adds such a package). That includes the build backend's wheels (hatchling, and `editables`, which hatchling's editable builds ask for), which offline editable installs need. It ports `debox_kit/runtimes.py`'s wheel fetch. It does not import the toolkit. With `runtime`, `store.toml` lists that runtime as a user of what it fetched. Operations still reach their own external systems (a database, an API, an SFTP server) from a runtime: that is what they are for. |
+| `storage.env_add(scope, features=(), packages=(), expires_after_days=None)` / `env_remove(scope, features=(), packages=())` | `uv add` / `uv remove` offline (`--no-index --find-links <store>/wheels`). It fetches what's missing first through `env_fetch`, as a child call. A plugin is one requirement with all its extras, as uv merges them; removing some of its extras rewrites the project and syncs, and so does removing anything from a stale runtime (see "Stale runtimes"), since `uv remove` would keep the old checkout's project. `env_add` with nothing new builds a runtime whose venv is gone (a reset that failed mid-sync). `expires_after_days` takes 1 or more (`INVALID_PARAMS` otherwise). A package is a plain requirement: a path, a URL or an option (a token starting with `-`) is `INVALID_PARAMS`. |
 | `storage.env_sync(scope)` | `uv sync` offline from the store. |
-| `storage.env_reset(scope, dry_run=False)` | Deletes `.venv`, `pyproject.toml` and `uv.lock`, then rebuilds from `runtime.toml`. |
-| `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. |
-| `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`). |
-| `storage.env_spawn(scope, argv)` | Starts a process in the runtime with a clean environment and returns its handle as the in-process value. |
+| `storage.env_reset(scope, dry_run=False)` | Checks `runtime.toml` and fetches what it needs first, then deletes `.venv`, `pyproject.toml` and `uv.lock` and rebuilds from `runtime.toml`. A failed check or fetch deletes nothing. A file it can't delete leaves the runtime half-deleted until a reset succeeds: a busy one (`RESOURCE_BUSY`) says to close the session or notebook kernel using the runtime, then reset it again; anything else is `RESET_FAILED`. |
+| `storage.env_check(scope)` | The worker's self-test in that runtime. Every installed feature's drivers import, and the versions match main. It reports what is stale (see "Stale runtimes") with a `RUNTIME_STALE` warning. A Python whose path is too long to start is `PATH_TOO_LONG`. |
+| `storage.env_test(scope, plugin)` | Runs that plugin's tests from the checkout inside the runtime (`pytest -m "not integration"`), with the lock's pytest in a `uv run --with` overlay, so pytest is never installed in the runtime. A stale runtime is refused (`RUNTIME_STALE`, the hint names `debox runtimes reset NAME`). When the store lacks pytest and it can't be fetched, the hint says to run the tests once while online, which fetches it. On a failure, `TESTS_FAILED` says where pytest's output is: above, in a terminal; otherwise (a notebook) its redacted end is kept in the tenant's `temp/envs/` and named in the hint. |
+| `storage.env_spawn(scope, argv, temp)` | Starts the runtime's Python, isolated (`-I`: nothing in the temp folder shadows the venv's modules), with a clean environment, and returns its handle as the in-process value. `temp` is the call's temp scope, made for the runtimes module in this session; if its folder is gone the call fails with `TEMP_SCOPE_GONE` (run it again), not as a broken runtime. |
 
+- **Stale runtimes.** A runtime is stale when it was built from another checkout (`source` in
+  `runtime.toml`) or when one of its plugins' `pyproject.toml` has another SHA-256 than
+  `plugin_hashes` records (its dependencies may have changed). `envdef.drift` is the one
+  check: `env_check` reports it (with the debox and plugin versions the self-test finds),
+  `env_remove` rebuilds a stale runtime instead of changing it in place, and `env_test`
+  refuses one.
+- **store.toml's users.** After an install, storage records the wheels the runtime's lock
+  installs as used by it, under the store's lock. When another process holds the store, the
+  install still succeeds with a `STORE_USERS_STALE` warning: the fetch already listed the
+  runtime as a user of what it needed, and the next env operation on it records the rest.
+- **uv reads no config file.** Every uv run storage makes sets `UV_NO_CONFIG=1`: a user's
+  `uv.toml` (prereleases, `resolution = "lowest"`, `exclude-newer`, an index) would move a
+  runtime away from the lock. A project's own `[tool.uv]` still applies (checked with uv
+  0.13: `package = false`, `environments`, constraints and sources in the runtime's project,
+  the workspace's sources and conflicts in `uv export --frozen`).
 - **Where debox comes from.** Runtimes install `debox` and its plugins from the checkout main
   runs from, as editable path installs *(call)*. Code changes reach runtimes without a
   rebuild. A change to a plugin's dependencies (its `pyproject.toml` hash) triggers a sync. A
@@ -425,12 +445,16 @@ New storage operations for runtimes. All are hidden, all are callable only with
     installs them in groups instead of `--all-extras`, and those groups are the only reason
     an `auto-*` runtime is ever created.
   - The package store can always be refilled identically, offline machines included.
+  - When debox and a plugin both pin a version, the pin applies where either applies
+    (`(m1) or (m2)`; no marker at all when one has none).
   - A plain library added by hand (`--package`) is not in the lock. It is resolved within the
     lock's versions where they overlap, and `runtimes show` marks it "not pinned".
 - **Network settings.** uv reads the proxy and index variables already in `ENV_ALLOW`
   (`HTTPS_PROXY`, `UV_INDEX_URL`, `SSL_CERT_FILE`, ...) from main's environment *(call)*. An
   employer tenant sets them in the shell or script that starts debox for that tenant. No new
-  setting is stored.
+  setting is stored. Their values never reach an error, a report or run history: uv's output
+  is redacted first, including the URL of a `name=URL` index entry (`UV_INDEX`), where a
+  token may sit in the path. `NO_PROXY` names hosts and is not redacted.
 
 ### The worker: running one ticket
 
@@ -639,8 +663,9 @@ cursor must keep its place between calls, and it does so in the worker *(call)*:
   a fake vault module.
 - **`run.sh` and `run.bat` keep using main's environment** (the checkout's `.venv` from
   `uv sync`). Runtimes never use it.
-- **A runtime records the checkout it was built from** in `runtime.toml`. A runtime built from
-  another checkout is stale, and is rebuilt before use.
+- **A runtime records the checkout it was built from** in `runtime.toml`, and each plugin's
+  `pyproject.toml` hash. A runtime built from another checkout, or whose plugins'
+  `pyproject.toml` changed, is stale, and is rebuilt before use (see "Stale runtimes").
 
 ### Single use, spelled out
 
@@ -843,6 +868,13 @@ Operations:
 - The exact framing on stdin and stdout (length-prefixed JSON is fine). *Decided:* see "The
   worker: running one ticket", "The channel".
 - How wheels are named and grouped in the store, beyond the flat `--find-links` folder.
+  *Decided:* the wheels keep their own file names. `store.toml` records each wheel's SHA-256,
+  size, whether it belongs to the build backend, and its users: a runtime uses the wheels its
+  `uv.lock` installs plus the build backend's wheels its own fetch needed. Each successful
+  `env_add`, `env_remove`, `env_sync` and `env_reset` sets them from the lock and that fetch
+  (`env_remove` without one keeps the build wheels the runtime had); `env_fetch(runtime=...)`
+  adds the runtime to what it fetched for it. A recorded wheel is used only while its recorded
+  hash is one the requirement allows; otherwise it is fetched again.
 - The lock that keeps a runtime from changing during a call.
 - Error codes beyond those named here.
 - Which operations of each plugin run in main, following the rule under "What runs where".

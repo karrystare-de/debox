@@ -10,6 +10,7 @@ from typing import Any
 
 from debox.core.config import Classification, Config, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.storage.uv import UvRunner
 
 LAKE_TOML = "lake.toml"
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
@@ -37,6 +38,9 @@ class StorageConfig(ModuleConfig):
     trash_days: int = 7
     open_warn_days: int = 14
     max_unpack_bytes: int = 10 * 2**30
+    # How the environment operations run uv: None finds uv on PATH. Set from Python only
+    # (a test's fake): JSON and the CLI can't give an object with a `run` method.
+    uv: UvRunner | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -26,7 +26,17 @@ from debox.core.errors import ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext
 from debox.storage.fsutil import remove_tree
-from debox.storage.scopes import Cat, _check_text, _err, _mkdirs, _now, temp_root, try_lock, unlock
+from debox.storage.scopes import (
+    Cat,
+    _check_text,
+    _err,
+    _mkdirs,
+    _now,
+    not_this_session,
+    temp_root,
+    try_lock,
+    unlock,
+)
 
 SESSION = re.compile(r"^[0-9A-Za-z]{1,64}$")  # a session id is a name, never a path
 NAME = re.compile(r"^[0-9A-Z]{26}$")  # a temp scope is named by its id
@@ -60,6 +70,28 @@ def check_session(session: str) -> str:
             "Pass the calling Dispatcher's session_id.",
         )
     return session
+
+
+def check_use(row: dict[str, Any], caller: str | None, session: str, fix: str) -> None:
+    """Refuse a temp scope used by anyone but the module it was made for, in its session
+    (temp_discard, env_spawn). `fix` is the hint for a scope that is not a temp scope."""
+    if row["kind"] != "temp":
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_A_TEMP_SCOPE",
+            f"{row['name']} is a {row['kind']}, not a temp scope",
+            fix,
+        )
+    if row["made_for"] != caller:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "SCOPE_OWNED",
+            f"temp scope {row['name']} was made for the {row['made_for']} module",
+            "Only the module a temp scope was made for uses or discards it; the session's "
+            "sweep removes the rest.",
+        )
+    if row["session_id"] != session:
+        raise not_this_session(f"temp scope {row['name']} belongs to another session")
 
 
 def lock_path(tenant: TenantContext, session: str) -> Path:
