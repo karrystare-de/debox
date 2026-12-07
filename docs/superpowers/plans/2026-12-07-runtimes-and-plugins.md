@@ -534,7 +534,7 @@ fake `vault` and a fake `storage` module).
   - `test_cli_splits_dir_name`.
 - [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit -q`, then commit
   `Add FileSource, FileTarget, format options and planner file helpers`.
-- [ ] Step 6: Open **PR 4.2**.
+- [x] Step 6: Open **PR 4.2**.
 
 ### PR 4.3: the worker
 
