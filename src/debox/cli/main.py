@@ -56,6 +56,13 @@ class Parser(argparse.ArgumentParser):
         raise ArgError(message, hint)
 
 
+# Flags an operation used to take, with what to pass now: (operation, old flag) -> new flag.
+RENAMED_FLAGS = {
+    ("storage.write_file", "--overwrite"): "--if-exists overwrite",
+    ("storage.write_parquet", "--overwrite"): "--if-exists overwrite",
+}
+
+
 def _unknown_args(args: argparse.Namespace, extra: list[str]) -> None:
     """Unknown arguments: suggest the operation's closest flag (`--dry_run` -> `--dry-run`)."""
     info: OperationInfo | None = getattr(args, "info", None)
@@ -66,6 +73,9 @@ def _unknown_args(args: argparse.Namespace, extra: list[str]) -> None:
                 valid += [flag(f), "--no-" + flag(f)[2:]] if is_bool(f) else [flag(f)]
     bad = next((x.split("=", 1)[0] for x in extra if x.startswith("-")), extra[0])
     near = difflib.get_close_matches(bad.replace("_", "-"), valid, n=1)
+    operation = f"{args.command}.{getattr(args, 'op', '')}".replace("-", "_")
+    renamed = RENAMED_FLAGS.get((operation, bad.replace("_", "-")))
+    near = [renamed] if renamed else near
     where = " ".join(x for x in ("debox", args.command, getattr(args, "op", None)) if x)
     raise ArgError(
         f"unrecognized arguments: {' '.join(extra)}",
