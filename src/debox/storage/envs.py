@@ -37,6 +37,7 @@ from debox.storage.envdef import (
     RuntimeDef,
     check_packages,
     checkout,
+    drift,
     feature_text,
     features_of,
     invalid,
@@ -271,15 +272,19 @@ class EnvOps:
             features=tuple(feature_text(p, x) for p, x in sorted(kept.items())),
             packages=tuple(s for s in old.packages if package_name(s) not in names),
         )
-        if any(p in kept and kept[p] != set(x) for p, x in have.items()):
-            self.rebuild(scope, root, store, d)  # fewer extras: write and sync
+        ck = checkout()
+        fewer = any(p in kept and kept[p] != set(x) for p, x in have.items())
+        if fewer or drift(d, ck):
+            # fewer extras, or a project uv remove would keep from another checkout (its
+            # paths and pins): write the project from runtime.toml and sync
+            self.rebuild(scope, root, store, d)
         else:
             uv = self.uv(store)
             with restoring(root / PYPROJECT):
                 res = uv.install(["remove", *whole, *names], root)
                 if res.code != 0:
                     raise _failed(res, "remove", d, scope, uv)
-            feats = features_of(checkout(), d.features)
+            feats = features_of(ck, d.features)
             self.built(scope, root, store, d, feats, reset=False, build=None)
         return {
             "scope": scope,
@@ -462,6 +467,13 @@ class EnvOps:
         if d.built_at is None or not (root / ".venv").is_dir():
             raise _not_built(scope)
         ck = checkout()
+        if stale := drift(d, ck):
+            raise DeboxError(
+                ErrorCategory.CONFLICT,
+                "RUNTIME_STALE",
+                f"runtime {short(scope)} does not match main: {_said(stale)}",
+                f"Rebuild it first, then run the tests again: debox runtimes reset {short(scope)}",
+            )
         tests = ck / "plugins" / plugin / "tests"
         if not tests.is_dir():
             raise DeboxError(
@@ -473,7 +485,10 @@ class EnvOps:
         pin = pytest_pin(ck)
         uv = self.uv(store)
         # pytest runs from an overlay (uv run --with), so the runtime itself stays as it is
-        self.fetch_child(None, RuntimeDef(packages=(pin,)))
+        try:
+            self.fetch_child(None, RuntimeDef(packages=(pin,)))
+        except DeboxError as exc:
+            raise _without_pytest(exc, scope, plugin, pin) from None
         res = uv.run(
             ["run", *uv.offline, "--no-python-downloads", "--project", str(root), "--no-sync"]
             + ["--with", pin, "python", "-m", "pytest", "-m", "not integration"]
@@ -481,7 +496,8 @@ class EnvOps:
             ck,  # the checkout's pytest settings and conftest.py, as in CI
         )
         if res.code != 0 and re.search(r"(?m)^error:", res.stderr_tail):
-            raise uvmod.failure(res, what="run", features=[plugin], runtime=scope, env=uv.env)
+            failed = uvmod.failure(res, what="run", features=[plugin], runtime=scope, env=uv.env)
+            raise _without_pytest(failed, scope, plugin, pin)
         if res.code != 0:
             raise self.tests_failed(scope, plugin, res, uv.env)
         return {"scope": scope, "plugin": plugin, "exit_code": 0, "passed": True}
@@ -605,8 +621,9 @@ def _failed(res: UvResult, what: str, d: RuntimeDef, scope: str, uv: Uv) -> Debo
 
 
 def _stale(got: Mapping[str, Any], d: RuntimeDef, ck: Path) -> dict[str, dict[str, Any]]:
-    """What differs between the runtime and main: debox's version, each plugin's version,
-    and the checkout it was built from."""
+    """What differs between the runtime and main: debox's version and each plugin's (from
+    the self-test's answer `got`), then what `drift` finds (the checkout it was built from,
+    its plugins' pyproject.toml)."""
     stale: dict[str, dict[str, Any]] = {}
     if got.get("debox") != (main := debox_version()):
         stale["debox"] = {"runtime": got.get("debox"), "main": main}
@@ -619,18 +636,34 @@ def _stale(got: Mapping[str, Any], d: RuntimeDef, ck: Path) -> dict[str, dict[st
             continue
         if mine != version:
             stale[name] = {"runtime": version, "main": mine}
-    if d.source and d.source != str(ck):
-        stale["source"] = {"runtime": d.source, "main": str(ck)}
-    return stale
+    return {**stale, **drift(d, ck)}
+
+
+def _said(stale: Mapping[str, Mapping[str, Any]]) -> str:
+    return ", ".join(f"{k} {v['runtime']} (main: {v['main']})" for k, v in sorted(stale.items()))
 
 
 def _stale_issue(scope: str, stale: Mapping[str, Mapping[str, Any]]) -> Issue:
-    said = ", ".join(f"{k} {v['runtime']} (main: {v['main']})" for k, v in sorted(stale.items()))
     return Issue(
         "RUNTIME_STALE",
-        f"runtime {short(scope)} does not match main: {said}",
+        f"runtime {short(scope)} does not match main: {_said(stale)}",
         f"Rebuild it: debox runtimes reset {short(scope)}",
     )
+
+
+def _without_pytest(exc: DeboxError, scope: str, plugin: str, pin: str) -> DeboxError:
+    """`exc`, when the store lacks pytest (or what it needs) for env_test, with a hint that
+    gets it there: `debox runtimes fetch` takes features, not pytest."""
+    if exc.code != "PACKAGES_UNAVAILABLE":
+        return exc
+    child = getattr(exc, "child_run_id", None)
+    exc.hint = (
+        f"The tests run with {pin} from the package store, which lacks it or a package it "
+        f"needs. Run them once while online, which fetches it: debox runtimes test "
+        f"{short(scope)} {plugin}. Behind a proxy or a package mirror, set HTTPS_PROXY / "
+        "UV_INDEX_URL (and SSL_CERT_FILE for its certificate) in the shell that starts debox."
+    ) + (f" (child run {child})" if child else "")
+    return exc
 
 
 def _not_a_runtime(message: str) -> DeboxError:

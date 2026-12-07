@@ -1125,3 +1125,78 @@ def test_runtime_builds_offline_with_real_uv(tmp_path, monkeypatch):
     assert not any(n.startswith("pkgb-") for n in installed)
     assert read_runtime_toml(root() / "runtime.toml").built_at is not None
     assert users() == {"pkga-1.0-py3-none-any.whl": [DEV], "pkgc-1.0-py3-none-any.whl": [DEV]}
+
+
+# -- staleness: the checkout a runtime was built from, and its plugins' pyproject.toml ------
+
+ECHO_TOML = "plugins/echo/pyproject.toml"
+
+
+def built_elsewhere(how: str) -> None:
+    """Make runtime dev's definition say it was built from another checkout, or with
+    another echo pyproject.toml."""
+    old = read_runtime_toml(root() / "runtime.toml")
+    if how == "source":
+        drifted = dataclasses.replace(old, source=str(Path("/elsewhere/debox").resolve()))
+    else:
+        drifted = dataclasses.replace(old, plugin_hashes={"echo": "0" * 64})
+    write_runtime_toml(root() / "runtime.toml", drifted)
+
+
+@pytest.mark.parametrize("how", ["source", "plugin_hashes"])
+def test_env_remove_rebuilds_a_runtime_built_from_another_checkout(d, uv, how):
+    """`uv remove` keeps the old project (the other checkout's paths and pins), so a
+    runtime that no longer matches the checkout is rebuilt instead."""
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    built_elsewhere(how)
+    calls = len(uv.calls)
+    ok(rt(d, "env_remove", scope=DEV, packages=["requests"]))
+    assert "remove" not in uv.cmds()[calls:] and uv.cmds()[-1] == "sync"
+    project = tomllib.loads((root() / "pyproject.toml").read_text(encoding="utf-8"))
+    assert project["tool"]["uv"]["sources"]["debox"]["path"] == CHECKOUT.as_posix()
+    assert project["project"]["dependencies"] == ["debox", "debox-echo[run]"]
+    now = read_runtime_toml(root() / "runtime.toml")
+    assert now.source == str(CHECKOUT) and now.packages == ()
+    assert now.plugin_hashes["echo"] == scopes.sha256_of(CHECKOUT / ECHO_TOML)
+
+
+def test_env_check_compares_plugin_hashes(d, monkeypatch):
+    monkeypatch.setattr(envs, "venv_python", lambda root: Path(sys.executable))
+    make_envs(d)
+    real = scopes.sha256_of(CHECKOUT / ECHO_TOML)
+    good = RuntimeDef(features=("echo",), source=str(CHECKOUT), plugin_hashes={"echo": real})
+    write_runtime_toml(root() / "runtime.toml", good)
+    assert ok(rt(d, "env_check", scope=DEV))["stale"] == {}
+    write_runtime_toml(
+        root() / "runtime.toml", dataclasses.replace(good, plugin_hashes={"echo": "0" * 64})
+    )
+    res = rt(d, "env_check", scope=DEV)
+    got = ok(res)
+    assert got["ok"] is False
+    assert got["stale"] == {ECHO_TOML: {"runtime": "0" * 12, "main": real[:12]}}
+    assert [w.code for w in res.warnings] == ["RUNTIME_STALE"]
+    assert ECHO_TOML in res.warnings[0].message
+
+
+@pytest.mark.parametrize("how", ["source", "plugin_hashes"])
+def test_env_test_refuses_a_stale_runtime(d, uv, how):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    built_elsewhere(how)
+    calls = len(uv.calls)
+    e = err(rt(d, "env_test", scope=DEV, plugin="echo"), "RUNTIME_STALE")
+    assert "debox runtimes reset dev" in e.hint
+    assert (ECHO_TOML if how == "plugin_hashes" else "elsewhere") in e.message
+    assert uv.cmds()[calls:] == []  # refused before anything ran
+
+
+@pytest.mark.parametrize("cmd", ["pip compile", "run"])
+def test_env_test_without_pytest_in_the_store_says_how_to_get_it(d, uv, cmd):
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"]))
+    uv.fail[cmd] = UvResult(2, NOT_IN_STORE.format(name="pytest"))
+    e = err(rt(d, "env_test", scope=DEV, plugin="echo"), "PACKAGES_UNAVAILABLE")
+    assert "pytest==" in e.hint and "debox runtimes test dev echo" in e.hint
+    assert "online" in e.hint and "HTTPS_PROXY" in e.hint
+    assert "runtimes fetch" not in e.hint

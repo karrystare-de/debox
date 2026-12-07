@@ -288,6 +288,25 @@ def plugin_hashes(feats: Mapping[str, Feature]) -> dict[str, str]:
     return {p: scopes.sha256_of(f.path / PYPROJECT) for p, f in feats.items()}
 
 
+def drift(d: RuntimeDef, ck: Path) -> dict[str, dict[str, str | None]]:
+    """Where runtime `d` no longer matches the checkout `ck`: the checkout it was built from
+    (`source`), and each of its plugins' pyproject.toml (`plugins/<name>/pyproject.toml`: a
+    change may change its dependencies), each as {runtime, main}. Hashes are shortened to
+    12 characters; a plugin gone from the checkout has none. Such a runtime is rebuilt from
+    runtime.toml, never changed in place."""
+    stale: dict[str, dict[str, str | None]] = {}
+    if d.source and d.source != str(ck):
+        stale["source"] = {"runtime": d.source, "main": str(ck)}
+    for plugin in sorted({split_feature(t)[0] for t in d.features}):
+        path = ck / "plugins" / plugin / PYPROJECT
+        main = scopes.sha256_of(path) if path.is_file() else None
+        had = d.plugin_hashes.get(plugin)
+        if had is None or main is None or had.lower() != main:
+            key = f"plugins/{plugin}/{PYPROJECT}"
+            stale[key] = {"runtime": had and had[:12], "main": main and main[:12]}
+    return stale
+
+
 def requirements(feats: Mapping[str, Feature], packages: Sequence[str]) -> list[str]:
     return ["debox", *(f.requirement for f in feats.values()), *packages]
 
