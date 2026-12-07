@@ -50,8 +50,10 @@ NOTE = (
 
 
 class Explain(Handler):
-    """Show what a call would do, without running it: features, runtime, what it would
-    install, and the profiles, scopes and operations it would be granted (names only)."""
+    """Show what a call would do, without running it: its runtime, installs and grants.
+
+    Names the features, the runtime it would use, what it would install, and the profiles,
+    scopes and operations it would be granted. Never values; nothing is made or fetched."""
 
     name = "runtimes.explain"
     module = MODULE_NAME

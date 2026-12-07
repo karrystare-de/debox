@@ -38,8 +38,10 @@ class Finding:
 
 
 class Doctor(GcRules, Runtimes):
-    """Check the runtimes: stale, broken, expired, unused or half-removed ones, packages
-    no lock pins, and the package store's size, each with the command that fixes it."""
+    """Check the runtimes and the package store, each finding with the command that fixes it.
+
+    Stale, broken, expired, unused or half-removed runtimes, packages no lock pins, and the
+    store's size. It changes nothing."""
 
     name = "runtimes.doctor"
     params_cls = Params

@@ -322,3 +322,12 @@ def test_explain_completes_operation_names(capsys):
     assert main(["_complete", "runtimes", "explain", ""]) == 0
     offered = capsys.readouterr().out.split()
     assert {"runtimes.list", "storage.show"} <= set(offered) and "@last" not in offered
+
+
+def test_every_runtimes_operation_has_a_whole_sentence_of_help():
+    # the help is the docstring's first line: a summary over two lines is cut mid-sentence
+    from debox.session import operations
+
+    ops = [o for o in operations() if o.name.startswith("runtimes.")]
+    assert {"runtimes.explain", "runtimes.doctor"} <= {o.name for o in ops}
+    assert [o.name for o in ops if not o.help.endswith(".")] == []
