@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.paths import LONG_PATHS_HINT
 
 TAIL = 8000  # characters of uv's stderr kept: its error is at the end
 REASON = 400  # characters of uv's reason quoted in a message
@@ -47,11 +48,7 @@ FETCH_HINT = (
     "mirror, set HTTPS_PROXY / UV_INDEX_URL (and SSL_CERT_FILE for its certificate) in the "
     "shell that starts debox."
 )
-LONG_HINT = (
-    "Windows limits paths to 260 characters: enable long paths (as administrator: reg add "
-    "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem /v LongPathsEnabled /t REG_DWORD "
-    "/d 1 /f, then sign in again), or set DEBOX_HOME to a shorter folder, e.g. C:\\debox."
-)
+LONG_HINT = LONG_PATHS_HINT  # PATH_TOO_LONG's hint, shared with the runtimes module's locks
 
 
 @dataclass(frozen=True)

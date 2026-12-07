@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from debox.core import locks
 
@@ -35,8 +36,27 @@ def test_drop_releases_the_lock_and_removes_its_file(tmp_path):
     locks.drop(fh, path)
 
 
+def test_wait_for_retries_until_the_lock_is_free_or_the_wait_ends(tmp_path):
+    path = tmp_path / "a.lock"
+    first = locks.try_lock(path)
+    said: list[str] = []
+    start = time.monotonic()
+    got = locks.wait_for(lambda: locks.try_lock(path), wait_s=0.2, waiting=lambda: said.append("w"))
+    assert got is None and time.monotonic() - start >= 0.2
+    assert said == ["w"]  # said once, when it began to wait
+    threading.Timer(0.2, locks.unlock, (first,)).start()  # another thread lets go meanwhile
+    got = locks.wait_for(lambda: locks.try_lock(path), wait_s=10)
+    assert got is not None
+    locks.unlock(got)
+    said.clear()
+    got = locks.wait_for(lambda: locks.try_lock(path), wait_s=0, waiting=lambda: said.append("w"))
+    assert got is not None and said == []  # free at once: no wait, nothing said
+    locks.unlock(got)
+
+
 def test_storage_uses_the_core_locks():
     from debox.storage import temp, wheels
 
     assert temp.try_lock is locks.try_lock and temp.drop is locks.drop
+    assert temp.wait_for is locks.wait_for  # one poll loop for every lock wait
     assert wheels.locks is locks

@@ -9,7 +9,6 @@ with the store's own uv cache and no uv config file (`Uv.run`); only `env_fetch`
 
 from __future__ import annotations
 
-import errno
 import json
 import re
 import subprocess
@@ -25,6 +24,7 @@ from debox.contracts import Issue
 from debox.core.checkout import checkout, feature_text, split_feature
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
+from debox.core.paths import path_too_long
 from debox.core.tenant import TenantContext
 from debox.runtime.planner import debox_version
 from debox.storage import projects, scopes, temp, wheels
@@ -644,7 +644,7 @@ def _delete(path: Path, scope: str) -> None:
 
 def _too_long(scope: str, exc: OSError) -> DeboxError | None:
     """PATH_TOO_LONG, when that is why the runtime's Python did not start."""
-    if getattr(exc, "winerror", None) == 206 or exc.errno == errno.ENAMETOOLONG:
+    if path_too_long(exc):
         return DeboxError(
             ErrorCategory.RESOURCE,
             "PATH_TOO_LONG",

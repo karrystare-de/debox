@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import contextlib
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+POLL_S = 0.05
 
 
 def try_lock(path: Path) -> Any:
@@ -59,3 +63,24 @@ def drop(fh: Any, path: Path) -> None:
     if os.name == "nt":
         with contextlib.suppress(OSError):
             path.unlink()
+
+
+def wait_for[T](
+    take: Callable[[], T | None],
+    *,
+    wait_s: float,
+    every_s: float = POLL_S,
+    waiting: Callable[[], None] | None = None,
+) -> T | None:
+    """`take()` again every `every_s` seconds until it gives a lock (anything but None) or
+    `wait_s` seconds have passed: the lock, or None, for the caller to say who holds it.
+    `waiting` is called once, when the first try fails, to say what it waits for."""
+    deadline = time.monotonic() + wait_s
+    while (got := take()) is None:
+        if time.monotonic() >= deadline:
+            return None
+        if waiting is not None:
+            waiting()
+            waiting = None
+        time.sleep(every_s)
+    return got

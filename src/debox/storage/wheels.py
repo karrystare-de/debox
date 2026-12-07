@@ -16,7 +16,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import time
 import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -373,16 +372,14 @@ def move_in(checked: Iterable[str], dest: Path, folder: Path) -> None:
 @contextmanager
 def store_lock(store: Path) -> Iterator[None]:
     """The package store's lock: one fetch or store.toml update at a time."""
-    deadline = time.monotonic() + STORE_WAIT
-    while (fh := locks.try_lock(store / STORE_LOCK)) is None:
-        if time.monotonic() > deadline:
-            raise DeboxError(
-                ErrorCategory.RESOURCE,
-                "STORE_BUSY",
-                "another debox process is filling the package store",
-                "Wait for it to finish, then run the command again.",
-            )
-        time.sleep(0.5)
+    fh = locks.wait_for(lambda: locks.try_lock(store / STORE_LOCK), wait_s=STORE_WAIT, every_s=0.5)
+    if fh is None:
+        raise DeboxError(
+            ErrorCategory.RESOURCE,
+            "STORE_BUSY",
+            "another debox process is filling the package store",
+            "Wait for it to finish, then run the command again.",
+        )
     try:
         yield
     finally:

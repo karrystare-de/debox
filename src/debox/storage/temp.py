@@ -16,14 +16,13 @@ from __future__ import annotations
 import os
 import re
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from debox.contracts import Issue
 from debox.core.errors import ErrorCategory
 from debox.core.ids import new_id
-from debox.core.locks import drop, try_lock, unlock
+from debox.core.locks import drop, try_lock, unlock, wait_for
 from debox.core.tenant import TenantContext
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
@@ -140,17 +139,15 @@ def release(path: Path) -> None:
 
 
 def _take(path: Path, session: str) -> Any:
-    deadline = time.monotonic() + LOCK_WAIT
-    while (fh := _lock(path)) is None:
-        if time.monotonic() >= deadline:
-            raise _err(
-                ErrorCategory.CONFLICT,
-                "SESSION_IN_USE",
-                f"the lock of session {session} is held by another debox process",
-                "Each session sweeps with its own id (its Dispatcher's session_id); open a "
-                "new session if this one was copied from another process.",
-            )
-        time.sleep(0.05)
+    fh = wait_for(lambda: _lock(path), wait_s=LOCK_WAIT)
+    if fh is None:
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "SESSION_IN_USE",
+            f"the lock of session {session} is held by another debox process",
+            "Each session sweeps with its own id (its Dispatcher's session_id); open a "
+            "new session if this one was copied from another process.",
+        )
     return fh
 
 
