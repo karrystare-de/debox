@@ -71,3 +71,42 @@ def test_write_value_into_a_missing_folder_is_a_hinted_error(tmp_path):
         write_value(table(), tmp_path / "gone")
     assert e.value.code == "VALUE_NOT_WRITTEN" and "temp folder" in e.value.hint
     assert not (tmp_path / "gone").exists()
+
+
+BAD_NAMES = ["../x.arrow", "/etc/x.arrow", "sub/x.arrow", "", ".", "..", "a" + chr(92) + "b.arrow"]
+
+
+@pytest.mark.parametrize("bad", BAD_NAMES)
+def test_value_path_refuses_anything_but_a_plain_file_name(tmp_path, bad):
+    from debox.runtime.values import value_path
+
+    with pytest.raises(DeboxError) as e:
+        value_path(tmp_path, bad)
+    assert e.value.code == "VALUE_NOT_IN_TEMP" and e.value.hint
+
+
+def test_value_path_refuses_a_drive_name_and_a_link_out_of_temp(tmp_path):
+    import os
+
+    from debox.runtime.values import value_path
+
+    with pytest.raises(DeboxError):
+        value_path(tmp_path, "C:x.arrow")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    try:
+        os.symlink(outside, temp / "link", target_is_directory=True)
+    except OSError:  # no symlink right on this system
+        return
+    with pytest.raises(DeboxError):
+        value_path(temp, "link")
+
+
+def test_value_path_resolves_a_plain_name_inside_temp(tmp_path):
+    from debox.runtime.values import value_path
+
+    name = write_value(table(), tmp_path)
+    assert value_path(tmp_path, name) == (tmp_path / name).resolve()
+    assert value_path(tmp_path, "not-written-yet.arrow").parent == tmp_path.resolve()

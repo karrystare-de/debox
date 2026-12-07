@@ -56,7 +56,13 @@ help. Never import a driver there.
 Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
 
 - `main`: needs nothing beyond main's own dependencies (catalog operations).
-- `runtime`: touches a driver, a Delta table or a remote system.
+- `runtime`: touches a driver, a Delta table or a remote system. In a runtime:
+  - **a call's value** must be a `pyarrow.Table` or `RecordBatch` (anything else is refused with
+    `VALUE_NOT_ARROW`); put other data in the report;
+  - **stdout goes to stderr and stdin reads EOF:** the channel to main uses the real ones, so
+    a `print()` is safe but never reaches main's output, and `input()` cannot be used;
+  - **a report is at most 64 MiB,** with its effects and child runs (`MAX_FRAME`); a larger one
+    comes back as a failed call with `FRAME_TOO_LARGE`.
 
 `Dispatcher.register` refuses anything else with `INVALID_RUNS_IN`.
 

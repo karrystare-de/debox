@@ -58,7 +58,7 @@ from debox.runtime.channel import (
 )
 from debox.runtime.dispatcher import unexpected
 from debox.runtime.planner import debox_version
-from debox.runtime.values import read_value, write_value
+from debox.runtime.values import read_value, value_path, write_value
 
 EXIT_OK = 0
 EXIT_NOT_SENT = 1  # the result could not be sent: main sees RUNTIME_CRASHED
@@ -374,17 +374,7 @@ def _value_in(ticket: Ticket) -> Any:
     """The call's input value: a file main wrote into the ticket's temp folder."""
     if ticket.value_in is None:
         return None
-    temp = Path(ticket.temp).resolve()
-    path = (temp / ticket.value_in).resolve()
-    if path == temp or not path.is_relative_to(temp):
-        raise DeboxError(
-            ErrorCategory.PERMISSION,
-            "VALUE_NOT_IN_TEMP",
-            "the ticket's input value is not a file inside the call's temp folder",
-            "A runtime reads its input value only from its own temp folder. Main writes it "
-            "there; this is a debox bug: report it.",
-        )
-    return read_value(path)
+    return read_value(value_path(Path(ticket.temp), ticket.value_in))
 
 
 def _failed(result: RuntimeResult, issue: Issue) -> RuntimeResult:
