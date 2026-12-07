@@ -185,7 +185,12 @@ run the call again) and
 `env_status` (what `runtimes show` reads, from the runtime's files alone, with no process started:
 its definition, whether it is built, what makes it stale, the versions its `uv.lock` installs, and
 the hand-added packages the workspace lock does not pin; a lock it can't read warns
-`LOCK_UNREADABLE`, as does one of another shape). A runtime's folder holds `runtime.toml` (its
+`LOCK_UNREADABLE`, as does one of another shape). `env_gc_store` (for `runtimes gc`) deletes the
+store's wheels that no runtime that exists uses, and wheel files `store.toml` does not record (a
+fetch that died); `--dry-run` lists them with their size, and `gone` counts runtimes as removed
+already. Trashing a runtime (`storage.trash`, for the runtimes module only: `runtimes remove`) also
+drops it from `store.toml`'s users and clears its `env_test` logs; its disk is freed by `storage
+gc`. A runtime's folder holds `runtime.toml` (its
 whole definition: features, packages, expiry, when it was built, Python 3.12, the checkout it
 came from and each plugin's `pyproject.toml` hash), a generated `pyproject.toml` that installs
 `debox` and its plugins as editable path installs from the checkout

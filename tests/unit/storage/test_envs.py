@@ -301,6 +301,7 @@ OPS: dict[str, dict] = {
     "env_test": {"scope": DEV, "plugin": "echo"},
     "env_spawn": {"scope": DEV, "argv": ["-c", "pass"], "temp": "X"},
     "env_status": {"scope": DEV},
+    "env_gc_store": {"dry_run": True},
 }
 
 
@@ -325,7 +326,7 @@ def test_env_ops_refuse_project(d, uv, kind):
     make_envs(d)
     ok(d.dispatch("storage.create", scope="work", kind=kind))
     for op, args in OPS.items():
-        if op == "env_fetch":
+        if op in ("env_fetch", "env_gc_store"):  # they take the store, not a runtime
             continue
         e = err(rt(d, op, **{**args, "scope": "work"}), "NOT_A_RUNTIME")
         assert f"work is a {kind}" in e.message
@@ -1490,3 +1491,124 @@ def test_constraints_of_the_wrong_shape_are_unreadable_not_a_bug(d, uv, pins):
     (w,) = res.warnings
     assert w.code == "LOCK_UNREADABLE" and "pyproject.toml" in w.message
     assert "debox runtimes reset dev" in w.hint
+
+
+# -- Task 16a: removing a runtime and the store's gc ------------------------------------------
+
+DEV_X = "runtimes/dev-x"
+
+
+def two_runtimes(d, uv) -> None:
+    """dev uses every wheel (requests too); dev-x the same but requests."""
+    make_envs(d)
+    ok(as_(d, "runtimes", "storage.create", scope=DEV_X, kind="runtime"))
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    uv.locked = [PYARROW]  # dev-x's lock: pyarrow; its fetch adds the build backend's wheels
+    ok(rt(d, "env_add", scope=DEV_X, features=["echo"]))
+    uv.locked = None
+    assert users() == {
+        PYARROW: [DEV, DEV_X],
+        HATCHLING: [DEV, DEV_X],
+        EDITABLES: [DEV, DEV_X],
+        REQUESTS: [DEV],
+    }
+
+
+def test_trashing_a_runtime_drops_its_store_users_and_test_logs(d, uv):
+    """storage.trash of a runtime (its owner, runtimes remove) also drops it from store.toml's
+    users and clears its env_test logs; a dry run says what it would."""
+    two_runtimes(d, uv)
+    logs = d.tenant.temp / "envs"
+    for name in ("test-dev-echo.log", "test-dev-x-echo.log", "test-devx-echo.log"):
+        (logs / name).write_text("1 failed\n", encoding="utf-8")
+    dry = ok(rt(d, "trash", scope=DEV, dry_run=True))
+    assert dry["store_wheels"] == 4 and dry["test_logs"] == ["test-dev-echo.log"]
+    assert root().is_dir() and DEV in users()[REQUESTS]
+    got = ok(rt(d, "trash", scope=DEV))
+    assert got["kind"] == "scope" and got["trash_id"]
+    assert got["store_wheels"] == 4 and got["test_logs"] == ["test-dev-echo.log"]
+    assert not root().exists()
+    assert users() == {PYARROW: [DEV_X], HATCHLING: [DEV_X], EDITABLES: [DEV_X], REQUESTS: []}
+    # dev-x's log is its own (a runtime dev-x exists); devx's never was dev's
+    assert sorted(p.name for p in logs.glob("test-*.log")) == [
+        "test-dev-x-echo.log",
+        "test-devx-echo.log",
+    ]
+
+
+def test_trashing_a_runtime_while_the_store_is_busy_warns(d, uv, monkeypatch):
+    two_runtimes(d, uv)
+    monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
+    held = locks.try_lock(store_root() / ".store.lock")
+    assert held is not None
+    try:
+        res = rt(d, "trash", scope=DEV)
+    finally:
+        locks.unlock(held)
+    got = ok(res)
+    assert got["trash_id"] and not root().exists()
+    (w,) = res.warnings
+    assert w.code == "STORE_USERS_STALE" and "dev" in w.message
+    assert "debox runtimes gc" in w.hint
+    assert DEV in users()[REQUESTS]  # still named: env_gc_store counts runtimes that exist
+
+
+def test_env_gc_store_removes_the_wheels_no_runtime_uses(d, uv):
+    two_runtimes(d, uv)
+    folder = store_root() / "wheels"
+    size = len(blob("requests", "2.32.3"))
+    # nothing unused while both runtimes exist; a dry run may count some as gone already
+    assert ok(rt(d, "env_gc_store", dry_run=True))["wheels"] == []
+    dry = ok(rt(d, "env_gc_store", dry_run=True, gone=[DEV]))
+    assert dry["dry_run"] is True and dry["bytes"] == size
+    assert dry["wheels"] == [{"wheel": REQUESTS, "bytes": size, "reason": "no runtime uses it"}]
+    assert (folder / REQUESTS).is_file()
+    e = err(rt(d, "env_gc_store", gone=[DEV]), "INVALID_PARAMS")
+    assert "--dry-run" in e.hint
+    ok(rt(d, "trash", scope=DEV))
+    (folder / "stray-1.0-py3-none-any.whl").write_bytes(b"12345")  # a fetch that died
+    (folder / "README.txt").write_text("not a wheel\n", encoding="utf-8")
+    got = ok(rt(d, "env_gc_store"))
+    assert got["dry_run"] is False and got["removed"] == 2 and got["bytes"] == size + 5
+    assert {w["wheel"]: w["reason"] for w in got["wheels"]} == {
+        REQUESTS: "no runtime uses it",
+        "stray-1.0-py3-none-any.whl": "not in store.toml",
+    }
+    assert sorted(p.name for p in folder.iterdir()) == sorted(
+        [PYARROW, HATCHLING, EDITABLES, "README.txt"]
+    )
+    assert REQUESTS not in users()
+    assert ok(rt(d, "env_gc_store"))["wheels"] == []
+
+
+def test_env_gc_store_counts_a_user_that_is_gone_as_none(d, uv, monkeypatch):
+    """A runtime trashed while the store was busy is still named in store.toml: gc goes by
+    the runtimes that exist."""
+    two_runtimes(d, uv)
+    monkeypatch.setattr(wheels, "STORE_WAIT", 0.0)
+    held = locks.try_lock(store_root() / ".store.lock")
+    try:
+        ok(rt(d, "trash", scope=DEV))
+    finally:
+        locks.unlock(held)
+    got = ok(rt(d, "env_gc_store"))
+    assert [w["wheel"] for w in got["wheels"]] == [REQUESTS]
+    assert REQUESTS not in users() and users()[PYARROW] == [DEV, DEV_X]
+
+
+def test_env_gc_store_keeps_the_record_of_a_wheel_it_cannot_delete(d, uv, monkeypatch):
+    two_runtimes(d, uv)
+    ok(rt(d, "trash", scope=DEV))
+    real_unlink = Path.unlink
+
+    def busy(self, missing_ok=False):
+        if self.name == REQUESTS:
+            raise PermissionError(errno.EACCES, "in use")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    res = rt(d, "env_gc_store")
+    got = ok(res)
+    assert got["removed"] == 0 and REQUESTS in users()
+    (w,) = res.warnings
+    assert w.code == "WHEEL_NOT_REMOVED" and REQUESTS in w.message and "again" in w.hint

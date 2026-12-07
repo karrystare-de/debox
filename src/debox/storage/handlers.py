@@ -833,6 +833,13 @@ class Trash(_Storage):
         if rows:  # the trashed scopes' artifacts are archived until restore or gc
             self.sync(report, [_status(x["id"], "archived") for x in rows])
             report["artifact_id"] = rows[0]["id"]
+        # a runtime (only its owner trashes one) leaves the store's users and its test logs
+        runtimes = [s["name"] for s in report.get("scopes", ()) if s["kind"] == "runtime"]
+        if runtimes:
+            tenant = self.context.tenant
+            more, left = envs.forget(cat, tenant, files, runtimes, dry_run=p.dry_run)
+            report.update(more)
+            report[WARNINGS] = [*report.get(WARNINGS, ()), *left]
         return report
 
 
@@ -1344,6 +1351,21 @@ class EnvTestParams(Params):
 
 
 @dataclass(frozen=True, kw_only=True)
+class EnvGcStoreParams(Params):
+    dry_run: bool = field(
+        default=False, metadata={"help": "Only list the wheels it would delete, with their size."}
+    )
+    gone: list[str] = field(
+        default_factory=list,
+        metadata={
+            "help": "With --dry-run: runtime scopes to count as removed already (the ones "
+            "runtimes gc would remove first).",
+            "complete": "scope",
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
 class EnvSpawnParams(Params):
     scope: str = field(metadata=_RUNTIME)
     argv: list[str] = field(metadata={"help": 'Arguments for its Python: ["-m", "debox.worker"].'})
@@ -1467,6 +1489,18 @@ class EnvTest(_Env):
         return ops.test(p.scope, p.plugin)
 
 
+class EnvGcStore(_Env):
+    """Delete the package store's wheels no runtime uses (runtimes gc); --dry-run lists them
+    with their size."""
+
+    name = "storage.env_gc_store"
+    params_cls = EnvGcStoreParams
+    history_keys = ("dry_run", "bytes", "removed")
+
+    def env(self, ops, p):
+        return ops.gc_store(p.dry_run, p.gone)
+
+
 class EnvSpawn(_Env):
     """Start a process in a runtime; its handle (a subprocess.Popen whose kill() ends it and
     what it started) is the value. Its stdin, stdout and stderr are pipes: read stderr too."""
@@ -1567,4 +1601,5 @@ HANDLERS = (
     EnvTest,
     EnvSpawn,
     EnvStatus,
+    EnvGcStore,
 )
