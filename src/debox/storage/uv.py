@@ -117,7 +117,12 @@ class Uv:
         return ["--python", sys.executable, "--no-python-downloads"]
 
     def run(self, args: Sequence[str], cwd: Path, env: Mapping[str, str] | None = None) -> UvResult:
-        return self.runner.run(args, cwd=cwd, env=env if env is not None else self.env)
+        """Run uv with `env` (default: this operation's). It reads no config file
+        (`UV_NO_CONFIG`): a user's uv.toml (prereleases, lowest versions, exclude-newer, an
+        index) would move a runtime away from the lock. A project's own `[tool.uv]`
+        (`package`, `environments`, sources, conflicts) still applies."""
+        given = env if env is not None else self.env
+        return self.runner.run(args, cwd=cwd, env={**given, "UV_NO_CONFIG": "1"})
 
     def install(self, args: Sequence[str], root: Path) -> UvResult:
         """`uv add|remove|sync` for the project in `root`, offline from the store."""

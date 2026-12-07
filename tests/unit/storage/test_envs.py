@@ -1105,11 +1105,23 @@ def fake_checkout(tmp_path: Path) -> tuple[Path, Path]:
     return ck, index
 
 
+def user_uv_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> None:
+    """A uv.toml where uv looks for the user's own (Windows: %APPDATA%\\uv; elsewhere:
+    ~/.config/uv), both reached through the variables storage passes on to uv."""
+    for home, folder in (("APPDATA", "appdata/uv"), ("HOME", "home/.config/uv")):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "uv.toml").write_text(text, encoding="utf-8")
+        monkeypatch.setenv(home, str(tmp_path / folder.split("/")[0]))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+
 @pytest.mark.skipif(UV_EXE is None, reason="needs uv on PATH")
 def test_runtime_builds_offline_with_real_uv(tmp_path, monkeypatch):
     """The store holds what the compile resolved for this system (pkga, pkgc), never pkgb,
-    which only another system needs: the runtime still builds, offline."""
+    which only another system needs: the runtime still builds, offline. A user's own
+    uv.toml (here: never install a wheel) does not reach the runtime's uv."""
     ck, index = fake_checkout(tmp_path)
+    user_uv_toml(tmp_path, monkeypatch, "no-binary = true\n")
     monkeypatch.setattr(envs, "checkout", lambda start=None: ck)
     service.create(debox_home(), "acme")
     disp = Dispatcher(resolve_tenant(debox_home(), "acme"), {}, NullRunStore())
@@ -1328,3 +1340,16 @@ def test_redact_named_indexes_and_keeps_no_proxy_hosts():
         assert secret not in out
     assert "<UV_INDEX>/requests/" in out and "<UV_EXTRA_INDEX_URL>/pyarrow/" in out
     assert "mirror.example (not localhost)" in out and "<NO_PROXY>" not in out
+
+
+def test_every_uv_run_ignores_the_users_uv_config(d, uv):
+    """A user's uv.toml (prereleases, lowest versions, exclude-newer, an index) must not
+    move a runtime away from the lock: every uv run storage makes reads no config file."""
+    make_envs(d)
+    ok(rt(d, "env_add", scope=DEV, features=["echo"], packages=["requests"]))
+    ok(rt(d, "env_test", scope=DEV, plugin="echo"))
+    ok(rt(d, "env_remove", scope=DEV, packages=["requests"]))
+    ok(rt(d, "env_sync", scope=DEV))
+    seen = set(uv.cmds())
+    assert {"export", "pip compile", "pip download", "add", "run", "remove", "sync"} <= seen
+    assert all(c.env.get("UV_NO_CONFIG") == "1" for c in uv.calls)
