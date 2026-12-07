@@ -787,3 +787,23 @@ def test_a_make_it_command_with_a_bracketed_feature_is_one_shell_word(make_d, st
     d = make_d(runtimes=RuntimesConfig(auto_create=False))
     e = refused(lambda: ensure(d, "db[oracle]"), "FEATURE_MISSING")
     assert shlex.split(e.hint.rsplit("Make it: ", 1)[1])[-2:] == ["--features", "db[oracle]"]
+
+
+def test_a_failed_look_leaves_the_check_to_the_one_under_the_lock(make_d, storage):
+    d = make_d()
+    ensure(d, "db")
+    free("default")
+    seen = []
+
+    def once() -> None:  # the first env_status (the look) fails, the next (under the lock) works
+        seen.append(1)
+        if len(seen) > 1:
+            storage.fail.pop("storage.env_status", None)
+
+    storage.hooks["storage.env_status"] = once
+    storage.fail["storage.env_status"] = DeboxError(
+        ErrorCategory.EXTERNAL, "ENV_BUSY", "storage is busy for a moment"
+    )
+    assert ensure(d, "db").installed == ()
+    assert len(seen) >= 2
+    free("default")

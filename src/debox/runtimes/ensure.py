@@ -347,7 +347,7 @@ class _Ensure(RuntimeChanges):
         row = cat.get(name)
         if row is None or row.status != "ready" or expired(row, now):
             return
-        status = self.context.dispatch("storage.env_status", scope=row.scope)
+        status = self.context.dispatch("storage.env_status", check=False, scope=row.scope)
         if status.ok and status.report["built"] and not status.report["stale"]:
             self.looked = _Look(_key(row), status.report)
 
