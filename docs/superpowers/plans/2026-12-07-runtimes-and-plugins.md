@@ -614,7 +614,7 @@ fake `vault` and a fake `storage` module).
     and `echo.rows` can't make a call it didn't plan.
   - `test_fetch_one_worker_exits_without_cursor`.
 - [x] Steps 2–5: Fail, implement, pass, and commit `Serve cursors from the worker`.
-- [ ] Step 6: Open **PR 4.3**.
+- [x] Step 6: Open **PR 4.3**.
 
 ### PR 4.4: storage for runtimes
 
