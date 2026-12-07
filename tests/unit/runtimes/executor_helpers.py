@@ -17,6 +17,7 @@ import sys
 import threading
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 from tests.unit.runtimes.runtimes_helpers import FakeStorage, fake_storage, free
 
@@ -35,6 +36,7 @@ from debox.core.tenant import debox_home, resolve_tenant
 from debox.runs import MODULE as RUNS
 from debox.runtime import Dispatcher, Handler, Outcome, Request
 from debox.runtime.channel import read_frame, write_frame
+from debox.runtime.values import write_value
 from debox.runtimes import MODULE as RUNTIMES
 from debox.storage import handlers as real
 from debox.storage import procs, projects, scopes
@@ -46,10 +48,12 @@ _PIDS = itertools.count(90001)
 
 class FakeProcess:
     """A worker process: `mode` runs on a thread over OS pipes, as a real worker would on
-    its stdin, stdout and stderr. "serve" is the real worker loop; the others misbehave."""
+    its stdin, stdout and stderr. "serve" is the real worker loop; the others misbehave
+    (`arg` is what a mode needs, such as a batch's file name)."""
 
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, arg: str | None = None) -> None:
         self.mode = mode
+        self.arg = arg
         self.pid = next(_PIDS)
         self.returncode: int | None = None
         self.killed = threading.Event()
@@ -78,6 +82,9 @@ class FakeProcess:
 
     def kill(self) -> None:
         self.killed.set()
+        if self.mode == "serve":  # the real loop ends when its stdin does, as at a kill
+            with contextlib.suppress(OSError):
+                self.stdin.close()
 
     @property
     def gone(self) -> bool:
@@ -163,6 +170,45 @@ class FakeProcess:
         write_frame(self._out, "result", _result(ticket, report=OWN_KEYS).to_bytes())
         return 0
 
+    # -- a cursor's worker ------------------------------------------------------------------
+
+    def _first_batch(self, name: str | None = None) -> Ticket:
+        """Read the ticket and send a first batch of two rows (`name`: the file it names)."""
+        ticket = self._ticket()
+        written = write_value(pa.table({"id": [0, 1]}), Path(ticket.temp))
+        message = BatchMessage(2, written if name is None else name, False)
+        write_frame(self._out, "batch", message.to_bytes())
+        return ticket
+
+    def _cursor_crash(self) -> int:
+        """Dies on the request for the second batch."""
+        self._first_batch()
+        read_frame(self._in)
+        self._err.write(b"worker: something broke mid-cursor\n")
+        self._err.flush()
+        return 3
+
+    def _cursor_ctrl_c(self) -> int:
+        """Ctrl-C in main while it waits for the second batch."""
+        self._first_batch()
+        read_frame(self._in)
+        _thread.interrupt_main()
+        return self._until_killed()
+
+    def _cursor_bad_batch(self) -> int:
+        """A first batch whose file name (`arg`) is not a plain name in the temp scope; it
+        answers the close that follows with its result."""
+        ticket = self._first_batch(self.arg)
+        read_frame(self._in)
+        write_frame(self._out, "result", _result(ticket).to_bytes())
+        return 0
+
+    def _cursor_hang(self) -> int:
+        """Never answers a request, a close included."""
+        self._first_batch()
+        read_frame(self._in)
+        return self._until_killed()
+
 
 ROWS = [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]
 OWN_KEYS = {"text": "hi", "runtime": "theirs", "installed": 7, "ticket_id": None}
@@ -190,6 +236,7 @@ class Spawns:
 
     def __init__(self) -> None:
         self.mode = "serve"
+        self.arg: str | None = None  # what the mode needs (FakeProcess.arg)
         self.argv: list[list[str]] = []
         self.started: list = []
 
@@ -199,7 +246,7 @@ class Spawns:
             env = projects.base_env(folder)
             proc = procs.start([sys.executable, "-I", *argv], cwd=folder, env=env)
         else:
-            proc = FakeProcess(self.mode)
+            proc = FakeProcess(self.mode, self.arg)
         self.started.append(proc)
         return proc
 

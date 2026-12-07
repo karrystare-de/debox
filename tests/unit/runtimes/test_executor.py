@@ -346,14 +346,7 @@ def test_a_runtime_whose_python_does_not_start_releases_everything(d, storage):
     after(d)
 
 
-# -- what is not here yet, and the debug switch -----------------------------------------------
-
-
-def test_a_cursor_call_is_refused_until_cursors_run_in_runtimes(d, storage):
-    res = d.dispatch("echo.fetch_many", n=4, size=2)
-    e = err(res, "CURSOR_NOT_READY")
-    assert "echo.fetch_all" in e.hint
-    assert storage.calls == [] and temps(d) == []  # nothing made, no runtime touched
+# -- the debug switch -------------------------------------------------------------------------
 
 
 def test_debug_reaches_the_worker_as_a_flag(d, spawns, monkeypatch):
