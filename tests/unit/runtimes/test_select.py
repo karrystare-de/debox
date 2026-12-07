@@ -18,6 +18,7 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
     checkout_fixture,
     d_fixture,
     err,
+    free,
     make_d_fixture,
     ok,
     storage_fixture,
@@ -93,12 +94,6 @@ def command(hint: str, before: str) -> tuple[str, dict]:
     assert words[0] == "debox"
     op, p = cli_params(*words[1:])
     return op, {f.name: getattr(p, f.name) for f in dataclasses.fields(p)}
-
-
-def free(name: str) -> None:
-    """Nothing holds runtime `name`: a change can start at once."""
-    with locks.for_change(locks.folder(tenant(), name), wait_s=0.5) as gate:
-        gate.drain()
 
 
 # -- select -------------------------------------------------------------------------------------

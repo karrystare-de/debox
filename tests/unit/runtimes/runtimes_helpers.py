@@ -20,6 +20,7 @@ from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import handlers as runtimes_handlers
+from debox.runtimes import locks
 from debox.storage import handlers as real
 from debox.storage.configs import StorageConfig
 from debox.tenants import service
@@ -304,6 +305,13 @@ def make_checkout(ck: Path, *, toolkit: bool = True) -> Path:
 
 
 # -- fixtures -----------------------------------------------------------------------------------
+
+
+def free(name: str, tenant: str = "acme") -> None:
+    """Nothing holds runtime `name` of `tenant`: a change can start at once."""
+    folder = locks.folder(resolve_tenant(debox_home(), tenant), name)
+    with locks.for_change(folder, wait_s=0.5) as gate:
+        gate.drain()
 
 
 def ok(res):

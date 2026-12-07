@@ -24,10 +24,10 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
     checkout_fixture,
     err,
     fake_storage,
+    free,
     ok,
     storage_fixture,
 )
-from tests.unit.runtimes.test_select import free
 
 import debox_echo
 from debox.artifacts import MODULE as ARTIFACTS
