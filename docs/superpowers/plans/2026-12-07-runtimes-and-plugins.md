@@ -1081,8 +1081,8 @@ row marked `REMOVING` is refused by calls, `check`, `test`, changes and `create`
 note's commands keep the runtime's expiry (`--expires-after`).
 *16b landed*: `runtimes.explain` (`explain.py`: `explain_plan` in `debox.runtime.calls`, the
 explain planner's `Plan.would_ask`, `would_defer` and `profiles`, and `ensure.foresee`, which
-works the runtime out by `ensure_runtime`'s rules without taking a step; `--params JSON`;
-operation names complete), `runtimes.doctor` (`doctor.py`, run by `debox doctor`; gc's rules
+works the runtime out by `ensure_runtime`'s rules without taking a step; the CLI takes
+OPERATION's own flags (fix round 1), `--params JSON` the fallback; operation names complete), `runtimes.doctor` (`doctor.py`, run by `debox doctor`; gc's rules
 shared as `GcRules`, the stale reasons as `ensure.behind`; storage's `env_status` counts one
 exact version as pinned and gives `pin_now`), the POSIX check (no plugin starts processes, so
 nothing was added; the rule above stays), the `echo.token` fixture (a secret param) and

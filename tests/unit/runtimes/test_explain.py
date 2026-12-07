@@ -142,6 +142,35 @@ FAKEDB = ModuleSpec(
 )
 QUERY = {"profile": "prod", "sql": "select :x from t", "binds": {"x": MARKER}}
 NEEDED = "fakedb[fakeplat]"
+PLANNED: list[Params] = []  # the params the fake loader's plan hook got
+
+
+@dataclass(frozen=True, kw_only=True)
+class LoadParams(Params):
+    tables: list[str] = field(metadata={"help": "Tables to load."})
+    limit: int = field(default=10, metadata={"help": "Rows per table."})
+    token: str = field(default="", metadata={"help": "A token (never shown).", "secret": True})
+
+
+class Load(Handler):
+    """Load tables (a fake plugin the CLI explains)."""
+
+    name = "fakeload.load"
+    module = "fakeload"
+    params_cls = LoadParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        PLANNED.append(params)
+        planner.defer("artifacts.register", type="fakeload", name="loaded")
+
+    def on_handle(self, request: Request) -> Outcome:
+        raise AssertionError("explain never runs the call")
+
+
+LOAD = ModuleSpec("fakeload", ModuleConfig, (Load,), artifact_types=("fakeload",))
 
 
 def tenant():
@@ -331,6 +360,95 @@ def test_explain_completes_operation_names(capsys):
     assert main(["_complete", "runtimes", "explain", ""]) == 0
     offered = capsys.readouterr().out.split()
     assert {"runtimes.list", "storage.show"} <= set(offered) and "@last" not in offered
+
+
+@pytest.fixture(name="cli")
+def cli_fixture(monkeypatch, capsys):
+    """cli(*argv) -> (exit code, stdout, stderr): the real CLI in tenant acme, with the fake
+    loader plugin registered."""
+    from debox import modules
+
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, LOAD))
+    PLANNED.clear()
+    assert main(["tenant", "create", "acme"]) == 0
+    capsys.readouterr()
+
+    def run(*argv: str) -> tuple[int, str, str]:
+        code = main(["--tenant", "acme", *argv])
+        out, err = capsys.readouterr()
+        return code, out, err
+
+    return run
+
+
+def home_holds(marker: str) -> list[str]:
+    """The files under DEBOX_HOME whose bytes hold `marker`."""
+    home = debox_home()
+    return [
+        str(f.relative_to(home))
+        for f in home.rglob("*")
+        if f.is_file() and marker.encode() in f.read_bytes()
+    ]
+
+
+def test_explain_in_the_cli_takes_the_operations_own_flags(cli):
+    # the spec's form: OPERATION, then its own flags, parsed by its own parser (typed values,
+    # a list as a repeated flag); --json after them is still the global flag
+    argv = ["fakeload.load", "--tables", "a", "--tables", "b", "--limit", "5"]
+    code, out, err = cli("runtimes", "explain", *argv, "--token", MARKER, "--json")
+    assert code == 0, err
+    got = json.loads(out)["report"]
+    assert (got["operation"], got["writes"]) == ("fakeload.load", ["artifacts.register"])
+    (planned,) = PLANNED
+    assert (planned.tables, planned.limit, planned.token) == (["a", "b"], 5, MARKER)
+    assert MARKER not in out + err and home_holds(MARKER) == []  # explain's params: redacted
+    # its words in a shell need no quotes: the same line runs in bash, cmd.exe and PowerShell
+    code, out, err = cli("runtimes", "explain", "fakeload.load", "--tables", "a")
+    assert code == 0 and "writes: artifacts.register" in out, err
+
+
+def test_explain_in_the_cli_refuses_a_bad_flag_as_the_operation_would(cli):
+    code, out, _ = cli(
+        "runtimes", "explain", "fakeload.load", "--tables", "a", "--limt", MARKER, "--json"
+    )
+    (e,) = json.loads(out)["errors"]
+    assert code != 0 and e["code"] == "INVALID_PARAMS"
+    assert "LoadParams" in e["message"] and "`limt`" in e["message"]
+    assert "Did you mean `limit`?" in e["hint"]
+    code, out, _ = cli("runtimes", "explain", "fakeload.load", "--limit", "x", "--json")
+    (e,) = json.loads(out)["errors"]
+    assert e["code"] == "INVALID_PARAMS" and "`limit`: expected int" in e["message"]
+    assert "missing required parameter `tables`" in e["message"]
+    code, out, _ = cli("runtimes", "explain", "fakeload.load", "--tables", "a", MARKER, "--json")
+    (e,) = json.loads(out)["errors"]
+    assert e["code"] == "INVALID_PARAMS" and "--help" in e["hint"]
+    assert MARKER not in out and home_holds(MARKER) == [] and PLANNED == []
+
+
+def test_explain_in_the_cli_takes_its_params_as_json_too(cli):
+    params = json.dumps({"tables": ["a"], "limit": 2})
+    code, out, err = cli("runtimes", "explain", "fakeload.load", "--params", params, "--json")
+    assert code == 0, err
+    assert json.loads(out)["report"]["writes"] == ["artifacts.register"]
+    assert (PLANNED[0].tables, PLANNED[0].limit) == (["a"], 2)
+    both = ["--params", params, "fakeload.load", "--tables", "b", "--json"]
+    code, out, _ = cli("runtimes", "explain", *both)
+    (e,) = json.loads(out)["errors"]
+    assert e["code"] == "INVALID_ARGS" and "--params" in e["message"]
+
+
+def test_explain_in_the_cli_gives_the_operations_own_help_and_completion(cli, capsys):
+    with pytest.raises(SystemExit) as done:
+        main(["runtimes", "explain", "fakeload.load", "--help"])
+    assert done.value.code == 0
+    out = capsys.readouterr().out
+    assert "debox runtimes explain fakeload.load" in out
+    assert "--tables" in out and "Tables to load." in out
+    with pytest.raises(SystemExit):
+        main(["runtimes", "explain", "--help"])
+    assert "OPERATION's own flags" in capsys.readouterr().out
+    assert main(["_complete", "runtimes", "explain", "fakeload.load", "--ta"]) == 0
+    assert capsys.readouterr().out.split() == ["--tables"]
 
 
 def test_every_runtimes_operation_has_a_whole_sentence_of_help():

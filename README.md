@@ -385,7 +385,7 @@ uv run debox runtimes remove dev            # into the tenant's trash; debox sto
 uv run debox runtimes gc --dry-run          # what gc would remove, each with why and its size
 uv run debox runtimes gc
 uv run debox runtimes doctor                # what is wrong with them, each with the command that fixes it
-uv run debox runtimes explain runtimes.list # what a call would do, without running it
+uv run debox runtimes explain runtimes.install dev --package requests  # what it would do
 ```
 
 - `list`'s `size` is the runtime's folder, its venv included, as `storage.show --size` measures
@@ -463,15 +463,24 @@ uv run debox runtimes explain runtimes.list # what a call would do, without runn
   quotes (`python_version >= "3.12"`) gets single quotes instead, which bash and zsh take but
   cmd.exe and PowerShell 5.1 do not: there, write the marker's quotes as single quotes and put
   the package in double quotes (`--package "idna; python_version >= '3.12'"`).
-- `explain OPERATION --params JSON` plans a call as the executor would and works out the
+- `explain OPERATION [--param value ...]` plans a call as the executor would and works out the
   runtime it would use by the same rules, without taking a step: nothing is made, installed,
   rebuilt or locked, no secret is fetched and no write is granted. It names the features, the
   runtime, what it would install (or where it would stop: `would` starts with `stop:`, and the
   warning is the error the call would give, with its fix), the `auto-*` runtime an
   `ENV_CONFLICT` would make instead (`on_conflict`), and the profiles, scopes and operations
   the call would be allowed. Names only, never values: the params are kept out of its result
-  and of the run history. For the echo test plugin's `echo.register --params '{"name": "x"}'`
-  on a new tenant:
+  and of the run history. The words after OPERATION are its own flags, as its own command
+  takes them (`debox runtimes explain OPERATION --help` lists them), so the line needs no
+  quotes and runs the same in bash, cmd.exe and PowerShell; a bad or misspelled flag is the
+  operation's own `INVALID_PARAMS`, with the close name. `--params JSON` is the fallback (one
+  JSON value, quoted as your shell needs); Python passes a dict:
+  `runtimes.explain(operation, params={"name": "x"})`. For the echo test plugin on a new
+  tenant (made with echo registered: the CLI does not load plugins yet):
+
+  ```sh
+  uv run debox runtimes explain echo.register --name x
+  ```
 
   ```text
   operation: echo.register

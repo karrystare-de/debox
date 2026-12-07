@@ -25,7 +25,9 @@ GLOBAL_FLAG_NAMES = ("json", "tenant", "environment", "help", "version")
 @dataclass(frozen=True, kw_only=True)
 class Params:
     """Frozen base for operation params. Field metadata keys: help, secret, complete,
-    internal (child dispatch only), positional."""
+    internal (child dispatch only), positional, params_of (the field holds the params of the
+    operation another field names: the CLI parses the words after it with that operation's
+    own parser)."""
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class FieldInfo:
     secret: bool
     complete: str | None
     positional: bool = False
+    params_of: str | None = None
 
 
 def _required(f: dataclasses.Field) -> bool:
@@ -67,6 +70,7 @@ def describe(cls: type[Params]) -> list[FieldInfo]:
                 secret=bool(f.metadata.get("secret")),
                 complete=f.metadata.get("complete"),
                 positional=bool(f.metadata.get("positional")),
+                params_of=f.metadata.get("params_of"),
             )
         )
     return out

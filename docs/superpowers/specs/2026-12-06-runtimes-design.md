@@ -1147,11 +1147,20 @@ test):
   warning (its hint is the fix) on a successful explain. `on_conflict` names the `auto-*`
   runtime an `ENV_CONFLICT` in `default` would make, only when `default` would install. What
   it says can change before the call runs (the note says so).
-- **Names, never values.** The CLI takes the operation's params as one JSON value
-  (`--params '{"name": "x"}'`), not the operation's own flags as the table said
-  (`[--param value ...]`): explain's params class cannot take another operation's flags, and a
-  notebook passes the same dict. `params` is a secret field, so run history keeps it
-  redacted; the history keys are `operation` and `runs_in` (not `runtime`, which would put
+- **The CLI takes the operation's own flags** (`debox runtimes explain echo.register --name
+  x`), as the table says. Explain's `params` field carries the field metadata `params_of`
+  (`"operation"`), the one thing `debox.cli` reads for it: the words after OPERATION go to
+  OPERATION's own generated parser (`_add_field` over its params class), so they take its
+  flags, its types (a list as a repeated flag) and its help (`debox runtimes explain
+  OPERATION --help`); the global flags among them stay global. The CLI types them as the call
+  would (`parse(..., from_cli=True)`), so a bad or misspelled flag is OPERATION's own
+  `INVALID_PARAMS`, with the close name (`--limt`: "Did you mean `--limit`?"), and a stray
+  word is refused by its count, never its value. A required param it lacks is asked for in a
+  terminal. Plain words need no quotes, so one line runs in bash, cmd.exe and PowerShell 5.1.
+  `--params JSON` stays the fallback (as Task 14 kept JSON next to the portable forms), before
+  or after OPERATION but not with its flags (`INVALID_ARGS`). The Python API takes the dict:
+  `runtimes.explain(operation, params={...})`. Completion offers OPERATION's flags after it.
+- **Names, never values.** `params` is a secret field, so run history keeps it redacted; the history keys are `operation` and `runs_in` (not `runtime`, which would put
   explains among `runtimes show`'s recent runs). Scopes are the values of the grants' params
   that complete as `scope`; `reads` are the answered and would-be-answered operations,
   `children` and `writes` the rest. The answers' reports (a profile's settings) never reach
@@ -1215,7 +1224,7 @@ Operations:
 | `runtimes.list` | S0 | name, features, status, size (`storage.show --size`: human, and bytes in `--json`), last used |
 | `runtimes.show NAME` | S0 | `runtime.toml`, installed packages and versions, recent runs (the last 10 whose history records `runtime=NAME`, through `runs.list --where`) |
 | `runtimes.plugins` | S0 | the processor catalog: plugins and kits, their features, one-line help |
-| `runtimes.explain OPERATION [--params JSON]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
+| `runtimes.explain OPERATION [--param value ...]` | S0 | plans a call without running it. Shows the features, the runtime it would use, what it would install, and the profile, scope and operation names it would be allowed. Never values. |
 | `runtimes.create NAME [--features ...] [--expires-after DAYS]` | S1 | a new runtime, made by hand |
 | `runtimes.install NAME [FEATURES...] [--kit KIT ...] [--package PKG ...] [--expires-after DAYS]` | S1 | e.g. `debox runtimes install default db[oracle] dataset --kit fixedwidth`; `--expires-after` sets the expiry (`0`: none) |
 | `runtimes.uninstall NAME [FEATURES...] [--kit ...] [--package ...]` | S1 | |
