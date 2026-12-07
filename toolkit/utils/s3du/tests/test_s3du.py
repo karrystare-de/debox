@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from s3_fixtures import ENV, put, s3  # noqa: F401 - s3 is a fixture
+from s3_fixtures import ENV, next_clock_tick, put, s3  # noqa: F401 - s3 is a fixture
 from tool_harness import load_util, run_util
 
 du = load_util("s3du")
@@ -50,6 +50,7 @@ def test_versions_and_delete_markers(capsys, s3):  # noqa: F811
     s3.put_bucket_versioning(Bucket="kept", VersioningConfiguration={"Status": "Enabled"})
     put(s3, "kept", {"a.bin": 10})
     put(s3, "kept", {"a.bin": 20})
+    next_clock_tick()  # the delete marker must be newer than both versions
     s3.delete_object(Bucket="kept", Key="a.bin")
     _, plain, _ = usage(capsys, "kept")
     assert plain["result"]["targets"][0]["objects"] == 0
