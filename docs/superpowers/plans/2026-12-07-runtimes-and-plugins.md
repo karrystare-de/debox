@@ -1074,7 +1074,10 @@ store-wheel gc). The decisions are in the spec, "Settled when it was built (Task
 Its review's fix round 1 added: the row marked `broken` (`REMOVING`) before the trash, a store
 wheel's grace period (`fetched_at` in `store.toml`, `keep_days` from `keep_unused_days`), gc's
 re-check before it drains, `check`/`test` reading the row under their lock, `--where
-KEY=true|false`, and the shared `runtimes/common.py` and `storage/envgc.py`.
+KEY=true|false`, and the shared `runtimes/common.py` and `storage/envgc.py`. Fix round 2: a
+row marked `REMOVING` is refused by calls, `check`, `test`, changes and `create`
+(`RUNTIME_BEING_REMOVED`), gc finishes it ("a remove that did not finish"), and the remove
+note's commands keep the runtime's expiry (`--expires-after`).
 *16b owes*: `runtimes.explain` (`test_explain_shows_names_never_values`), `runtimes.doctor`
 (`test_doctor_reports_with_fixes`, in `debox doctor`), the POSIX revisit of what a worker leaves
 running, `tests/e2e/test_runtime_e2e.py`, removing the CI `|| [ $? -eq 5 ]`,
