@@ -561,21 +561,21 @@ back). A project whose notebook is running is refused (`PROJECT_NOTEBOOK_RUNNING
 `--force`, which stops the notebook first. Without git, or in a repo debox did not make,
 anything there counts, so trashing needs `--force`.
 
-A scope can also be a **lake** (`storage create lake SCOPE [--alias A] [--classification C]`):
-a folder whose direct sub-folders are Delta tables, plus a `lake.toml` debox writes so the
-folder describes itself (alias, classification, purpose; rewritten when they change). A lake
-changes only through Datasets (`ds.write`, `ds.drop`): storage commands that would write into
-one (`mkdir`, `move` in or out, deleting or restoring a path, fetch/api/load outputs,
-`file.unpack`, a SQLite `scope:` path) fail with `LAKE_READ_ONLY`. Deleting or renaming the
-whole lake still works. `debox dataset drop sales.orders` moves a table to the storage trash
-(`debox dataset restore TRASH_ID` brings it back, while its lake still exists), and
-`debox lake doctor [--lake ALIAS]` reports
-anything that isn't a healthy table: stray files or folders (`STRAY_ENTRY`), unreadable tables
-(`BAD_TABLE`), bad names (`BAD_TABLE_NAME`) and a `lake.toml` out of step (`LAKE_TOML_DRIFT`). Each lake has an alias,
-its schema name in DuckDB, which defaults to the last segment of the scope name (`work/2026.q3`
-becomes `2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share
-one. Like projects, lakes hold plain folders only. Deleting the scope deletes its tables;
-nothing about them is kept anywhere else.
+A scope can also be a **lake** (`storage create SCOPE --kind lake [--alias A]
+[--classification C]`): a folder whose direct sub-folders are Delta tables, plus a `lake.toml`
+debox writes so the folder describes itself (alias, classification, purpose; rewritten when
+they change). A lake changes only through Datasets (`ds.write`, `ds.drop`): storage commands
+that would write into one (`mkdir`, `move` in or out, deleting or restoring a path,
+fetch/api/load outputs, `file.unpack`, a SQLite `scope:` path) fail with `LAKE_READ_ONLY`.
+Deleting or renaming the whole lake still works. `debox dataset drop sales.orders` moves a
+table to the storage trash (`debox dataset restore TRASH_ID` brings it back, while its lake
+still exists). A lake health check, `dataset.doctor`, is planned (Task 21 of the plan): it
+will report anything that isn't a healthy table, such as stray files or folders, unreadable
+tables, bad names and a `lake.toml` out of step. Each lake has an alias, its schema name in
+DuckDB, which defaults to the last segment of the scope name (`work/2026.q3` becomes
+`2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share one. Like
+projects, lakes hold plain folders only. Deleting the scope deletes its tables; nothing about
+them is kept anywhere else.
 
 **Lakes and datasets.** The dataset plugin writes and reads a lake's tables. A table is
 named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writing and
@@ -645,41 +645,12 @@ their contents are managed with the normal storage commands. If you already have
 with one of these names, debox asks you to rename yours rather than taking it over.
 
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
-as Arrow with exact types. `debox lake tables [--lake ALIAS]` lists every table with its rows,
-size and Delta version; `lake describe sales.orders` shows its columns and recent commits;
-`lake read sales.orders [--version N] [--limit 20]` prints its first rows; `lake history
-sales.orders` lists its commits with the debox run that wrote each. Writing happens from
-Python (`debox.run("lake.write", {"table": "sales.orders", "mode": "append"}, value=table)`):
-appending data with other columns is refused (`SCHEMA_MISMATCH`; `mode="overwrite"` replaces
-the table, columns included, and older versions stay readable), and data read from a
-stricter lake can't be written into a less strict one without `allow_classification`.
-Arrow data stays in the process: run history records names, versions and counts only.
-
-`debox lake profile sales.orders [--version N]` summarizes every column (DuckDB `SUMMARIZE`);
-`debox lake check sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'` (or
-`--rules-file rules.toml`, `[[rules]]` tables) runs the same rules as `dataset check`
-(plus `row_count`, `columns`, `expect`) over the table at `--version`, exits 5 when an
-error-level rule fails and warns (`RULE_WARNING`) for failed `level = "warn"` rules; a
-`relationship` rule's `to` is another lake table (`crm.customer`). From Python,
-`ds.profile("sales.orders")` and `ds.check("sales.orders", rules)` return one row per column or rule
-(failed rules are rows, not exceptions).
-
-`debox lake sql "SELECT * FROM sales.orders o JOIN crm.customer c USING (id)"` queries every
-lake table at once: each lake is a DuckDB schema named by its alias. One DuckDB connection
-lives for the whole session (a notebook keeps it across cells) and is opened only by the
-first query. Queries are read-only; with `--scratch` (or `scratch=True` from Python) they may
-create and change tables in the scratch database, `files/duckdb/debox.duckdb`, which persists
-across sessions (`SELECT * FROM scratch.t`). Only one session at a time can write scratch
-(`SCRATCH_BUSY` otherwise); a plain query reads it only for that call. Scratch queries may
-create, insert, update, delete, alter and drop tables, nothing else: DuckDB itself cannot
-read or write files outside the scratch folder or load extensions. Every result carries the
-strictest classification of any lake (and the scratch database) the session can reach, and
-the scratch scope's own classification rises to match before a scratch query runs. A table
-that can't be read is skipped with a `BAD_TABLE` warning. Errors are stored in run history, so
-only errors about the SQL itself (syntax, unknown names) keep DuckDB's message; an error raised
-by the data (a failed cast, a duplicate key) keeps only its type, since DuckDB quotes the
-values. Scratch queries may not change the lake views themselves (`LAKE_VIEWS_CHANGED`). A session sees other
-sessions' new commits after `lake refresh`.
+as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today.
+Planned in the plan's Phase 6, and not built yet: SQL over every lake table at once
+(`dataset.fetch_*(sql=...)`, each lake a DuckDB schema named by its alias, one read-only
+`SELECT`; Task 19), `dataset.profile`, `dataset.check` and `dataset.reconcile` (Task 20), and
+notes, contracts and `dataset.doctor` (Task 21). The design,
+`docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
 notebook for one tenant, with the folder you start it from as the debox home: run it from your
