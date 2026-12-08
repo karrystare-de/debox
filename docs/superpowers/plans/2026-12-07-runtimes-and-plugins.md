@@ -1432,7 +1432,7 @@ The tests:
   lake folder's known names into core`, `Check lake.toml drift in storage's doctor`, `Tag a
   lake table's artifact with its lake id`, `Add the dataset doctor and inspect_tables` and
   `Document the dataset doctor`.
-- [ ] Step 6: Open **PR 6b**, as two: PR 6b1 holds Task 20 (built as 20a, 20b and 20c), PR
+- [x] Step 6: Open **PR 6b**, as two: PR 6b1 holds Task 20 (built as 20a, 20b and 20c), PR
   6b2 Task 21 (21a and 21b).
 
 ---
