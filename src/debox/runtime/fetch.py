@@ -9,7 +9,9 @@ from it. No module writes its own cursor.
   (`SourceCursor`) stays where the call runs and keeps its place between batches; main asks
   for each next batch through `Dispatcher.next_batch`.
 - `<module>.fetch_all` returns every row up to `max_rows`. At the cap the call is PARTIAL
-  with TRUNCATED, and the source is cancelled.
+  with TRUNCATED, and the source is cancelled. With `to=alias.table` it returns no table: it
+  writes every row to that lake table through a `dataset.write` child, in the runtime, as a
+  `pyarrow.RecordBatchReader` that reads the source as the write goes.
 
 Closing the generator `batches` returned is how a verb cancels the source, so `batches` must
 release what it opened in a `finally`. pyarrow is imported where it is used: main's CLI
@@ -22,7 +24,7 @@ import dataclasses
 import inspect
 import logging
 from abc import abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -40,6 +42,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("debox.fetch")
 
 WriteMode = Literal["append", "overwrite", "merge"]
+# a read-only question to main: `planner.ask` while planning, the ticket's answer in a runtime
+Ask = Callable[..., Mapping[str, Any]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -100,6 +104,24 @@ class BatchReader:
             parts.append(batch)
             wanted -= batch.num_rows
         return pa.Table.from_batches(parts, schema=self.schema)
+
+    def stream(self) -> pa.RecordBatchReader:
+        """The rest of the source as a `pyarrow.RecordBatchReader` that reads it batch by
+        batch as it is read. The first batch is read now, for the schema; a failure while
+        reading reaches whoever reads the stream, as it was raised. `close` still closes the
+        source."""
+        import pyarrow as pa
+
+        first = self._next()
+
+        def rest() -> Iterator[pa.RecordBatch]:
+            batch = first
+            while batch is not None:
+                yield batch
+                batch = self._next()
+            self.done = True
+
+        return pa.RecordBatchReader.from_batches(self.schema, rest())
 
     def _next(self) -> pa.RecordBatch | None:
         if self._rest is not None:
@@ -207,6 +229,16 @@ class FetchHandler(Handler):
         profile's), set on what fetch_one and fetch_all return (`Outcome.classification`) and
         on a cursor's run. An open cursor's batches carry no level: main gets it when the
         cursor closes. Asked once the first rows are read. None: the source names none."""
+        return None
+
+    @classmethod
+    def planned_classification(cls, params: Params, ask: Ask) -> Classification | None:
+        """Optional: the level of the rows, known before any is read, from main's answers.
+        `fetch_all(to=)` passes it to its `dataset.write` child, whose grant names it, so it
+        is asked twice: while planning (`ask` is `planner.ask`) and in the runtime (`ask` is
+        answered from the ticket). Make the same calls both times, and agree with
+        `source_classification`. None: the source names none (the write takes the rows as
+        internal, as a value from the top level)."""
         return None
 
     @classmethod
@@ -339,17 +371,18 @@ class FetchMany(_Verb):
 
 class FetchAll(_Verb):
     op = "fetch_all"
-    head = "Fetch every row as one table, up to `max_rows`."
+    head = "Fetch every row as one table, up to `max_rows`; or write them all to a lake table."
 
     @classmethod
     def own_fields(cls) -> list[tuple[str, Any, Any]]:
-        def meta(default: Any, text: str) -> Any:
-            return field(default=default, metadata={"help": text})
+        def meta(default: Any, text: str, **more: Any) -> Any:
+            return field(default=default, metadata={"help": text, **more})
 
-        cap = "Stop after this many rows (default: the module's max_rows)."
+        cap = "Stop after this many rows (default: the module's max_rows). Not with `to`."
+        to = "Write every row to this lake table (alias.table) instead of returning them."
         return [
             ("max_rows", int | None, meta(None, cap)),
-            ("to", str | None, meta(None, "Write the rows to this lake table instead.")),
+            ("to", str | None, meta(None, to, complete="lake_table")),
             ("mode", WriteMode, meta("append", "How `to` is written (merge: by `keys`).")),
             ("keys", tuple[str, ...], meta((), "The key columns of a merge into `to`.")),
             _allow(),
@@ -365,19 +398,22 @@ class FetchAll(_Verb):
                 "`mode` and `keys` say how `to` is written, and no `to` is given",
                 "Leave out mode and keys to get the table, or pass to=<lake table>.",
             )
-        planner.fetch_targets(params)
+        if params.to is not None and params.max_rows is not None:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                "`max_rows` caps the table fetch_all returns, and `to` writes every row",
+                "Leave out max_rows to write every row to the lake table, or read the first "
+                f"rows with {cls.module}.fetch_many and write those with dataset.write.",
+            )
         super().plan(params, planner)
+        if params.to is not None:
+            level = cls.planned_classification(params, planner.ask)
+            planner.fetch_targets(params, classification=level)
 
     def on_handle(self, request: Request) -> Outcome:
-        if request.params.to is not None:  # never return the rows it was told to write
-            raise DeboxError(
-                ErrorCategory.UNSUPPORTED,
-                "NEEDS_DATASET",
-                f"{self.name} cannot write its rows to a lake table (`to`) yet",
-                "Call fetch_all without `to` (and `mode`, `keys`) to get the table, then write "
-                "it with dataset.write(table=..., value=table); or read it in batches with "
-                "fetch_many.",
-            )
+        if request.params.to is not None:
+            return self._write(request.params)
         cap = request.params.max_rows or self._config().max_rows
         reader = self._open(request.params)
         try:
@@ -399,6 +435,39 @@ class FetchAll(_Verb):
             "with to=..., or pass a larger max_rows.",
         )
         return self._outcome(request.params, table, [truncated, *warnings], Status.PARTIAL)
+
+    def _write(self, params: Any) -> Outcome:
+        """Every row to the lake table `to`, through the `dataset.write` child the plan
+        granted (the same params: the level comes from the same answers). No table is
+        returned: the call reports the source and the write."""
+
+        def ask(operation: str, **kw: Any) -> Mapping[str, Any]:
+            return self.context.dispatch(operation, **kw).report
+
+        level = type(self).planned_classification(params, ask)
+        reader = self._open(params)
+        try:
+            written = self.context.dispatch(
+                "dataset.write",
+                value=reader.stream(),
+                table=params.to,
+                mode=params.mode,
+                keys=params.keys,
+                allow_classification=params.allow_classification,
+                classification=level,
+            )
+        except DeboxError as exc:
+            return self._failed(exc, reader)
+        except BaseException:
+            self._abort(reader)
+            raise
+        problem = reader.close()
+        return Outcome(
+            report={**self.source_report(), "written": dict(written.report)},
+            warnings=(*written.warnings, *((problem,) if problem else ())),
+            metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
+            classification=level,
+        )
 
 
 def _verb(source: type[FetchHandler], verb: type[_Verb]) -> type[Handler]:

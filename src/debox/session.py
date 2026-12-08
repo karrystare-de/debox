@@ -252,14 +252,15 @@ class Session:
         """Run an operation; raise OperationError (code, message, hint) if it fails.
 
         A report comes back as `Item` or `Rows`. A fetch returns its value instead: a
-        `pyarrow.Table`, or for `fetch_many` a `Cursor` holding the first batch."""
+        `pyarrow.Table`, or for `fetch_many` a `Cursor` holding the first batch. A fetch
+        that wrote its rows (`fetch_all(to=...)`) has no value: its report comes back."""
         result = checked(self.dispatch(operation, value, **params), stacklevel=3)
         info = self._ops.get(operation)
         if info is None or not info.returns_value:
             return wrap(result)
         if info.opens_cursor:
             return Cursor(self.dispatcher, result, owner=self)  # it keeps the session alive
-        return result.value
+        return wrap(result) if result.value is None else result.value
 
     def _shortcuts(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         info = self._ops.get(operation)

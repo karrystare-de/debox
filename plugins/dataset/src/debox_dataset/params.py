@@ -48,3 +48,10 @@ class WriteParams(Params):
         default=None,
         metadata={"help": "Write rows up to this level into a lake whose level is lower."},
     )
+    classification: Classification | None = field(
+        default=None,
+        metadata={
+            "help": "The rows' level, from their producer (default: internal).",
+            "internal": True,  # set by the calling operation (fetch_all's to=), never a person
+        },
+    )

@@ -14,7 +14,7 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 
 | Operation | Runs in | Tier | Help |
 |---|---|---|---|
-| `dataset.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`. |
+| `dataset.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`; or write them all to a lake table. |
 | `dataset.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `dataset.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
 | `dataset.history` | runtime | S0 | List a lake table's versions, newest first: when, the operation, rows added, the run. |

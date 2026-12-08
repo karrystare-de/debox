@@ -620,7 +620,8 @@ def test_params_are_typed_and_the_write_value_is_described():
     d.register(debox_dataset.MODULE)
     write_params = d.handler_for("dataset.write").params_cls
     names = [f.name for f in dataclasses.fields(write_params)]
-    assert names == ["table", "mode", "keys", "dry_run", "allow_classification"]
+    assert names == ["table", "mode", "keys", "dry_run", "allow_classification", "classification"]
+    assert dataclasses.fields(write_params)[-1].metadata["internal"] is True  # callers only
     assert d.handler_for("dataset.write").takes_value is True
     assert "RecordBatchReader" in d.handler_for("dataset.write").__doc__
 
@@ -661,3 +662,69 @@ def test_a_child_write_that_is_a_dry_run_plans_no_register():
         assert explain(s, "feeder.feed", table="sales.fed", dry_run=True)["writes"] == []
         assert ok(s.dispatch("feeder.feed", table="sales.fed", check=True)).report["dry_run"]
         assert lake_table_artifacts(s) == [] and not (lake_folder(s) / "fed").exists()
+
+
+def test_classification_blocked():
+    """fetch_all(to=) tells its dataset.write child the source's level: confidential rows
+    never land in an internal lake unless the call allows it."""
+    with inline_session(modules=(debox_dataset.MODULE,)) as s:
+        for scope in ("work/conf", "work/internal"):
+            ok(s.dispatch("storage.create", scope=scope, kind="lake"))
+        ok(s.dispatch("storage.mark", scope="work/conf", classification="confidential"))
+        ok(write(s, "conf.t", orders(3)))
+        refused = s.dispatch("dataset.fetch_all", table="conf.t", to="internal.t")
+        e = error(refused)
+        assert (e.code, e.category) == ("CLASSIFICATION_BLOCKED", ErrorCategory.PERMISSION)
+        assert "--allow-classification confidential" in e.hint
+        assert refused.value is None and lake_table_artifacts(s) == ["conf.t"]
+        assert error(s.dispatch("dataset.show", table="internal.t")).code == "TABLE_NOT_FOUND"
+
+        res = ok(
+            s.dispatch(
+                "dataset.fetch_all",
+                table="conf.t",
+                to="internal.t",
+                allow_classification="confidential",
+            )
+        )
+        assert res.classification == "confidential" and res.value is None
+        written = res.report["written"]
+        assert (written["table"], written["rows"], written["created"]) == ("internal.t", 3, True)
+        assert written["classification_override"] == {
+            "value": "confidential",
+            "scope": "internal",
+            "allowed": "confidential",
+        }
+        assert lake_table_artifacts(s) == ["conf.t", "internal.t"]
+        back = ok(read(s, "internal.t"))
+        assert back.value.equals(orders(3)) and back.classification == "internal"
+        # rows from an internal lake into the confidential one need nothing
+        assert ok(s.dispatch("dataset.fetch_all", table="internal.t", to="conf.t")).ok
+        # the rows' level is the calling operation's to give, never a person's
+        e = error(write(s, "internal.t", orders(), classification="public"))
+        assert e.code == "INVALID_PARAMS" and "internal" in e.message
+
+
+def test_fetch_all_to_writes_a_table_read_in_many_batches():
+    small = DatasetConfig(fetch_size=3, write_batch_rows=2)
+    with inline_session(modules=(debox_dataset.MODULE,), dataset=small) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.raw", orders(7)))
+        ok(write(s, "sales.raw", orders(1)))
+        res = ok(s.dispatch("dataset.fetch_all", table="sales.raw@0", to="sales.copy"))
+        assert res.report["table"] == "sales.raw" and res.report["version"] == 0  # the source
+        assert own(res.report["written"]) == {
+            "table": "sales.copy",
+            "version": 0,
+            "rows": 7,
+            "mode": "append",
+            "created": True,
+            "dry_run": False,
+        }
+        # read as it is written, 3 rows at a time, and cut to 2: 2 + 1, 2 + 1, 1
+        assert (res.metrics["rows"], res.metrics["batches"]) == (7, 5)
+        copy = ok(read(s, "sales.copy")).value
+        assert sorted(copy.column("id").to_pylist()) == list(range(7))
+        assert copy.schema.equals(orders(0).schema)
+        again = ok(s.dispatch("dataset.fetch_all", table="sales.raw", to="sales.copy"))
+        assert (again.report["written"]["version"], again.metrics["rows"]) == (1, 8)

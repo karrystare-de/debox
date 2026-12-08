@@ -23,8 +23,8 @@ if TYPE_CHECKING:
 
     from debox.runtime import Planner
 
-# A value's level is its producer's. None reaches a write yet (Task 18b brings it), so every
-# value is internal, as at the top level.
+# A value's level is its producer's: an operation that writes its rows says so (fetch_all's
+# to= passes `classification`); a value from the top level is internal.
 VALUE_LEVEL: Classification = "internal"
 
 
@@ -60,7 +60,9 @@ class Write(_Dataset):
     pyarrow.RecordBatchReader from an operation running in the same runtime (a value sent to
     a runtime travels as a file, which a reader cannot). Each write makes a new version and
     keeps the old ones readable (alias.table@N). `dry_run=True` checks the table and the
-    columns and counts the rows, and writes nothing.
+    columns and counts the rows, and writes nothing. Rows above the lake's level are refused
+    unless `allow_classification` allows them. From the CLI, write with a fetch:
+    `debox dataset fetch-all sales.raw --to sales.orders`.
     """
 
     name = "dataset.write"
@@ -87,8 +89,9 @@ class Write(_Dataset):
         created = refs.artifact_id(ask, ref) is None
         delta = _delta()
         data = delta.arrow_value(request.value)
+        level = p.classification or VALUE_LEVEL
         override = check_classification(
-            VALUE_LEVEL, found.level, p.allow_classification, scope=found.scope
+            level, found.level, p.allow_classification, scope=found.scope
         )
         batch_rows = self.context.config.write_batch_rows
         if p.dry_run:
@@ -227,6 +230,10 @@ class Rows(FetchHandler):
 
     def source_classification(self, params: TableParams) -> Classification | None:
         return self._levels.get(params.table)  # the lake's effective level
+
+    @classmethod
+    def planned_classification(cls, params: TableParams, ask: refs.Ask) -> Classification:
+        return _find(ask, refs.parse_table(params.table)).level  # the questions plan() asks
 
 
 HANDLERS = (Write, Show, History, *Rows.verbs())

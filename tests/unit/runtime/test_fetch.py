@@ -271,18 +271,74 @@ def test_fetch_verbs_need_a_fetch_config():
             assert "FetchConfig" in e.hint
 
 
-def test_fetch_all_to_is_refused_at_run_time_until_it_writes(s):
-    """The plan reaches the real dataset.write, and a fetch_all with `to` still refuses to
-    run: it never returns the rows it was told to write, and writes nothing yet."""
+def lake_tables(s) -> list[str]:
+    found = s.dispatch("artifacts.find", type="lake_table").raise_for_error()
+    return sorted(a["name"] for a in found.report["artifacts"])
+
+
+def test_fetch_all_to_writes_the_rows_to_the_lake_table(s):
+    """`to` writes every row through the dataset.write child, as the source gives them, and
+    returns no table: the call reports the source and the write."""
     assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
-    res = s.dispatch("echo.fetch_all", n=3, to="sales.orders")
+    res = s.dispatch("echo.fetch_all", n=7, batch=2, to="sales.orders")
+    assert res.status is Status.SUCCESS, res.errors
+    assert res.value is None  # written, not returned
+    report = dict(res.report)
+    (effect,) = report.pop("effects")  # main applied the new table's register after the call
+    assert (effect["type"], effect["name"]) == ("lake_table", "sales.orders")
+    assert report == {
+        "opened": 1,
+        "closed": 1,
+        "yielded": 4,
+        "written": {
+            "table": "sales.orders",
+            "version": 0,
+            "rows": 7,
+            "mode": "append",
+            "created": True,
+            "dry_run": False,
+        },
+    }
+    assert res.metrics["rows"] == 7
+    assert lake_tables(s) == ["sales.orders"]
+    back = s.dispatch("dataset.fetch_all", table="sales.orders").raise_for_error().value
+    assert sorted(ids(back)) == list(range(7))
+    children = [c["operation"].strip() for c in run_of(s, res.run_id)["children"]]
+    assert "dataset.write" in children  # the write is a child run of the fetch
+
+    again = s.dispatch("echo.fetch_all", n=2, to="sales.orders", mode="overwrite")
+    assert again.status is Status.SUCCESS, again.errors
+    assert (again.report["written"]["version"], again.report["written"]["created"]) == (1, False)
+    assert s.dispatch("dataset.show", table="sales.orders").report["rows"] == 2
+    # from Python, a fetch that writes returns its report: there is no table to return
+    done = s.echo.fetch_all(n=4, to="sales.orders")
+    assert done["written"]["rows"] == 4 and done["written"]["version"] == 2
+
+
+def test_fetch_all_to_fails_with_the_source_and_writes_nothing(s):
+    assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
+    res = s.dispatch("echo.fetch_all", n=6, batch=2, fault="fail", fault_at=1, to="sales.t")
     assert res.status is Status.FAILED
     (e,) = res.errors
-    assert e.code == "NEEDS_DATASET" and "dataset.write" in e.hint and "fetch_many" in e.hint
-    assert res.value is None  # the rows are never returned instead of written
-    assert "opened" not in res.report  # the source was never opened
-    # the planned write never ran, so its deferred register was never applied
-    assert s.dispatch("artifacts.find", type="lake_table").report["artifacts"] == []
+    assert e.code == "ECHO_SOURCE_FAILED" and res.value is None
+    assert res.report["closed"] == 1  # the source was closed on the way out
+    assert lake_tables(s) == []
+    shown = s.dispatch("dataset.show", table="sales.t")
+    assert shown.errors[0].code == "TABLE_NOT_FOUND"  # no version was committed
+
+
+def test_fetch_all_to_writes_every_row_so_it_takes_no_max_rows(s):
+    assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
+    res = s.dispatch("echo.fetch_all", n=3, max_rows=2, to="sales.orders")
+    assert res.status is Status.FAILED
+    (e,) = res.errors
+    assert e.code == "INVALID_PARAMS" and "max_rows" in e.message and "fetch_many" in e.hint
+    assert "opened" not in res.report  # refused while planning
+    capped = inline_session("t2", modules=(debox_echo.MODULE,), echo=FetchConfig(max_rows=2))
+    with capped:  # the module's own max_rows caps returned tables, never a write
+        assert capped.dispatch("storage.create", scope="work/sales", kind="lake").ok
+        res = capped.dispatch("echo.fetch_all", n=5, to="sales.orders")
+        assert res.status is Status.SUCCESS and res.report["written"]["rows"] == 5
 
 
 def test_opens_cursor_is_a_handler_class_variable():

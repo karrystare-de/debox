@@ -416,7 +416,8 @@ def _planned(request: Request) -> Planned:
 
 
 class LakeTarget(Protocol):
-    """What `Planner.fetch_targets` reads: fetch_all's `to`, `mode` and `keys`."""
+    """What `Planner.fetch_targets` reads: fetch_all's `to`, `mode`, `keys` and
+    `allow_classification`."""
 
     @property
     def to(self) -> str | None: ...
@@ -427,10 +428,16 @@ class LakeTarget(Protocol):
     @property
     def keys(self) -> tuple[str, ...]: ...
 
+    @property
+    def allow_classification(self) -> Classification | None: ...
 
-def plan_fetch_targets(planner: Planner, params: LakeTarget) -> None:
-    """A fetch with `to=` lets the runtime run `dataset.write`, whose own plan checks the
-    table; refused when the dataset plugin is not registered."""
+
+def plan_fetch_targets(
+    planner: Planner, params: LakeTarget, *, classification: Classification | None = None
+) -> None:
+    """A fetch with `to=` lets the runtime run `dataset.write` with the rows' level
+    (`classification`, None for internal), whose own plan checks the table; refused when
+    the dataset plugin is not registered."""
     if params.to is None:
         return
     if not any(o.name == "dataset.write" for o in planner.context.dispatcher.operations()):
@@ -441,7 +448,14 @@ def plan_fetch_targets(planner: Planner, params: LakeTarget) -> None:
             "Main gets the dataset plugin with its `main` extra (uv sync --extra main); or "
             "call fetch_all without `to` (and `mode`, `keys`) to get the table.",
         )
-    planner.child("dataset.write", table=params.to, mode=params.mode, keys=params.keys)
+    planner.child(
+        "dataset.write",
+        table=params.to,
+        mode=params.mode,
+        keys=params.keys,
+        allow_classification=params.allow_classification,
+        classification=classification,
+    )
 
 
 def check_folder(folder: str, what: str) -> None:

@@ -369,9 +369,12 @@ class Planner:
             self._state.deferred.append(grant)
         return ids
 
-    def fetch_targets(self, params: LakeTarget) -> None:
-        """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child."""
-        plan_fetch_targets(self, params)
+    def fetch_targets(
+        self, params: LakeTarget, *, classification: Classification | None = None
+    ) -> None:
+        """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child, told
+        the rows' level (`classification`; None: internal)."""
+        plan_fetch_targets(self, params, classification=classification)
 
     def download_targets(
         self,
