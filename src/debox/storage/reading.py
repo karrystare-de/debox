@@ -659,10 +659,11 @@ def _check_copy(
 
 
 def _shown(path: Path) -> str:
-    """`path` with the home folder as `~`: where a file is, without the user's name."""
+    """`path` with the home folder as `~`: where a file is, without the user's name. Said
+    once the copy is in place, so a home folder that can't be found must not fail the call."""
     try:
         return str(Path("~") / path.relative_to(Path.home()))
-    except ValueError:
+    except (ValueError, RuntimeError):  # outside the home folder, or no home folder known
         return str(path)
 
 

@@ -607,6 +607,25 @@ def test_move_original_delete_fails_partial(d, tmp_path, monkeypatch):
     assert _tree(folder) == {"y": b"2"} and _tree(files() / "proj/f") == {"x": b"1", "y": b"2"}
 
 
+def test_original_kept_without_a_home_folder(d, tmp_path, monkeypatch):
+    from debox.contracts import Status
+    from debox.storage import reading
+
+    def no_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    def in_use(path):
+        raise PermissionError(errno.EACCES, "in use")
+
+    _across_disks(monkeypatch)
+    monkeypatch.setattr(reading, "_delete_original", in_use)
+    monkeypatch.setattr(Path, "home", staticmethod(no_home))
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move")
+    assert res.status is Status.PARTIAL and str(src) in res.errors[0].hint
+
+
 def test_result_is_regular_file_not_link(d, tmp_path, monkeypatch):
     import os
 

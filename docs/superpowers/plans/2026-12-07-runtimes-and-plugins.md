@@ -1485,12 +1485,13 @@ Test: `tests/unit/storage/test_copy_in.py`, `tests/unit/core/test_sizes.py`,
     `test_large_copy_not_asked_without_tty`, `test_confirm_skips_the_prompt`,
     `test_dry_run_never_prompts`, `test_progress_on_stderr_for_big_copies`, `test_if_exists`,
     the CLI's `copy-in` renamed-flag case and `tests/unit/core/test_sizes.py`; plus
-    `test_move_folder_needs_a_free_destination` and
-    `test_move_without_permission_keeps_original`.
-- [x] Steps 2–5: Fail, implement, pass, commit, as five commits: `Move the size helpers into
-  core`, `Name copy_in's flags like the other storage writes`, `Let copy_in move a file from
-  outside`, `Ask before a large copy, with dry run and progress` and `Document copy_in's
-  move, prompt and dry run`.
+    `test_move_folder_needs_a_free_destination`,
+    `test_move_without_permission_keeps_original` and
+    `test_original_kept_without_a_home_folder`.
+- [x] Steps 2–5: Fail, implement, pass, commit: `Move the size helpers into core`, `Name
+  copy_in's flags like the other storage writes`, `Let copy_in move a file from outside`, `Ask
+  before a large copy, with dry run and progress` and `Document copy_in's move, prompt and dry
+  run`, then the self-review's fix (`test_original_kept_without_a_home_folder`).
 
 ### Task 23: The files plugin: reading files into Arrow
 

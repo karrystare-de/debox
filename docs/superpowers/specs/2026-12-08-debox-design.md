@@ -472,7 +472,9 @@ debox code a module or plugin may import.
   (the scope segment rule, `SEGMENT`, `is_reserved`), `debox.core.locks` (`try_lock`,
   `wait_for`, `LockFolder`, `remove`), `debox.core.paths.path_too_long` and
   `debox.core.shell.quoted`. Their rules are in "Settled when it was built (Task 14)", "(Task
-  15a)" and "(Task 16b)".
+  15a)" and "(Task 16b)". `debox.core.sizes` (Task 22): `human_size` and `Progress`, a long
+  copy's throttled progress lines on a terminal's stderr (see "Settled when it was built (Task
+  22)").
 
 ### `debox.contracts`
 
@@ -2227,7 +2229,7 @@ mode="copy", confirm=False, dry_run=False)`.
   and change time compared with those from before the copy, and a folder's listing with the
   one copied (`SOURCE_CHANGED`, CONFLICT). Either removes the copy and leaves the original
   untouched. Only then does the copy go into place and the original go, file by file, then its
-  emptied folders. A single file's report has its `sha256`.
+  emptied folders. A file moved this way reports its `sha256`.
 - **An original that can't go** makes the call PARTIAL, through storage's `PARTIAL` report
   marker (popped into the result's errors, as `WARNINGS` is into its warnings), with
   `ORIGINAL_KEPT` (CONFLICT): the message says how many of a folder's files stayed, the hint
