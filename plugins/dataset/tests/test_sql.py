@@ -480,6 +480,68 @@ def test_the_connection_closes_on_every_path(lakes, monkeypatch):
         assert len(opened) == n and opened[-1].closed, n
 
 
+def test_the_connection_closes_when_the_reader_does_not(lakes, monkeypatch):
+    """One close failing does not skip the other: the connection closes even when the Arrow
+    reader's close raises."""
+    import duckdb as real
+
+    from debox_dataset.types.duckdb import engine
+
+    opened: list[Con] = []
+
+    class Reader:
+        def __init__(self, reader) -> None:
+            self.reader = reader
+
+        def __getattr__(self, name: str):
+            return getattr(self.reader, name)
+
+        def __iter__(self):
+            return iter(self.reader)
+
+        def close(self) -> None:
+            self.reader.close()
+            raise RuntimeError("the reader would not close")
+
+    class Relation:
+        def __init__(self, relation) -> None:
+            self.relation = relation
+
+        def to_arrow_reader(self, size: int) -> Reader:
+            return Reader(self.relation.to_arrow_reader(size))
+
+    class Con:
+        def __init__(self, con) -> None:
+            self.con, self.closed = con, False
+
+        def __getattr__(self, name: str):
+            return getattr(self.con, name)
+
+        def sql(self, query: str) -> Relation:
+            return Relation(self.con.sql(query))
+
+        def close(self) -> None:
+            self.closed = True
+            self.con.close()
+
+    class Driver:
+        def __getattr__(self, name: str):
+            return getattr(real, name)
+
+        def connect(self, *args, **kwargs) -> Con:
+            opened.append(Con(real.connect(*args, **kwargs)))
+            return opened[-1]
+
+    monkeypatch.setattr(engine, "duckdb", Driver)
+    many = "SELECT * FROM range(100000) t(i)"
+    one = lakes.dispatch("dataset.fetch_one", sql=many)  # closes the source after its row
+    assert opened[-1].closed
+    assert one.value.num_rows == 1 and "SOURCE_NOT_CLOSED" in [w.code for w in one.warnings]
+    every = sql(lakes, "SELECT * FROM range(3) t(i)")  # the reader closes once it is read
+    assert opened[-1].closed and len(opened) == 2
+    assert "the reader would not close" not in every.to_json()
+
+
 def test_without_duckdb_the_call_says_how_to_install_it(lakes, monkeypatch):
     import sys
 

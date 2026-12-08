@@ -96,9 +96,11 @@ class Query:
                 raise _query_error(db, exc, views) from None
             yield from _rows(db, reader)
         finally:
-            if reader is not None:
-                reader.close()
-            con.close()
+            try:
+                if reader is not None:
+                    reader.close()
+            finally:  # a reader that will not close must not keep the connection open
+                con.close()
 
     def _views(self, con: Any) -> list[TableRef]:
         """Each readable table as a view "<alias>"."<table>". A table that cannot be read is
