@@ -3,13 +3,19 @@ allowed everywhere, lakes and module scopes included; links are never followed o
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import fnmatch
+import hashlib
 import os
 import re
+import stat
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from debox.contracts import Issue
 from debox.core.ages import parse_age
 from debox.core.classification import strictest
 from debox.core.errors import DeboxError, ErrorCategory
@@ -34,6 +40,7 @@ from debox.storage.scopes import (
     resolve,
     root_of,
     scope_level,
+    sha256_of,
     write_atomic,
 )
 
@@ -204,6 +211,15 @@ def _where(
     return place.area, place.rest
 
 
+def _not_a_file(source: str) -> DeboxError:
+    return _err(
+        ErrorCategory.INVALID_INPUT,
+        "NOT_A_FILE",
+        f"{source} is not a regular file or folder (a pipe or device?)",
+        "Copy a regular file or a folder.",
+    )
+
+
 def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[Path, str, str]:
     """The source path, the level of its data and its area (`files` or `outside`): a scope's
     level (`scope:path`, or a path into this tenant's files/) with every child scope it
@@ -228,12 +244,7 @@ def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[
             "(e.g. raw:2026/a.csv).",
         )
     if not path.is_dir() and not path.is_file():
-        raise _err(
-            ErrorCategory.INVALID_INPUT,
-            "NOT_A_FILE",
-            f"{source} is not a regular file or folder (a pipe or device?)",
-            "Copy a regular file or a folder.",
-        )
+        raise _not_a_file(source)
     if name is None:
         return path, "internal", "outside"
     reached = [deepest_scope(cat, name)] + [
@@ -419,6 +430,267 @@ def _without_existing(
     return [(s, r) for s, r in pairs if r not in there], kept
 
 
+class _Copier:
+    """Copies files within a byte budget, counting what is read (files may grow meanwhile);
+    for a move it also hashes what it reads, so the copy can be checked against it."""
+
+    def __init__(self, source: str, max_bytes: int, *, hashing: bool) -> None:
+        self.source, self.max_bytes, self.left = source, max_bytes, max_bytes
+        self.digests: dict[Path, str] = {}
+        self.hashing = hashing
+
+    @property
+    def copied(self) -> int:
+        return self.max_bytes - self.left
+
+    def __call__(self, s: Path, tmp: Path) -> None:
+        digest = hashlib.sha256() if self.hashing else None
+        with open(s, "rb") as fi, open(tmp, "wb") as fo:
+            while chunk := fi.read(1 << 20):
+                self.left -= len(chunk)
+                if self.left < 0:
+                    raise _too_large(self.source, None, self.max_bytes)
+                if digest is not None:
+                    digest.update(chunk)
+                fo.write(chunk)
+        if digest is not None:
+            self.digests[s] = digest.hexdigest()
+
+
+def _copy_folder(
+    tenant: TenantContext,
+    root: Path,
+    pairs: list[tuple[Path, Path]],
+    dest: Path,
+    exists: bool,
+    copier: _Copier,
+    check: Callable[[Path], None],
+) -> None:
+    """Stage every file in a private folder, `check` the staged copy, then put it in place
+    (one rename for a new folder, a merge with rollback into an existing one)."""
+    made = _mkdirs(root, dest.parent)
+    work = _work_dir(tenant, dest.parent)
+    staged, backup = work / "s", work / "b"
+    lock = try_lock(work / "lock")  # held while the copy runs: gc leaves the folder
+    keep = False
+    try:
+        staged.mkdir(mode=0o700)
+        _stage(pairs, staged, copier, lambda: copier.copied)
+        check(staged)
+        _merge_or_rename(root, staged, dest, [r for _, r in pairs], backup, exists)
+    except DeboxError as exc:
+        keep = exc.code == "COPY_ROLLBACK_INCOMPLETE"  # the backup holds originals
+        raise
+    finally:
+        if lock:
+            lock.close()
+        remove_tree(staged)  # gc clears what stays (copy_leftovers)
+        if not keep:
+            remove_tree(work)
+        if not dest.exists():
+            _undo_dirs(made)
+
+
+# -- move: a rename on one disk, else a copy that is checked before the original goes ---------
+
+MOVE_BUSY_HINT = (
+    "Close the program using it, or copy instead (the default mode): debox storage copy-in "
+    "SCOPE SOURCE."
+)
+
+
+def _rename(src: Path, dest: Path) -> None:
+    """The move's rename (a seam: tests make it fail as it does across disks)."""
+    os.replace(src, dest)
+
+
+def _delete_original(path: Path) -> None:
+    """Delete one file of a moved original (a seam: tests make it fail)."""
+    os.unlink(path)
+
+
+def _check_move(row: dict[str, Any], src: Path, source: str, area: str, if_exists: str) -> None:
+    """A move takes only an outside source (a scope's files leave through the trash), never
+    into a temp scope (discarded with its call), and a folder only to a free name."""
+    if area != "outside":
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "MOVE_NEEDS_OUTSIDE_SOURCE",
+            f"{source} is inside debox; only a file or folder from outside can be moved in",
+            "Inside debox, copy then trash: debox storage copy-in SCOPE SRC_SCOPE:PATH, then "
+            "debox storage trash SRC_SCOPE PATH.",
+        )
+    if row["kind"] == "temp":
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "MOVE_INTO_TEMP",
+            f"{row['name']} is a temp scope: what is moved into it would go with its call",
+            "A temp scope is discarded with its call; move into a project or user scope.",
+        )
+    if src.is_dir() and if_exists != "fail":
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"a folder is moved only to a free name, not with if_exists={if_exists}",
+            "Move into a new folder with --path, or copy (the default mode) to merge or skip.",
+        )
+
+
+def _links_in(source: str) -> DeboxError:
+    return _err(
+        ErrorCategory.INVALID_INPUT,
+        "MOVE_SOURCE_HAS_LINKS",
+        f"{source} is a link, or a folder holding one; a link is never moved into a scope",
+        "Copy it instead (the default mode): debox storage copy-in SCOPE SOURCE; links are "
+        "copied as the files they point at, or skipped.",
+    )
+
+
+def _alone(path: Path) -> bool:
+    """Whether a rename may take `path`: no other name shares a file's bytes (a hard link),
+    and on POSIX it is ours (another user's file keeps its owner, and its edits, when
+    renamed). Only a copy separates those."""
+    st = os.lstat(path)
+    shared = not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1
+    return not shared and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
+
+
+def _move_listing(src: Path, source: str) -> tuple[list[tuple[Path, Path]], bool]:
+    """Every file a move takes (the file, its path relative to `src`), nothing skipped, and
+    whether a rename may take them all. A link or junction anywhere, and a pipe or device,
+    is refused before anything is moved."""
+    if src.is_symlink() or src.is_junction():
+        raise _links_in(source)
+    if not src.is_dir():
+        return [(src, Path(src.name))], _alone(src)
+    pairs: list[tuple[Path, Path]] = []
+    alone, todo = _alone(src), [src]
+    while todo:
+        with os.scandir(todo.pop()) as entries:
+            for entry in entries:
+                p = Path(entry.path)
+                if entry.is_symlink() or entry.is_junction():
+                    raise _links_in(source)
+                if entry.is_dir(follow_symlinks=False):
+                    todo.append(p)
+                elif entry.is_file(follow_symlinks=False):
+                    pairs.append((p, p.relative_to(src)))
+                else:
+                    raise _not_a_file(str(p))
+                alone = alone and _alone(p)
+    return sorted(pairs), alone
+
+
+def _no_group_write(path: Path) -> None:
+    """Clear the group and other write bits a POSIX rename keeps, on `path` and everything
+    under it, so only the owner edits what is now in a scope. Windows keeps the ACL."""
+    if os.name != "posix":
+        return
+    for p in [path, *(path.rglob("*") if path.is_dir() else ())]:
+        st = os.lstat(p)
+        if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o022:
+            os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o022)
+
+
+def _renamed(root: Path, src: Path, dest: Path) -> bool:
+    """Move `src` to `dest` by a rename: True when done, False across disks (EXDEV), where
+    only a copy can move it. A file another program holds open is RESOURCE_BUSY, with no
+    copy to fall back to: its delete would fail too."""
+    made = _mkdirs(root, dest.parent)
+    try:
+        _rename(src, dest)
+    except OSError as exc:
+        _undo_dirs(made)
+        if exc.errno == errno.EXDEV:
+            return False
+        if busy := busy_error(exc, src.name, MOVE_BUSY_HINT):
+            raise busy from exc
+        if isinstance(exc, PermissionError):  # a read-only folder, or another user's
+            raise _err(
+                ErrorCategory.PERMISSION,
+                "MOVE_NOT_PERMITTED",
+                f"{src.name} can't be taken out of its folder: no permission to change it",
+                "Copy it instead (the default mode): debox storage copy-in SCOPE SOURCE; or "
+                "move it as a user who may change that folder.",
+            ) from exc
+        raise
+    _no_group_write(dest)
+    return True
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    """A file's size and change time, None once it is gone."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def _changed(label: str) -> DeboxError:
+    return _err(
+        ErrorCategory.CONFLICT,
+        "SOURCE_CHANGED",
+        f"{label} changed while it was copied, so the copy was removed",
+        "Something wrote to the file while it was copied; move it again when it is finished.",
+    )
+
+
+def _check_copy(
+    copy: Path, digest: str, original: Path, stamp: tuple[int, int] | None, label: str
+) -> None:
+    """Before an original goes: its copy, read again, holds the bytes read from it, and the
+    original is as it was before the copy began (size and change time)."""
+    if sha256_of(copy) != digest:
+        raise _err(
+            ErrorCategory.INTERNAL,
+            "MOVE_VERIFY_FAILED",
+            f"the copy of {label} does not match what was read from it, so it was removed",
+            "The original is untouched; try again, or copy instead (the default mode).",
+        )
+    if _stamp(original) != stamp:
+        raise _changed(label)
+
+
+def _shown(path: Path) -> str:
+    """`path` with the home folder as `~`: where a file is, without the user's name."""
+    try:
+        return str(Path("~") / path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
+def _delete_moved(
+    src: Path, pairs: list[tuple[Path, Path]], source: str, where: str
+) -> Issue | None:
+    """Delete a moved original once its checked copy is in place: every file, then the
+    emptied folders. What can't go stays as it is (never chmod-ed): ORIGINAL_KEPT."""
+    left = 0
+    for s, _ in pairs:
+        try:
+            _delete_original(s)
+        except OSError:
+            left += 1
+    if src.is_dir():
+        for d, _, _ in os.walk(src, topdown=False):
+            with contextlib.suppress(OSError):
+                os.rmdir(d)
+    if not (src.exists() or src.is_symlink()):
+        return None
+    what = (
+        (f"{left} of its {len(pairs)} files" if left else "its emptied folders")
+        if src.is_dir()
+        else "the original"
+    )
+    return Issue(
+        "ORIGINAL_KEPT",
+        f"{source} is copied in, but {what} could not be deleted (in use, or read-only)",
+        f"The original is still at {_shown(src)}. The copy in {where} is complete and "
+        "verified; delete the original yourself once it is free.",
+        ErrorCategory.CONFLICT,
+    )
+
+
 def copy_in(
     cat: Cat,
     tenant: TenantContext,
@@ -431,12 +703,22 @@ def copy_in(
     caller: str | None,
     max_bytes: int,
     if_exists: str = "fail",
-) -> dict[str, Any]:
+    mode: str = "copy",
+) -> tuple[dict[str, Any], Issue | None]:
+    """Copy `source` into `scope` at `path`, or move it (`mode="move"`): a rename on one
+    disk, else a copy whose hash is checked before the original is deleted. Returns the
+    report, and ORIGINAL_KEPT when a moved original could not be deleted."""
     src, level, area = _source(cat, tenant, files, source)
+    move = mode == "move"
+    renamable = False
+    if move:
+        _check_move(get(cat, scope), src, source, area, if_exists)
+        pairs, renamable = _move_listing(src, source)
     rel = path or src.name
     dest, name = gate(cat, tenant, files, scope, rel, caller, temp_ok=True)
     root = root_of(tenant, files, get(cat, scope))  # a temp scope's folder is under temp/
-    if dest == folder(root, scope):
+    base = folder(root, scope)
+    if dest == base:
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
@@ -447,57 +729,23 @@ def copy_in(
     exists = dest.exists() or dest.is_symlink()
     if exists:
         _check_existing(dest, src, f"{rel} already exists in {scope}", if_exists)
-    pairs, skipped = _pairs(src)
+    skipped = 0
+    if not move:
+        pairs, skipped = _pairs(src)
     cache: dict = {}
     for s, _ in pairs:  # each file's real path, by identity, not only the folder's
         _where(tenant, s, str(s), area, cache)
     kept: list[str] = []  # files in the scope that `skip` left as they were
     if exists and if_exists == "skip":
-        pairs, kept = _without_existing(pairs, src, dest, folder(root, scope))
-    total = _total(pairs)
-    if total > max_bytes:
-        raise _too_large(source, total, max_bytes)
-    budget = [max_bytes]
-
-    def copy(s: Path, tmp: Path) -> None:  # counts what is read: files may grow meanwhile
-        with open(s, "rb") as fi, open(tmp, "wb") as fo:
-            while chunk := fi.read(1 << 20):
-                budget[0] -= len(chunk)
-                if budget[0] < 0:
-                    raise _too_large(source, None, max_bytes)
-                fo.write(chunk)
-
-    if not src.is_dir():
-        if pairs:  # else `skip` keeps the file there
-            write_atomic(root, dest, if_exists, lambda tmp: copy(src, tmp))
-    elif pairs or not exists:  # else `skip` keeps every file there
-        made = _mkdirs(root, dest.parent)
-        work = _work_dir(tenant, dest.parent)
-        staged, backup = work / "s", work / "b"
-        lock = try_lock(work / "lock")  # held while the copy runs: gc leaves the folder
-        keep = False
-        try:
-            staged.mkdir(mode=0o700)
-            _stage(pairs, staged, copy, lambda: max_bytes - budget[0])
-            _merge_or_rename(root, staged, dest, [r for _, r in pairs], backup, exists)
-        except DeboxError as exc:
-            keep = exc.code == "COPY_ROLLBACK_INCOMPLETE"  # the backup holds originals
-            raise
-        finally:
-            if lock:
-                lock.close()
-            remove_tree(staged)  # gc clears what stays (copy_leftovers)
-            if not keep:
-                remove_tree(work)
-            if not dest.exists():
-                _undo_dirs(made)
+        pairs, kept = _without_existing(pairs, src, dest, base)
     report: dict[str, Any] = {
         "from": source,
         "to": str(dest),
-        "path": dest.relative_to(folder(root, scope)).as_posix(),
+        "path": dest.relative_to(base).as_posix(),
         "files": len(pairs),
-        "bytes": max_bytes - budget[0],
+        "bytes": _total(pairs),
         "classification": level,
+        "mode": mode,
     }
     if kept:
         report["skipped"] = kept
@@ -505,4 +753,39 @@ def copy_in(
         report["skipped_links"] = skipped
     if override:
         report["classification_override"] = override
-    return report
+    if exists and if_exists == "skip" and not pairs:
+        return report, None  # every file is there already, and stays
+    if move and renamable and _renamed(root, src, dest):
+        return report, None
+    if report["bytes"] > max_bytes:
+        raise _too_large(source, report["bytes"], max_bytes)
+    copier = _Copier(source, max_bytes, hashing=move)
+    stamps = {s: _stamp(s) for s, _ in pairs} if move else {}
+    if not src.is_dir():
+
+        def write(tmp: Path) -> None:
+            copier(src, tmp)
+            if move:
+                _check_copy(tmp, copier.digests[src], src, stamps[src], source)
+
+        write_atomic(root, dest, if_exists, write)
+    else:
+
+        def check(staged: Path) -> None:
+            if not move:
+                return
+            for s, r in pairs:
+                _check_copy(staged / r, copier.digests[s], s, stamps[s], str(s))
+            if [r for _, r in _move_listing(src, source)[0]] != [r for _, r in pairs]:
+                raise _changed(source)  # a file came or went meanwhile
+
+        _copy_folder(tenant, root, pairs, dest, exists, copier, check)
+    report["bytes"] = copier.copied
+    if not move:
+        return report, None
+    if not src.is_dir():
+        report["sha256"] = copier.digests[src]
+    kept_issue = _delete_moved(src, pairs, source, f"{scope}:{report['path']}")
+    if kept_issue is not None:
+        report["original_kept"] = _shown(src)
+    return report, kept_issue

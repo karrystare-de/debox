@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import sys
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from debox.storage.configs import StorageConfig
 from debox.tenants import service
 
 POSIX = pytest.mark.skipif(sys.platform == "win32", reason="symlinks")
+POSIX_MODES = pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
 
 
 def test_outside_file_into_project(d, tmp_path):
@@ -478,3 +480,357 @@ def test_rollback_hint_names_the_destination_root(d, tmp_path, monkeypatch):
     )
     monkeypatch.setattr(os, "replace", real)
     assert f"{dest} " in e.hint and str(dest / "sub") not in e.hint
+
+
+# -- move (Task 22) ---------------------------------------------------------------------------
+
+
+def _drop(tmp_path, name: str = "a.csv", data: bytes = b"a,b\n1,2\n") -> Path:
+    """A file in an outside drop folder."""
+    src = tmp_path / "drop" / name
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(data)
+    return src
+
+
+def _across_disks(monkeypatch) -> list:
+    """Make the move's rename fail as it does across disks (EXDEV); returns its calls."""
+    from debox.storage import reading
+
+    calls = []
+
+    def refuse(a, b):
+        calls.append((a, b))
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(reading, "_rename", refuse)
+    return calls
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _no_temp_files(scope: str = "proj") -> bool:
+    return not [p for p in (files() / scope).rglob("*") if p.name.endswith(".tmp")]
+
+
+def test_move_same_disk_is_rename(d, tmp_path):
+    src = _drop(tmp_path)
+    ino = src.stat().st_ino
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"))
+    dest = files() / "proj/a.csv"
+    assert not src.exists() and dest.read_bytes() == b"a,b\n1,2\n"
+    assert dest.stat().st_ino == ino  # the same file, renamed, not a copy
+    assert (rep["mode"], rep["files"], rep["bytes"], rep["path"]) == ("move", 1, 8, "a.csv")
+    folder = tmp_path / "drop" / "f"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    (folder / "sub/y").write_bytes(b"22")
+    ino = (folder / "sub/y").stat().st_ino
+    args = {"scope": "proj", "source": str(folder), "path": "in/f", "mode": "move"}
+    rep = ok(d.dispatch("storage.copy_in", **args))
+    assert not folder.exists() and _tree(files() / "proj/in/f") == {"x": b"1", "sub/y": b"22"}
+    assert (files() / "proj/in/f/sub/y").stat().st_ino == ino
+    assert (rep["files"], rep["bytes"]) == (2, 3)
+
+
+def test_move_across_disks_verifies_then_deletes(d, tmp_path, monkeypatch):
+    import hashlib
+
+    from debox.storage import reading
+
+    calls = _across_disks(monkeypatch)
+    hashed = []
+    real = reading.sha256_of
+    monkeypatch.setattr(reading, "sha256_of", lambda p: hashed.append(Path(p)) or real(p))
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"))
+    assert calls and not src.exists()
+    assert (files() / "proj/a.csv").read_bytes() == b"a,b\n1,2\n"
+    assert rep["sha256"] == hashlib.sha256(b"a,b\n1,2\n").hexdigest()
+    assert hashed and all(p.parent == files() / "proj" for p in hashed)  # the copy is checked
+    assert _no_temp_files()
+    folder = tmp_path / "drop" / "f"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    (folder / "sub/y").write_bytes(b"22")
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"))
+    assert not folder.exists() and _tree(files() / "proj/f") == {"x": b"1", "sub/y": b"22"}
+    assert (rep["files"], rep["bytes"]) == (2, 3) and len(hashed) == 3
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
+
+
+def test_move_original_delete_fails_partial(d, tmp_path, monkeypatch):
+    import os
+
+    from debox.contracts import Status
+    from debox.storage import reading
+
+    monkeypatch.setenv("HOME", str(tmp_path))  # the hint shortens the home folder to ~
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    _across_disks(monkeypatch)
+    refused = []
+
+    def in_use(path):
+        refused.append(Path(path).name)
+        raise PermissionError(errno.EACCES, "in use")
+
+    monkeypatch.setattr(reading, "_delete_original", in_use)
+    src = _drop(tmp_path)
+    mode = src.stat().st_mode
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move")
+    assert res.status is Status.PARTIAL and res.ok and refused == ["a.csv"]
+    (e,) = res.errors
+    assert (e.code, e.category.value) == ("ORIGINAL_KEPT", "CONFLICT")
+    assert os.path.join("~", "drop", "a.csv") in e.hint and str(tmp_path) not in e.hint
+    assert "proj:a.csv is complete and verified" in e.hint
+    assert src.read_bytes() == b"a,b\n1,2\n" and src.stat().st_mode == mode  # untouched
+    assert (files() / "proj/a.csv").read_bytes() == b"a,b\n1,2\n"
+    assert res.report["original_kept"] == os.path.join("~", "drop", "a.csv")
+    # a folder: what can go goes, what can't stays, and the issue says how much
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir()
+    (folder / "x").write_bytes(b"1")
+    (folder / "y").write_bytes(b"2")
+    real = os.unlink
+    monkeypatch.setattr(
+        reading, "_delete_original", lambda p: in_use(p) if Path(p).name == "y" else real(p)
+    )
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move")
+    assert res.status is Status.PARTIAL and res.errors[0].code == "ORIGINAL_KEPT"
+    assert "1 of its 2 files" in res.errors[0].message
+    assert _tree(folder) == {"y": b"2"} and _tree(files() / "proj/f") == {"x": b"1", "y": b"2"}
+
+
+def test_result_is_regular_file_not_link(d, tmp_path, monkeypatch):
+    import os
+
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), path="copied.csv"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), path="moved.csv", mode="move"))
+    src = _drop(tmp_path)
+    _across_disks(monkeypatch)
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), path="far.csv", mode="move"))
+    for name in ("copied.csv", "moved.csv", "far.csv"):
+        dest = files() / "proj" / name
+        st = os.lstat(dest)
+        assert not dest.is_symlink() and dest.is_file() and st.st_nlink == 1, name
+        assert dest.read_bytes() == b"a,b\n1,2\n"
+
+
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError:  # Windows without the privilege (Developer Mode or admin)
+        pytest.skip("this OS refuses to make a symlink")
+
+
+def test_move_refuses_links(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    scaffold = sorted((files() / "proj").rglob("*"))
+    target = _drop(tmp_path, "real.csv")
+    link = tmp_path / "drop" / "link.csv"
+    _symlink(link, target)
+    e = err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(link), mode="move"),
+        "MOVE_SOURCE_HAS_LINKS",
+    )
+    assert "debox storage copy-in" in e.hint
+    folder = tmp_path / "drop" / "f"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    _symlink(folder / "sub" / "out.csv", target)
+    err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"),
+        "MOVE_SOURCE_HAS_LINKS",
+    )
+    assert link.is_symlink() and target.read_bytes() == b"a,b\n1,2\n"
+    assert (folder / "x").exists() and (folder / "sub/out.csv").is_symlink()
+    assert sorted((files() / "proj").rglob("*")) == scaffold  # nothing moved in
+    if sys.platform == "win32":  # a junction is a link too
+        import _winapi
+
+        junction = tmp_path / "drop" / "g"
+        junction.mkdir()
+        _winapi.CreateJunction(str(tmp_path / "drop" / "f"), str(junction / "j"))
+        err(
+            d.dispatch("storage.copy_in", scope="proj", source=str(junction), mode="move"),
+            "MOVE_SOURCE_HAS_LINKS",
+        )
+        assert (junction / "j").is_junction()
+
+
+def test_move_hard_linked_file_copies(d, tmp_path, monkeypatch):
+    import os
+
+    from debox.storage import reading
+
+    src = _drop(tmp_path)
+    other = tmp_path / "other.csv"
+    os.link(src, other)  # a second name for the same bytes (works on NTFS too)
+    renamed = []
+    real = reading._rename
+    monkeypatch.setattr(reading, "_rename", lambda a, b: renamed.append(a) or real(a, b))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"))
+    dest = files() / "proj/a.csv"
+    assert renamed == [] and not src.exists()
+    assert dest.stat().st_ino != other.stat().st_ino and os.lstat(dest).st_nlink == 1
+    other.write_bytes(b"edited")  # the other name's edits never reach the scope
+    assert dest.read_bytes() == b"a,b\n1,2\n"
+
+
+def test_move_needs_outside_source(d, tmp_path):
+    ok(d.dispatch("storage.create", scope="raw"))
+    ok(d.dispatch("storage.write_file", b"1", scope="raw", path="a.csv"))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    for source in ("raw:a.csv", str(files() / "raw/a.csv"), "raw:"):
+        e = err(
+            d.dispatch("storage.copy_in", scope="proj", source=source, mode="move"),
+            "MOVE_NEEDS_OUTSIDE_SOURCE",
+        )
+        assert "debox storage trash" in e.hint
+    assert (files() / "raw/a.csv").read_bytes() == b"1" and not (files() / "proj/a.csv").exists()
+
+
+def test_move_folder_needs_a_free_destination(d, tmp_path):
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    for if_exists in ("overwrite", "skip"):
+        args = {"source": str(folder), "mode": "move", "if_exists": if_exists}
+        e = err(d.dispatch("storage.copy_in", scope="proj", **args), "INVALID_PARAMS")
+        assert "--path" in e.hint
+    assert (folder / "x").exists() and not (files() / "proj/f").exists()
+
+
+def test_move_into_temp_refused(d, tmp_path):
+    from tests.unit.storage.storage_helpers import as_, fake_module
+
+    d.register(fake_module("runtimes"))
+    made = ok(as_(d, "runtimes", "storage.temp_create", purpose="x", session=d.session_id))
+    src = _drop(tmp_path)
+    args = {"scope": made["scope"], "source": str(src), "mode": "move"}
+    e = err(as_(d, "runtimes", "storage.copy_in", **args), "MOVE_INTO_TEMP")
+    assert "project or user scope" in e.hint
+    e = err(d.dispatch("storage.copy_in", **args), "MOVE_INTO_TEMP")
+    assert src.read_bytes() == b"a,b\n1,2\n" and list(Path(made["path"]).iterdir()) == []
+
+
+def test_move_hash_mismatch_keeps_original(d, tmp_path, monkeypatch):
+    from debox.storage import reading
+
+    _across_disks(monkeypatch)
+    real = reading.sha256_of
+
+    def corrupt(path):  # the staged copy goes bad before it is checked
+        Path(path).write_bytes(b"garbage")
+        return real(path)
+
+    monkeypatch.setattr(reading, "sha256_of", corrupt)
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    e = err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"),
+        "MOVE_VERIFY_FAILED",
+    )
+    assert e.category.value == "INTERNAL" and "untouched" in e.hint
+    assert src.read_bytes() == b"a,b\n1,2\n"
+    assert not (files() / "proj/a.csv").exists() and _no_temp_files()
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir()
+    (folder / "x").write_bytes(b"1")
+    err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"),
+        "MOVE_VERIFY_FAILED",
+    )
+    assert _tree(folder) == {"x": b"1"} and not (files() / "proj/f").exists()
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
+
+
+def test_move_source_changed_keeps_original(d, tmp_path, monkeypatch):
+    import os
+
+    from debox.storage import reading
+
+    _across_disks(monkeypatch)
+    src = _drop(tmp_path)
+    real = reading.sha256_of
+
+    def written_meanwhile(path):  # something writes to the original during the copy
+        with open(src, "ab") as fh:
+            fh.write(b"3,4\n")
+        st = src.stat()
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        return real(path)
+
+    monkeypatch.setattr(reading, "sha256_of", written_meanwhile)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    e = err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"),
+        "SOURCE_CHANGED",
+    )
+    assert e.category.value == "CONFLICT" and "move it again" in e.hint
+    assert src.read_bytes() == b"a,b\n1,2\n3,4\n"
+    assert not (files() / "proj/a.csv").exists() and _no_temp_files()
+
+
+def test_move_busy_source_is_resource_busy(d, tmp_path, monkeypatch):
+    from debox.storage import reading
+
+    def busy(a, b):
+        exc = PermissionError(errno.EACCES, "The process cannot access the file")
+        exc.winerror = 32  # what Windows says of a file another program holds open
+        raise exc
+
+    monkeypatch.setattr(reading, "_rename", busy)
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    e = err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"),
+        "RESOURCE_BUSY",
+    )
+    assert "copy instead" in e.hint
+    assert src.read_bytes() == b"a,b\n1,2\n" and not (files() / "proj/a.csv").exists()
+
+
+def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch):
+    from debox.storage import reading
+
+    def refused(a, b):  # POSIX: the drop folder is read-only, or another user's
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(reading, "_rename", refused)
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    e = err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"),
+        "MOVE_NOT_PERMITTED",
+    )
+    assert e.category.value == "PERMISSION" and "copy-in" in e.hint
+    assert src.read_bytes() == b"a,b\n1,2\n" and not (files() / "proj/a.csv").exists()
+
+
+@POSIX_MODES
+def test_move_clears_group_write_bits(d, tmp_path):
+    import os
+
+    src = _drop(tmp_path)
+    os.chmod(src, 0o666)
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir(mode=0o777)
+    os.chmod(folder, 0o777)
+    (folder / "x").write_bytes(b"1")
+    os.chmod(folder / "x", 0o664)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"))
+    for p in (files() / "proj/a.csv", files() / "proj/f", files() / "proj/f/x"):
+        assert os.stat(p).st_mode & 0o022 == 0, p
+    assert os.stat(files() / "proj/a.csv").st_mode & 0o777 == 0o644

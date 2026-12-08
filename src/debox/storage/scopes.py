@@ -692,14 +692,16 @@ def move_error(exc: OSError, label: str, other: str) -> DeboxError | None:
     return busy_error(exc, label)
 
 
-def busy_error(exc: BaseException, name: str) -> DeboxError | None:
-    """Windows refuses to replace or move a file another program holds open."""
+def busy_error(exc: BaseException, name: str, hint: str | None = None) -> DeboxError | None:
+    """Windows refuses to replace or move a file another program holds open; `hint` replaces
+    the default fix when the caller knows a better one."""
     if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in (5, 32):
         return _err(
             ErrorCategory.RESOURCE,
             "RESOURCE_BUSY",
             f"{name} is open in another program",
-            "Close the program using it and retry (Excel, an editor, a notebook, a DuckDB "
+            hint
+            or "Close the program using it and retry (Excel, an editor, a notebook, a DuckDB "
             "or Delta handle).",
         )
     return None

@@ -283,6 +283,13 @@ class CopyInParams(Params):
             "or skip (a folder's existing files are kept)."
         },
     )
+    mode: Literal["copy", "move"] = field(
+        default="copy",
+        metadata={
+            "help": "copy (the original stays), or move an outside file or folder: renamed "
+            "on the same disk, else copied, checked (SHA-256) and the original deleted."
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -316,9 +323,17 @@ class _Storage(Handler):
                 ResultStatus.FAILED, errors=(Issue.from_error(exc),), warnings=tuple(left)
             )
         warnings = tuple(report.pop(WARNINGS, ()))
+        partly = tuple(report.pop(PARTIAL, ()))
         value = report.pop(VALUE, None)
         touched = (report["artifact_id"],) if "artifact_id" in report else ()
-        return Outcome(report=report, warnings=warnings, artifacts=touched, value=value)
+        return Outcome(
+            ResultStatus.PARTIAL if partly else ResultStatus.SUCCESS,
+            report=report,
+            warnings=warnings,
+            errors=partly,
+            artifacts=touched,
+            value=value,
+        )
 
     # -- the artifact registry: a scope's artifact id is its scope id --------------------
 
@@ -938,14 +953,14 @@ class Search(_Storage):
 
 
 class CopyIn(_Storage):
-    """Copy a file or folder from another scope or from outside into a scope."""
+    """Copy (or move) a file or folder from another scope or from outside into a scope."""
 
     name = "storage.copy_in"
-    history_keys = ("files", "bytes", "classification")
+    history_keys = ("files", "bytes", "classification", "mode")
     params_cls = CopyInParams
 
     def run(self, cat, files, p, r):
-        return reading.copy_in(
+        report, kept = reading.copy_in(
             cat,
             self.context.tenant,
             files,
@@ -956,7 +971,11 @@ class CopyIn(_Storage):
             caller=r.caller,
             max_bytes=self.context.config.max_copy_bytes,
             if_exists=p.if_exists,
+            mode=p.mode,
         )
+        if kept is not None:  # the copy is in place, its original could not go
+            report[PARTIAL] = [kept]
+        return report
 
 
 class _Temp(_Storage):
@@ -1553,6 +1572,7 @@ def _invalid(message: str, hint: str) -> DeboxError:
 
 WARNINGS = "_warnings"  # popped from the report (or a failed run's error) into warnings
 VALUE = "_value"  # popped from the report into the result's in-process value (env_spawn)
+PARTIAL = "_partial"  # issues popped from the report into errors: the run is PARTIAL
 
 
 def _left_behind(ids: list[str]) -> Issue:
