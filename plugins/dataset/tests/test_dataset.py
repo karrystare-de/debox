@@ -63,6 +63,8 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
         "dataset.write",
         "dataset.show",
         "dataset.history",
+        "dataset.profile",
+        "dataset.check",
         "dataset.fetch_one",
         "dataset.fetch_many",
         "dataset.fetch_all",

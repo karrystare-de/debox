@@ -1,8 +1,9 @@
 """The dataset module's Python face: `s.dataset` and `debox.Datasets` (light: no driver).
 
-`s.dataset` is the generic facade (one method per operation, with its real signature) plus
-`s.dataset["alias.table"]`, the table's rows at its latest version (`"alias.table@3"`: at
-version 3), as `fetch_all(table=...)` returns them. `debox.Datasets()` is the same from a
+`s.dataset` is the generic facade (one method per operation, with its real signature; `profile`
+and `check` return their columns and verdicts as Rows) plus `s.dataset["alias.table"]`, the
+table's rows at its latest version (`"alias.table@3"`: at version 3), as `fetch_all(table=...)`
+returns them. `debox.Datasets()` is the same from a
 session of its own:
 
     ds = debox.Datasets()            # debox.session(): DEBOX_TENANT, or the only tenant
@@ -39,6 +40,46 @@ class DatasetFacade:
                 f"not {type(table).__name__}"
             )
         return self._facade.fetch_all(table=table)
+
+    def profile(self, *, table: str) -> Any:
+        """Profile a lake table: type, range, distinct count, nulls and quartiles per column.
+
+        Returns Rows, one per column; `rows.result.report` keeps `table` and `version`
+        (`table="sales.orders@3"` profiles version 3).
+
+        Parameters:
+            table: A lake table: alias.table (e.g. sales.orders)."""
+        got = self._facade.profile(table=table)
+        return self._facade.as_rows(got["columns"], got.result)
+
+    def check(
+        self,
+        *,
+        table: str,
+        rules: list[dict[str, Any]] | None = None,
+        rules_scope: str | None = None,
+        rules_file: str | None = None,
+    ) -> Any:
+        """Check a lake table against quality rules: Rows, one verdict per rule.
+
+        Pass `rules=[{"type": "not_null", "column": "id"}]`, or a TOML file of [[rules]]
+        tables as `rules_scope` and `rules_file`. Each verdict has `rule`, `passed`,
+        `violations` and up to `sample_rows` violating rows in `sample`; `rows.result.report`
+        keeps `table` and `version` (`table="sales.orders@3"` checks version 3).
+
+        A failed error-level rule raises OperationError (code RULE_FAILED); its
+        `.result.report["verdicts"]` holds every verdict. A failed warn-level rule is a
+        warning in `rows.result.warnings`.
+
+        Parameters:
+            table: A lake table: alias.table (e.g. sales.orders).
+            rules: The rules, a list of dicts. Not with rules_file.
+            rules_scope: The scope that holds the rules file (with rules_file).
+            rules_file: A TOML file inside rules_scope (e.g. rules/orders.toml)."""
+        got = self._facade.check(
+            table=table, rules=rules, rules_scope=rules_scope, rules_file=rules_file
+        )
+        return self._facade.as_rows(got["verdicts"], got.result)
 
     def __dir__(self) -> list[str]:
         return sorted(set(dir(self._facade)) | set(super().__dir__()))

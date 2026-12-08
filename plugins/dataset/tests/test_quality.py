@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-import pytest
-from plugins.dataset.tests.dataset_helpers import error, ok
+import datetime as dt
+import json
 
-from debox.core.errors import DeboxError
+import pyarrow as pa
+import pytest
+from plugins.dataset.tests.dataset_helpers import error, ok, orders, write
+
+import debox_dataset
+from debox.contracts import Status
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home
+from debox.dispatch import Planner
+from debox.testing import inline_session
+from debox_dataset import quality
 from debox_dataset.configs import DatasetConfig
+
+SENTINEL = "ROW-SENTINEL-5b1e"
+NOTE_TOML = '[[rules]]\ntype = "not_null"\ncolumn = "note"\n'
 
 RULES_TOML = """
 [[rules]]
@@ -115,3 +127,381 @@ def test_sample_rows_config_bounds():
         with pytest.raises(DeboxError) as e:
             DatasetConfig(sample_rows=bad)
         assert e.value.code == "INVALID_CONFIG" and "sample_rows" in e.value.hint
+
+
+# -- the table and the calls ---------------------------------------------------------------
+
+
+def people() -> pa.Table:
+    """ids 1, 2, 2 (a duplicate), notes a, null, c: every rule has something to find."""
+    return pa.table({"id": [1, 2, 2], "note": ["a", None, "c"]})
+
+
+@pytest.fixture
+def t(s):
+    """The session with sales.people written."""
+    ok(write(s, "sales.people", people()))
+    return s
+
+
+def check(s, table="sales.people", **params):
+    return s.dispatch("dataset.check", table=table, **params)
+
+
+def verdicts(res) -> list[dict]:
+    return [dict(v) for v in res.report["verdicts"]]
+
+
+@pytest.fixture
+def plan_only(monkeypatch):
+    """Call it to make reaching the runtime fail the call: a refusal seen after that came
+    from plan(), before any runtime ran."""
+
+    def ran(*args, **kwargs):
+        raise AssertionError("the call reached the runtime")
+
+    def forbid() -> None:
+        monkeypatch.setattr(quality.Check, "on_handle", ran)
+        monkeypatch.setattr(quality.Profile, "on_handle", ran)
+
+    return forbid
+
+
+# -- profile -------------------------------------------------------------------------------
+
+
+def test_profile_reports_every_column_json_safe(s):
+    ok(write(s, "sales.orders", orders()))  # a decimal and a UTC timestamp column
+    res = ok(s.dispatch("dataset.profile", table="sales.orders"))
+    assert res.report["table"] == "sales.orders" and res.report["version"] == 0
+    columns = [dict(c) for c in res.report["columns"]]
+    assert [c["column_name"] for c in columns] == ["id", "amt", "ts", "note"]
+    by_name = {c["column_name"]: c for c in columns}
+    assert by_name["amt"]["min"] == "1.50"  # a Decimal, as text
+    assert by_name["ts"]["min"].startswith("2026-12-06")  # a timestamp, as ISO text
+    assert by_name["amt"]["null_percentage"] is not None and by_name["id"]["count"] == 2
+    json.dumps(res.to_dict())  # nothing JSON cannot hold
+    assert res.classification == "internal"
+    assert res.metrics["columns"] == 4
+
+
+def test_profile_and_check_read_version_n(s):
+    ok(write(s, "sales.orders", orders(2)))
+    ok(write(s, "sales.orders", orders(3)))  # version 1: 5 rows
+    old = ok(s.dispatch("dataset.profile", table="sales.orders@0"))
+    new = ok(s.dispatch("dataset.profile", table="sales.orders"))
+    assert (old.report["version"], new.report["version"]) == (0, 1)
+    assert old.report["table"] == "sales.orders"  # the name, never `@N`
+    assert (old.report["columns"][0]["count"], new.report["columns"][0]["count"]) == (2, 5)
+    rules = [{"type": "row_count", "max": 3}]
+    at0 = ok(check(s, "sales.orders@0", rules=rules))
+    assert at0.report["version"] == 0 and verdicts(at0)[0]["passed"] is True
+    latest = check(s, "sales.orders", rules=rules)
+    assert latest.status is Status.FAILED and latest.report["version"] == 1
+    e = error(s.dispatch("dataset.profile", table="sales.orders@9"))
+    assert e.code == "TABLE_VERSION_NOT_FOUND"
+
+
+def test_profile_unknown_table_suggests_a_name(t):
+    e = error(s_profile(t, "sales.peple"))
+    assert e.code == "TABLE_NOT_FOUND" and "sales.people" in e.hint
+
+
+def s_profile(s, table):
+    return s.dispatch("dataset.profile", table=table)
+
+
+# -- check: every rule type, passing and failing -------------------------------------------
+
+RULE_CASES = [
+    # (rule, violations when it fails, a rule that passes)
+    ({"type": "not_null", "column": "note"}, 1, {"type": "not_null", "column": "id"}),
+    ({"type": "unique", "columns": ["id"]}, 1, {"type": "unique", "columns": ["id", "note"]}),
+    (
+        {"type": "accepted_values", "column": "id", "values": [1]},
+        2,
+        {"type": "accepted_values", "column": "id", "values": [1, 2]},
+    ),
+    (
+        {"type": "range", "column": "id", "min": 2},
+        1,
+        {"type": "range", "column": "id", "min": 1, "max": 2},
+    ),
+    (
+        {"type": "sql", "sql": "SELECT * FROM data WHERE id > 1"},
+        2,
+        {"type": "sql", "sql": "SELECT * FROM data WHERE id > 5"},
+    ),
+    (
+        {"type": "expect", "expr": "id < 2"},
+        2,
+        {"type": "expect", "expr": "id < 3"},
+    ),
+]
+
+
+@pytest.mark.parametrize(("failing", "violations", "passing"), RULE_CASES)
+def test_each_rule_type_fails_and_passes(t, failing, violations, passing):
+    bad = check(t, rules=[failing])
+    assert bad.status is Status.FAILED
+    (v,) = verdicts(bad)
+    assert (v["type"], v["passed"], v["violations"]) == (failing["type"], False, violations)
+    assert v["sample"]  # the violating rows
+    good = ok(check(t, rules=[passing]))
+    assert verdicts(good)[0]["passed"] is True and verdicts(good)[0]["sample"] == []
+
+
+def test_row_count_columns_and_freshness(t):
+    assert check(t, rules=[{"type": "row_count", "min": 4}]).status is Status.FAILED
+    assert check(t, rules=[{"type": "row_count", "max": 2}]).status is Status.FAILED
+    ok(check(t, rules=[{"type": "row_count", "min": 3, "max": 3}]))
+    ok(check(t, rules=[{"type": "columns", "expect": {"id": "integer", "note": "string"}}]))
+    bad = check(t, rules=[{"type": "columns", "expect": {"id": "string"}}])
+    assert bad.status is Status.FAILED
+    now = dt.datetime.now(dt.UTC)
+    for name, when in (("fresh", now), ("stale", now - dt.timedelta(days=90))):
+        rows = pa.table({"ts": pa.array([when], pa.timestamp("us", "UTC"))})
+        ok(write(t, f"sales.{name}", rows))
+    rule = {"type": "freshness", "column": "ts", "max_age": "30d"}
+    ok(check(t, "sales.fresh", rules=[rule]))
+    stale = check(t, "sales.stale", rules=[rule])
+    assert stale.status is Status.FAILED and verdicts(stale)[0]["violations"] == 1
+
+
+def test_samples_are_capped_at_sample_rows():
+    rule = {"type": "range", "column": "id", "max": -1}
+    small, none = DatasetConfig(sample_rows=2), DatasetConfig(sample_rows=0)
+    with inline_session("u", modules=(debox_dataset.MODULE,), dataset=small) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.big", pa.table({"id": list(range(10))})))
+        res = check(s, "sales.big", rules=[rule])
+        (v,) = verdicts(res)
+        assert v["violations"] == 10 and len(v["sample"]) == 2  # counted in full, capped shown
+    with inline_session("v", modules=(debox_dataset.MODULE,), dataset=none) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.big", pa.table({"id": list(range(10))})))
+        (v,) = verdicts(check(s, "sales.big", rules=[rule]))
+        assert v["violations"] == 10 and v["sample"] == []
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT * FROM data WHERE false); CREATE OR REPLACE VIEW data AS "
+        "SELECT 666 AS id; SELECT * FROM (SELECT 1 WHERE false",
+        "CREATE TABLE x AS SELECT 1",
+    ],
+)
+def test_sql_rule_refuses_non_select(t, query):
+    res = check(t, rules=[{"type": "sql", "sql": query}])
+    assert error(res).code == "INVALID_RULES"
+    ok(check(t, rules=[{"type": "row_count", "min": 3}]))  # the table is as it was
+    assert ok(s_profile(t, "sales.people")).report["columns"][0]["count"] == 3
+
+
+def test_sql_rule_sees_the_table_as_data_and_no_other_table(t):
+    ok(write(t, "sales.other", people()))
+    res = check(t, rules=[{"type": "sql", "sql": 'SELECT * FROM "sales"."other"'}])
+    e = error(res)
+    assert e.code == "INVALID_RULES" and "1:sql" in e.message  # the rule is named
+
+
+def test_bad_rule_shapes(t):
+    for rules in (
+        [{"type": "nope"}],
+        [{"type": "not_null"}],
+        [{"type": "relationship", "column": "id", "to": ["x"], "to_column": "id"}],
+        [{"type": "expect", "expr": "nope > 1"}],
+        [],
+    ):
+        e = error(check(t, rules=rules))
+        assert e.code in {"INVALID_RULES", "RULES_REQUIRED", "EXPRESSION_INVALID"}, rules
+    # a column the table does not have is the rule's error, with a close name
+    e = error(check(t, rules=[{"type": "not_null", "column": "nte"}]))
+    assert e.code == "INVALID_RULES" and "note" in (e.hint + e.message)
+
+
+def test_check_classification_of_the_report(t):
+    res = ok(check(t, rules=[{"type": "row_count", "min": 1}]))
+    assert res.classification == "internal"
+
+
+def test_check_classification_is_strictest_of_table_and_targets(t):
+    ok(s_create_lake(t, "hr", "restricted"))
+    ok(write(t, "hr.staff", pa.table({"id": [1, 2]}), allow_classification="restricted"))
+    rel = {"type": "relationship", "column": "id", "to": "hr.staff", "to_column": "id"}
+    res = ok(check(t, rules=[rel]))
+    assert res.classification == "restricted"
+    plain = ok(check(t, rules=[{"type": "row_count", "min": 1}]))
+    assert plain.classification == "internal"  # a sql rule sees only `data`: no widening
+    sql = ok(check(t, rules=[{"type": "sql", "sql": "SELECT * FROM data WHERE false"}]))
+    assert sql.classification == "internal"
+    # the other way round: a restricted table checked against an internal target
+    inverse = {"type": "relationship", "column": "id", "to": "sales.people", "to_column": "id"}
+    assert ok(check(t, "hr.staff", rules=[inverse])).classification == "restricted"
+
+
+def s_create_lake(s, alias, level):
+    res = s.dispatch("storage.create", scope=f"work/{alias}", kind="lake", classification=level)
+    return res
+
+
+# -- check: relationships ------------------------------------------------------------------
+
+
+def test_relationship_checks_target(t):
+    ok(write(t, "sales.customers", pa.table({"id": [1, 2]})))
+    rel = {"type": "relationship", "column": "id", "to": "sales.customers", "to_column": "id"}
+    ok(check(t, rules=[rel]))
+    ok(write(t, "sales.people", pa.table({"id": [3], "note": ["q"]})))
+    res = check(t, rules=[rel])
+    assert res.status is Status.FAILED and verdicts(res)[0]["violations"] == 1
+
+
+def test_relationship_target_missing_suggests_name(t, plan_only):
+    ok(write(t, "sales.customers", pa.table({"id": [1]})))
+    plan_only()
+    rel = {"type": "relationship", "column": "id", "to": "sales.custmers", "to_column": "id"}
+    e = error(check(t, rules=[rel]))
+    assert e.code == "TABLE_NOT_FOUND" and "sales.customers" in e.hint
+
+
+def test_relationship_target_with_version_refused(t, plan_only):
+    ok(write(t, "sales.customers", pa.table({"id": [1]})))
+    plan_only()
+    rel = {"type": "relationship", "column": "id", "to": "sales.customers@0", "to_column": "id"}
+    e = error(check(t, rules=[rel]))
+    assert e.code == "INVALID_RULES" and "sales.customers@0" in e.message
+    assert "current version" in e.hint
+
+
+# -- check: the rules, from where --------------------------------------------------------
+
+
+def test_check_without_rules_refused(t, plan_only):
+    plan_only()
+    e = error(check(t))
+    assert (e.code, e.category) == ("RULES_REQUIRED", ErrorCategory.INVALID_INPUT)
+    assert "--rules-file" in e.hint and "--rules " in e.hint
+
+
+def test_check_rules_and_file_refused(t, plan_only):
+    plan_only()
+    both = check(t, rules=[{"type": "row_count", "min": 1}], rules_scope="work/x", rules_file="a")
+    assert error(both).code == "INVALID_PARAMS"
+
+
+def test_check_half_file_pair_refused(t, plan_only):
+    plan_only()
+    scope_only = error(check(t, rules_scope="work/rules"))
+    assert scope_only.code == "INVALID_PARAMS" and "rules_file" in scope_only.hint
+    file_only = error(check(t, rules_file="a.toml"))
+    assert file_only.code == "INVALID_PARAMS" and "rules_scope" in file_only.hint
+
+
+def test_bad_inline_rule_refused_before_runtime(t, plan_only):
+    plan_only()
+    e = error(check(t, rules=[{"type": "not_null"}]))
+    assert e.code == "INVALID_RULES" and "column" in e.message
+
+
+def test_check_rules_file_read_in_main_and_answered(t, rules_scope):
+    put_rules(t, rules_scope, "people.toml", NOTE_TOML)
+    handler = t.dispatcher.handler_for("dataset.check")
+    planner = Planner(
+        t.dispatcher._context_for("dataset"), run_id="R", temp_scope="tmp", dry_run=False
+    )
+    params = handler.params_cls(
+        table="sales.people", rules_scope=rules_scope, rules_file="people.toml"
+    )
+    plan = planner.plan(handler, params)
+    # the ticket carries the parsed rules: the runtime asks the same question and is answered
+    (answer,) = [a for a in plan.answers if a.call.operation == "dataset.read_rules"]
+    assert answer.report == {"rules": [{"type": "not_null", "column": "note", "level": "error"}]}
+    res = check(t, rules_scope=rules_scope, rules_file="people.toml")
+    assert res.status is Status.FAILED and verdicts(res)[0]["violations"] == 1
+    gone = check(t, rules_scope=rules_scope, rules_file="gone.toml")
+    assert error(gone).code == "RULES_UNREADABLE"
+
+
+# -- check: the outcome --------------------------------------------------------------------
+
+
+def test_failed_check_returns_verdicts_with_failed_status(t):
+    t.dispatch("dataset.write", pa.table({"id": [1], "note": [SENTINEL]}), table="sales.p2")
+    rules = [
+        {"type": "not_null", "column": "id", "name": "ids"},
+        {"type": "accepted_values", "column": "note", "values": ["ok"], "name": "notes"},
+    ]
+    res = check(t, "sales.p2", rules=rules)
+    assert res.status is Status.FAILED and not res.ok
+    assert res.report["table"] == "sales.p2" and res.report["version"] == 0
+    assert [v["passed"] for v in verdicts(res)] == [True, False]
+    assert verdicts(res)[1]["sample"] == [{"id": 1, "note": SENTINEL}]  # in the report
+    (e,) = res.errors
+    assert (e.code, e.category) == ("RULE_FAILED", ErrorCategory.CONFLICT)
+    assert "notes" in e.message and "1" in e.message and "ids" not in e.message
+    assert SENTINEL not in e.message and SENTINEL not in (e.hint or "")
+    assert "verdicts" in e.hint and "sample" in e.hint
+    assert res.metrics["rules"] == 2 and res.metrics["failed"] == 1
+
+
+def test_warn_rule_is_warning_not_failure(t):
+    rules = [{"type": "not_null", "column": "note", "level": "warn"}]
+    res = check(t, rules=rules)
+    assert res.status is Status.SUCCESS and res.errors == ()
+    (w,) = res.warnings
+    assert w.code == "RULE_WARNING" and "not_null" in w.message and "1" in w.message
+    assert verdicts(res)[0]["passed"] is False
+    assert res.metrics["failed"] == 0
+
+
+def test_failed_check_is_not_a_stored_secret(t):
+    t.dispatch("dataset.write", pa.table({"id": [1], "note": [SENTINEL]}), table="sales.p2")
+    rule = {"type": "accepted_values", "column": "note", "values": ["ok"]}
+    check(t, "sales.p2", rules=[rule])
+    runs = t.dispatch("runs.list", operation="dataset.check")
+    assert SENTINEL not in runs.to_json()
+
+
+# -- the facade and completion -------------------------------------------------------------
+
+
+def test_facade_profile_and_check_are_rows_with_the_result(t):
+    import inspect
+
+    from debox.api.errors import OperationError
+    from debox.api.rows import Rows
+
+    prof = t.dataset.profile(table="sales.people")
+    assert isinstance(prof, Rows) and len(prof) == 2
+    assert prof.result.report["table"] == "sales.people" and prof.result.report["version"] == 0
+    assert list(inspect.signature(t.dataset.check).parameters) == [
+        "table",
+        "rules",
+        "rules_scope",
+        "rules_file",
+    ]
+    assert "OperationError" in t.dataset.check.__doc__
+    passed = t.dataset.check(table="sales.people", rules=[{"type": "row_count", "min": 1}])
+    assert isinstance(passed, Rows) and passed[0]["passed"] is True
+    assert passed.result.report["table"] == "sales.people"
+    with pytest.raises(OperationError) as e:
+        t.dataset.check(table="sales.people", rules=[{"type": "unique", "columns": ["id"]}])
+    failed = e.value.result
+    assert failed.report["verdicts"][0]["violations"] == 1 and failed.status is Status.FAILED
+    assert not hasattr(t.dataset, "read_rules")  # hidden: no method
+
+
+def test_tables_and_scopes_complete(t):
+    from debox.cli.complete import candidates
+    from debox.session import operations
+
+    def complete(*words: str) -> list[str]:
+        return candidates(["--tenant", "t", *words], operations())
+
+    assert complete("dataset", "profile", "sa") == ["sales.people"]
+    assert complete("dataset", "check", "sa") == ["sales.people"]
+    ok(t.dispatch("storage.create", scope="work/rules"))
+    assert "work/rules" in complete("dataset", "check", "sales.people", "--rules-scope", "")
+    assert "read-rules" not in complete("dataset", "")
