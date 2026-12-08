@@ -1879,9 +1879,10 @@ Maintenance operations, list size, recent runs, completion.
   `ALL_PROXY`, both cases, `NO_PROXY` removed) pointing at a closed port, which uv obeys, so
   any download fails. `echo.register`, `echo.env` and `echo.token` then run through the real
   executor, storage, uv and worker. The secret marker travels as `echo.token`'s secret param
-  (a fixture added for it): a profile's secret (`echo.secret`) cannot reach a real runtime
-  yet, as there is no vault module, and the worker refuses a ticket whose answers name a
-  module it does not have (`PLUGIN_NOT_INSTALLED`); revisit with the vault (Phase 5). It takes
+  (a fixture added for it). Since Task 17b a profile's secret travels too: the profile is
+  added in main through `vault.add` with a `MemorySecrets` store, and `echo.secret` and
+  `echo.probe` run in the real runtime, which reads the vault's answers from the ticket (see
+  "Settled when it was built (Task 17b)"). It takes
   about 20 s on the Windows machine it was built on: the fetch about 9 s (9 wheels, about 30
   MB), the first call about 6 s (it builds the venv). CI's e2e job no longer accepts "nothing
   collected" (exit 5). Locally, the full and affected runs are `-m "not integration and not
@@ -2249,10 +2250,11 @@ also be called on its own.
 - **Connector configs layer** class defaults < the profile's `connector` values < per call
   (`oracle={...}`, `postgres={...}`).
 - **Artifacts.** Profiles are artifacts of type `profile`.
-- The vault is built (Task 17a: profiles, secrets and the planner's answers). Runtime unit
-  tests use the real vault with a memory store (`debox.testing`). A profile's secret has not
-  yet reached a real runtime in the end-to-end test; Task 17b adds that path (see "Settled
-  when it was built (Task 16b)", the end-to-end test).
+- The vault is built (Task 17a: profiles, secrets and the planner's answers; Task 17b:
+  `vault.test`, encrypted export and import, `vault.doctor`). Runtime unit tests use the real
+  vault with a memory store (`debox.testing`), and the end-to-end test takes a profile's
+  secret through a real runtime (see "Settled when it was built (Task 16b)", the end-to-end
+  test).
 
 #### Settled when it was built (Task 17a)
 
@@ -2332,6 +2334,87 @@ and the end-to-end secret path are Task 17b.
 - **Completion and `@last`.** Profile names complete from `artifacts.find type=profile` (as
   runtimes do) and take `@last`; `--platform` completes from the registered
   `connector_configs` keys.
+
+#### Settled when it was built (Task 17b)
+
+`vault.test`, export and import, `vault.doctor`, the facade keyword rule and the end-to-end
+profile secret. The vault's own README (`src/debox/vault/README.md`) says the same for the
+person using it.
+
+- **`vault.test(name)`**, S0: it finds the platform's owners (`platform_owners`) and
+  child-dispatches the first one's `<module>.probe(profile=name)`, a runtime operation, so
+  planning it applies the environment rule and puts the secret in the ticket. The report is
+  `{name, platform, ok, ...}` plus the probe's other keys; a probe's failure is the probe's
+  own code and hint. An owner without a probe is `PROBE_MISSING` (UNSUPPORTED; the hint: the
+  plugin does not support `vault test` yet, use the profile in a call). The `echo` plugin's
+  `echo.probe(profile)` reports `{platform, ok: true, has_secret}`, never the secret, and its
+  `echo` extra (empty) is the feature a profile on the `echo` platform plans (`echo[echo]`).
+  `echo.secret` on a profile without a secret is `NO_SECRET` (hint `debox vault edit NAME
+  --secret -`).
+- **The export envelope** (`vault/portable.py`): `DBXVAULT` | version 1 | scrypt log2 N, r, p
+  (a byte each) | salt (16) | nonce (12) | AES-256-GCM ciphertext and its 16-byte tag. scrypt
+  is `hashlib`'s, N = 2^17, r = 8, p = 1, with `maxmem` set from them (128·r·(N+p+2)); the
+  passphrase is NFC-normalized and UTF-8 encoded. The whole 40-byte header is the AEAD's
+  associated data. A reader checks the magic, then the version, r, p and log2 N (14–20)
+  before it derives a key: a crafted header can't ask for gigabytes (`EXPORT_UNSUPPORTED`). A
+  wrong passphrase and a changed header or body are one error, `EXPORT_NOT_DECRYPTED` (hint:
+  check the passphrase; the file may be damaged). `cryptography` (main's extra) is imported
+  only when an export is sealed or opened (`NOT_INSTALLED` with `uv sync --extra main`).
+- **The document** is main's shape at schema version 2: `format = "debox.vault.profiles"`,
+  `schema_version`, `exported_at`, `profiles` (each `name`, `platform`, `environment` (the
+  tag), `settings`, `connector`, `classification`, `secret` or null, `needs_secret`). Readers
+  ignore unknown fields and refuse other versions (`EXPORT_UNSUPPORTED`, with how to get one
+  this debox reads). Schema 2 is always encrypted; plain JSON at schema 2, a non-export, a
+  file over main's `MAX_IMPORT_BYTES` (10 MiB, refused before it is read) and duplicate names
+  are `EXPORT_INVALID`. Main's old metadata-only export (plain JSON, schema 1) is read without
+  a passphrase: `params` become settings, `environment` the tag, an archived profile is
+  refused (`PROFILE_ARCHIVED`), and each profile needs its secret set again.
+- **`vault.export(passphrase, path=None)`**, S1: the passphrase is a required secret param
+  (asked hidden in a terminal; empty is `INVALID_PARAMS`). With `path` it writes a new file:
+  staged beside it (`0o600`), then `os.replace`; an existing file is `FILE_EXISTS`, a path in
+  a git worktree (a folder with `.git` above it) `PATH_IN_SOURCE_TREE`, a missing folder
+  `FOLDER_NOT_FOUND`, each before any secret is read. Without `path` a top-level call is
+  `EXPORT_PATH_REQUIRED`; a child gets the encrypted bytes as the call's value, which the
+  Dispatcher never records (for backup, Task 35). Active profiles only. A profile whose
+  keyring entry is gone is exported without a secret, `needs_secret: true`, and listed with a
+  `NEEDS_SECRET` warning. Run history keeps `path` and the count.
+- **`vault.import(path=None, passphrase=None, on_conflict=None, dry_run=False)`**, S1, plus
+  `data` (bytes; internal and secret, so only a module passes it and no run keeps it).
+  Exactly one of `path` and `data` (`INVALID_PARAMS` with the hint `--path FILE`); a missing
+  file is `FILE_NOT_FOUND`. `passphrase` is optional, secret and `ask`: a terminal asks for it
+  (Enter for none), and an encrypted file without one is `PASSPHRASE_REQUIRED`. Every entry is
+  checked before any is written, with `vault.add`'s rules (name, tag, settings, classification,
+  the platform's owners and `connector_schema`); `local` is `PLATFORM_REMOVED` (hint `debox
+  storage copy-in`). A refused entry is a warning with its code and fix, listed in `refused`,
+  and the call is PARTIAL; the rest import. A name an active profile has is a conflict:
+  without `on_conflict` the call writes nothing and fails `PROFILE_EXISTS`, listing the names
+  (hint `--on-conflict skip|rename|replace`). `skip` keeps the one here; `rename` takes the
+  first `<name>-N` (N from 2) that no profile here, no entry of the file and no other rename
+  has; `replace` archives the one here and its artifact first (the new artifact takes its
+  name), then adds the new one; if that fails, the old profile and its artifact are active
+  again. Each entry goes in through `vault.add`'s own path (`VaultHandler.insert`: row,
+  secret, artifact, undone together), so a failed entry is refused and leaves nothing.
+  `dry_run` reports `added`, `renamed` (`{from, to}`), `replaced`, `skipped`, `refused`
+  (`{name, code}`), `needs_secret` and `conflicts`, and writes nothing; without
+  `on_conflict` its conflicts are a `PROFILE_EXISTS` warning and the call is PARTIAL. The
+  report also says `path`, `schema_version` and `encrypted`; the call's artifacts are the new
+  profiles'.
+- **`vault.doctor`**, S0, reads only and never shows a secret. Findings, each with its fix:
+  `SECRET_STORE_UNUSABLE` (the store's new `SecretStore.unusable()`: `KeyringStore` names
+  keyring's fail or null backend, `MemorySecrets` is always usable), `SECRET_UNAVAILABLE` (a
+  secret whose entry is gone; `debox vault edit NAME --secret -`), `PROFILE_PLATFORM_UNOWNED`,
+  `PROFILE_CONNECTOR_INVALID` (the plugin's `connector_schema` refuses the values now) and
+  `PROFILE_ARTIFACT_MISSING` (`debox artifacts doctor`). An unusable store, or one that fails
+  to answer, is one finding, not one per profile. The report is `{profiles, findings, found}`,
+  as `runtimes.doctor`'s.
+- **The facade keyword rule.** An operation whose suffix is a Python keyword gets a trailing
+  underscore as its facade method, for every module: `s.vault.import_(...)`. The CLI and the
+  operation name keep `import`.
+- **The end-to-end profile secret.** `tests/e2e/test_runtime_e2e.py` adds a profile on the
+  `echo` platform in main (`vault.add`, with a `MemorySecrets` store: never a keychain), runs
+  `echo.secret` and `echo.probe` in the real runtime (which installs `echo[echo]` from the
+  store, offline), and checks that the secret reached the worker (its length), that no file
+  under DEBOX_HOME holds its bytes and that no run holds it.
 
 ## Dataset (`debox-dataset`)
 

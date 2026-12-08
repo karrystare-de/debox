@@ -66,6 +66,25 @@ uv run debox runs show @last-run             # params, result codes and child ru
 uv run debox runs gc --older-than 90d --dry-run
 ```
 
+**Vault:** connection profiles per tenant: a platform (a plugin provides it), settings that
+are no secret, connector values, a tag and a classification. The secret goes to the OS
+keyring (main's extra), never into the catalog, a report or run history. A tagged profile
+works only in a session of that environment (`--environment prod`), an untagged one in
+every session. Export and import carry the profiles with their secrets, in a file encrypted
+with a passphrase. See [`src/debox/vault/README.md`](src/debox/vault/README.md). (`oracle`
+comes with the db plugin, a later phase; until then `vault add` refuses it with
+`PROFILE_PLATFORM_UNOWNED`, which lists the platforms installed.)
+
+```sh
+uv run debox vault add erp --platform oracle --settings host=db1 --tag prod --secret -
+uv run debox vault list                       # never a secret: only has_secret
+uv run debox vault edit erp --settings host=db2
+uv run debox --environment prod vault test erp   # its plugin connects, in a runtime
+uv run debox vault export --path ~/acme.dbxvault          # asks for a passphrase, hidden
+uv run debox --tenant other vault import --path ~/acme.dbxvault --on-conflict rename
+uv run debox vault doctor                     # keyring, lost secrets, plugins, artifacts
+```
+
 **Exit codes:** 0 ok, 2 invalid input, 3 not found, 4 permission, 5 partial (or quality),
 1 anything else, 130 interrupted.
 
@@ -121,27 +140,6 @@ with `config/settings.toml` copied from the pristine `src/debox/templates/`. It 
 overwrites a file and reports unknown or mistyped settings. The home must be outside every
 Git worktree. Every kind of file kept there is declared with its backup class in
 `debox.state.inventory`.
-
-`uv run debox vault add dev --platform oracle --param dsn=db1/svc --param user=reader --env dev`
-saves a connection profile in `$DEBOX_HOME/vault/credentials.sqlite`. Profiles never hold
-passwords (`password`, `pwd` and `secret*` keys are refused); name the variable that holds it
-with `--param password_env=VAR`. Every `db` command then takes `--profile dev`, and its other
-options override the stored values. `debox vault list|show|search|edit|rename|clone|archive`
-manage profiles; a rename keeps the old name working as an alias.
-
-The `main` extra adds the OS keyring. `debox vault bind dev` prompts for the
-password (or reads it with `--stdin`) and stores it in the keyring; the vault keeps only a
-reference, and `db` commands use it. `debox vault rotate dev` saves a new password only after
-it passes a connection test, and `debox vault test --tag team --jobs 4` tests a group of
-profiles in parallel. `debox vault export FILE` writes profiles without any secret to a new
-JSON file outside the repository, and `debox vault import FILE [--on-conflict
-skip|rename|replace]` reads them on another machine; with conflicts and no choice it imports
-nothing. Keyring notes:
-
-- macOS: Keychain grants access to the Python binary that stored the item. Recreating
-  `.venv` changes that binary, so the next read asks for permission once.
-- Headless Linux needs a Secret Service (for example `gnome-keyring` with a D-Bus session).
-  Without one, use `--password-env` instead.
 
 `debox registry set mappings currency '{"704": "VND"}' --json-value` keeps a namespaced lookup
 value in `$DEBOX_HOME/state/registry.sqlite`, with history. `get`, `list`, `search`, `delete`,
@@ -806,7 +804,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/storage/` | Storage scopes (`storage.*`): persistent, searchable folders under `files/`; runtime environments (the operations in `envs.py`, a runtime's definition in `envdef.py`, uv through `uv.py`, the package store's wheels in `wheels.py`, what a trashed runtime leaves and the store's gc in `envgc.py`) |
 | `src/debox/lake/` | Lakes (`lake.*`): Delta tables in lake scopes, read and written as Arrow |
 | `src/debox/items/` | Everyday helpers (`items.*`): recents, pins, categories, notes and one search |
-| `src/debox/vault/` | Connection profiles (`vault.*`) and their resolution for `db.*` |
+| `src/debox/vault/` | Connection profiles (`vault.*`): their secrets in the OS keyring, the planner's answers, encrypted export and import, and `vault doctor`; see its [README](src/debox/vault/README.md) |
 | `src/debox/modules/` | Feature modules, one per kind of source (`database` now; files, APIs and others later) |
 | `src/debox/modules/database/` | Database adapter interface, adapter registry, engine-neutral `db.*` handlers, catalog snapshot writer and `debox db ...` CLI |
 | `src/debox/modules/database/types/oracle/` | Oracle adapter: settings, error diagnosis, connection test, permissions probes and catalog collector |

@@ -48,7 +48,9 @@ help. Never import a driver there.
 - The base feature `<plugin>` installs the plugin with its `run` extra. A plugin with no
   execution dependencies has an empty `run` extra.
 - An engine feature is `<plugin>[<platform>]`. A profile's platform names the feature directly;
-  the plugin whose `ModuleSpec.connector_configs` contains that platform owns it.
+  the plugin whose `ModuleSpec.connector_configs` contains that platform owns it. So each
+  platform needs an extra of that name, empty when the platform needs no driver (the `echo`
+  plugin's `echo = []`): a call with a profile on it plans `<plugin>[<platform>]`.
 - Every dependency has a lower bound and a cap on the next major.
 
 ## `runs_in`
@@ -212,7 +214,7 @@ a verb that makes no sense for it and never adds a synonym.
 | Operation | Runs in | Tier | Gives |
 |---|---|---|---|
 | `connector_schema(platform)` | main, hidden | S0 | the `ConnectorConfig` fields, so `vault.add` and `vault.edit` can check connector values without importing the plugin; a module gets it by listing `debox.runtime.connector_schema_handler("<module>")` in its handlers |
-| `probe(profile)` | runtime | S0 | logs in, runs one trivial call, and says what the login may do |
+| `probe(profile)` | runtime | S0 | logs in, runs one trivial call, and says what the login may do: `{ok, ...}`, never a secret. `debox vault test NAME` dispatches it for a profile on the plugin's platform; without it that is `PROBE_MISSING` |
 | `list(profile, ...)` | runtime | S0 | what exists at the source: tables, remote files, messages (a report) |
 | `show(profile, ...)` | runtime | S0 | one thing in detail: columns, DDL, a file's details (a report) |
 | `fetch_one`, `fetch_many`, `fetch_all` | runtime | S0 | Arrow |

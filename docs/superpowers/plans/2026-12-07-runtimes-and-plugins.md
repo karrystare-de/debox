@@ -1166,7 +1166,7 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
 - **Portable:** `vault.export(path, passphrase)` and `vault.import_(path, passphrase)`. Port
   the encryption format from `main`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - Profiles, environments and portability:
     - `test_profile_secret_never_in_output_or_runs`;
     - `test_connector_values_validated_via_schema_op` (a fake engine module);
@@ -1181,11 +1181,14 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
     `probe`.
   - `test_planner_profile_with_real_vault_feature_and_answers`.
   - `test_wrong_environment_refused_at_plan_time`.
-- [ ] Steps 2–5: Fail, implement, pass (`modules.py`, `debox.runtime` and `debox.testing` are
+- [x] Steps 2–5: Fail, implement, pass (`modules.py`, `debox.runtime` and `debox.testing` are
   core and root files: run what `uv run python scripts/affected_tests.py` selects), then
   commit `Add the vault with connector schemas and planner answers`. Task 17a (profiles,
   secrets, the planner's answers) and Task 17b (`vault.test`, export and import, the end-to-end
-  secret path) each commit their part; 17b ticks these steps.
+  secret path) each commit their part; 17b ticks these steps. What was built is in the design,
+  "Settled when it was built (Task 17a)" and "(Task 17b)": the export is
+  `vault.export(passphrase, path=None)` and the import `vault.import(path=None,
+  passphrase=None, on_conflict=None, dry_run=False)` (the facade's `s.vault.import_`).
 - [ ] Step 6: Open **PR 5**.
 
 ---
@@ -1745,6 +1748,11 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
   toolkit plugin declares the extra `<kit>` and the workspace `uv.lock` has it. Give every
   kit an extra (empty when main already has its dependencies), or `toolkit[<kit>]` stays
   refused (`FEATURE_UNKNOWN` from storage) for the kits without one.
+- **Kit profiles (from Task 17):** a profile's platform must be one a module declares in its
+  `connector_configs` (`vault.add` refuses another with `PROFILE_PLATFORM_UNOWNED`, and so
+  does the planner), so the toolkit plugin declares its kit platforms there. A profile has one
+  secret: a kit whose `Config` has more than one secret field takes them from a JSON secret
+  (an object by field name), or gets `KIT_NOT_READY`.
 
 - [ ] Step 1: Write the tests.
   - `test_catalog_light_no_script_import`: after `toolkit.list` and `debox --help`, no kit
@@ -1822,6 +1830,11 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
   - keyring entries through `vault.export` (child);
   - runtime scopes, the store, temp scopes and `temp/` are skipped, but each `runtime.toml` is
     kept.
+- **The vault's part (from Task 17):** `backup.create` and `backup.restore` take a
+  `passphrase` param (secret, asked hidden). Create passes it to `vault.export` as a child
+  without `path` and stores the encrypted bytes it gets as the call's value; restore passes
+  them back to `vault.import` as a child (`data=`, with the passphrase). Neither the bytes nor
+  the passphrase reach a run.
 
 - [ ] Step 1: Write the tests.
   - `test_backup_restores_tenant_round_trip`.
