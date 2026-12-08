@@ -20,7 +20,9 @@ def __getattr__(name: str) -> Any:
         raise AttributeError(f"module 'debox' has no attribute {name!r}")
     try:
         from debox_dataset.facade import Datasets as _Datasets
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "debox_dataset":  # the plugin is there; something it imports is not
+            raise
         raise AttributeError(
             "debox.Datasets needs the dataset plugin, which main gets with its `main` "
             "extra: uv sync --extra main"
