@@ -405,6 +405,31 @@ def test_classification_uses_the_deepest_scope_of_the_target(d):
     ok(as_(d, "dataset", "storage.write_file", b"x", scope="open", path="safe/x", **secret))
 
 
+def test_path_reports_deepest_level_and_kind(d):
+    """A read path says which scope holds it, that scope's kind, and the level of what can be
+    read there: the deepest scope's (its parents' included) and every child scope's below."""
+    ok(d.dispatch("storage.create", scope="raw"))
+    ok(d.dispatch("storage.create", scope="raw/hr", classification="restricted"))
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake", classification="public"))
+    ok(d.dispatch("storage.create", scope="secret", classification="confidential"))
+    ok(d.dispatch("storage.create", scope="secret/open", classification="public"))
+
+    def path(scope: str, relative: str = "") -> tuple[str, str, str]:
+        got = ok(d.dispatch("storage.path", scope=scope, relative=relative))
+        assert got["path"] == str(files().joinpath(*scope.split("/"), *relative.split("/")))
+        return got["scope"], got["kind"], got["level"]
+
+    # a file in a child scope, asked through its parent, takes the child's level
+    assert path("raw", "hr/pay.csv") == ("raw/hr", "folder", "restricted")
+    assert path("raw", "2026/a.csv") == ("raw", "folder", "internal")
+    # a folder that holds a stricter child scope is as strict as that child
+    assert path("raw") == ("raw", "folder", "restricted")
+    assert path("raw", "hr") == ("raw/hr", "folder", "restricted")
+    assert path("lakes/sales", "orders/part-0.parquet") == ("lakes/sales", "lake", "public")
+    # a child scope is never laxer than its parent
+    assert path("secret", "open/a.csv") == ("secret/open", "folder", "confidential")
+
+
 def test_value_stream_failure_is_typed_and_cleaned_up(d):
     ok(d.dispatch("storage.create", scope="work"))
 

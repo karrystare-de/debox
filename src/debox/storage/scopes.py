@@ -519,6 +519,17 @@ def scope_level(cat: Cat, scope: str) -> str:
     return _level_from({r["name"]: r["classification"] for r in rows}, scope)
 
 
+def level_under(cat: Cat, name: str) -> str:
+    """The level of anything read at or below `name` (a real name under files/): the
+    strictest of the deepest scope holding it (its parents included) and of every child
+    scope under it, so a folder read through a parent is never laxer than a scope inside."""
+    below = cat.rows(
+        "SELECT name FROM scopes WHERE substr(name, 1, ?) = ?", (len(name) + 1, name + "/")
+    )
+    reached = [deepest_scope(cat, name), *(r["name"] for r in below)]
+    return classification.strictest(*(scope_level(cat, s) for s in reached if s))
+
+
 def _level_from(own: Mapping[str, str | None], scope: str) -> str:
     """`scope_level`, from every scope's own classification (`{name: classification}`)."""
     return classification.strictest(*(own.get(p) for p in _prefixes(scope)))

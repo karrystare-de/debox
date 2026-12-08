@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from debox.contracts import Issue
-from debox.core.classification import strictest
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.locks import try_lock
@@ -39,9 +38,9 @@ from debox.storage.scopes import (
     folder,
     gate,
     get,
+    level_under,
     resolve,
     root_of,
-    scope_level,
     sha256_of,
     write_atomic,
 )
@@ -122,13 +121,7 @@ def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[
         raise _not_a_file(source)
     if name is None:
         return path, "internal", "outside"
-    reached = [deepest_scope(cat, name)] + [
-        r["name"]
-        for r in cat.rows(
-            "SELECT name FROM scopes WHERE substr(name, 1, ?) = ?", (len(name) + 1, name + "/")
-        )
-    ]
-    return path, strictest(*(scope_level(cat, s) for s in reached if s)), "files"
+    return path, level_under(cat, name), "files"
 
 
 def _pairs(src: Path) -> tuple[list[tuple[Path, Path]], int]:

@@ -628,7 +628,11 @@ class EnsureModuleScope(_Storage):
 
 
 class ResolvePath(_Storage):
-    """A path inside a scope; write=True: owners in their scope, users in user scopes."""
+    """A path inside a scope; write=True: owners in their scope, users in user scopes.
+
+    A read path also says the deepest scope holding it (`scope`), that scope's `kind`, and
+    the `level` of what can be read there: the strictest of that scope and every child scope
+    under the path."""
 
     name = "storage.path"
     params_cls = PathParams
@@ -638,10 +642,20 @@ class ResolvePath(_Storage):
         t = self.context.tenant
         if p.write:
             path, _ = scopes.gate(cat, t, files, p.scope, p.relative, r.caller, write_path=True)
-        else:
-            root = scopes.root_of(t, files, scopes.get(cat, p.scope))
-            path, _ = scopes.resolve(t, root, p.scope, p.relative)
-        return {"path": str(path)}
+            return {"path": str(path)}
+        row = scopes.get(cat, p.scope)
+        path, name = scopes.resolve(t, scopes.root_of(t, files, row), p.scope, p.relative)
+        if row["kind"] == "temp":  # one flat folder of its own: no child scopes or levels
+            name = p.scope
+        holder = scopes.deepest_scope(cat, name)
+        if holder is None:  # e.g. a scope folder linked to files/ itself
+            raise scopes._outside(p.relative)
+        return {
+            "path": str(path),
+            "scope": holder,
+            "kind": scopes.get(cat, holder)["kind"],
+            "level": scopes.level_under(cat, name),
+        }
 
 
 class CompletePath(_Storage):

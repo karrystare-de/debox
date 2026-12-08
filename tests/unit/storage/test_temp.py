@@ -138,9 +138,10 @@ def test_temp_create_layout_and_row(d):
     assert shown["purpose"] == "echo.say run R1" and shown["path"] == str(path)
     assert shown["discard_failed"] is None and shown["owner"] is None
     assert temp_rows(d) == [made["scope"]]
-    assert ok(d.dispatch("storage.path", scope=made["scope"], relative="a.csv"))["path"] == str(
-        path / "a.csv"
-    )
+    got = ok(d.dispatch("storage.path", scope=made["scope"], relative="a.csv"))
+    assert got["path"] == str(path / "a.csv")
+    # a temp scope has no level of its own: what a read there holds is internal
+    assert (got["scope"], got["kind"], got["level"]) == (made["scope"], "temp", "internal")
     # the session's lock is held while the session is open
     assert lock_of(d.session_id).is_file() and try_lock(lock_of(d.session_id)) is None
     # its maker discards it: folder and row go
