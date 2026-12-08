@@ -57,7 +57,13 @@ from debox.core.config import ModuleConfig, fields_without_default
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import GLOBAL_FLAG_NAMES, Params, global_flag_clashes, parse, sanitize
-from debox.core.tenant import TenantContext, debox_home, tenant_required, tenant_statuses
+from debox.core.tenant import (
+    TenantContext,
+    debox_home,
+    tenant_archived,
+    tenant_required,
+    tenant_statuses,
+)
 from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
 from debox.runtime.grants import Grants, not_granted
 from debox.runtime.handler import (
@@ -593,12 +599,7 @@ class Dispatcher:
         if cls.needs_tenant and self.tenant is None:
             raise tenant_required(sorted(tenant_statuses(debox_home())))
         if cls.needs_tenant and self.tenant.archived and cls.safety_tier != "S0":
-            raise _err(
-                ErrorCategory.PERMISSION,
-                "TENANT_ARCHIVED",
-                f"tenant {self.tenant.name!r} is archived; {operation} would change it",
-                f"debox tenant unarchive {self.tenant.name}",
-            )
+            raise tenant_archived(self.tenant.name, operation)
         if depth > MAX_DEPTH:
             raise _err(
                 ErrorCategory.INTERNAL,

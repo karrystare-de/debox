@@ -7,7 +7,7 @@ import pytest
 
 from debox.contracts import Call
 from debox.core.config import ConnectorConfig, ModuleConfig
-from debox.core.errors import DeboxError
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
 from debox.runtime import (
@@ -656,3 +656,38 @@ def test_plan_time_fixed_once_and_carried_by_the_ticket(monkeypatch):
     assert t.planned_at == "2020-01-01T23:59:58-05:00"  # main's offset, not UTC
     assert t.planned_time() == p.planned_at
     assert Planner.for_explain(HandlerContext(d.tenant, ModuleConfig(), "fake", d)).planned_at
+
+
+class Changes(Handler):
+    """Changes something, in a runtime."""
+
+    name = "chg.change"
+    module = "chg"
+    params_cls = QueryParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    def on_handle(self, request: Request) -> Outcome:
+        return Outcome()
+
+
+def test_an_archived_tenant_plans_no_child_or_deferred_write():
+    """A top-level read (S0) runs on an archived tenant, but what it plans carries its own
+    tier: a child or a deferred write that is not S0 is TENANT_ARCHIVED while planning, with
+    the dispatcher's own message and hint, so nothing reaches a runtime."""
+    t = TenantContext("acme", Path("/nowhere/acme"), "dev", True)
+    d = Dispatcher(t, {}, NullRunStore())
+    for spec in (FAKE, VAULT, STORAGE, EXEC, ModuleSpec("chg", ModuleConfig, (Changes,))):
+        d.register(spec)
+    p = planner(d)
+    for plan in (
+        lambda: p.child("chg.change"),
+        lambda: p.defer("storage.write_file", path="out"),
+    ):
+        with pytest.raises(DeboxError) as e:
+            plan()
+        assert e.value.code == "TENANT_ARCHIVED" and e.value.category is ErrorCategory.PERMISSION
+        assert e.value.hint == "debox tenant unarchive acme"
+        assert e.value.message.startswith("tenant 'acme' is archived;")
+    p.child("fake.query")  # an S0 child is still planned
+    assert [c.operation for c in p._state.children.values()] == ["fake.query"]

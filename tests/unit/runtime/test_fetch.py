@@ -342,6 +342,29 @@ def test_fetch_all_to_writes_every_row_so_it_takes_no_max_rows(s):
         assert res.status is Status.SUCCESS and res.report["written"]["rows"] == 5
 
 
+def test_an_archived_tenant_refuses_fetch_all_to_while_planning():
+    """fetch_all is a read (S0), but `to=` plans a dataset.write child (S1): on an archived
+    tenant the call is refused while planning, so no runtime writes a table nobody may
+    register. A plain fetch_all still reads."""
+    from debox.core.tenant import debox_home
+    from debox.tenants import service
+
+    with inline_session("arch", modules=(debox_echo.MODULE,)) as s:
+        assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
+        lake = Path(s.dispatch("storage.path", scope="work/sales").report["path"])
+    service.archive(debox_home(), "arch")
+    with inline_session("arch", modules=(debox_echo.MODULE,)) as s:
+        res = s.dispatch("echo.fetch_all", n=3, to="sales.copy")
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "TENANT_ARCHIVED" and e.hint == "debox tenant unarchive arch"
+        assert "dataset.write" in e.message
+        assert "opened" not in res.report  # refused while planning: no runtime ran
+        assert not (lake / "copy").exists() and lake_tables(s) == []
+        plain = s.dispatch("echo.fetch_all", n=3)
+        assert plain.status is Status.SUCCESS and ids(plain.value) == [0, 1, 2]
+
+
 CLOSED: list[str] = []  # the sources below that were closed, by module
 
 

@@ -519,7 +519,8 @@ No module may be named `session` (`MODULE_NAME_RESERVED`).
 ### The Dispatcher
 
 - It builds `params_cls` from the request before `on_handle`.
-- It refuses S1+ operations when the tenant is archived (`TENANT_ARCHIVED`).
+- It refuses S1+ operations when the tenant is archived (`TENANT_ARCHIVED`); the planner
+  refuses an S1+ child or deferred write the same way (see "Tiers" under the fetchers).
 - It records runs through the injected `RunStore`.
 - **Child dispatch:** `context.dispatch(op, value=None, **params) -> Outcome` runs on the same
   Dispatcher and tenant, records `parent_run_id`, and sets `request.caller` to the calling
@@ -2912,7 +2913,10 @@ Ported from `git show dc3289409f21:src/debox/modules/database/`.
   - `sql` for the DDL of `objects`: one file per object, as the old `ddl` wrote, named
     `{object}.sql` unless `to_name` says otherwise.
 - **Tiers.** The fetches are S0: they read. Their children carry their own tiers, so an
-  archived tenant still refuses the child `dataset.write`.
+  archived tenant still refuses the child `dataset.write`. The planner checks it: on an
+  archived tenant, `planner.child` and `planner.defer` refuse a call that is not S0 with
+  the dispatcher's `TENANT_ARCHIVED`, while planning, so `fetch_all(to=)` never reaches a
+  runtime there (the runtime's own tenant is never archived: main checked it).
 - **Connections.** One connection per call, or per open cursor. The worker exits afterwards,
   so there is no pool to manage.
 - **Not ported *(call)*:** the old `--reuse` extraction cache. Extracts land in the lake, which
