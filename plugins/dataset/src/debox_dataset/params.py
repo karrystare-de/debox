@@ -79,7 +79,7 @@ class CheckParams(Params):
         default=None,
         metadata={
             "help": 'The rules, as a JSON list (e.g. \'[{"type": "not_null", '
-            '"column": "id"}]\'). Not with rules_file.'
+            '"column": "id"}]\'). Not with rules_file; with neither, the table\'s contract.'
         },
     )
     rules_scope: str | None = field(
@@ -140,6 +140,56 @@ class ReconcileParams(Params):
             "non-negative number)."
         },
     )
+
+
+@dataclass(frozen=True, kw_only=True)
+class AnnotateParams(Params):
+    table: str = field(
+        metadata={"help": f"{_TABLE}.", "positional": True, "complete": "lake_table"}
+    )
+    note: str = field(
+        metadata={
+            "help": 'The note, kept with the table and shown by dataset show; "" clears it.',
+            "positional": True,
+        }
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContractParams(Params):
+    table: str = field(
+        metadata={"help": f"{_TABLE}.", "positional": True, "complete": "lake_table"}
+    )
+    rules: list[dict[str, Any]] | None = field(
+        default=None,
+        metadata={
+            "help": 'The rules, as a JSON list (e.g. \'[{"type": "not_null", '
+            '"column": "id"}]\'); they replace the contract. Not with rules_file or clear.'
+        },
+    )
+    rules_scope: str | None = field(
+        default=None,
+        metadata={
+            "help": "The scope that holds the rules file (with rules_file).",
+            "complete": "scope",
+        },
+    )
+    rules_file: str | None = field(
+        default=None,
+        metadata={
+            "help": "A TOML file of [[rules]] tables, as a path inside rules_scope "
+            "(e.g. rules/orders.toml); they replace the contract. Not with rules or clear."
+        },
+    )
+    clear: bool = field(
+        default=False,
+        metadata={"help": "Remove the table's contract; its writes are no longer checked."},
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class EntryParams(Params):
+    table: str = field(metadata={"help": f"{_TABLE}, without a version."})
 
 
 @dataclass(frozen=True, kw_only=True)

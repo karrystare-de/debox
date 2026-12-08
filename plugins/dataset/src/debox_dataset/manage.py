@@ -3,7 +3,9 @@ restore it. They move folders and change artifacts, and never open a table, so t
 driver and no runtime. Storage does the moving: a lake's tables go to the trash and back
 only as the dataset module's (`storage.trash(lake_table=True)`, `storage.restore`); the
 `lake_table` artifact is archived with its table, tagged with the trash id
-(`trash-<trash_id>`), and that tag finds it again when the table is restored."""
+(`trash-<trash_id>`), and that tag finds it again when the table is restored. The table's
+note and contract (`DatasetCatalog`) are marked with the trash id the same way: hidden
+while it is dropped, back when it is restored."""
 
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ from debox.core import rules as core_rules
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Handler, HandlerContext, Outcome, Request
 from debox_dataset import refs
+from debox_dataset.catalog import DatasetCatalog, key_of
 from debox_dataset.params import DropParams, ReadRulesParams, RestoreParams, TablesParams
 
 _TRASH_LIST = "debox storage trash_list"
@@ -106,6 +109,10 @@ class Drop(_Main):
             return Outcome(report=report)
         tid = trashed["trash_id"]
         report.update(trash_id=tid, restore=f"debox dataset restore {tid}")
+        # marked after the move: a mark that fails leaves the entry live, so a later table
+        # of the name is checked against it, never a restored one without it
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            cat.mark(key_of(found), tid)
         warnings = () if artifact is None else self._archive(ref, artifact, tid)
         return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
 
@@ -154,15 +161,19 @@ class Restore(_Main):
         lakes = ask("storage.list", kind="lake")["scopes"]
         item = _dropped(ask("storage.trash_list")["trash"], p.trash_id, lakes)
         aliases = {row["name"]: str(row["alias"]) for row in lakes}
-        res = self.context.dispatch(
-            "storage.restore",
-            check=False,
-            trash_id=p.trash_id,
-            allow_classification=p.allow_classification,
-        )
-        if not res.ok:  # its lake is there for a conflict: only a table in a lake clashes
-            table = f"{aliases.get(item['scope'], item['scope'])}.{item['path']}"
-            raise _refused(res.errors[0], p.trash_id, table)
+        # the note and contract come back with the folder or not at all: a refused restore
+        # rolls the unmark back
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat, cat.transaction():
+            cat.unmark(p.trash_id)
+            res = self.context.dispatch(
+                "storage.restore",
+                check=False,
+                trash_id=p.trash_id,
+                allow_classification=p.allow_classification,
+            )
+            if not res.ok:  # its lake is there for a conflict: only a table in a lake clashes
+                table = f"{aliases.get(item['scope'], item['scope'])}.{item['path']}"
+                raise _refused(res.errors[0], p.trash_id, table)
         back = res.report
         ref = refs.TableRef(aliases[back["scope"]], str(back["path"]))
         artifact, how, warnings = self._artifact(ask, ref, p.trash_id)
@@ -241,22 +252,26 @@ class ReadRules(_Main):
 
     def on_handle(self, request: Request) -> Outcome:
         p: ReadRulesParams = request.params
-        if not PurePosixPath(p.path.strip().replace("\\", "/")).parts:  # "", "." and the like
-            raise DeboxError(
-                ErrorCategory.INVALID_INPUT,
-                "INVALID_PARAMS",
-                "the rules file path is empty: it must name a file inside the scope",
-                "Pass the file's path inside the scope, as in: debox dataset check "
-                "sales.orders --rules-scope work --rules-file rules/orders.toml",
-            )
-        shown = f"{p.scope}:{p.path}"  # what messages say: never the host path
-        # storage refuses `..`, links and a scope that is not there
-        path = Path(
-            self.context.dispatch("storage.path", scope=p.scope, relative=p.path).report["path"]
-        )
-        text = _rules_text(path, shown)
-        rules = core_rules.load_rules(core_rules.parse_rules_toml(text, source=shown))
+        rules = rules_in_file(self.context, p.scope, p.path)
         return Outcome(report={"rules": rules}, metrics={"rules": len(rules)})
+
+
+def rules_in_file(context: HandlerContext, scope: str, path: str) -> list[dict[str, Any]]:
+    """The validated rules of the TOML file `path` in `scope`, read in main: what
+    `dataset.read_rules` answers, and what `dataset.contract` stores."""
+    if not PurePosixPath(path.strip().replace("\\", "/")).parts:  # "", "." and the like
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            "the rules file path is empty: it must name a file inside the scope",
+            "Pass the file's path inside the scope, as in: debox dataset check "
+            "sales.orders --rules-scope work --rules-file rules/orders.toml",
+        )
+    shown = f"{scope}:{path}"  # what messages say: never the host path
+    # storage refuses `..`, links and a scope that is not there
+    where = Path(context.dispatch("storage.path", scope=scope, relative=path).report["path"])
+    text = _rules_text(where, shown)
+    return core_rules.load_rules(core_rules.parse_rules_toml(text, source=shown))
 
 
 def _rules_text(path: Path, shown: str) -> str:

@@ -1,0 +1,219 @@
+"""Notes and contracts: what a lake table carries besides its rows, kept in main.
+
+`dataset.annotate` keeps a note with a table, `dataset.contract` the quality rules every
+write to it must keep; `dataset.show` shows both. They live in the tenant's dataset catalog
+(`DatasetCatalog`), keyed by the lake's scope id and the table's folder, so an alias change
+or a scope rename keeps them. The rules are validated here, in main; their columns are not,
+as main cannot open a Delta table: a trial `dataset.check(table, rules=...)` or the next
+write finds a missing column. Writes ask `dataset.contract_rules` while planning and check
+the rules in their runtime; `show` asks `dataset.entry`.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from debox.contracts import Issue
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.dispatch import Handler, HandlerContext, Outcome, Request
+from debox_dataset import refs
+from debox_dataset.catalog import Change, DatasetCatalog, Entry, Key, key_of
+from debox_dataset.handlers import asker, find_table
+from debox_dataset.manage import rules_in_file
+from debox_dataset.params import AnnotateParams, ContractParams, EntryParams
+from debox_dataset.quality import given_rules
+
+MAX_NOTE_CHARS = 4000  # a note says what a table is; longer documents belong in a file
+_FILE_FORM = "debox dataset contract sales.orders --rules-scope work/rules --rules-file orders.toml"
+_INLINE_FORM = (
+    'debox dataset contract sales.orders --rules \'[{"type": "unique", "columns": ["id"]}]\''
+)
+
+
+class _InMain(Handler):
+    module = "dataset"
+    runs_in = "main"
+
+
+class Annotate(_InMain):
+    """Keep a note with a lake table, shown by dataset show; an empty note clears it.
+
+    The note belongs to the table, every version of it, and stays when the lake's alias
+    changes or the table is dropped and restored."""
+
+    name = "dataset.annotate"
+    params_cls = AnnotateParams
+    safety_tier = "S1"
+    history_keys = ("table", "updated_at")
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: AnnotateParams = request.params
+        note = _note(p.note)
+        found, artifact = _table(self.context, p.table, "a note belongs to every version")
+        now = _now()
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            change = cat.set_note(key_of(found), note, now)
+        return Outcome(
+            report={"table": found.ref.name, "note": note, "updated_at": now},
+            warnings=_replaced(found, change),
+            artifacts=_ids(artifact),
+        )
+
+
+class Contract(_InMain):
+    """Set a lake table's contract: quality rules every write to the table must keep.
+
+    The rules (inline, or a TOML file of [[rules]] tables in a scope, as for dataset check)
+    replace the whole contract; `clear=True` removes it. Every write checks the table as it
+    would be after the write and writes nothing when an error-level rule fails
+    (CONTRACT_FAILED). The rules are validated now, their columns are not (main cannot open
+    the table): try them first with `debox dataset check TABLE --rules ...`."""
+
+    name = "dataset.contract"
+    params_cls = ContractParams
+    safety_tier = "S1"
+    history_keys = ("table", "rules", "replaced", "cleared")
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: ContractParams = request.params
+        found, artifact = _table(self.context, p.table, "a contract holds for every version")
+        given = (p.rules, p.rules_scope, p.rules_file) != (None, None, None)
+        if p.clear and given:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                "pass rules or clear, not both",
+                "New rules replace the whole contract already; clear=True (--clear) removes "
+                "it and takes no rules.",
+            )
+        rules = None if p.clear else self._rules(p)
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            change = cat.set_rules(key_of(found), rules, _now())
+        had = change.old is not None and change.old.rules is not None
+        report = {
+            "table": found.ref.name,
+            "rules": 0 if rules is None else len(rules),
+            "replaced": had and rules is not None,
+            "cleared": p.clear,
+        }
+        return Outcome(report=report, warnings=_replaced(found, change), artifacts=_ids(artifact))
+
+    def _rules(self, p: ContractParams) -> list[dict[str, Any]]:
+        """The rules given, read and validated here; RULES_REQUIRED when there are none."""
+
+        def read(scope: str, path: str) -> list[dict[str, Any]]:
+            return rules_in_file(self.context, scope, path)
+
+        rules = given_rules(p.rules, p.rules_scope, p.rules_file, read=read, file_form=_FILE_FORM)
+        if rules is None:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "RULES_REQUIRED",
+                "dataset.contract needs the rules to keep, or clear=True to remove them",
+                f"Pass rules inline: {_INLINE_FORM}; or from a TOML file in a scope: "
+                f"{_FILE_FORM}; or remove the contract with --clear.",
+            )
+        return rules
+
+
+class ContractRules(_InMain):
+    """Read a lake table's contract rules, for a write or a check to plan (none if unset)."""
+
+    name = "dataset.contract_rules"
+    params_cls = EntryParams
+    safety_tier = "S0"
+    hidden = True
+    child_only = True
+
+    def on_handle(self, request: Request) -> Outcome:
+        entry = _entry(self.context, request.params.table)
+        rules = [] if entry is None or entry.rules is None else entry.rules
+        return Outcome(report={"rules": rules}, metrics={"rules": len(rules)})
+
+
+class TableEntry(_InMain):
+    """Read a lake table's note and contract, for dataset show to plan."""
+
+    name = "dataset.entry"
+    params_cls = EntryParams
+    safety_tier = "S0"
+    hidden = True
+    child_only = True
+
+    def on_handle(self, request: Request) -> Outcome:
+        entry = _entry(self.context, request.params.table)
+        if entry is None:
+            return Outcome(report={"note": None, "rules": [], "updated_at": None})
+        report = {"note": entry.note, "rules": entry.rules or [], "updated_at": entry.updated_at}
+        return Outcome(report=report)
+
+
+def _table(context: HandlerContext, text: str, why: str) -> tuple[refs.Located, str | None]:
+    """The existing table named `text` (TABLE_NOT_FOUND, with close names, otherwise) and
+    its artifact, which the call touches (`@last`)."""
+    ref = refs.parse_table(text)
+    refs.no_version(ref, why)
+    ask = asker(context)
+    return find_table(ask, ref), refs.artifact_id(ask, ref)
+
+
+def _entry(context: HandlerContext, text: str) -> Entry | None:
+    """The table's live entry, by its lake's scope id (the alias is read now, so an alias
+    change keeps it). The table need not exist: a new table has none."""
+    ref = refs.parse_table(text)
+    refs.no_version(ref, "a table's note and contract hold for every version")
+    lake = refs.find_lake(asker(context)("storage.list", kind="lake")["scopes"], ref.alias)
+    with DatasetCatalog.for_tenant(context.tenant) as cat:
+        return cat.entry(Key(str(lake["id"]), ref.table))
+
+
+def _replaced(found: refs.Located, change: Change) -> tuple[Issue, ...]:
+    """DROPPED_ENTRY_REPLACED when the change took the place of a dropped table's note and
+    contract: restoring that table now brings it back without them."""
+    tid = change.replaced_dropped
+    if tid is None:
+        return ()
+    return (
+        Issue(
+            "DROPPED_ENTRY_REPLACED",
+            f"a dropped table named {found.ref.name} (trash id {tid}) had a note or contract, "
+            "which this one replaced: restoring it brings it back without them",
+            f"If you restore it (debox dataset restore {tid}), set its contract and note "
+            "again: debox dataset contract, debox dataset annotate.",
+        ),
+    )
+
+
+def _note(text: str) -> str | None:
+    """The note to keep, trimmed; None (clear) when it is empty."""
+    note = text.strip()
+    if len(note) > MAX_NOTE_CHARS:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"the note is {len(note)} characters, over the {MAX_NOTE_CHARS} a note may have",
+            "Say in a few lines what the table holds and where it comes from; keep longer "
+            "documents in a file of a scope and name it in the note.",
+        )
+    try:
+        note.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            "the note holds characters that are not text (a lone surrogate)",
+            "Pass the note as plain text.",
+        ) from None
+    return note or None
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _ids(artifact: str | None) -> tuple[str, ...]:
+    return () if artifact is None else (artifact,)
+
+
+HANDLERS = (Annotate, Contract, ContractRules, TableEntry)

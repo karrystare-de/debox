@@ -11,7 +11,7 @@ their sample rows) survive in the report; so is a reconcile that finds differenc
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +32,7 @@ _SHOWN = 5  # the failed rules a message names; the report's verdicts hold them 
 _INLINE_FORM = 'debox dataset check sales.orders --rules \'[{"type": "not_null", "column": "id"}]\''
 _FILE_FORM = "debox dataset check sales.orders --rules-scope work/rules --rules-file orders.toml"
 _RULES_FORMS = f"Pass rules inline: {_INLINE_FORM}; or from a TOML file in a scope: {_FILE_FORM}"
+_CONTRACT = "debox dataset contract sales.orders --rules-scope work/rules --rules-file orders.toml"
 
 
 class Profile(DatasetHandler):
@@ -63,7 +64,8 @@ class Check(DatasetHandler):
     """Check a lake table against quality rules: one verdict per rule, with sample rows.
 
     Rules are `rules=[{"type": "not_null", "column": "id"}, ...]` or a TOML file of [[rules]]
-    tables (`rules_scope` and `rules_file`); `alias.table@3` checks version 3. The types are
+    tables (`rules_scope` and `rules_file`); given neither, the table's contract is checked
+    (`dataset.contract`). `alias.table@3` checks version 3. The types are
     not_null, unique, accepted_values, range, relationship, freshness, sql, row_count,
     columns and expect; a rule's `level` is error (default) or warn. A `sql` rule selects the
     violating rows from view `data`, the checked table, plus the views of the relationship
@@ -230,31 +232,56 @@ def _setup(
     """What a check needs, in the order its refusals come: the table, the rules, then each
     relationship target. `plan()` and the runtime both call it, so they ask the same things."""
     found = find_table(ask, refs.parse_table(params.table))
-    rules = _rules_of(ask, params)
+    rules = _rules_of(ask, params, found.ref.name)
     return found, rules, _targets(ask, rules)
 
 
-def _rules_of(ask: refs.Ask, params: CheckParams) -> list[dict[str, Any]]:
-    """The rules: inline (validated here), or the file's (main reads and validates it)."""
-    pair = (params.rules_scope, params.rules_file)
-    if params.rules is None and pair == (None, None):
+def _rules_of(ask: refs.Ask, params: CheckParams, table: str) -> list[dict[str, Any]]:
+    """The rules given (inline, or the file's: main reads and validates it), else the
+    table's contract (`dataset.contract_rules`); RULES_REQUIRED when there are none."""
+
+    def read(scope: str, path: str) -> list[dict[str, Any]]:
+        return list(ask("dataset.read_rules", scope=scope, path=path)["rules"])
+
+    rules = given_rules(
+        params.rules, params.rules_scope, params.rules_file, read=read, file_form=_FILE_FORM
+    )
+    if rules is None:  # no rules given: the table's contract, if it has one
+        rules = list(ask("dataset.contract_rules", table=table)["rules"])
+    if not rules:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "RULES_REQUIRED",
-            "dataset.check needs rules to check",
-            _RULES_FORMS,
+            f"dataset.check needs rules to check, and {table} has no contract",
+            f"{_RULES_FORMS}. Or give the table a contract, which check then uses: {_CONTRACT}",
         )
-    if params.rules is not None and pair != (None, None):
+    return rules
+
+
+def given_rules(
+    rules: list[dict[str, Any]] | None,
+    scope: str | None,
+    path: str | None,
+    *,
+    read: Callable[[str, str], list[dict[str, Any]]],
+    file_form: str,
+) -> list[dict[str, Any]] | None:
+    """The rules a call was given: inline (validated here), or the TOML file `path` in
+    `scope`, which `read` reads and validates in main; None when it was given neither. Both,
+    or half the file pair, is INVALID_PARAMS (`file_form` is the hint's example)."""
+    pair = (scope, path)
+    if rules is not None and pair != (None, None):
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
             "pass rules or a rules file, not both",
-            "Leave out rules_scope and rules_file to check inline rules, or leave out rules "
+            "Leave out rules_scope and rules_file to pass inline rules, or leave out rules "
             "to read a file.",
         )
-    if params.rules is not None:
-        return core_rules.load_rules(params.rules)
-    scope, path = pair
+    if rules is not None:
+        return core_rules.load_rules(rules)
+    if scope is None and path is None:
+        return None
     if scope is None or path is None:
         missing = "rules_scope" if scope is None else "rules_file"
         given = "rules_file" if scope is None else "rules_scope"
@@ -262,9 +289,9 @@ def _rules_of(ask: refs.Ask, params: CheckParams) -> list[dict[str, Any]]:
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
             f"{given} needs {missing} too: a rules file is a path inside a scope",
-            f"Add {missing}, as in: {_FILE_FORM}",
+            f"Add {missing}, as in: {file_form}",
         )
-    return list(ask("dataset.read_rules", scope=scope, path=path)["rules"])
+    return read(scope, path)
 
 
 def _targets(ask: refs.Ask, rules: Sequence[Mapping[str, Any]]) -> dict[str, refs.Located]:

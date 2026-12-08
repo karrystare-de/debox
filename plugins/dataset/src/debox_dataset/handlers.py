@@ -181,7 +181,7 @@ def _target(params: WriteParams) -> refs.TableRef:
 
 
 class Show(DatasetHandler):
-    """Show a lake table: its version, rows, files, bytes, columns, lake level and artifact."""
+    """Show a lake table: version, rows, files, columns, level, artifact, note and contract."""
 
     name = "dataset.show"
     params_cls = TableParams
@@ -189,14 +189,12 @@ class Show(DatasetHandler):
 
     @classmethod
     def plan(cls, params: TableParams, planner: Planner) -> None:
-        found = find_table(planner.ask, refs.parse_table(params.table))
-        refs.artifact_id(planner.ask, found.ref)
+        _shown(planner.ask, params)
 
     def on_handle(self, request: Request) -> Outcome:
-        ask = asker(self.context)
-        found = find_table(ask, refs.parse_table(request.params.table))
-        artifact = refs.artifact_id(ask, found.ref)
+        found, artifact, entry = _shown(asker(self.context), request.params)
         facts = _delta().describe(found)
+        rules = list(entry["rules"])
         return Outcome(
             report={
                 "table": found.ref.name,
@@ -205,8 +203,19 @@ class Show(DatasetHandler):
                 **facts,
                 "level": found.level,
                 "artifact_id": artifact,
+                "note": entry["note"],
+                "contract": {"count": len(rules), "rules": rules},
             }
         )
+
+
+def _shown(
+    ask: refs.Ask, params: TableParams
+) -> tuple[refs.Located, str | None, Mapping[str, Any]]:
+    """What show reads in main: the table, its artifact, and its note and contract."""
+    found = find_table(ask, refs.parse_table(params.table))
+    artifact = refs.artifact_id(ask, found.ref)
+    return found, artifact, ask("dataset.entry", table=found.ref.name)
 
 
 class History(DatasetHandler):

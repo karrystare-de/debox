@@ -57,8 +57,18 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
     d = Dispatcher(None, {}, NullRunStore())
     d.register(debox_dataset.MODULE)
     ops = {o.name: o for o in d.operations()}
-    # folders and artifacts, and the rules file `check` plans (hidden, child-only)
-    in_main = {"dataset.tables", "dataset.drop", "dataset.restore", "dataset.read_rules"}
+    # folders, artifacts and the catalog; the rules file `check` plans, a contract's rules a
+    # write plans and the entry `show` plans (hidden, child-only)
+    in_main = {
+        "dataset.tables",
+        "dataset.drop",
+        "dataset.restore",
+        "dataset.read_rules",
+        "dataset.annotate",
+        "dataset.contract",
+        "dataset.contract_rules",
+        "dataset.entry",
+    }
     assert set(ops) == {
         "dataset.write",
         "dataset.show",
@@ -74,7 +84,13 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
     assert {n for n, o in ops.items() if o.runs_in == "main"} == in_main
     assert [n for n, o in ops.items() if not o.help.endswith(".")] == []
     tiers = {n: o.safety_tier for n, o in ops.items() if o.safety_tier != "S0"}
-    assert tiers == {"dataset.write": "S1", "dataset.drop": "S1", "dataset.restore": "S1"}
+    assert tiers == {
+        "dataset.write": "S1",
+        "dataset.drop": "S1",
+        "dataset.restore": "S1",
+        "dataset.annotate": "S1",
+        "dataset.contract": "S1",
+    }
     spec = debox_dataset.MODULE
     assert (spec.owns_scope, spec.artifact_types, spec.config_cls) == (
         False,
@@ -258,6 +274,8 @@ def test_show_reports_the_table_the_lake_level_and_the_artifact(s):
         ],
         "level": "confidential",
         "artifact_id": artifact["id"],
+        "note": None,  # annotate and contract set them (test_contracts.py)
+        "contract": {"count": 0, "rules": []},
     }
     assert ok(read(s, "sales.orders")).classification == "confidential"
 

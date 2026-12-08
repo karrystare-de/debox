@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from debox.dispatch import ModuleSpec
-from debox_dataset import handlers, manage, quality
+from debox_dataset import contracts, handlers, manage, quality
 from debox_dataset.configs import DatasetConfig
 from debox_dataset.facade import DatasetFacade
 from debox_dataset.refs import ARTIFACT_TYPE
@@ -13,7 +13,7 @@ from debox_dataset.refs import ARTIFACT_TYPE
 MODULE = ModuleSpec(
     "dataset",
     DatasetConfig,
-    (*handlers.HANDLERS, *quality.HANDLERS, *manage.HANDLERS),
+    (*handlers.HANDLERS, *quality.HANDLERS, *manage.HANDLERS, *contracts.HANDLERS),
     artifact_types=(ARTIFACT_TYPE,),
     facade=DatasetFacade,  # s.dataset["alias.table"]
 )
