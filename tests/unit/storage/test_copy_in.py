@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import sys
 from pathlib import Path
 
@@ -834,3 +835,168 @@ def test_move_clears_group_write_bits(d, tmp_path):
     for p in (files() / "proj/a.csv", files() / "proj/f", files() / "proj/f/x"):
         assert os.stat(p).st_mode & 0o022 == 0, p
     assert os.stat(files() / "proj/a.csv").st_mode & 0o777 == 0o644
+
+
+# -- the size prompt, dry run and progress (Task 22) -------------------------------------------
+
+
+def _terminal(monkeypatch, answer: str | None) -> list[str]:
+    """A terminal whose person answers `answer`; None: being asked fails the test."""
+    from debox.storage import projects
+
+    asked: list[str] = []
+
+    def ask(question: str) -> str:
+        assert answer is not None, f"asked: {question}"
+        asked.append(question)
+        return answer
+
+    monkeypatch.setattr(projects, "interactive", lambda: True)
+    monkeypatch.setattr(projects, "ask", ask)
+    return asked
+
+
+def test_large_copy_prompts_in_tty(make_d, tmp_path, monkeypatch):
+    d = make_d(storage=StorageConfig(copy_warn_bytes=4))  # never a real 1 GiB file
+    src = _drop(tmp_path)  # 8 bytes
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    asked = _terminal(monkeypatch, "n")
+    e = err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_NOT_CONFIRMED")
+    assert e.category.value == "PERMISSION" and "--confirm" in e.hint and "--dry-run" in e.hint
+    assert asked == [f"Copy 8 B from {src} into proj:a.csv? [y/N] "]
+    assert not (files() / "proj/a.csv").exists() and _no_temp_files()
+    asked = _terminal(monkeypatch, "y")
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    assert len(asked) == 1 and rep["bytes"] == 8
+    assert (files() / "proj/a.csv").read_bytes() == b"a,b\n1,2\n"
+    _terminal(monkeypatch, None)  # a call that is refused fails before it asks
+    err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "FILE_EXISTS")
+    # a move asks only when it copies: never for a rename, and across disks it does
+    asked = _terminal(monkeypatch, "y")
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), path="b.csv", mode="move"))
+    assert asked == [] and not src.exists()
+    src = _drop(tmp_path)
+    _across_disks(monkeypatch)
+    asked = _terminal(monkeypatch, "n")
+    err(
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), path="c.csv", mode="move"),
+        "COPY_NOT_CONFIRMED",
+    )
+    assert asked == [f"Move 8 B from {src} into proj:c.csv? [y/N] "] and src.exists()
+    # small copies are not asked about
+    small = _drop(tmp_path, "s.csv", b"1234")
+    _terminal(monkeypatch, None)
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(small)))
+
+
+def test_large_copy_not_asked_without_tty(make_d, tmp_path, monkeypatch):
+    from debox.storage import projects
+
+    d = make_d(storage=StorageConfig(copy_warn_bytes=4))
+    _terminal(monkeypatch, None)
+    monkeypatch.setattr(projects, "interactive", lambda: False)  # a script, CI, a notebook
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
+    assert (files() / "proj/a.csv").exists()
+
+
+def test_confirm_skips_the_prompt(make_d, tmp_path, monkeypatch):
+    d = make_d(storage=StorageConfig(copy_warn_bytes=4))
+    _terminal(monkeypatch, None)
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), confirm=True))
+    assert (files() / "proj/a.csv").exists()
+
+
+def test_dry_run_shows_size(make_d, tmp_path, monkeypatch):
+    d = make_d(storage=StorageConfig(copy_warn_bytes=2**20))
+    src = _drop(tmp_path, "big.csv", b"x" * (3 * 2**20 // 2))  # 1.5 MiB
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    scaffold = sorted((files() / "proj").rglob("*"))
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), dry_run=True))
+    assert rep["dry_run"] is True and rep["mode"] == "copy" and rep["path"] == "big.csv"
+    assert (rep["files"], rep["bytes"], rep["size"]) == (1, 3 * 2**20 // 2, "1.5 MiB")
+    assert rep["would_prompt"] is False  # not a terminal
+    _terminal(monkeypatch, None)
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), dry_run=True))
+    assert rep["would_prompt"] is True
+    args = {"source": str(src), "dry_run": True, "confirm": True}
+    assert ok(d.dispatch("storage.copy_in", scope="proj", **args))["would_prompt"] is False
+    # a move on one disk copies nothing, so it would not ask; across disks it would
+    args = {"source": str(src), "dry_run": True, "mode": "move"}
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", **args))
+    assert (rep["mode"], rep["bytes"], rep["would_prompt"]) == ("move", 3 * 2**20 // 2, False)
+    monkeypatch.setattr("debox.storage.reading._same_disk", lambda src, dest: False)
+    assert ok(d.dispatch("storage.copy_in", scope="proj", **args))["would_prompt"] is True
+    assert sorted((files() / "proj").rglob("*")) == scaffold and src.exists()  # nothing done
+    # it checks what the real run checks
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir()
+    (folder / "x").write_bytes(b"1")
+    (folder / "y").write_bytes(b"22")
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), dry_run=True))
+    assert (rep["files"], rep["bytes"], rep["size"]) == (2, 3, "3 B")
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder)))
+    args = {"source": str(folder), "dry_run": True}
+    err(d.dispatch("storage.copy_in", scope="proj", **args), "FILE_EXISTS")
+    (folder / "z").write_bytes(b"333")
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", **args, if_exists="skip"))
+    assert (rep["files"], rep["bytes"], rep["skipped"]) == (1, 3, ["f/x", "f/y"])
+    assert not (files() / "proj/f/z").exists()
+    small = make_d(storage=StorageConfig(max_copy_bytes=10))
+    err(
+        small.dispatch("storage.copy_in", scope="proj", source=str(src), dry_run=True),
+        "COPY_TOO_LARGE",
+    )
+
+
+def test_dry_run_never_prompts(make_d, tmp_path, monkeypatch):
+    d = make_d(storage=StorageConfig(copy_warn_bytes=4))
+    _terminal(monkeypatch, None)
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), dry_run=True))
+    assert rep["would_prompt"] is True and not (files() / "proj/a.csv").exists()
+
+
+class _TTY:
+    """stderr as a terminal, keeping what is written."""
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def isatty(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        self.text += text
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_progress_on_stderr_for_big_copies(make_d, tmp_path, monkeypatch):
+    from debox.core import sizes
+
+    ticks = iter(range(10**6))  # each look at the clock is a second later
+    monkeypatch.setattr(sizes, "monotonic", lambda: next(ticks))
+    d = make_d(storage=StorageConfig(copy_warn_bytes=8 * 2**20, max_copy_bytes=2**30))
+    big = _drop(tmp_path, "big.bin", b"x" * (3 * 2**20))  # over copy_warn_bytes / 8
+    small = _drop(tmp_path, "small.bin", b"x" * 2**20)  # not over it
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    err_ = _TTY()
+    monkeypatch.setattr(sys, "stderr", err_)
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(big)))
+    lines = err_.text.splitlines()
+    assert lines[0] == "copying 1.0 MiB of 3.0 MiB (33%)" and lines[-1] == "copied 3.0 MiB"
+    assert all(line.startswith(("copying ", "copied ")) for line in lines)
+    assert "copying" not in str(rep)  # never in the report
+    err_.text = ""
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(small)))
+    assert err_.text == ""  # small copies stay quiet
+    monkeypatch.setattr(sys, "stderr", io.StringIO())  # not a terminal: quiet too
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(big), path="again.bin"))
+    assert sys.stderr.getvalue() == ""

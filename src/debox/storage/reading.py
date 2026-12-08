@@ -22,7 +22,9 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.locks import try_lock
 from debox.core.paths import locate
+from debox.core.sizes import Progress, human_size
 from debox.core.tenant import TenantContext, case_insensitive
+from debox.storage import projects
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
     ENV_KINDS,
@@ -434,10 +436,12 @@ class _Copier:
     """Copies files within a byte budget, counting what is read (files may grow meanwhile);
     for a move it also hashes what it reads, so the copy can be checked against it."""
 
-    def __init__(self, source: str, max_bytes: int, *, hashing: bool) -> None:
+    def __init__(
+        self, source: str, max_bytes: int, *, hashing: bool, progress: Progress | None
+    ) -> None:
         self.source, self.max_bytes, self.left = source, max_bytes, max_bytes
         self.digests: dict[Path, str] = {}
-        self.hashing = hashing
+        self.hashing, self.progress = hashing, progress
 
     @property
     def copied(self) -> int:
@@ -453,6 +457,8 @@ class _Copier:
                 if digest is not None:
                     digest.update(chunk)
                 fo.write(chunk)
+                if self.progress is not None:
+                    self.progress.add(len(chunk))
         if digest is not None:
             self.digests[s] = digest.hexdigest()
 
@@ -691,6 +697,33 @@ def _delete_moved(
     )
 
 
+def _asks(count: int, warn_bytes: int, confirm: bool) -> bool:
+    """Whether copying `count` bytes asks first: above `warn_bytes`, unless confirmed, and
+    only in a terminal (a script, CI or a notebook is never asked, so it never hangs)."""
+    return not confirm and count > warn_bytes and projects.interactive()
+
+
+def _ask_first(what: str) -> None:
+    """Ask before a large copy, once every check has passed and before its first byte."""
+    if projects.ask(f"{what}? [y/N] ").strip().lower() not in ("y", "yes"):
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "COPY_NOT_CONFIRMED",
+            "the copy was not confirmed",
+            "Nothing was copied. Re-run with --confirm (confirm=True), or --dry-run to see "
+            "the size first.",
+        )
+
+
+def _same_disk(src: Path, dest: Path) -> bool:
+    """Whether a rename can take `src` to `dest`: both on one disk (`dest`'s nearest
+    existing folder decides, as `dest` itself may not exist yet)."""
+    there = dest
+    while not there.exists():
+        there = there.parent
+    return os.stat(src).st_dev == os.stat(there).st_dev
+
+
 def copy_in(
     cat: Cat,
     tenant: TenantContext,
@@ -702,12 +735,17 @@ def copy_in(
     *,
     caller: str | None,
     max_bytes: int,
+    warn_bytes: int,
     if_exists: str = "fail",
     mode: str = "copy",
+    confirm: bool = False,
+    dry_run: bool = False,
 ) -> tuple[dict[str, Any], Issue | None]:
     """Copy `source` into `scope` at `path`, or move it (`mode="move"`): a rename on one
-    disk, else a copy whose hash is checked before the original is deleted. Returns the
-    report, and ORIGINAL_KEPT when a moved original could not be deleted."""
+    disk, else a copy whose hash is checked before the original is deleted. A copy above
+    `warn_bytes` asks first in a terminal (unless `confirm`); `dry_run` checks everything
+    and reports the size. Returns the report, and ORIGINAL_KEPT when a moved original could
+    not be deleted."""
     src, level, area = _source(cat, tenant, files, source)
     move = mode == "move"
     renamable = False
@@ -753,13 +791,24 @@ def copy_in(
         report["skipped_links"] = skipped
     if override:
         report["classification_override"] = override
+    total = report["bytes"]
+    if dry_run:  # what the run would do, after the same checks: nothing is asked or done
+        copies = bool(pairs) and not (move and renamable and _same_disk(src, dest))
+        if copies and total > max_bytes:
+            raise _too_large(source, total, max_bytes)
+        asks = copies and _asks(total, warn_bytes, confirm)
+        return {**report, "dry_run": True, "size": human_size(total), "would_prompt": asks}, None
     if exists and if_exists == "skip" and not pairs:
         return report, None  # every file is there already, and stays
     if move and renamable and _renamed(root, src, dest):
         return report, None
-    if report["bytes"] > max_bytes:
-        raise _too_large(source, report["bytes"], max_bytes)
-    copier = _Copier(source, max_bytes, hashing=move)
+    if total > max_bytes:
+        raise _too_large(source, total, max_bytes)
+    if _asks(total, warn_bytes, confirm):
+        verb = "Move" if move else "Copy"
+        _ask_first(f"{verb} {human_size(total)} from {source} into {scope}:{report['path']}")
+    progress = Progress(total) if total > warn_bytes / 8 else None
+    copier = _Copier(source, max_bytes, hashing=move, progress=progress)
     stamps = {s: _stamp(s) for s, _ in pairs} if move else {}
     if not src.is_dir():
 
@@ -780,6 +829,8 @@ def copy_in(
                 raise _changed(source)  # a file came or went meanwhile
 
         _copy_folder(tenant, root, pairs, dest, exists, copier, check)
+    if progress is not None:
+        progress.finish()
     report["bytes"] = copier.copied
     if not move:
         return report, None

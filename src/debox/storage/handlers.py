@@ -290,6 +290,17 @@ class CopyInParams(Params):
             "on the same disk, else copied, checked (SHA-256) and the original deleted."
         },
     )
+    confirm: bool = field(
+        default=False,
+        metadata={
+            "help": "Copy a large file without asking (a terminal asks above StorageConfig "
+            "copy_warn_bytes, 1 GiB)."
+        },
+    )
+    dry_run: bool = field(
+        default=False,
+        metadata={"help": "Only check, and show what would be copied, its size and the prompt."},
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -970,8 +981,11 @@ class CopyIn(_Storage):
             p.allow_classification,
             caller=r.caller,
             max_bytes=self.context.config.max_copy_bytes,
+            warn_bytes=self.context.config.copy_warn_bytes,
             if_exists=p.if_exists,
             mode=p.mode,
+            confirm=p.confirm,
+            dry_run=p.dry_run,
         )
         if kept is not None:  # the copy is in place, its original could not go
             report[PARTIAL] = [kept]
