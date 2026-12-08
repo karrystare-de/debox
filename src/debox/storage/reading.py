@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from debox.core.ages import parse_age
+from debox.core.classification import strictest
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.locks import try_lock
@@ -19,7 +20,6 @@ from debox.core.tenant import TenantContext, case_insensitive
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
     ENV_KINDS,
-    LEVELS,
     Cat,
     _err,
     _free,
@@ -242,8 +242,7 @@ def _source(cat: Cat, tenant: TenantContext, files: Path, source: str) -> tuple[
             "SELECT name FROM scopes WHERE substr(name, 1, ?) = ?", (len(name) + 1, name + "/")
         )
     ]
-    levels = [scope_level(cat, s) for s in reached if s]
-    return path, max(levels, key=LEVELS.index) if levels else "internal", "files"
+    return path, strictest(*(scope_level(cat, s) for s in reached if s)), "files"
 
 
 def _pairs(src: Path) -> tuple[list[tuple[Path, Path]], int]:

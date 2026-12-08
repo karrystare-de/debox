@@ -14,6 +14,7 @@ from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Any, Literal
 
+from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
@@ -34,7 +35,6 @@ RESERVED_ALIASES = frozenset(
 )  # DuckDB schema names a lake alias would shadow
 LAKE_OWNER = "dataset"
 OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # written by file browsers
-LEVELS = ("public", "internal", "confidential", "restricted")
 LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at, id"
 Cat = StorageCatalog
 
@@ -515,8 +515,7 @@ def scope_level(cat: Cat, scope: str) -> str:
     rows = [
         cat.one("SELECT classification FROM scopes WHERE name = ?", (p,)) for p in _prefixes(scope)
     ]
-    levels = [r["classification"] for r in rows if r and r["classification"]]
-    return max(levels, key=LEVELS.index) if levels else "internal"
+    return classification.strictest(*(r["classification"] for r in rows if r))
 
 
 def check_classification(
@@ -525,18 +524,7 @@ def check_classification(
     """None when the value fits the deepest scope holding `name`, the recorded override when
     `allow` covers it."""
     scope = deepest_scope(cat, name) or name
-    level = scope_level(cat, scope)
-    if LEVELS.index(value) <= LEVELS.index(level):
-        return None
-    if allow and LEVELS.index(allow) >= LEVELS.index(value):
-        return {"value": value, "scope": level, "allowed": allow}
-    raise _err(
-        ErrorCategory.PERMISSION,
-        "CLASSIFICATION_BLOCKED",
-        f"the data is {value}; {scope} holds data up to {level}",
-        f"Pass allow_classification={value} (--allow-classification {value}) for this write, "
-        f"or raise the scope: debox storage mark {scope} --classification {value}",
-    )
+    return classification.check_classification(value, scope_level(cat, scope), allow, scope=scope)
 
 
 def list_entries(tenant: TenantContext, files: Path, scope: str, prefix: str) -> list[str]:

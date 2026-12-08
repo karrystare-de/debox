@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from debox.contracts import Issue
+from debox.core.classification import LEVELS, strictest
 from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
@@ -376,7 +377,7 @@ def _is_text(value: str) -> bool:
 
 def check_level(name: str, classification: str | None) -> None:
     """A classification is one of the levels (an import's file may say anything)."""
-    if classification is not None and classification not in profiles.LEVELS:
+    if classification is not None and classification not in LEVELS:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
@@ -463,7 +464,7 @@ class Edit(VaultHandler):
         elif "environment" in changes:  # a new tag never lowers it: lower it on purpose
             by = self.config.classification_by_environment
             new = profiles.default_classification(changes["environment"], by)
-            changes["classification"] = profiles.stricter(row.classification, new)
+            changes["classification"] = strictest(row.classification, new)
         check_secret(p.secret, _EMPTY_SECRET_EDIT)
         if not changes and p.secret is None:
             raise DeboxError(

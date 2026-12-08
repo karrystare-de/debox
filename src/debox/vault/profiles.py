@@ -20,7 +20,6 @@ from debox.vault.catalog import ProfileRow, VaultCatalog
 PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 SETTING_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")  # a project's <PREFIX>_<SETTING>
 SCALARS = (str, int, float, bool)
-LEVELS: tuple[Classification, ...] = ("public", "internal", "confidential", "restricted")
 DEFAULT_CLASSIFICATION: Classification = "internal"
 ADD_HINT = "debox vault add NAME --platform PLATFORM"
 
@@ -103,10 +102,6 @@ def default_classification(
     tag: str | None, by_environment: Mapping[str, Classification]
 ) -> Classification:
     return by_environment.get(tag, DEFAULT_CLASSIFICATION) if tag else DEFAULT_CLASSIFICATION
-
-
-def stricter(a: Classification, b: Classification) -> Classification:
-    return a if LEVELS.index(a) >= LEVELS.index(b) else b
 
 
 def check_environment(row: ProfileRow, environment: str | None) -> ProfileRow:

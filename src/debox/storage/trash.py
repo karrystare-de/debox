@@ -19,6 +19,7 @@ from typing import Any
 
 from debox.core import jupyter
 from debox.core.ages import parse_age
+from debox.core.classification import strictest
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.locks import try_lock
@@ -29,7 +30,6 @@ from debox.storage.scopes import (
     ENV_KINDS,
     ENV_OWNER,
     LAKE_OWNER,
-    LEVELS,
     Cat,
     _check_inside,
     _err,
@@ -228,7 +228,7 @@ def trash(
         if lake_table:
             raise _invalid("lake_table needs the table's path", "Pass path=TABLE.")
         src, snapshot, report = _whole(cat, files, scope, caller)
-        level = max(snapshot["levels"].values(), key=LEVELS.index)  # strictest inside
+        level = strictest(*snapshot["levels"].values())  # the strictest inside
         if report.get("unsaved") and not force and not dry_run:
             message, hint = projects.describe_work(report["unsaved"])
             raise _err(ErrorCategory.CONFLICT, "PROJECT_HAS_WORK", message, hint)
