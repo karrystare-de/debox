@@ -57,11 +57,15 @@ class Statements(Protocol):
 def single_select(con: Statements, sql: str, *, code: str = READ_ONLY_SQL) -> None:
     """Refuse anything but exactly one SELECT, with `code` (the caller's: READ_ONLY_SQL for
     a fetch, INVALID_RULES for a rule). Blank SQL is refused before it is parsed; a parse
-    error comes back through `sql_error`. Messages name statement types, never the SQL."""
+    error comes back through `sql_error`, but an AttributeError or TypeError (a connection
+    without extract_statements, or one called wrongly) is the caller's bug and propagates.
+    Messages name statement types, never the SQL."""
     if not sql.strip():
         raise DeboxError(ErrorCategory.INVALID_INPUT, code, "the SQL is empty", _ONE_SELECT)
     try:
         statements = con.extract_statements(sql)
+    except (AttributeError, TypeError):  # the caller's bug, not the SQL's: let it show
+        raise
     except Exception as exc:  # the driver's boundary: core cannot name its classes
         raise sql_error(exc) from None
     types = [s.type.name for s in statements]

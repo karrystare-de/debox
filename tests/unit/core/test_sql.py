@@ -150,6 +150,15 @@ def test_any_other_error_while_parsing_names_only_its_type():
     assert SENTINEL not in e.message
 
 
+@pytest.mark.parametrize("bug", [AttributeError("no extract_statements"), TypeError("1 arg")])
+def test_a_callers_bug_is_not_an_sql_error(bug):
+    """A connection without extract_statements, or one called wrongly, is the caller's bug:
+    it propagates as it is, never dressed up as an error in the SQL."""
+    with pytest.raises(type(bug)) as e:
+        single_select(FakeConnection(raises=bug), "SELECT 1")
+    assert e.value is bug
+
+
 @pytest.mark.parametrize(
     ("exc", "kept"),
     [
