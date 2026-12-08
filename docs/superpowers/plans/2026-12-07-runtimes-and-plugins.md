@@ -1200,7 +1200,8 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
 ## Phase 6: dataset plugin (PR 6a: Tasks 18–19, PR 6b: Tasks 20–21)
 
 Each new plugin from here on is:
-- added to the root `dependencies` (no extras) and to `debox/modules.py`;
+- added to the root `main` extra (a workspace source, never the base `dependencies`) and to
+  `MODULES` in `debox/modules.py` (Task 18a: the worker reads `MANAGING` only);
 - given a generated README;
 - tested through `debox.testing.inline_session`.
 
@@ -1235,7 +1236,7 @@ Each new plugin from here on is:
   - **Facade `debox.Datasets`:** `ds.write`, `ds.fetch_all`, and `ds["alias.table"]` (the
     latest version).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - Ported cases: `test_write_append_overwrite_versions`, `test_write_batches`,
     `test_schema_mismatch_hint`, `test_classification_blocked`,
     `test_drop_and_restore_via_storage`, `test_non_owner_cannot_write_lake_folder`.
@@ -1245,7 +1246,7 @@ Each new plugin from here on is:
   - `test_dry_run_write_has_no_write_answer`.
   - `test_new_table_artifact_registered_via_effect`.
   - `test_fetch_all_table_version`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/dataset -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest plugins/dataset -q`, then commit
   `Add the dataset plugin: lake tables`.
 
 ### Task 19: SQL over lake tables
@@ -1259,19 +1260,24 @@ Each new plugin from here on is:
 
 **Interfaces:**
 - **`dataset.fetch_*(sql=...)`:**
-  - plans read paths for every lake table of the tenant (`ask storage.list(kind="lake")`,
-    then `ask storage.path` for each);
+  - plans a read path for every active lake of the tenant (`ask storage.list(kind="lake")`,
+    then `ask storage.path` for each lake that is not archived);
   - one `SELECT` only, checked with `debox.core.sql`, with the sandbox settings from `main`;
-  - the result takes the strictest classification of the tables it reads;
+  - the result takes the strictest classification of every lake the query can see
+    (fail-closed, as `main`: see the design's "Settled when it was built (Task 19)");
   - DuckDB spills into the ticket's temp scope.
-- **Shared in `debox.core` (owner):** `sql.single_select(con, sql: str) -> None` refuses
-  anything but exactly one `SELECT` with a hinted `HandlerError`. `con` is the caller's DuckDB
-  connection, typed by a `Protocol` with `extract_statements`, so core imports no driver.
-  `fetch_*(sql=...)` uses it here; the `sql` rule (Task 20) and the pipeline's `sql` step
-  (Task 42) use it later. Dataset and pipeline import it from core, never from each other.
+- **Shared in `debox.core` (owner):** `sql.single_select(con, sql: str, *, code=
+  "READ_ONLY_SQL") -> None` refuses anything but exactly one `SELECT` with a hinted
+  `HandlerError`. `con` is the caller's DuckDB connection, typed by a `Protocol`
+  (`Statements`, with `extract_statements`), so core imports no driver. Beside it,
+  `sql.sql_error(exc)` turns a DuckDB error into one safe to keep, and
+  `sql.sandbox_statements(allowed, temp)` lists the `SET`s that open a sandboxed connection.
+  `fetch_*(sql=...)` uses all three here; the `sql` rule (Task 20) and the pipeline's `sql`
+  step (Task 42) use them later. Dataset and pipeline import them from core, never from each
+  other.
 - **QoL:** an unknown table gets a "did you mean" hint.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_single_select_enforced` (the statement type is checked), including the
     multi-statement exploit from #104.
   - `test_result_classification_strictest`.
@@ -1280,12 +1286,12 @@ Each new plugin from here on is:
   - `test_table_and_sql_together_refused`.
   - In `tests/unit/core/test_sql.py`, `test_single_select_refuses_other_statements`, with a
     fake connection (no driver).
-- [ ] Steps 2–5: Fail, implement, pass (a core change: run what
+- [x] Steps 2–5: Fail, implement, pass (a core change: run what
   `uv run python scripts/affected_tests.py` selects), and commit
   `Add SQL fetches over lake tables, with the SQL check in core`.
-- [ ] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `sql`), and
+- [x] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `sql`), and
   commit `List the SQL check among the core packages`.
-- [ ] Step 7: Open **PR 6a**.
+- [x] Step 7: Open **PR 6a**.
 
 ### Task 20: Rules, profile, check, reconcile, and the core DSL and rule engine
 
@@ -1324,8 +1330,10 @@ Each new plugin from here on is:
   - `rules.violations(rule, now, views={}, view=...)`, which compiles a rule to SQL text over
     a named view and returns it with its bound values, plus the `columns` rule's schema
     comparison. `expect` compiles with `dsl`, and `freshness` reads its age with
-    `debox.core.ages`. The `sql` rule is checked with `sql.single_select` (Task 19) when it
-    runs.
+    `debox.core.ages`. The `sql` rule uses `debox.core.sql` (Task 19) when it runs:
+    `single_select(con, sql, code="INVALID_RULES")` on the check's DuckDB connection, which
+    is opened with `sandbox_statements(allowed, temp)`, and `sql_error(exc)` for any DuckDB
+    error, so no message with row values reaches a verdict.
 - **Running the rules** is each user's own job, with its own DuckDB under `types/duckdb/`:
   dataset's `check` here and its contracts in Task 21, the pipeline's `check` step in
   Task 42.
@@ -1368,6 +1376,21 @@ Each new plugin from here on is:
     <table>: <types>"), with the verdicts in the report, and nothing is written;
   - a failed warn-level rule gives `CONTRACT_WARNING`;
   - `dataset.write(dry_run=True)` evaluates the contract only.
+- **A dry-run parent passes `dry_run=True` to its `dataset.write` child** (note from Task
+  18b). The child plans a read path and no register only when its own `dry_run` is set; a
+  dry-run parent whose child is not a dry run still plans the write path, and explain or a
+  dry run refuses `write=True`.
+- **`dataset.doctor` renames or archives stale `lake_table` artifacts after an alias change**
+  (note from the PR 6a review). Artifacts are named `alias.table`, so `storage mark SCOPE
+  --alias NEW` orphans them: the tables show `registered: false`, the next write registers a
+  second artifact (`created: true`), and the old names stay active and offered by completion.
+  The doctor finds an active `lake_table` artifact whose alias no lake has and whose folder
+  is a table of a lake now under another alias, and renames it to the new name (or archives
+  it when the new name already has one).
+- **`dataset.doctor` removes archived `lake_table` artifacts whose trash entry is gone**
+  (note from Task 18b). `dataset.drop` archives the table's artifact so `dataset.restore`
+  can bring it back; `storage.gc` empties the trash but cannot remove another module's
+  artifacts, so the doctor reports them and removes them as the owner.
 
 - [ ] Step 1: Write the tests.
   - Contract cases:
@@ -1548,6 +1571,10 @@ Test: `plugins/db/tests/` with fake drivers.
   - rows need `to_name` (a terminal prompts for it);
   - `sql` writes one `{object}.sql` per object.
 - **Classification** comes from the profile.
+- **An archived tenant (open question, from PR 6a):** the dispatcher refuses `vault.secret`
+  (S2) on an archived tenant, so a profile-backed fetch fails there with `TENANT_ARCHIVED`
+  even though `db.fetch_*` is S0. Decide whether reading a secret counts as changing the
+  tenant before this task's tests are written, and pin the answer with a test.
 
 - [ ] Step 1: Write the tests.
   - `test_fetch_all_returns_arrow_no_files_written`.
@@ -1966,7 +1993,7 @@ function on an Arrow table. It replaces main's `mapping.*`.
     yet.
 - Modify `src/debox/core/dsl.py` (Task 20): widen it and add variables. `to_sql`'s new return
   value also changes the `expect` rule's call in `src/debox/core/rules.py`.
-- Modify the root `dependencies` and `src/debox/modules.py`, and generate the plugin's README,
+- Modify the root `main` extra and `src/debox/modules.py`, and generate the plugin's README,
   as for every new plugin (Phase 6).
 - Test: `tests/unit/core/test_dsl.py` (the DSL) and `plugins/pipeline/tests/test_dsl.py` (each
   allowed function run in DuckDB).
@@ -2117,6 +2144,10 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
     `child dataset.write`. In a dry run the child is `dataset.write(dry_run=True)`, which
     evaluates the contract only, so nothing is written.
   - **Classification** is the strictest of the inputs.
+    - *Note from Task 18b:* before the runner reads a cursor step's level, add an optional
+      `classification` to `BatchMessage` (additive, no schema bump) and set it on the first
+      message and on both executors' open outcomes. Today an open cursor's batches carry no
+      level; it reaches main only with the close.
   - **Clean-up:** close DuckDB, then delete the folder on success or a dry run. On failure
     keep it and name it in the report. The runner holds a lock file in the run folder while
     it runs. The runtime is granted only its own run folder, so pruning old folders is
@@ -2286,7 +2317,14 @@ checks,io,sources}.py` (each registers into `OPS`); Modify
     (Task 23), with `path` split into `dir` and `name`, so the files plugin refuses paths
     that leave the scope;
   - `sql(query)`: one `SELECT`, checked with `debox.core.sql` (Task 19) as
-    `dataset.fetch_*(sql=...)` is, with inputs visible as views named by step id.
+    `dataset.fetch_*(sql=...)` is, with inputs visible as views named by step id: the run's
+    DuckDB is opened with `sandbox_statements(allowed=[the run folder], temp=<the run
+    folder>)`, the query passes `single_select`, and every DuckDB error goes through
+    `sql_error`. None of the three is copied into the pipeline. The last of those SETs is
+    `lock_configuration`, after which DuckDB refuses every `SET`: the pipeline runs every
+    setting it needs (threads, memory limit, anything else) before `sandbox_statements`,
+    never after, and passes every folder its steps read or write in `allowed` when it opens
+    DuckDB (the run folder), because no folder can be added once the connection is locked.
 - **sources:**
   - `source(profile, query | saved_query, binds)`: plans the profile and
     `child db.fetch_all`;
@@ -2299,6 +2337,9 @@ checks,io,sources}.py` (each registers into `OPS`); Modify
   - `api(profile, ...)`: plans the profile and `child httpapi.fetch_all`;
   - `SOURCE_TRUNCATED` unless `max_rows` is set;
   - binds are only constants or scalar `p.run` overrides.
+- **Dry runs** (note from Task 18b): a step that writes to the lake (a `write`, or a source
+  fetched with `to=`) passes the run's `dry_run=True` to its `dataset.write` child. The child
+  plans a read path and no register only when its own `dry_run` is set.
 
 - [ ] Step 1: Write the tests. Each step test is parametrized, runs the op directly on a small
   Arrow table, and compares exact output rows. Include:

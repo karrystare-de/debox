@@ -16,6 +16,7 @@ from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
+from debox.core.tenant import debox_home, tenant_statuses
 from debox.runs.catalog import RunCatalog
 from debox.runtime import (
     Grants,
@@ -732,3 +733,66 @@ def test_values_travel_as_arrow_files_inline():
         del res
         gc.collect()
         assert temp_scopes(s) == []
+
+
+def test_a_top_level_value_that_is_not_a_table_says_how_to_pass_one():
+    """Main sends a call's value to the runtime, so a value it cannot send is the caller's
+    to fix: a RecordBatchReader from a notebook is told to read its rows into a table, not
+    that a runtime cannot send it back."""
+    import pyarrow as pa
+
+    table = pa.table({"a": [1, 2]})
+    reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+    with inline_session(modules=(BOX,)) as s:
+        for value, kind in ((reader, "RecordBatchReader"), (b"bytes", "bytes")):
+            res = s.dispatch("box.bounce", value=value)
+            assert res.status is Status.FAILED
+            (e,) = res.errors
+            assert (e.code, e.category) == ("VALUE_NOT_ARROW", ErrorCategory.INVALID_INPUT)
+            assert e.message == (
+                f"the call's value is a {kind}; main sends it to the runtime as a table"
+            )
+            assert e.hint == (
+                "Pass the rows as value=: a pyarrow.Table (or RecordBatch). Read a "
+                "pyarrow.RecordBatchReader into one first: value=reader.read_all()."
+            )
+        out = s.dispatch("box.bounce", raw=True)  # the other way keeps its own words
+        assert "runtime operation returns its data" in out.errors[0].hint
+        assert temp_scopes(s) == []
+
+
+def test_inline_session_registers_a_module_it_already_has_once():
+    """A module debox.modules lists (a first-party plugin's MODULE, a managing module) is
+    the same module when a test passes it too: registered once, and the call works."""
+    with inline_session(modules=(modules.STORAGE, debox_echo.MODULE, debox_echo.MODULE)) as s:
+        names = [m.name for m in s.dispatcher.modules()]
+        assert names.count("storage") == 1 and names.count("echo") == 1
+        assert s.echo.say(text="hi")["text"] == "hi"
+
+
+def test_inline_session_refuses_another_module_with_a_registered_name():
+    other = ModuleSpec("storage", ModuleConfig, ())
+    with pytest.raises(DeboxError) as e:
+        inline_session("refused", modules=(other,))
+    assert e.value.code == "MODULE_EXISTS" and "'storage'" in e.value.message
+    assert "debox.modules" in e.value.hint and "storage=" in e.value.hint
+    assert "refused" not in tenant_statuses(debox_home())  # refused before it made a tenant
+
+
+def test_inline_session_explains_a_call_without_running_it(s):
+    def explain(operation: str, **params):
+        return s.dispatch("runtimes.explain", operation=operation, params=params)
+
+    got = dict(explain("echo.register", name="planned").raise_for_error().report)
+    assert (got["operation"], got["runs_in"], got["features"]) == (
+        "echo.register",
+        "runtime",
+        ["echo"],
+    )
+    assert (got["writes"], got["children"], got["reads"]) == (["artifacts.register"], [], [])
+    assert "nothing was made" in got["note"] and "runtime" not in got  # no runtime inline
+    assert s.dispatch("artifacts.find", type="echo").report["artifacts"] == []  # nothing ran
+    main = explain("storage.list").raise_for_error().report
+    assert main["runs_in"] == "main" and "storage.list runs in main" in main["note"]
+    e = explain("echo.registr").errors[0]
+    assert e.code == "UNKNOWN_OPERATION" and "echo.register" in e.hint

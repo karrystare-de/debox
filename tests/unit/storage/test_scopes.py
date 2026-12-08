@@ -292,6 +292,40 @@ def test_list_filters(d):
     assert "work" in e.hint
 
 
+def test_show_and_list_report_the_effective_level_next_to_the_raw_one(d):
+    """A lake inside a confidential folder holds confidential data, whatever its own column
+    says: `level` is the strictest over the scope and its ancestors (internal if none)."""
+    ok(d.dispatch("storage.create", scope="hr", classification="confidential"))
+    ok(d.dispatch("storage.create", scope="hr/staff", kind="lake", classification="internal"))
+    ok(d.dispatch("storage.create", scope="open"))
+    shown = ok(d.dispatch("storage.show", scope="hr/staff"))
+    assert shown["classification"] == "internal" and shown["level"] == "confidential"
+    assert ok(d.dispatch("storage.show", scope="open"))["level"] == "internal"
+    rows = {r["name"]: r for r in ok(d.dispatch("storage.list"))["scopes"]}
+    assert {n: (r["classification"], r["level"]) for n, r in rows.items()} == {
+        "hr": ("confidential", "confidential"),
+        "hr/staff": ("internal", "confidential"),
+        "open": (None, "internal"),
+    }
+
+
+def test_list_reads_the_levels_with_one_query_whatever_the_number_of_scopes(d):
+    from debox.storage import scopes
+    from debox.storage.catalog import StorageCatalog
+
+    ok(d.dispatch("storage.create", scope="hr", classification="confidential"))
+    for n in range(6):
+        ok(d.dispatch("storage.create", scope=f"hr/team{n}/deep/lake{n}", kind="lake"))
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme")) as cat:
+        statements: list[str] = []
+        cat.open().set_trace_callback(statements.append)
+        lakes = scopes.list_scopes(cat, kind="lake")  # their ancestors are not listed
+    assert {r["name"]: r["level"] for r in lakes} == {
+        f"hr/team{n}/deep/lake{n}": "confidential" for n in range(6)
+    }
+    assert len(statements) == 2, statements  # the rows, then every scope's own level
+
+
 def test_operations_have_tiers_and_complete_scope_names():
     from debox.core.params import describe
 

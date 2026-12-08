@@ -56,6 +56,24 @@ def write_value(value: Any, folder: Path) -> str:
     return name
 
 
+def write_value_in(value: Any, folder: Path) -> str:
+    """Write a call's input value, which main sends to the runtime, as `write_value` does.
+    Anything but a `pyarrow.Table` or `RecordBatch` is VALUE_NOT_ARROW with a hint for the
+    caller: a `RecordBatchReader` is read into a table first."""
+    import pyarrow as pa
+
+    if not isinstance(value, pa.Table | pa.RecordBatch):
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "VALUE_NOT_ARROW",
+            f"the call's value is a {type(value).__name__}; main sends it to the runtime as a "
+            "table",
+            "Pass the rows as value=: a pyarrow.Table (or RecordBatch). Read a "
+            "pyarrow.RecordBatchReader into one first: value=reader.read_all().",
+        )
+    return write_value(value, folder)
+
+
 def value_path(temp: Path, name: str) -> Path:
     """The path of the value file `name` in the call's `temp` folder. A name that came over the
     channel is untrusted: only a plain file name that stays inside `temp` is accepted, anything

@@ -416,7 +416,8 @@ def _planned(request: Request) -> Planned:
 
 
 class LakeTarget(Protocol):
-    """What `Planner.fetch_targets` reads: fetch_all's `to`, `mode` and `keys`."""
+    """What `Planner.fetch_targets` reads: fetch_all's `to`, `mode`, `keys` and
+    `allow_classification`."""
 
     @property
     def to(self) -> str | None: ...
@@ -427,15 +428,21 @@ class LakeTarget(Protocol):
     @property
     def keys(self) -> tuple[str, ...]: ...
 
-
-NEEDS_DATASET_HINT = (
-    "The dataset plugin is not in this debox yet: call fetch_all without `to` "
-    "(and `mode`, `keys`) to get the table, or read it in batches with fetch_many."
-)
+    @property
+    def allow_classification(self) -> Classification | None: ...
 
 
-def plan_fetch_targets(planner: Planner, params: LakeTarget) -> None:
-    """A fetch with `to=` lets the runtime run `dataset.write`; refused without the plugin."""
+def plan_fetch_targets(
+    planner: Planner,
+    params: LakeTarget,
+    *,
+    classification: Classification | None = None,
+    level_from: str | None = None,
+) -> None:
+    """A fetch with `to=` lets the runtime run `dataset.write` with the rows' level
+    (`classification`, None for internal) and what set it (`level_from`, for a refusal's
+    hint), whose own plan checks the table; refused when the dataset plugin is not
+    registered."""
     if params.to is None:
         return
     if not any(o.name == "dataset.write" for o in planner.context.dispatcher.operations()):
@@ -443,9 +450,18 @@ def plan_fetch_targets(planner: Planner, params: LakeTarget) -> None:
             ErrorCategory.UNSUPPORTED,
             "NEEDS_DATASET",
             "`to` writes the rows to a lake table, which needs the dataset plugin",
-            NEEDS_DATASET_HINT,
+            "Main gets the dataset plugin with its `main` extra (uv sync --extra main); or "
+            "call fetch_all without `to` (and `mode`, `keys`) to get the table.",
         )
-    planner.child("dataset.write", table=params.to, mode=params.mode, keys=params.keys)
+    planner.child(
+        "dataset.write",
+        table=params.to,
+        mode=params.mode,
+        keys=params.keys,
+        allow_classification=params.allow_classification,
+        classification=classification,
+        level_from=level_from,
+    )
 
 
 def check_folder(folder: str, what: str) -> None:

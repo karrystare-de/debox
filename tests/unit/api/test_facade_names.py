@@ -46,3 +46,30 @@ def test_the_keyword_itself_suggests_the_method():
     with pytest.raises(AttributeError, match="'import_'"):
         getattr(facade, "import")
     assert inspect.signature(facade.import_).parameters == {}
+
+
+class Wrapped:
+    """A module's own facade around the generic one (`ModuleSpec.facade`)."""
+
+    def __init__(self, generic):
+        self.generic = generic
+
+    def __getattr__(self, name):
+        return getattr(self.generic, name)
+
+    def __getitem__(self, key):
+        return self.generic.show(key=key)
+
+
+def test_a_module_wraps_its_own_group_facade():
+    class Other(_op("list")):
+        name = "kwextra.list"
+
+    calls = []
+    spec = ModuleSpec("kw", ModuleConfig, (*KW.handlers, Other), facade=Wrapped)
+    facades = facade_for(spec, lambda op, **k: calls.append((op, k)))
+    assert isinstance(facades["kw"], Wrapped)  # the module's own group only
+    assert not isinstance(facades["kwextra"], Wrapped)
+    facades["kw"]["x"]
+    facades["kw"].list()  # the generic methods still answer
+    assert calls == [("kw.show", {"key": "x"}), ("kw.list", {})]

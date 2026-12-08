@@ -9,7 +9,9 @@ from it. No module writes its own cursor.
   (`SourceCursor`) stays where the call runs and keeps its place between batches; main asks
   for each next batch through `Dispatcher.next_batch`.
 - `<module>.fetch_all` returns every row up to `max_rows`. At the cap the call is PARTIAL
-  with TRUNCATED, and the source is cancelled.
+  with TRUNCATED, and the source is cancelled. With `to=alias.table` it returns no table: it
+  writes every row to that lake table through a `dataset.write` child, in the runtime, as a
+  `pyarrow.RecordBatchReader` that reads the source as the write goes.
 
 Closing the generator `batches` returned is how a verb cancels the source, so `batches` must
 release what it opened in a `finally`. pyarrow is imported where it is used: main's CLI
@@ -22,15 +24,15 @@ import dataclasses
 import inspect
 import logging
 from abc import abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from debox.contracts import Issue, Status
+from debox.core.classification import LEVELS, strictest
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime.files import NEEDS_DATASET_HINT
 from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
 
 if TYPE_CHECKING:
@@ -41,6 +43,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("debox.fetch")
 
 WriteMode = Literal["append", "overwrite", "merge"]
+# a read-only question to main: `planner.ask` while planning, the ticket's answer in a runtime
+Ask = Callable[..., Mapping[str, Any]]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -101,6 +105,24 @@ class BatchReader:
             parts.append(batch)
             wanted -= batch.num_rows
         return pa.Table.from_batches(parts, schema=self.schema)
+
+    def stream(self) -> pa.RecordBatchReader:
+        """The rest of the source as a `pyarrow.RecordBatchReader` that reads it batch by
+        batch as it is read. The first batch is read now, for the schema; a failure while
+        reading reaches whoever reads the stream, as it was raised. `close` still closes the
+        source."""
+        import pyarrow as pa
+
+        first = self._next()
+
+        def rest() -> Iterator[pa.RecordBatch]:
+            batch = first
+            while batch is not None:
+                yield batch
+                batch = self._next()
+            self.done = True
+
+        return pa.RecordBatchReader.from_batches(self.schema, rest())
 
     def _next(self) -> pa.RecordBatch | None:
         if self._rest is not None:
@@ -178,7 +200,7 @@ class SourceCursor:
         problem = self._reader.close()
         return Outcome(
             report=dict(self._handler.source_report()),
-            warnings=(problem,) if problem else (),
+            warnings=(*((problem,) if problem else ()), *self._handler.source_warnings()),
             metrics={"rows": self.rows, "batches": self.batches},
         )
 
@@ -202,6 +224,39 @@ class FetchHandler(Handler):
     def source_report(self) -> Mapping[str, Any]:
         """Optional: what the call's report says about the source, asked once it is closed."""
         return {}
+
+    def source_warnings(self) -> Sequence[Issue]:
+        """Optional: problems the source met without stopping (a part it could not read and
+        skipped), asked once it is closed, as `source_report`; the call's warnings. Name
+        what was skipped and the error's type, never its message: it can hold values."""
+        return ()
+
+    def source_classification(self, params: Params) -> Classification | None:
+        """Optional: the level of the data the source gives (the scope's or the lake's, the
+        profile's), set on what fetch_one and fetch_all return (`Outcome.classification`) and
+        on a cursor's run. An open cursor's batches carry no level: main gets it when the
+        cursor closes. Asked once the first rows are read. None: the source names none."""
+        return None
+
+    @classmethod
+    def planned_classification(cls, params: Params, ask: Ask) -> Classification | None:
+        """Optional: the level of the rows, known before any is read, from main's answers.
+        `fetch_all(to=)` passes it to its `dataset.write` child, whose grant names it, so it
+        is asked twice: while planning (`ask` is `planner.ask`) and in the runtime (`ask` is
+        answered from the ticket). Make the same calls both times, and agree with
+        `source_classification`: a stricter level from it, once rows are read, refuses the
+        write (CLASSIFICATION_NOT_PLANNED). None: the source names none (the write takes the
+        rows as internal, as a value from the top level)."""
+        return None
+
+    @classmethod
+    def classification_origin(cls, params: Params, ask: Ask) -> str | None:
+        """Optional: what set `planned_classification`'s level, in a few words, when the
+        data alone would not say (an SQL fetch: "lake crm, the strictest lake the query can
+        see"). `fetch_all(to=)` passes it to its `dataset.write` child, whose
+        CLASSIFICATION_BLOCKED hint names it; asked as `planned_classification` is (the same
+        calls, while planning and in the runtime). None: nothing to add."""
+        return None
 
     @classmethod
     def verbs(cls) -> tuple[type[Handler], type[Handler], type[Handler]]:
@@ -236,14 +291,18 @@ class _Verb(FetchHandler):
         self._config()  # every verb refuses a module without a FetchConfig, alike
         return BatchReader(self.batches(params, self.context))
 
-    def _failed(self, exc: DeboxError, reader: BatchReader) -> Outcome:
-        """The source failed while it was read: close it, and keep both problems."""
+    def _failed(
+        self, exc: DeboxError, reader: BatchReader, classification: Classification | None = None
+    ) -> Outcome:
+        """The source failed while it was read: close it, and keep both problems (and the
+        level of the rows read, when it is known)."""
         problem = reader.close()
         return Outcome(
             Status.FAILED,
             dict(self.source_report()),
-            warnings=(problem,) if problem else (),
+            warnings=(*((problem,) if problem else ()), *self.source_warnings()),
             errors=(Issue.from_error(exc),),
+            classification=classification,
         )
 
     def _abort(self, reader: BatchReader) -> None:
@@ -254,14 +313,19 @@ class _Verb(FetchHandler):
             log.warning("%s in %s: %s", problem.code, self.name, problem.message)
 
     def _outcome(
-        self, table: pa.Table, warnings: list[Issue], status: Status = Status.SUCCESS
+        self,
+        params: Params,
+        table: pa.Table,
+        warnings: list[Issue],
+        status: Status = Status.SUCCESS,
     ) -> Outcome:
         return Outcome(
             status,
             dict(self.source_report()),
-            tuple(warnings),
+            (*warnings, *self.source_warnings()),
             metrics={"rows": table.num_rows},
             value=table,
+            classification=self.source_classification(params),
         )
 
 
@@ -291,7 +355,7 @@ class FetchOne(_Verb):
             self._abort(reader)
             raise
         problem = reader.close()
-        return self._outcome(table, [problem] if problem else [])
+        return self._outcome(request.params, table, [problem] if problem else [])
 
 
 class FetchMany(_Verb):
@@ -321,22 +385,25 @@ class FetchMany(_Verb):
         except BaseException:
             self._abort(reader)
             raise
-        return Outcome(value=SourceCursor(self, reader, size, first))
+        # the cursor's run keeps the level: main reads it from the call when the cursor closes
+        level = self.source_classification(request.params)
+        return Outcome(value=SourceCursor(self, reader, size, first), classification=level)
 
 
 class FetchAll(_Verb):
     op = "fetch_all"
-    head = "Fetch every row as one table, up to `max_rows`."
+    head = "Fetch every row as one table, up to `max_rows`; or write them all to a lake table."
 
     @classmethod
     def own_fields(cls) -> list[tuple[str, Any, Any]]:
-        def meta(default: Any, text: str) -> Any:
-            return field(default=default, metadata={"help": text})
+        def meta(default: Any, text: str, **more: Any) -> Any:
+            return field(default=default, metadata={"help": text, **more})
 
-        cap = "Stop after this many rows (default: the module's max_rows)."
+        cap = "Stop after this many rows (default: the module's max_rows). Not with `to`."
+        to = "Write every row to this lake table (alias.table) instead of returning them."
         return [
             ("max_rows", int | None, meta(None, cap)),
-            ("to", str | None, meta(None, "Write the rows to this lake table instead.")),
+            ("to", str | None, meta(None, to, complete="lake_table")),
             ("mode", WriteMode, meta("append", "How `to` is written (merge: by `keys`).")),
             ("keys", tuple[str, ...], meta((), "The key columns of a merge into `to`.")),
             _allow(),
@@ -352,17 +419,23 @@ class FetchAll(_Verb):
                 "`mode` and `keys` say how `to` is written, and no `to` is given",
                 "Leave out mode and keys to get the table, or pass to=<lake table>.",
             )
-        planner.fetch_targets(params)
+        if params.to is not None and params.max_rows is not None:
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                "`max_rows` caps the table fetch_all returns, and `to` writes every row",
+                "Leave out max_rows to write every row to the lake table, or read the first "
+                f"rows with {cls.module}.fetch_many and write those with dataset.write.",
+            )
         super().plan(params, planner)
+        if params.to is not None:
+            level = cls.planned_classification(params, planner.ask)
+            origin = cls.classification_origin(params, planner.ask)
+            planner.fetch_targets(params, classification=level, level_from=origin)
 
     def on_handle(self, request: Request) -> Outcome:
-        if request.params.to is not None:  # never return the rows it was told to write
-            raise DeboxError(
-                ErrorCategory.UNSUPPORTED,
-                "NEEDS_DATASET",
-                f"{self.name} cannot write its rows to a lake table (`to`) yet",
-                NEEDS_DATASET_HINT,
-            )
+        if request.params.to is not None:
+            return self._write(request.params)
         cap = request.params.max_rows or self._config().max_rows
         reader = self._open(request.params)
         try:
@@ -376,14 +449,83 @@ class FetchAll(_Verb):
         problem = reader.close()
         warnings = [problem] if problem else []
         if not more:
-            return self._outcome(table, warnings)
+            return self._outcome(request.params, table, warnings)
         truncated = Issue(
             "TRUNCATED",
             f"{self.name} stopped at max_rows={cap:_}: the source has more rows",
             f"Read it in batches with {self.module}.fetch_many, write it to a lake table "
             "with to=..., or pass a larger max_rows.",
         )
-        return self._outcome(table, [truncated, *warnings], Status.PARTIAL)
+        return self._outcome(request.params, table, [truncated, *warnings], Status.PARTIAL)
+
+    def _write(self, params: Any) -> Outcome:
+        """Every row to the lake table `to`, through the `dataset.write` child the plan
+        granted (the same params: the level comes from the same answers). No table is
+        returned: the call reports the source and the write."""
+
+        def ask(operation: str, **kw: Any) -> Mapping[str, Any]:
+            return self.context.dispatch(operation, **kw).report
+
+        level = type(self).planned_classification(params, ask)
+        origin = type(self).classification_origin(params, ask)
+        reader = self._open(params)
+        named: Classification | None = None
+        try:
+            rows = reader.stream()  # the first batch is read: the source knows its level
+            named = self.source_classification(params)
+            _check_planned(self.name, level, named)
+            written = self.context.dispatch(
+                "dataset.write",
+                value=rows,
+                table=params.to,
+                mode=params.mode,
+                keys=params.keys,
+                allow_classification=params.allow_classification,
+                classification=level,
+                level_from=origin,
+            )
+        except DeboxError as exc:
+            known = None if level is None and named is None else strictest(level, named)
+            return self._failed(exc, reader, classification=known)
+        except BaseException:
+            self._abort(reader)
+            raise
+        problem = reader.close()
+        return Outcome(
+            report={**self.source_report(), "written": dict(written.report)},
+            warnings=(
+                *written.warnings,
+                *((problem,) if problem else ()),
+                *self.source_warnings(),
+            ),
+            metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
+            classification=level,
+        )
+
+
+def _check_planned(
+    operation: str, planned: Classification | None, named: Classification | None
+) -> None:
+    """The level a source names while it runs must not be stricter than the planned one, the
+    level the write was granted at: CLASSIFICATION_NOT_PLANNED, so rows are never written
+    below their level. A planned level that is stricter is fine (over-classified)."""
+    if named is None or (planned is not None and LEVELS.index(named) <= LEVELS.index(planned)):
+        return
+    why = (
+        "The source names its level only while it runs, too late for the write's grant. Its "
+        "plugin must implement planned_classification(params, ask)"
+        if planned is None
+        else "The source's plugin gave a lower level from planned_classification(params, ask) "
+        "than its source_classification gives. The plugin must make them agree"
+    )
+    raise DeboxError(
+        ErrorCategory.PERMISSION,
+        "CLASSIFICATION_NOT_PLANNED",
+        f"{operation} gives {named} rows, and its write to `to` was planned at "
+        f"{planned or 'no level (internal)'}",
+        f"{why}, so a write can be granted at the rows' level; report it to the plugin's "
+        "author. Until then, fetch the rows without `to`.",
+    )
 
 
 def _verb(source: type[FetchHandler], verb: type[_Verb]) -> type[Handler]:

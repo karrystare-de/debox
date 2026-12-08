@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -249,6 +249,9 @@ class TableP(Params):
     table: str
     mode: str = "append"
     keys: tuple[str, ...] = ()
+    allow_classification: str | None = None
+    classification: str | None = field(default=None, metadata={"internal": True})
+    level_from: str | None = field(default=None, metadata={"internal": True})
 
 
 class DatasetWrite(Handler):
@@ -422,6 +425,7 @@ class FetchP(Params):
     to: str | None = None
     mode: str = "append"
     keys: tuple[str, ...] = ()
+    allow_classification: str | None = None
 
 
 def test_fetch_targets_plans_dataset_write_when_registered():
@@ -429,7 +433,23 @@ def test_fetch_targets_plans_dataset_write_when_registered():
     p.fetch_targets(FetchP(to="sales.orders", mode="merge", keys=("id",)))
     (child,) = p.finish().children
     assert child.operation == "dataset.write"
-    assert child.params == {"table": "sales.orders", "mode": "merge", "keys": ["id"]}
+    assert child.params == {
+        "table": "sales.orders",
+        "mode": "merge",
+        "keys": ["id"],
+        "allow_classification": None,
+        "classification": None,  # the rows' level: none named, so internal
+        "level_from": None,
+    }
+    p = planner(DATASET)
+    target = FetchP(to="sales.orders", allow_classification="secret")
+    p.fetch_targets(target, classification="confidential", level_from="lake crm")
+    (child,) = p.finish().children
+    assert (child.params["allow_classification"], child.params["classification"]) == (
+        "secret",
+        "confidential",
+    )
+    assert child.params["level_from"] == "lake crm"
     p = planner(DATASET)
     p.fetch_targets(FetchP())  # no `to`: nothing planned
     assert p.finish().children == ()

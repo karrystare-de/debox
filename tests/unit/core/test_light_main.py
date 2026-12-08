@@ -57,6 +57,10 @@ def blocked_drivers():
     for name in list(sys.modules):
         if name.split(".")[0] in DRIVERS or name.split(".")[0].startswith("debox_"):
             del sys.modules[name]
+    # debox.modules stays imported, and builds MODULES from the plugins on its first read:
+    # one made here would hold the fresh plugins' specs after the real ones are back
+    registry = saved_modules.get("debox.modules")
+    built = vars(registry).get("MODULES") if registry is not None else None
     finder = _Refuse()
     sys.meta_path.insert(0, finder)
     try:
@@ -67,6 +71,10 @@ def blocked_drivers():
         for name in set(sys.modules) - set(saved_modules):
             del sys.modules[name]
         sys.modules.update(saved_modules)
+        if registry is not None and built is None:
+            vars(registry).pop("MODULES", None)
+        elif registry is not None:
+            registry.MODULES = built
 
 
 def _light_submodules(package: str) -> list[str]:
@@ -119,12 +127,13 @@ def light_runtime():
 
 
 def test_a_runtime_imports_the_modules_and_the_vault_without_mains_extra(light_runtime):
-    """Every runtime loads `debox.modules` (the vault's handlers become stand-ins there), and
-    a runtime installs debox with no extra: no keyring, cryptography, requests, duckdb or
-    defusedxml."""
+    """Every runtime loads `debox.modules.MANAGING` (the vault's handlers become stand-ins
+    there), and a runtime installs debox with no extra: no keyring, cryptography, requests,
+    duckdb, defusedxml or first-party plugin."""
     from debox import modules
 
-    assert "vault" in {m.name for m in modules.MODULES}
+    assert "debox_dataset" in MAIN_EXTRA  # a first-party plugin: blocked here
+    assert "vault" in {m.name for m in modules.MANAGING}
     folder = ROOT / "src" / "debox" / "vault"
     names = [
         ".".join(["debox", "vault", *f.relative_to(folder).with_suffix("").parts])
@@ -138,6 +147,70 @@ def test_a_runtime_imports_the_modules_and_the_vault_without_mains_extra(light_r
         assert blocked not in sys.modules
         with pytest.raises(ModuleNotFoundError):
             importlib.import_module(blocked)
+
+
+def test_the_worker_loads_managing_modules_and_a_plugin_only_by_name(light_runtime, tmp_path):
+    """The worker finds a managing module in MANAGING without importing the plugins main
+    installs; a plugin it loads by its name, as for echo, so a runtime without debox-dataset
+    runs every other call, and a dataset call there says how to install it."""
+    from tests.unit.worker.worker_helpers import make_ticket
+
+    from debox.core.errors import DeboxError
+    from debox.worker.__main__ import _spec
+
+    ticket = make_ticket(tmp_path, operation="dataset.write", runtime="dev")
+    assert _spec("vault", ticket).name == "vault"
+    assert not [m for m in sys.modules if m.startswith("debox_")]
+    with pytest.raises(DeboxError) as e:
+        _spec("dataset", ticket)
+    assert e.value.code == "PLUGIN_NOT_INSTALLED"
+    assert "debox runtimes install dev dataset" in e.value.hint
+
+
+def test_main_lists_the_managing_modules_then_the_first_party_plugins():
+    from debox import modules
+
+    names = [m.name for m in modules.MODULES]
+    assert names == [*(m.name for m in modules.MANAGING), "dataset"]
+    assert "runtimes" in names and "echo" not in names  # echo is a test fixture
+
+
+def _distribution(requirement: str) -> str:
+    """A requirement's distribution name, normalized (PEP 503): `debox-dataset>=0.1` is
+    `debox-dataset`."""
+    name = re.match(r"[A-Za-z0-9._-]+", requirement).group(0)
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def test_modules_lists_exactly_the_plugins_the_main_extra_installs():
+    """MODULES, the main extra and the plugins' own `[tool.debox]` tables agree: every
+    non-internal plugin is in the main extra and its module in MODULES, and nothing else is
+    (an internal plugin is a test fixture, never installed in main)."""
+    from debox import modules
+
+    meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    extra = {_distribution(r) for r in meta["project"]["optional-dependencies"]["main"]}
+    expected, packages = [], set()
+    for toml in sorted((ROOT / "plugins").glob("*/pyproject.toml")):
+        plugin = tomllib.loads(toml.read_text(encoding="utf-8"))
+        if plugin["tool"]["debox"].get("internal"):
+            continue
+        packages.add(_distribution(plugin["project"]["name"]))
+        expected.append(plugin["tool"]["debox"]["module"])
+    assert packages == {d for d in extra if d.startswith("debox-")}, "fix the main extra"
+    managing = {m.name for m in modules.MANAGING}
+    plugins = [m.name for m in modules.MODULES if m.name not in managing]
+    assert sorted(plugins) == sorted(expected), "list the plugin's MODULE in debox.modules"
+
+
+def test_main_without_its_plugins_says_how_to_install_them(light_runtime):
+    from debox import modules
+    from debox.core.errors import DeboxError
+
+    assert modules.MANAGING  # what a runtime reads works without them
+    with pytest.raises(DeboxError) as e:
+        modules.MODULES  # noqa: B018 - reading it imports the plugins
+    assert e.value.code == "NOT_INSTALLED" and "uv sync --extra main" in e.value.hint
 
 
 def test_the_main_extra_is_read_from_pyproject_as_import_names():

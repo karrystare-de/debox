@@ -41,6 +41,7 @@ renames or removes it. Links go to another artifact or to a run (`run:RUN_ID`).
 
 ```sh
 uv run debox artifacts find --text finance            # name, description, tags; any case
+uv run debox artifacts find --name sales.orders --exact   # that whole name only, case too
 uv run debox artifacts get work/q3                    # an id, its first characters or a name
 uv run debox artifacts tag @last finance,q3
 uv run debox artifacts link sales derived_from work/q3
@@ -122,8 +123,8 @@ uv run ruff check . && uv run ruff format --check .
 ```
 
 Main's base dependencies are `pyarrow` (and `tzdata` on Windows). The `main` extra adds what
-main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and `notebook` adds
-JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
+main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and the first-party
+plugins (`debox-dataset`), and `notebook` adds JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
 (for example `debox-db[oracle]`), installed in a runtime. Disposable test databases run in Docker; tests that need them are marked `integration` and are skipped
 unless selected. See [`connections/oracle/`](connections/oracle/README.md) for the Oracle tools.
 
@@ -560,20 +561,96 @@ back). A project whose notebook is running is refused (`PROJECT_NOTEBOOK_RUNNING
 `--force`, which stops the notebook first. Without git, or in a repo debox did not make,
 anything there counts, so trashing needs `--force`.
 
-A scope can also be a **lake** (`storage create lake SCOPE [--alias A] [--classification C]`):
-a folder whose direct sub-folders are Delta tables, plus a `lake.toml` debox writes so the
-folder describes itself (alias, classification, purpose; rewritten when they change). A lake
-changes only through Datasets (`ds.write`, `ds.drop`): storage commands that would write into
-one (`mkdir`, `move` in or out, deleting or restoring a path, fetch/api/load outputs,
-`file.unpack`, a SQLite `scope:` path) fail with `LAKE_READ_ONLY`. Deleting or renaming the
-whole lake still works. `debox lake drop sales.orders` moves a table to the storage trash
-(`storage restore TRASH_ID` brings it back, while its lake still exists), and `debox lake doctor [--lake ALIAS]` reports
-anything that isn't a healthy table: stray files or folders (`STRAY_ENTRY`), unreadable tables
-(`BAD_TABLE`), bad names (`BAD_TABLE_NAME`) and a `lake.toml` out of step (`LAKE_TOML_DRIFT`). Each lake has an alias,
-its schema name in DuckDB, which defaults to the last segment of the scope name (`work/2026.q3`
-becomes `2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share
-one. Like projects, lakes hold plain folders only. Deleting the scope deletes its tables;
-nothing about them is kept anywhere else.
+A scope can also be a **lake** (`storage create SCOPE --kind lake [--alias A]
+[--classification C]`): a folder whose direct sub-folders are Delta tables, plus a `lake.toml`
+debox writes so the folder describes itself (alias, classification, purpose; rewritten when
+they change). A lake changes only through Datasets (`ds.write`, `ds.drop`): storage commands
+that would write into one (`mkdir`, `move` in or out, deleting or restoring a path,
+fetch/api/load outputs, `file.unpack`, a SQLite `scope:` path) fail with `LAKE_READ_ONLY`.
+Deleting or renaming the whole lake still works. `debox dataset drop sales.orders` moves a
+table to the storage trash (`debox dataset restore TRASH_ID` brings it back, while its lake
+still exists). A lake health check, `dataset.doctor`, is planned (Task 21 of the plan): it
+will report anything that isn't a healthy table, such as stray files or folders, unreadable
+tables, bad names and a `lake.toml` out of step. Each lake has an alias, its schema name in
+DuckDB, which defaults to the last segment of the scope name (`work/2026.q3` becomes
+`2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share one. A
+lake's tables are registered under its alias (`sales.orders` is a `lake_table` artifact), so
+changing the alias leaves them unregistered under the new name until the planned
+`dataset.doctor` puts them right: change it before the lake has tables. Like projects, lakes
+hold plain folders only. Deleting the scope deletes its tables; nothing about them is kept
+anywhere else.
+
+**Lakes and datasets.** The dataset plugin writes and reads a lake's tables. A table is
+named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writing and
+reading run in a runtime, which gets the `dataset` feature (deltalake, duckdb) on first use;
+listing, dropping and restoring run in main. Rows go in from Python (or with a fetch's
+`to`): the CLI cannot hand rows to `dataset write`, and `VALUE_REQUIRED` says so before
+anything is planned or prompted for.
+
+```sh
+uv run debox storage create work/sales --kind lake    # a lake; its alias is `sales`
+```
+
+```python
+import debox
+import pyarrow as pa
+
+with debox.session() as s:
+    s.dataset.write(table="sales.orders", value=pa.table({"id": [1, 2]}))  # makes it: version 0
+    s.dataset.write(table="sales.orders", value=pa.table({"id": [3]}))  # appends: version 1
+    s.dataset["sales.orders"]  # a pyarrow.Table, the latest version
+    s.dataset["sales.orders@0"]  # version 0
+    s.dataset.fetch_all(table="sales.orders", to="sales.copy")  # copies it in the runtime
+
+with debox.Datasets() as ds:  # the same, on a session of its own
+    ds["sales.orders"]
+```
+
+```sh
+uv run debox dataset fetch-all sales.orders               # the latest version, printed
+uv run debox dataset fetch-all sales.orders@0             # version 0, as it was
+uv run debox dataset fetch-all sales.orders --to sales.copy2  # any module's fetch-all takes --to
+uv run debox dataset show sales.orders        # version, rows, files, columns, level, artifact
+uv run debox dataset history sales.orders     # every version, newest first, with its run
+uv run debox dataset tables --lake sales      # the lake's tables and their artifacts
+uv run debox dataset show @last               # the table a run touched last (sales.copy2)
+uv run debox dataset drop sales.orders --dry-run   # what would go to the trash
+uv run debox dataset drop sales.orders        # to the trash; prints the restore command
+uv run debox dataset restore TRASH_ID         # back, every version, artifact active again
+```
+
+**SQL over the lakes.** `fetch_*(sql=...)` runs one `SELECT` over every active lake's tables
+at once. Each table is a view `"<alias>"."<table>"` (`sales.orders` for short), so one query can
+join tables of different lakes; each is read at its latest version, and the report's
+`versions` says which. A name with a `-`, or one that starts with a digit, needs its double
+quotes: the lake `2026_q3`'s table `daily-totals` is `"2026_q3"."daily-totals"`. The
+`SELECT` is the only statement allowed (anything else, or two statements joined by `;`, is
+`READ_ONLY_SQL`), and it runs in a DuckDB sandbox of its own: no files, extensions or
+attached databases (`SQL_SANDBOX_REFUSED`), only DuckDB's built-in functions, spill files
+only in the call's temp folder, and timestamps in UTC. The result is as strict as the
+strictest lake the query can see, even for `SELECT 1` (fail-closed): when the tenant has a
+confidential lake, writing the result into an internal lake with `to=` needs
+`allow_classification`. An archived lake is not visible, and a table that cannot be read is
+left out with a `TABLE_SKIPPED` warning.
+
+```python
+with debox.session() as s:
+    s.dataset.fetch_all(sql="SELECT count(*) AS n FROM sales.orders")  # a pyarrow.Table
+    s.dataset.fetch_all(sql="SELECT * FROM sales.orders WHERE id > 1", to="sales.recent")
+```
+
+```sh
+uv run debox dataset fetch-all --sql "SELECT id FROM sales.orders ORDER BY id DESC"
+uv run debox dataset fetch-one --sql "SELECT max(id) AS newest FROM sales.orders"
+```
+
+A write appends (or `mode="overwrite"` replaces the table, columns too; older versions stay
+readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
+the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
+passes its source's level to the write, so a confidential lake's rows never land in an
+internal lake by accident. `dry_run=True` checks the table and counts the rows without
+writing. Each table is a `lake_table` artifact; `drop` archives it and `restore` makes it
+active again. Run history keeps names, versions and counts, never rows.
 
 From Python the same operations take typed configs:
 
@@ -590,47 +667,19 @@ with debox.session() as s:
     s.storage.run(scope="jobs/fx", task="run")
 ```
 
-Two built-in scopes are created the first time debox needs them: `duckdb` (the DuckDB scratch
-file) and `workspace` (notebooks). They can't be deleted, renamed or changed to another kind;
-their contents are managed with the normal storage commands. If you already have a scope
-with one of these names, debox asks you to rename yours rather than taking it over.
+A module that keeps files of its own gets a `module` scope the first time it needs one:
+`notebooks` (the notebook module's) and `runtimes` (each runtime's environment). Only its
+module changes that scope or anything in it (`SCOPE_OWNED` for anyone else), and no other
+scope may take its name (`SCOPE_RESERVED`). If you already have a scope with that name,
+debox asks you to rename yours (`SCOPE_EXISTS`) rather than taking it over. There is no
+DuckDB scratch file: an SQL fetch's DuckDB lives in memory for one call.
 
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
-as Arrow with exact types. `debox lake tables [--lake ALIAS]` lists every table with its rows,
-size and Delta version; `lake describe sales.orders` shows its columns and recent commits;
-`lake read sales.orders [--version N] [--limit 20]` prints its first rows; `lake history
-sales.orders` lists its commits with the debox run that wrote each. Writing happens from
-Python (`debox.run("lake.write", {"table": "sales.orders", "mode": "append"}, value=table)`):
-appending data with other columns is refused (`SCHEMA_MISMATCH`; `mode="overwrite"` replaces
-the table, columns included, and older versions stay readable), and data read from a
-stricter lake can't be written into a less strict one without `allow_classification`.
-Arrow data stays in the process: run history records names, versions and counts only.
-
-`debox lake profile sales.orders [--version N]` summarizes every column (DuckDB `SUMMARIZE`);
-`debox lake check sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'` (or
-`--rules-file rules.toml`, `[[rules]]` tables) runs the same rules as `dataset check`
-(plus `row_count`, `columns`, `expect`) over the table at `--version`, exits 5 when an
-error-level rule fails and warns (`RULE_WARNING`) for failed `level = "warn"` rules; a
-`relationship` rule's `to` is another lake table (`crm.customer`). From Python,
-`ds.profile("sales.orders")` and `ds.check("sales.orders", rules)` return one row per column or rule
-(failed rules are rows, not exceptions).
-
-`debox lake sql "SELECT * FROM sales.orders o JOIN crm.customer c USING (id)"` queries every
-lake table at once: each lake is a DuckDB schema named by its alias. One DuckDB connection
-lives for the whole session (a notebook keeps it across cells) and is opened only by the
-first query. Queries are read-only; with `--scratch` (or `scratch=True` from Python) they may
-create and change tables in the scratch database, `files/duckdb/debox.duckdb`, which persists
-across sessions (`SELECT * FROM scratch.t`). Only one session at a time can write scratch
-(`SCRATCH_BUSY` otherwise); a plain query reads it only for that call. Scratch queries may
-create, insert, update, delete, alter and drop tables, nothing else: DuckDB itself cannot
-read or write files outside the scratch folder or load extensions. Every result carries the
-strictest classification of any lake (and the scratch database) the session can reach, and
-the scratch scope's own classification rises to match before a scratch query runs. A table
-that can't be read is skipped with a `BAD_TABLE` warning. Errors are stored in run history, so
-only errors about the SQL itself (syntax, unknown names) keep DuckDB's message; an error raised
-by the data (a failed cast, a duplicate key) keeps only its type, since DuckDB quotes the
-values. Scratch queries may not change the lake views themselves (`LAKE_VIEWS_CHANGED`). A session sees other
-sessions' new commits after `lake refresh`.
+as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
+SQL over every lake table at once among them. Planned in the plan's Phase 6, and not built
+yet: `dataset.profile`, `dataset.check` and `dataset.reconcile` (Task 20), and notes,
+contracts and `dataset.doctor` (Task 21). The design,
+`docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
 notebook for one tenant, with the folder you start it from as the debox home: run it from your
@@ -649,18 +698,20 @@ stop` stops them. The server runs in debox's own environment with `DEBOX_HOME`,
 like `DEBOX_TENANT`) and the tenant's temp folder, so `debox.session()` in a notebook opens
 the same tenant.
 
-*Rewrite in progress: the rest of this section describes the old code.*
+In a notebook, the lakes are `s.dataset` (or `debox.Datasets()`):
 
 ```python
-from debox import Datasets
+import debox
 
-ds = Datasets()
-ds.tables()  # every lake table, as a table in Jupyter
-t = ds.sql("SELECT * FROM sales.orders o JOIN crm.customer c USING (id)")  # pyarrow.Table
-ds.write("sales.orders_clean", t, mode="overwrite")
-ds.history("sales.orders_clean")
-ds.read("sales.orders", version=3)
+with debox.session() as s:
+    s.dataset.tables()  # every lake table
+    t = s.dataset.fetch_all(sql="SELECT * FROM sales.orders o JOIN crm.customer c USING (id)")
+    s.dataset.write(table="sales.orders_clean", value=t, mode="overwrite")
+    s.dataset.history(table="sales.orders_clean")
+    s.dataset["sales.orders@3"]  # version 3
 ```
+
+*Rewrite in progress: the rest of this section describes the old code.*
 
 Notebooks are saved without outputs while the `notebooks` scope is classified `internal` or
 above (its default); execution counts are always cleared.
@@ -791,6 +842,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | --- | --- |
 | `src/debox/` | Package source: core, runtime, contracts, cli, api and the managing modules |
 | `plugins/<name>/` | One plugin per folder (`debox-<name>`), a uv workspace member; see [plugins/README.md](plugins/README.md) |
+| `plugins/dataset/` | Lake tables: Delta tables in lake scopes, written, read and versioned (`debox-dataset`) |
 | `plugins/echo/` | Test fixture plugin that proves runtime routing; never installed for users |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
 | `src/debox/runtime/` | Handler base class (lifecycle and state), the Dispatcher, and the ticket path to runtimes: planner, grants, stand-ins, effects, the inline executor, the worker channel (`channel`, framed messages over a worker's stdin and stdout) and value files (`values`, Arrow IPC in the call's temp folder) |

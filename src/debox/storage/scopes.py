@@ -14,6 +14,7 @@ from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Any, Literal
 
+from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
@@ -34,7 +35,6 @@ RESERVED_ALIASES = frozenset(
 )  # DuckDB schema names a lake alias would shadow
 LAKE_OWNER = "dataset"
 OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # written by file browsers
-LEVELS = ("public", "internal", "confidential", "restricted")
 LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at, id"
 Cat = StorageCatalog
 
@@ -512,11 +512,15 @@ def deepest_scope(cat: Cat, name: str) -> str | None:
 
 def scope_level(cat: Cat, scope: str) -> str:
     """The strictest level of the scope and its ancestors; `internal` when none is set."""
-    rows = [
-        cat.one("SELECT classification FROM scopes WHERE name = ?", (p,)) for p in _prefixes(scope)
-    ]
-    levels = [r["classification"] for r in rows if r and r["classification"]]
-    return max(levels, key=LEVELS.index) if levels else "internal"
+    prefixes = _prefixes(scope)
+    marks = ", ".join("?" * len(prefixes))
+    rows = cat.rows(f"SELECT name, classification FROM scopes WHERE name IN ({marks})", prefixes)
+    return _level_from({r["name"]: r["classification"] for r in rows}, scope)
+
+
+def _level_from(own: Mapping[str, str | None], scope: str) -> str:
+    """`scope_level`, from every scope's own classification (`{name: classification}`)."""
+    return classification.strictest(*(own.get(p) for p in _prefixes(scope)))
 
 
 def check_classification(
@@ -525,18 +529,7 @@ def check_classification(
     """None when the value fits the deepest scope holding `name`, the recorded override when
     `allow` covers it."""
     scope = deepest_scope(cat, name) or name
-    level = scope_level(cat, scope)
-    if LEVELS.index(value) <= LEVELS.index(level):
-        return None
-    if allow and LEVELS.index(allow) >= LEVELS.index(value):
-        return {"value": value, "scope": level, "allowed": allow}
-    raise _err(
-        ErrorCategory.PERMISSION,
-        "CLASSIFICATION_BLOCKED",
-        f"the data is {value}; {scope} holds data up to {level}",
-        f"Pass allow_classification={value} (--allow-classification {value}) for this write, "
-        f"or raise the scope: debox storage mark {scope} --classification {value}",
-    )
+    return classification.check_classification(value, scope_level(cat, scope), allow, scope=scope)
 
 
 def list_entries(tenant: TenantContext, files: Path, scope: str, prefix: str) -> list[str]:
@@ -878,9 +871,10 @@ def create(
 
 
 def show(cat: Cat, files: Path, name: str) -> dict[str, Any]:
+    """The scope's row, its effective `level` (`scope_level`) and its child scopes."""
     row = get(cat, name)
     children = [r["name"] for r in _subtree(cat, name) if r["name"] != name]
-    return {**describe(files, row), "children": children}
+    return {**describe(files, row), "level": scope_level(cat, name), "children": children}
 
 
 def list_scopes(
@@ -900,9 +894,15 @@ def list_scopes(
         where.append("(name = ? OR substr(name, 1, ?) = ?)")
         args += [under, len(under) + 1, under + "/"]
     sql = f"SELECT {LIST_COLS} FROM scopes"
-    return cat.rows(
+    rows = cat.rows(
         sql + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY name", args
     )
+    # next to the raw `classification`: the strictest over the scope and its ancestors, from
+    # one read of every scope (a listed scope's ancestors may be filtered out of `rows`)
+    own = {
+        r["name"]: r["classification"] for r in cat.rows("SELECT name, classification FROM scopes")
+    }
+    return [{**r, "level": _level_from(own, r["name"])} for r in rows]
 
 
 def mark(

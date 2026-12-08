@@ -31,6 +31,7 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse
+from debox.core.tenant import tenant_archived
 from debox.runtime.connectors import platform_owners
 from debox.runtime.files import (
     FileTarget,
@@ -325,6 +326,7 @@ class Planner:
         """Allow the runtime to run `operation` itself, and plan it (features, profiles and
         questions) as part of this call."""
         cls, parsed = self._parse(operation, params)
+        self._check_archived(cls)
         if cls.runs_in == "main":
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
@@ -351,7 +353,8 @@ class Planner:
         is recorded, but ids are still returned. `path_under` grants a folder instead of one
         path, for `storage.write_file` only."""
         ids = self._allocate(operation, allocate, params)
-        _, parsed = self._parse(operation, {**params, **ids}, main_side="defer")
+        cls, parsed = self._parse(operation, {**params, **ids}, main_side="defer")
+        self._check_archived(cls)
         if path_under is not None and operation != FOLDER_WRITE:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
@@ -369,9 +372,16 @@ class Planner:
             self._state.deferred.append(grant)
         return ids
 
-    def fetch_targets(self, params: LakeTarget) -> None:
-        """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child."""
-        plan_fetch_targets(self, params)
+    def fetch_targets(
+        self,
+        params: LakeTarget,
+        *,
+        classification: Classification | None = None,
+        level_from: str | None = None,
+    ) -> None:
+        """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child, told
+        the rows' level (`classification`; None: internal) and what set it (`level_from`)."""
+        plan_fetch_targets(self, params, classification=classification, level_from=level_from)
 
     def download_targets(
         self,
@@ -428,6 +438,14 @@ class Planner:
                     f"Leave `{name}` out of the params: allocate= fills it with a new id.",
                 )
         return {name: new_id() for name in names}
+
+    def _check_archived(self, cls: type[Handler]) -> None:
+        """A call the plan declares carries its own tier: on an archived tenant, a child or a
+        deferred write that is not S0 is refused now, as the dispatcher refuses a call, so
+        a read never reaches a runtime that would change the tenant."""
+        tenant = self.context.tenant
+        if cls.needs_tenant and tenant is not None and tenant.archived and cls.safety_tier != "S0":
+            raise tenant_archived(tenant.name, cls.name)
 
     def _parse(
         self, operation: str, raw: dict[str, Any], *, main_side: str | None = None

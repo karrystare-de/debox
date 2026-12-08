@@ -29,6 +29,9 @@ class ModuleSpec:
     # the one module that runs runtime operations (the runtimes module): its context -> the
     # executor. A second module that sets it is refused with EXECUTOR_EXISTS.
     executor: Callable[[HandlerContext], Executor] | None = None
+    # wraps the module's own group facade (`s.<name>`): the generic one (a debox.api.Facade,
+    # one method per operation) -> what the session returns, e.g. one that adds `[...]`
+    facade: Callable[[Any], Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(

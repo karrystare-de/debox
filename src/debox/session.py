@@ -104,7 +104,30 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         for r in _report("storage.trash_list", values).get("trash", [])
         if r["kind"] != "stranded"
     ],
+    # a lake by its alias (storage's `lake` artifacts are named by scope, so not from them)
+    "lake": lambda values, prefix: sorted(
+        r["alias"] for r in _report("storage.list", values, kind="lake").get("scopes", [])
+    ),
+    "dropped_table": lambda values, prefix: _dropped_tables(values),
+    "lake_table": lambda values, prefix: sorted(
+        r["name"]
+        for r in _report("artifacts.find", values, type="lake_table", limit=500).get(
+            "artifacts", []
+        )
+    ),
 }
+
+
+def _dropped_tables(values: Mapping[str, str]) -> list[str]:
+    """The trash items `dataset.restore` takes: dropped lake tables (kind `table`), and a
+    stranded item from a lake, which only a drop can have put in the trash. The rule is
+    `debox_dataset.manage._dropped`'s; its tests check the two agree."""
+    lakes = {r["name"] for r in _report("storage.list", values, kind="lake").get("scopes", [])}
+    return [
+        r["trash_id"]
+        for r in _report("storage.trash_list", values).get("trash", [])
+        if r["kind"] == "table" or (r["kind"] == "stranded" and r["scope"] in lakes and r["path"])
+    ]
 
 
 def _last_run(s: Session, complete: str | None) -> str:
@@ -137,6 +160,14 @@ def _artifact_types() -> list[str]:
 def _last(s: Session, complete: str | None) -> str:
     """`@last`: the newest active artifact a run touched, of the argument's type. Scope
     arguments take any storage type; `artifact` arguments any type (and get the id)."""
+    if complete == "lake":  # an alias, which no artifact holds: a lake's is its scope name
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NOT_AVAILABLE",
+            "@last is not available for a lake: it is named by its alias",
+            "Pass the lake's alias; list the lakes and their aliases: "
+            "debox storage list --kind lake",
+        )
     if complete == "scope":
         types = ",".join(next(m.artifact_types for m in modules.MODULES if m.name == "storage"))
     elif complete == "artifact":
@@ -214,7 +245,8 @@ class Session:
         # facades weakly, built on first use, so it is in no reference cycle and goes as soon
         # as nothing names it (a cursor names it while it is open).
         self._groups: dict[str, ModuleSpec] = {}
-        self._facades: weakref.WeakValueDictionary[str, Facade] = weakref.WeakValueDictionary()
+        # a Facade, or what the module's facade hook made of it (`s.dataset`)
+        self._facades: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
         for spec in specs:
             self.dispatcher.register(spec)
             groups = facade_groups(spec)
@@ -252,14 +284,15 @@ class Session:
         """Run an operation; raise OperationError (code, message, hint) if it fails.
 
         A report comes back as `Item` or `Rows`. A fetch returns its value instead: a
-        `pyarrow.Table`, or for `fetch_many` a `Cursor` holding the first batch."""
+        `pyarrow.Table`, or for `fetch_many` a `Cursor` holding the first batch. A fetch
+        that wrote its rows (`fetch_all(to=...)`) has no value: its report comes back."""
         result = checked(self.dispatch(operation, value, **params), stacklevel=3)
         info = self._ops.get(operation)
         if info is None or not info.returns_value:
             return wrap(result)
         if info.opens_cursor:
             return Cursor(self.dispatcher, result, owner=self)  # it keeps the session alive
-        return result.value
+        return wrap(result) if result.value is None else result.value
 
     def _shortcuts(self, operation: str, params: dict[str, Any]) -> dict[str, Any]:
         info = self._ops.get(operation)
@@ -287,7 +320,7 @@ class Session:
 
     # -- facades and lifecycle --------------------------------------------------------
 
-    def __getattr__(self, name: str) -> Facade:
+    def __getattr__(self, name: str) -> Facade | Any:
         groups: dict[str, ModuleSpec] = self.__dict__.get("_groups", {})
         if name in groups:
             facades = self.__dict__["_facades"]

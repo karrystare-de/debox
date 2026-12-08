@@ -759,6 +759,48 @@ def test_child_only_runs_as_a_child_or_for_the_session():
     assert ei.value.code == "MODULE_NAME_RESERVED" and ei.value.hint
 
 
+def test_a_top_level_call_without_the_value_it_needs_is_refused_first():
+    """`value_required`: an operation whose rows come only as the call's value (the CLI can
+    never give one) is refused in main, before it is planned or run, with its own hint."""
+    seen: list = []
+
+    class Load(Handler):
+        """Load rows."""
+
+        name = "v.load"
+        module = "v"
+        safety_tier = "S1"
+        takes_value = True
+        value_required = "Pass the rows: s.v.load(value=table)."
+
+        def on_handle(self, request):
+            seen.append(request.value)
+            return Outcome()
+
+    class Feed(Handler):
+        """Feeds it nothing."""
+
+        name = "v.feed"
+        module = "v"
+        safety_tier = "S1"
+
+        def on_handle(self, request):
+            res = self.context.dispatch("v.load", check=False)
+            return Outcome(report={"child": res.status.value})
+
+    store = Store()
+    d = make(store)
+    d.register(ModuleSpec("v", ModuleConfig, (Load, Feed)))
+    e = err(d.dispatch("v.load", from_cli=True))
+    assert (e.code, e.category) == ("VALUE_REQUIRED", ErrorCategory.INVALID_INPUT)
+    assert "v.load" in e.message and e.hint == "Pass the rows: s.v.load(value=table)."
+    assert seen == [] and store.events == []  # refused before anything ran: not recorded
+    assert err(d.dispatch("v.load", nope=1)).code == "INVALID_PARAMS"  # its params first
+    assert d.dispatch("v.load", [1]).ok and seen == [[1]]
+    assert d.dispatch("v.feed").report["child"] == "success"  # a child's value is its caller's
+    assert Handler.value_required is None
+
+
 def test_in_call_only_while_a_call_runs():
     from debox.runtime.dispatcher import in_call
 

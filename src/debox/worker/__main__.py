@@ -10,8 +10,9 @@
 3. Check the ticket's schema version (`TICKET_VERSION`) and that this runtime has main's
    debox and plugin versions (`RUNTIME_STALE`).
 4. Register the modules the ticket names (its operation, children, answers and deferred
-   writes): managing modules from `debox.modules`, a plugin by importing `debox_<name>` and
-   reading its `MODULE`. A module that is neither is `PLUGIN_NOT_INSTALLED`.
+   writes): managing modules from `debox.modules.MANAGING`, a plugin by importing
+   `debox_<name>` and reading its `MODULE`, first-party plugins too (a runtime has only the
+   plugins its features install). A module that is neither is `PLUGIN_NOT_INSTALLED`.
 5. Run the ticket with `TicketRun`, write its value into the ticket's temp folder as an Arrow
    IPC file, send the result frame and exit 0. A result over the frame limit goes back failed
    with `FRAME_TOO_LARGE`, keeping only what main must still do: the call's effects.
@@ -341,9 +342,9 @@ def _specs(ticket: Ticket) -> tuple[ModuleSpec, ...]:
 
 def _spec(name: str, ticket: Ticket) -> ModuleSpec:
     """A managing module's spec, or a plugin's `MODULE` from `debox_<name>`."""
-    from debox.modules import MODULES
+    from debox.modules import MANAGING
 
-    for spec in MODULES:
+    for spec in MANAGING:
         if spec.name == name:
             return spec
     package = f"debox_{name}"

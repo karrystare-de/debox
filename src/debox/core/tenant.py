@@ -124,6 +124,17 @@ def tenant_required(names: list[str]) -> DeboxError:
     )
 
 
+def tenant_archived(name: str, operation: str) -> DeboxError:
+    """An archived tenant refuses `operation`, which would change it (any tier but S0): the
+    dispatcher's refusal of a call, and the planner's of a child or a deferred write."""
+    return DeboxError(
+        ErrorCategory.PERMISSION,
+        "TENANT_ARCHIVED",
+        f"tenant {name!r} is archived; {operation} would change it",
+        f"debox tenant unarchive {name}",
+    )
+
+
 def not_found_hint(name: str, names: list[str]) -> str:
     """'Did you mean ...? Tenants: ...' or, with no tenants, how to create one."""
     if not names:

@@ -37,6 +37,11 @@ help. Never import a driver there.
   - `deltalake` and `duckdb` only in the `dataset` and `pipeline` plugins;
   - `keyring` never. It belongs to main's vault; a plugin gets secrets from the vault,
     through the planner.
+- A plugin that runs SQL a person wrote uses `debox.core.sql`, never its own copy:
+  `single_select(con, sql)` refuses anything but one SELECT, `sql_error(exc)` turns a
+  driver's error into one safe to keep (no row values), and `sandbox_statements(allowed,
+  temp)` are the `SET`s that shut DuckDB off from files and extensions. The dataset plugin's
+  `types/duckdb/engine.py` uses all three.
 - The README is generated above its notes markers. After you change `pyproject.toml` or an
   operation, run `uv run python scripts/gen_plugin_readmes.py`. CI runs it with `--check` and
   fails when a README differs.
@@ -60,8 +65,8 @@ Every handler declares `runs_in`, `"main"` (the default) or `"runtime"`.
 - `main`: needs nothing beyond main's own dependencies (catalog operations).
 - `runtime`: touches a driver, a Delta table or a remote system. In a runtime:
   - **a call's value,** the one it is given and the one it returns, must be a `pyarrow.Table`
-    or `RecordBatch` (anything else is refused with `VALUE_NOT_ARROW`); put other data in the
-    report;
+    or `RecordBatch` (anything else is refused with `VALUE_NOT_ARROW`; a caller with a
+    `RecordBatchReader` passes `reader.read_all()`); put other data in the report;
   - **stdout goes to stderr and stdin reads EOF:** the channel to main uses the real ones, so
     a `print()` is safe but never reaches main's output, and `input()` cannot be used;
   - **a report is at most 64 MiB,** with its effects and child runs (`MAX_FRAME`); a larger one
@@ -260,17 +265,69 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   any other config the verbs fail with `NOT_A_FETCH_CONFIG`.
 - **`source_report()`** (optional) adds keys about the source to the call's report, once the
   source is closed. Name the ones run history may keep in `history_keys`.
+- **`source_warnings()`** (optional) returns the `Issue`s the source met without stopping,
+  such as a part it skipped; each verb adds them to the call's warnings once the source is
+  closed, like `source_report()`. The dataset plugin's SQL fetch names a lake table it could
+  not read (`TABLE_SKIPPED`) and queries the rest.
 - **What a caller gets:** a `pyarrow.Table` from `fetch_one` and `fetch_all` (PARTIAL with
   `TRUNCATED` at `max_rows`), and a `Cursor` from `fetch_many` in a notebook
   (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the
   Dispatcher, the result's report holds the cursor's id (`cursor`) and whether it is `done`;
-  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it. `fetch_all(to=...)` needs
-  the dataset plugin, which is not in debox yet (`NEEDS_DATASET`, when planned and when run).
+  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it.
+- **`fetch_all(to="alias.table")`** writes every row to that lake table instead of returning
+  them: it plans `dataset.write` as its child (whose plan checks the table), and in the
+  runtime hands it the source as a `pyarrow.RecordBatchReader`, read as the write goes. The
+  call returns the write's report (`written`), no table; `max_rows` is refused with `to`.
+  Without the dataset plugin, planning refuses `to` with `NEEDS_DATASET` (main gets the
+  plugin with its `main` extra).
+- **The data's level: two hooks.** A source that holds data above `internal` (a lake's, a
+  profile's) says so. Implement both when the level is known while planning, and make them
+  agree:
+  - **`source_classification(params)`** (optional) is the level of the rows the source
+    gives, asked once its first rows are read: `fetch_one` and `fetch_all` set it on what
+    they return. An open cursor's batches carry no level; main gets it on the cursor's run
+    when the cursor closes. Return None (the default) when the source names none.
+  - **`planned_classification(params, ask)`** (optional, a classmethod) is the same level,
+    known before any row is read, from main's answers. `fetch_all(to=)` tells its
+    `dataset.write` child this level, and the child's grant names it, so it is asked twice:
+    while planning (`ask` is `planner.ask`) and in the runtime (`ask` is answered from the
+    ticket). Make the same `ask` calls both times, as the dataset plugin's `Rows` does. None
+    (the default): the write takes the rows as internal.
+  - **When they disagree,** `fetch_all(to=)` fails closed. Once the first batch is read, a
+    `source_classification` stricter than the planned level (or any level, when none was
+    planned) refuses the call with `CLASSIFICATION_NOT_PLANNED` before the write is
+    dispatched: the source is closed, nothing is written, and the call keeps the source's
+    level. A planned level stricter than the source's is allowed: the rows are written at
+    the planned level (over-classified, never under).
+  - **`classification_origin(params, ask)`** (optional, a classmethod) names what set the
+    planned level when the data alone would not say, in a few words: the dataset plugin's
+    SQL fetch gives "lake crm, the strictest lake the query can see". `fetch_all(to=)` passes
+    it to the `dataset.write` child (`level_from`), whose `CLASSIFICATION_BLOCKED` hint, while
+    planning, names it. Ask what `planned_classification` asks. None (the default): nothing
+    to add.
 - **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
   `close()` in one could run while the other's batch is read). Hold your own lock if you must.
 - **A later batch gets only what the plan granted,** like the first: a child call `plan()`
   did not declare fails the cursor with `NOT_GRANTED`. A source whose own cleanup raises is a
   `SOURCE_NOT_CLOSED` warning; the rows already read are complete.
+
+## The Python facade
+
+`s.<module>` is made from the module's operations: one method each, with the operation's
+params as keyword-only arguments (and `value=` for an operation that `takes_value`). A
+module can wrap it with `ModuleSpec(..., facade=Wrapper)`: the session calls
+`Wrapper(generic)` once, with the generic facade, and returns what it makes. Keep every
+generic method (delegate in `__getattr__`) and add only what the operations cannot say.
+The dataset plugin's `DatasetFacade` (`plugins/dataset/src/debox_dataset/facade.py`) adds
+`s.dataset["alias.table"]`, which calls `fetch_all(table=...)`. Keep the wrapper in the
+light part, in `facade.py`: `debox.api` and the root package import a module's `facade`
+submodule and `MODULE` only.
+
+An operation whose data can only come as the call's value (Arrow, from Python) sets
+`value_required` to the hint a call without one gets: main then refuses a top-level call with
+no value (`VALUE_REQUIRED`) before planning it, and the CLI refuses it before prompting, so
+`debox <module> <op>` never asks for params or starts a runtime for nothing. A child call is
+not refused: its caller hands the value over.
 
 ## Tests
 
@@ -296,6 +353,15 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
       with inline_session(modules=(debox_echo.MODULE,)) as s:
           assert s.echo.say(text="hi")["text"] == "hi"
   ```
+- A first-party plugin is registered already (`debox.modules` lists it): passing its own
+  `MODULE` again is fine, `inline_session(modules=(debox_dataset.MODULE,))`, and registers it
+  once. A different module with a taken name is refused (`MODULE_EXISTS`); give a test
+  module a name of its own.
+- `s.dispatch("runtimes.explain", operation="<module>.<op>", params={...})` plans a call
+  without running it, as `debox runtimes explain` does (without the runtime part: calls run
+  inline here). Its report names what the call would read, run as children and write
+  (`reads`, `children`, `writes`), so a test can check a plan, for example that a dry run
+  defers no write.
 - A call that takes a profile needs one in the vault: `debox.testing.add_profile(s, "erp",
   "<platform>", secret="...", settings={...})` adds it through `vault.add`. The inline
   session's vault keeps secrets in a `MemorySecrets` (pass `secrets=` to share one between
