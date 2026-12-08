@@ -19,6 +19,7 @@ from debox.contracts import Status as ResultStatus
 from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
+from debox.core.paths import LAKE_TOML
 from debox.core.tenant import path_in_other_tenant
 from debox.dispatch import SESSION_CALLER, Handler, Outcome, Request
 from debox.dispatch.files import IfExists
@@ -1045,7 +1046,8 @@ class TempSweep(_Temp):
 
 
 class Doctor(_Storage):
-    """Check storage: temp scopes that could not be removed, with the fix."""
+    """Check storage: temp scopes that could not be removed, and lakes whose lake.toml is
+    out of step with the scope, each with the fix."""
 
     name = "storage.doctor"
     params_cls = Params
@@ -1057,16 +1059,24 @@ class Doctor(_Storage):
         for row in rows:
             name = row["scope"]  # a name debox never gives is quoted: it can hold anything
             by_fix.setdefault(row["fix"], []).append(name if row["path"] else repr(name))
-        report: dict[str, Any] = {"temp_discard_failed": rows}
-        if rows:  # one warning per fix, naming the temp scopes it is for
-            report[WARNINGS] = [
-                Issue(
-                    "TEMP_DISCARD_FAILED",
-                    f"{len(names)} temp scope(s) could not be removed: {', '.join(names)}",
-                    fix,
-                )
-                for fix, names in by_fix.items()
-            ]
+        drifted = scopes.lake_toml_drift(cat, files)
+        report: dict[str, Any] = {"temp_discard_failed": rows, "lake_toml_drift": drifted}
+        # one warning per fix, naming the temp scopes it is for; one per drifted lake
+        report[WARNINGS] = [
+            Issue(
+                "TEMP_DISCARD_FAILED",
+                f"{len(names)} temp scope(s) could not be removed: {', '.join(names)}",
+                fix,
+            )
+            for fix, names in by_fix.items()
+        ] + [
+            Issue(
+                "LAKE_TOML_DRIFT",
+                f"{lake['scope']}/{LAKE_TOML} is missing or does not match the lake's scope",
+                f"Rewrite it: debox storage mark {lake['scope']} --alias {lake['alias']}",
+            )
+            for lake in drifted
+        ]
         return report
 
 

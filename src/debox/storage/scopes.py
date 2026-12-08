@@ -8,6 +8,7 @@ import errno
 import hashlib
 import os
 import re
+import tomllib
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
@@ -738,6 +739,34 @@ def _write_lake_toml(files: Path, row: Mapping[str, Any]) -> None:
     tmp = root / (LAKE_TOML + ".tmp")
     tmp.write_text(lake_toml(row), encoding="utf-8")
     os.replace(tmp, root / LAKE_TOML)
+
+
+def lake_toml_drift(cat: Cat, files: Path) -> list[dict[str, Any]]:
+    """The lakes (`scope`, `alias`) whose `lake.toml` is missing, unreadable, or names
+    another alias or classification than the scope's row; `storage mark` rewrites it. A
+    lake whose folder is gone is not listed: there is no folder to write it into."""
+    rows = cat.rows(
+        "SELECT name, alias, classification FROM scopes WHERE kind = 'lake' ORDER BY name"
+    )
+    drifted = []
+    for row in rows:
+        root = folder(files, row["name"])
+        if not root.is_dir():
+            continue
+        mirror = _read_lake_toml(root / LAKE_TOML)
+        if mirror is None or any(mirror.get(k) != row[k] for k in ("alias", "classification")):
+            drifted.append({"scope": row["name"], "alias": row["alias"]})
+    return drifted
+
+
+def _read_lake_toml(path: Path) -> dict[str, Any] | None:
+    """The file's keys; None when it is missing or not UTF-8 TOML (ValueError covers both
+    a decode error and a TOML error)."""
+    try:
+        with path.open("rb") as fh:
+            return tomllib.load(fh)
+    except (OSError, ValueError):
+        return None
 
 
 # -- operations -----------------------------------------------------------------------

@@ -179,6 +179,47 @@ def test_lake_toml_written_and_rewritten(d):
     assert [p.name for p in toml.parent.iterdir()] == ["lake.toml"]  # no temp left
 
 
+def test_lake_toml_drift_found_by_storage_doctor(d):
+    """`lake.toml` mirrors a lake's alias and classification, so its folder describes
+    itself. storage.doctor finds a mirror that is missing, unreadable or out of step with the
+    scope, one warning per lake, and its hint is the mark that rewrites it."""
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake", classification="internal"))
+    ok(d.dispatch("storage.create", scope="lakes/hr", kind="lake"))
+    ok(d.dispatch("storage.create", scope="lakes/ops", kind="lake"))
+    ok(d.dispatch("storage.create", scope="lakes/web", kind="lake", classification="public"))
+    ok(d.dispatch("storage.create", scope="docs"))  # a folder has no lake.toml: never checked
+    clean = d.dispatch("storage.doctor")
+    assert clean.status is Status.SUCCESS and not clean.warnings, clean.warnings
+    assert clean.report["lake_toml_drift"] == []
+
+    lakes = files() / "lakes"
+    (lakes / "sales/lake.toml").write_text(
+        'alias = "other"\nclassification = "internal"\n', encoding="utf-8"
+    )
+    (lakes / "hr/lake.toml").unlink()
+    (lakes / "ops/lake.toml").write_bytes(b"alias = [")  # not TOML
+    (lakes / "web/lake.toml").write_text('alias = "web"\n', encoding="utf-8")  # no level
+    found = d.dispatch("storage.doctor")
+    assert found.status is Status.SUCCESS
+    assert [w.code for w in found.warnings] == ["LAKE_TOML_DRIFT"] * 4
+    assert [(r["scope"], r["alias"]) for r in found.report["lake_toml_drift"]] == [
+        ("lakes/hr", "hr"),
+        ("lakes/ops", "ops"),
+        ("lakes/sales", "sales"),
+        ("lakes/web", "web"),
+    ]
+    hr = found.warnings[0]
+    assert hr.message == "lakes/hr/lake.toml is missing or does not match the lake's scope"
+    assert hr.hint == "Rewrite it: debox storage mark lakes/hr --alias hr"
+
+    for row in found.report["lake_toml_drift"]:  # the hint's fix
+        ok(d.dispatch("storage.mark", scope=row["scope"], alias=row["alias"]))
+    fixed = d.dispatch("storage.doctor")
+    assert not fixed.warnings and fixed.report["lake_toml_drift"] == []
+    data = tomllib.loads((lakes / "web/lake.toml").read_text(encoding="utf-8"))
+    assert data == {"alias": "web", "classification": "public"}
+
+
 def test_lake_in_folder_with_files_refused(d):
     (files() / "full").mkdir()
     (files() / "full" / "x.csv").write_text("a\n", encoding="utf-8")
