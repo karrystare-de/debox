@@ -19,7 +19,10 @@ _FALSE = {"false", "no", "0"}
 _REDACTED = "<redacted>"
 # A key that names a secret. Run history redacts its value in a mapping param, and the vault
 # refuses it in a profile's settings (SECRET_IN_SETTINGS): secrets go to the vault's store.
-SECRET_KEY = re.compile(r"^(password|passwd|pwd|secret.*)$", re.IGNORECASE)
+SECRET_KEY = re.compile(
+    r"^(password|passwd|pwd|passphrase|secret.*|(.*_)?token|api_?key|private_?key|credentials?)$",
+    re.IGNORECASE,
+)
 
 # The CLI's global flags (--json, --tenant, ...). A public field may share one of these names
 # only if it is an option block: the CLI spells it --<name>-opts (FileSource.json).

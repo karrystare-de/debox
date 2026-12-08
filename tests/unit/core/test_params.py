@@ -127,6 +127,20 @@ def test_sanitize_redacts_secret_looking_keys_of_a_mapping():
     assert sanitize(parse(Pairs, {})) == {"settings": {}, "anything": None}
 
 
+@pytest.mark.parametrize(
+    "key",
+    ["passphrase", "Token", "access_token", "api_key", "APIKEY", "private_key", "credentials"],
+)
+def test_sanitize_redacts_every_secret_name(key):
+    out = sanitize(parse(Pairs, {"anything": {"deep": [{key: "pw9", "token_url": "u"}]}}))
+    assert out["anything"] == {"deep": [{key: "<redacted>", "token_url": "u"}]}
+
+
+@pytest.mark.parametrize("key", ["token_url", "keyspace", "tokens", "monkey", "api", "credit"])
+def test_sanitize_keeps_names_that_only_look_like_a_secret(key):
+    assert sanitize(parse(Pairs, {"settings": {key: "v"}}))["settings"] == {key: "v"}
+
+
 def test_sanitize_redacts_secret_keys_in_nested_mappings_and_lists():
     raw = {
         "anything": {

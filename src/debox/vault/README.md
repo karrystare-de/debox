@@ -47,8 +47,10 @@ Python keyword).
 them. Every profile is an artifact of type `profile`, so a name argument takes `@last` and
 Tab completes the names.
 
-**Settings are never secrets.** A setting named like a secret (`password`, `pwd`,
-`secret...`, any case) is refused with `SECRET_IN_SETTINGS`; give the secret with `--secret`.
+**Settings are never secrets.** A setting named like a secret (`password`, `passwd`, `pwd`,
+`passphrase`, `secret...`, `token` or `..._token`, `api_key`, `private_key`, `credential(s)`;
+any case, `apikey` and `privatekey` too) is refused with `SECRET_IN_SETTINGS`; give the
+secret with `--secret`. `token_url` or `keyspace` are fine.
 A project gets each setting as `<PREFIX>_<SETTING>` and the secret as `<PREFIX>_SECRET`
 (`debox storage approve_secrets`).
 

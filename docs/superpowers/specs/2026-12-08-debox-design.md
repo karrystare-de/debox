@@ -2288,7 +2288,10 @@ and the end-to-end secret path are Task 17b.
   fails before its task starts.
 - **Run history.** `vault.secret` and `vault.secret_env` keep no report key; the secret param
   of `add` and `edit` is a secret field. A value under a key that names a secret
-  (`password`, `passwd`, `pwd`, `secret*`, any case) in a param's mappings, at any depth
+  (`password`, `passwd`, `pwd`, `secret*`, any case; *widened in the final review:*
+  `passphrase`, `token` and `*_token`, `api_key`/`apikey`, `private_key`/`privatekey`,
+  `credential`/`credentials`, while `token_url` or `keyspace` are no secret's name) in a
+  param's mappings, at any depth
   (through nested mappings, lists and tuples), is redacted in every operation's run history
   (`debox.core.params.SECRET_KEY`), so a refused setting is never kept either.
 - **Settings are never secrets.** Each setting is a name of letters, digits and `_` (it

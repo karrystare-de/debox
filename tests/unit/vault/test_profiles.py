@@ -91,7 +91,14 @@ def test_unknown_profile_has_a_close_name(s):
     assert "'warehouse'" in e.hint and "debox vault list" in e.hint
 
 
-@pytest.mark.parametrize("key", ["password", "PWD", "passwd", "secret", "secret_key", "Secret2"])
+SECRET_NAMES = (
+    *("password", "PWD", "passwd", "secret", "secret_key", "Secret2"),
+    *("passphrase", "token", "access_token", "API_KEY", "apikey", "private_key", "PrivateKey"),
+    *("credential", "Credentials"),
+)
+
+
+@pytest.mark.parametrize("key", SECRET_NAMES)
 def test_secret_in_settings_is_refused_naming_the_key_never_the_value(s, key):
     for res in (
         s.dispatch("vault.add", name="erp", platform="echo", settings={key: SECRET}),
@@ -105,6 +112,23 @@ def test_secret_in_settings_is_refused_naming_the_key_never_the_value(s, key):
         assert key in e.message and "--secret" in e.hint
         assert SECRET not in res.to_json()
     assert SECRET not in run_rows(s)
+
+
+@pytest.mark.parametrize("key", SECRET_NAMES)
+def test_a_secret_name_deep_in_a_param_is_redacted_in_run_history(s, key):
+    """The run is recorded before the connector check refuses it: no value under a secret's
+    name reaches it, at any depth."""
+    connector = {"auth": [{"user": "reader", key: SECRET}]}
+    res = s.dispatch("vault.add", name="erp", platform="echo", connector=connector)
+    assert res.status is Status.FAILED
+    rows = run_rows(s)
+    assert SECRET not in rows and "reader" in rows
+
+
+def test_names_that_only_look_like_a_secret_are_settings(s):
+    settings = {"token_url": "https://idp/token", "keyspace": "ks1", "tokens_per_call": 5}
+    rep = ok(s.dispatch("vault.add", name="api", platform="echo", settings=settings))
+    assert rep["settings"] == settings
 
 
 def test_settings_take_scalars_and_plain_names(s):
