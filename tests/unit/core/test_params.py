@@ -258,6 +258,17 @@ def test_cli_mapping_keeps_the_text_of_a_value_json_would_change():
     }
 
 
+def test_cli_mapping_keeps_json_nested_too_deep_to_read_as_text():
+    """JSON nested past Python's recursion limit raises RecursionError, no ValueError: it is
+    kept as the text, as any value JSON can't read, never a crash."""
+    deep = "[" * 100_000 + "]" * 100_000
+    got = parse(Pairs, {"anything": [f"deep={deep}", "n=1"]}, from_cli=True).anything
+    assert got == {"deep": deep, "n": 1}
+    with pytest.raises(DeboxError) as e:  # one word: read as the whole mapping, then refused
+        parse(Pairs, {"anything": deep}, from_cli=True)
+    assert e.value.code == "INVALID_PARAMS"
+
+
 @pytest.mark.parametrize("words", [["host"], ["=s3cret"], ["host=s3cret", "port"], ["ok=[1]"]])
 def test_cli_mapping_refuses_other_words_with_both_forms_in_the_hint(words):
     with pytest.raises(DeboxError) as e:

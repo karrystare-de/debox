@@ -148,7 +148,7 @@ def _coerce(value: str, annotation: Any) -> Any:
                 if origin in (tuple, set, frozenset) and isinstance(parsed, list):
                     parsed = origin(parsed)
                 return parsed
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: JSON nested too deep to read
             continue
     return value
 
@@ -210,7 +210,7 @@ def _json_word(text: str) -> Any:
         return json.loads(
             text, parse_int=_same_int, parse_float=_same_float, parse_constant=_no_constant
         )
-    except ValueError:  # not JSON, or _Changed
+    except (ValueError, RecursionError):  # not JSON, _Changed, or nested too deep to read
         return text
 
 

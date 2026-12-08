@@ -2352,8 +2352,8 @@ and the end-to-end secret path are Task 17b.
   mapping param with text keys (`settings`, `connector`) takes a repeated `--settings
   KEY=VALUE`, as `runs.list --where` does; each VALUE is JSON when it is JSON and every number
   in it reads back the same (`1521`, `2.5`, `true`, `null`, `[1,2]`), else the text as typed:
-  `3.10` (a version), `1e3`, `-0`, `01` and `True` stay text, never silently changed. One JSON
-  object still works.
+  `3.10` (a version), `1e3`, `-0`, `01` and `True` stay text, never silently changed, and so
+  does JSON nested too deep for Python to read. One JSON object still works.
 - **Completion and `@last`.** Profile names complete from `artifacts.find type=profile` (as
   runtimes do) and take `@last`; `--platform` completes from the registered
   `connector_configs` keys.
