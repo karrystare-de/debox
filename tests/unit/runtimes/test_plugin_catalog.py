@@ -79,7 +79,11 @@ def test_catalog_of_the_real_checkout():
         kind="plugin",
         title="Echo",
         summary="Test fixture that proves runtime routing.",
-        features={"echo": "installs nothing beyond debox"},
+        # echo[echo]: the `echo` platform's extra, which a profile on it plans
+        features={
+            "echo": "installs nothing beyond debox",
+            "echo[echo]": "installs nothing beyond debox",
+        },
         tags=("test",),
     )
     folders = {
