@@ -74,7 +74,8 @@ def test_catalog_of_the_real_checkout():
     kits = {k.name: k for k in found if k.kind == "kit"}
     assert "echo" not in plugins  # internal
     assert plugins["dataset"].features == {  # its `run` extra, the base feature
-        "dataset": "installs deltalake and duckdb: read and write lake tables"
+        "dataset": "installs deltalake and duckdb: read and write lake tables, and query them "
+        "with SQL"
     }
     assert found.broken == {}  # the real checkout has no broken pyproject.toml
     every = {p.name: p for p in plugin_catalog(ck, internal=True).processors}
