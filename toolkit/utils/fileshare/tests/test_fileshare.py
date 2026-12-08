@@ -2,14 +2,13 @@ from __future__ import annotations
 
 import base64
 import json
-import socket
 import threading
-import time
 import urllib.error
 import urllib.request
 
 import pytest
 
+from ports import reported_port
 from tool_harness import load_util
 
 fs = load_util("fileshare")
@@ -34,26 +33,13 @@ def share(tmp_path):
     return root
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def start(argv, env=None, duration="3"):
-    port = free_port()
+def start(capsys, argv, env=None, duration="3"):
     box = {}
-    argv = ["--json", "--host", "127.0.0.1", "--port", str(port), "--duration", duration, *argv]
+    argv = ["--json", "--host", "127.0.0.1", "--port", "0", "--duration", duration, *argv]
     thread = threading.Thread(target=lambda: box.setdefault("code", fs.main(argv, dict(env or {}))),
                               daemon=True)  # fmt: skip
     thread.start()
-    for _ in range(100):
-        try:
-            socket.create_connection(("127.0.0.1", port), 0.1).close()
-            break
-        except OSError:
-            time.sleep(0.05)
-    return port, thread, box
+    return reported_port(capsys, thread), thread, box
 
 
 def fetch(port, path, password=PASSWORD, data=None, headers=None):
@@ -78,7 +64,7 @@ def finish(thread, capsys):
 
 
 def test_password_listing_and_download(share, capsys):
-    port, thread, box = start([str(share)], {"FILESHARE_PASSWORD": PASSWORD})
+    port, thread, box = start(capsys, [str(share)], {"FILESHARE_PASSWORD": PASSWORD})
     assert fetch(port, "/", password=None)[0] == 401
     assert fetch(port, "/", password="wrong")[0] == 401
     status, body, _ = fetch(port, "/")
@@ -94,7 +80,7 @@ def test_password_listing_and_download(share, capsys):
 @pytest.mark.parametrize("path", ["/.env", "/../outside.txt", "/%2e%2e/outside.txt",
                                   "/docs/..%5c..%5coutside.txt", "/missing"])  # fmt: skip
 def test_hidden_and_outside_paths_refused(share, path, capsys):
-    port, thread, _ = start([str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="1")
+    port, thread, _ = start(capsys, [str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="1")
     assert fetch(port, path)[0] == 404
     finish(thread, capsys)
 
@@ -104,7 +90,7 @@ def test_link_outside_the_share_refused(share, tmp_path, capsys):
         (share / "link.txt").symlink_to(tmp_path / "outside.txt")
     except OSError:
         pytest.skip("this system does not allow symbolic links")
-    port, thread, _ = start([str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="1")
+    port, thread, _ = start(capsys, [str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="1")
     assert fetch(port, "/link.txt")[0] == 404
     assert b"link.txt" not in fetch(port, "/")[1]
     finish(thread, capsys)
@@ -120,10 +106,10 @@ def multipart(name, content):
 
 def test_upload_only_when_enabled(share, capsys):
     body, headers = multipart("new.bin", b"\x00data")
-    port, thread, _ = start([str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="1")
+    port, thread, _ = start(capsys, [str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="1")
     assert fetch(port, "/", data=body, headers=headers)[0] == 405
     finish(thread, capsys)
-    port, thread, _ = start([str(share), "--upload"], {"FILESHARE_PASSWORD": PASSWORD})
+    port, thread, _ = start(capsys, [str(share), "--upload"], {"FILESHARE_PASSWORD": PASSWORD})
     status, _, _ = fetch(port, "/docs/", data=body, headers=headers)
     assert status == 200  # urllib follows the 303 back to the listing
     assert (share / "docs" / "new.bin").read_bytes() == b"\x00data"
@@ -140,17 +126,15 @@ def test_upload_only_when_enabled(share, capsys):
 
 def test_upload_size_limit(share, capsys):
     body, headers = multipart("big.bin", b"x" * (1024 * 1024 + 10))
-    port, thread, _ = start(
-        [str(share), "--upload"], {"FILESHARE_PASSWORD": PASSWORD, "FILESHARE_MAX_MB": "1"}, "1"
-    )
+    environ = {"FILESHARE_PASSWORD": PASSWORD, "FILESHARE_MAX_MB": "1"}
+    port, thread, _ = start(capsys, [str(share), "--upload"], environ, "1")
     assert fetch(port, "/", data=body, headers=headers)[0] in (413, -1)
     assert not (share / "big.bin").exists()
     finish(thread, capsys)
 
 
 def test_fresh_password_is_shown_once_and_works(share, capsys):
-    port, thread, _ = start([str(share)], duration="1")
-    time.sleep(0.2)
+    port, thread, _ = start(capsys, [str(share)], duration="1")
     out = capsys.readouterr().out
     start_event = json.loads(out.splitlines()[0])
     password = start_event["password"]
@@ -160,7 +144,7 @@ def test_fresh_password_is_shown_once_and_works(share, capsys):
 
 
 def test_lockout_after_wrong_passwords(share, capsys):
-    port, thread, _ = start([str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="2")
+    port, thread, _ = start(capsys, [str(share)], {"FILESHARE_PASSWORD": PASSWORD}, duration="2")
     for _ in range(fs.MAX_FAILURES):
         fetch(port, "/", password="bad")
     assert fetch(port, "/")[0] == 403

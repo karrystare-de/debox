@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 import socket
 import threading
-import time
 import urllib.request
 
 import pytest
 
+from ports import reported_port
 from tool_harness import load_util
 
 wc = load_util("webhookcatch")
@@ -20,29 +20,15 @@ def _isolated(monkeypatch, tmp_path):
         monkeypatch.setenv(name, "127.0.0.1,localhost")
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def start(argv, env=None):
-    port = free_port()
+def start(capsys, argv, env=None):
+    # Port 0 through the setting: webhookcatch reads --port 0 as no --port.
+    environ = {"WEBHOOKCATCH_PORT": "0", **(env or {})}
     box = {}
     thread = threading.Thread(
-        target=lambda: box.setdefault(
-            "code", wc.main(["--json", "--port", str(port), *argv], dict(env or {}))
-        ),  # fmt: skip
-        daemon=True,
+        target=lambda: box.setdefault("code", wc.main(["--json", *argv], environ)), daemon=True
     )
     thread.start()
-    for _ in range(100):
-        try:
-            socket.create_connection(("127.0.0.1", port), 0.1).close()
-            break
-        except OSError:
-            time.sleep(0.05)
-    return port, thread, box
+    return reported_port(capsys, thread), thread, box
 
 
 def send(port, path, data=None, headers=None, method=None):
@@ -59,8 +45,8 @@ def output(capsys):
 
 def test_catches_prints_and_saves_with_secrets_hidden(tmp_path, capsys):
     token = "tok-" + "hook1"
-    port, thread, box = start(["--count", "2", "--save", str(tmp_path / "caught"),
-                               "--status", "202"])  # fmt: skip
+    port, thread, box = start(capsys, ["--count", "2", "--save", str(tmp_path / "caught"),
+                                       "--status", "202"])  # fmt: skip
     status, body = send(
         port,
         f"/hook?api_key={token}x",
@@ -82,7 +68,7 @@ def test_catches_prints_and_saves_with_secrets_hidden(tmp_path, capsys):
 
 
 def test_duration_stops_without_requests(capsys):
-    port, thread, box = start(["--duration", "0.5"])
+    port, thread, box = start(capsys, ["--duration", "0.5"])
     thread.join(10)
     assert box["code"] == 0
     _, summary = output(capsys)
