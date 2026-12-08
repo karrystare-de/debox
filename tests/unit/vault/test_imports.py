@@ -140,6 +140,28 @@ def test_import_takes_exactly_one_of_path_and_data(tmp_path):
         assert ok(s.dispatch("vault.list"))["profiles"] == []
 
 
+def test_a_file_that_cannot_be_read_is_import_not_read(tmp_path, monkeypatch):
+    """A file another program holds open, or a protected folder: IMPORT_NOT_READ names the
+    file and the error's type, and nothing is imported."""
+    path = export(tmp_path, entry("erp"))
+    real_open = Path.open
+
+    def held(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(13, f"held open {SECRET}")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", held)
+    secrets = MemorySecrets()
+    with session(secrets=secrets) as s:
+        res = import_(s, path)
+        e = failed(res, "IMPORT_NOT_READ")
+        assert path.name in e.message and "PermissionError" in e.message
+        assert "another program" in e.hint
+        assert state(s, secrets) == ([], [], {})
+        no_leak(res, s)
+
+
 def test_a_file_larger_than_the_cap_is_refused_unread(tmp_path, monkeypatch):
     monkeypatch.setattr(portable, "MAX_IMPORT_BYTES", 100)
     big = tmp_path / "big"

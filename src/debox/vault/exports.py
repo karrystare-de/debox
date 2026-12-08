@@ -158,16 +158,26 @@ def new_file(text: str) -> Path:
 
 def write_new(path: Path, data: bytes) -> None:
     """Write `data` to the new file `path`: staged beside it (readable by its owner only on
-    POSIX), then moved into place, so a reader never sees half of it."""
+    POSIX), then moved into place, so a reader never sees half of it. A folder that refuses
+    either step is EXPORT_NOT_WRITTEN, and the stage is removed."""
     tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
     try:
-        with open(tmp, "xb", opener=_owner_only) as fh:
-            fh.write(data)
-        # shortcut: a file made in between this check and the move is replaced (as storage's
-        # write_atomic); an export's name is the person's own choice, made just now
-        if path.exists():
-            raise _exists(path)
-        os.replace(tmp, path)
+        try:
+            with open(tmp, "xb", opener=_owner_only) as fh:
+                fh.write(data)
+            # shortcut: a file made in between this check and the move is replaced (as
+            # storage's write_atomic); an export's name is the person's own choice, made now
+            if path.exists():
+                raise _exists(path)
+            os.replace(tmp, path)
+        except OSError as exc:  # its text may name more than the file: its type only
+            raise DeboxError(
+                ErrorCategory.RESOURCE,
+                "EXPORT_NOT_WRITTEN",
+                f"could not write {path.name} in {path.parent} ({type(exc).__name__})",
+                "Choose a folder you can write to: a file another program holds open, a "
+                "synced or protected folder can refuse it.",
+            ) from None
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -379,16 +389,26 @@ def _source(path: str | None, data: bytes | None) -> tuple[Path | None, bytes]:
     if path is None:
         raise _one_source("give the export to import")
     file = Path(path).expanduser().resolve()
-    if not file.is_file():
+    try:
+        if not file.is_file():
+            raise DeboxError(
+                ErrorCategory.NOT_FOUND,
+                "FILE_NOT_FOUND",
+                f"no file {file.name} in {file.parent}",
+                "Check the path: debox vault import --path FILE, a file debox vault export wrote.",
+            )
+        portable.check_size(file.stat().st_size)
+        with file.open("rb") as fh:
+            blob = fh.read(portable.MAX_IMPORT_BYTES + 1)  # it may have grown since
+    except OSError as exc:  # its text may name more than the file: its type only
         raise DeboxError(
-            ErrorCategory.NOT_FOUND,
-            "FILE_NOT_FOUND",
-            f"no file {file.name} in {file.parent}",
-            "Check the path: debox vault import --path FILE, a file debox vault export wrote.",
-        )
-    portable.check_size(file.stat().st_size)
-    with file.open("rb") as fh:
-        blob = fh.read(portable.MAX_IMPORT_BYTES + 1)  # it may have grown since
+            ErrorCategory.RESOURCE,
+            "IMPORT_NOT_READ",
+            f"could not read {file.name} in {file.parent} ({type(exc).__name__})",
+            "Check that you can read the file: a file another program holds open, a synced "
+            "or protected folder can refuse it; copy it to a folder you can read, and import "
+            "that copy.",
+        ) from None
     return file, blob
 
 

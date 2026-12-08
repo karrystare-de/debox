@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import os
 from pathlib import Path
 
 import pytest
@@ -126,17 +127,36 @@ def test_a_child_export_returns_the_bytes_and_no_run_keeps_them():
         no_leak(res, s)
 
 
-def test_a_write_that_fails_leaves_neither_the_file_nor_its_stage(tmp_path, monkeypatch):
-    """`write_new` stages beside the target, then moves it: a failed move removes the stage."""
+@pytest.mark.parametrize("step", ["stage", "move"])
+def test_a_write_that_fails_leaves_neither_the_file_nor_its_stage(tmp_path, monkeypatch, step):
+    """The export stages beside the target, then moves it. A folder that refuses either (a
+    protected or synced folder, a file another program holds) is EXPORT_NOT_WRITTEN, naming
+    the file and the error's type, and leaves nothing behind."""
+    folder = tmp_path / "out"
+    folder.mkdir()
+    target = folder / "v.dbxvault"
+    real_replace = os.replace
 
-    def refuse(src, dst):
-        raise PermissionError(13, "denied")
+    def refuse_move(src, dst):
+        if Path(dst) == target:
+            raise PermissionError(13, f"denied {SECRET}")
+        return real_replace(src, dst)
 
-    monkeypatch.setattr(exports.os, "replace", refuse)
-    target = tmp_path / "v.dbxvault"
-    with pytest.raises(PermissionError):
-        exports.write_new(target, b"sealed bytes")
-    assert list(tmp_path.iterdir()) == []  # no target, no .v.dbxvault.<id>.tmp
+    def refuse_stage(path, flags):
+        raise PermissionError(13, f"denied {SECRET}")
+
+    if step == "move":
+        monkeypatch.setattr(exports.os, "replace", refuse_move)
+    else:
+        monkeypatch.setattr(exports, "_owner_only", refuse_stage)
+    with session() as s:
+        add_profile(s, "erp", "echo", secret=SECRET)
+        res = s.dispatch("vault.export", passphrase=PASSPHRASE, path=str(target))
+        e = failed(res, "EXPORT_NOT_WRITTEN")
+        assert "v.dbxvault" in e.message and str(folder) in e.message
+        assert "PermissionError" in e.message and "a folder you can write to" in e.hint
+        no_leak(res, s)
+    assert list(folder.iterdir()) == []  # no target, no .v.dbxvault.<id>.tmp
 
 
 def test_a_profile_whose_secret_is_gone_is_exported_as_needs_secret(tmp_path):

@@ -111,7 +111,9 @@ uv run debox --tenant other vault import --path ~/acme.dbxvault --on-conflict re
 **Export** writes every active profile, with its secret, to a **new** file: it never replaces
 a file (`FILE_EXISTS`) and refuses a path inside a git worktree (`PATH_IN_SOURCE_TREE`): an
 export holds secrets, and git holds source only. The file is written beside its place, then
-moved there, readable by its owner only on Linux and macOS. A profile whose keyring entry is
+moved there, readable by its owner only on Linux and macOS. A folder that refuses the write (a
+protected or synced folder, a file another program holds open) is `EXPORT_NOT_WRITTEN`, and
+nothing is left there. A profile whose keyring entry is
 gone is exported without its secret and listed in `needs_secret`. A module (backup) can call
 `vault.export` without `path` and gets the encrypted bytes as the call's value, which no run
 keeps; a person names a file (`EXPORT_PATH_REQUIRED`).
@@ -132,7 +134,8 @@ keeps; a person names a file (`EXPORT_PATH_REQUIRED`).
   profile back.
 - `--dry-run` reports `added`, `renamed`, `replaced`, `skipped`, `refused`, `needs_secret`
   and `conflicts`, and writes nothing.
-- A file larger than 10 MiB is refused unread.
+- A file larger than 10 MiB is refused unread; a file that can't be read (another program
+  holds it open, a protected folder) is `IMPORT_NOT_READ`.
 - A module passes the bytes it got from `vault.export` as `data` (child-only) instead of a
   path.
 

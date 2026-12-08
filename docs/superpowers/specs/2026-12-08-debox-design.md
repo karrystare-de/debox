@@ -2378,7 +2378,9 @@ person using it.
   (asked hidden in a terminal; empty is `INVALID_PARAMS`). With `path` it writes a new file:
   staged beside it (`0o600`), then `os.replace`; an existing file is `FILE_EXISTS`, a path in
   a git worktree (a folder with `.git` above it) `PATH_IN_SOURCE_TREE`, a missing folder
-  `FOLDER_NOT_FOUND`, each before any secret is read. Without `path` a top-level call is
+  `FOLDER_NOT_FOUND`, each before any secret is read; a folder that refuses the stage or the
+  move is `EXPORT_NOT_WRITTEN` (RESOURCE, naming the file and the error's type; the stage is
+  removed). Without `path` a top-level call is
   `EXPORT_PATH_REQUIRED`; a child gets the encrypted bytes as the call's value, which the
   Dispatcher never records (for backup, Task 35). Active profiles only. A profile whose
   keyring entry is gone is exported without a secret, `needs_secret: true`, and listed with a
@@ -2386,7 +2388,8 @@ person using it.
 - **`vault.import(path=None, passphrase=None, on_conflict=None, dry_run=False)`**, S1, plus
   `data` (bytes; internal and secret, so only a module passes it and no run keeps it).
   Exactly one of `path` and `data` (`INVALID_PARAMS` with the hint `--path FILE`); a missing
-  file is `FILE_NOT_FOUND`. `passphrase` is optional, secret and `ask`: a terminal asks for it
+  file is `FILE_NOT_FOUND`, one that can't be read `IMPORT_NOT_READ` (RESOURCE, naming the
+  file and the error's type). `passphrase` is optional, secret and `ask`: a terminal asks for it
   (Enter for none), and an encrypted file without one is `PASSPHRASE_REQUIRED`. Every entry is
   checked before any is written, with `vault.add`'s rules (name, tag, settings, classification,
   the platform's owners and `connector_schema`); `local` is `PLATFORM_REMOVED` (hint `debox
