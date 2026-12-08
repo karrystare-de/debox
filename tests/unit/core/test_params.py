@@ -110,6 +110,21 @@ def test_sanitize_redacts_secret_looking_keys_of_a_mapping():
     assert sanitize(parse(Pairs, {})) == {"settings": {}, "anything": None}
 
 
+def test_sanitize_redacts_secret_keys_in_nested_mappings_and_lists():
+    raw = {
+        "anything": {
+            "settings": {"host": "db1", "password": "pw1"},
+            "logins": [{"user": "a", "pwd": "pw2"}, ({"Secret": "pw3"},), "plain"],
+        }
+    }
+    out = sanitize(parse(Pairs, raw))
+    assert out["anything"] == {
+        "settings": {"host": "db1", "password": "<redacted>"},
+        "logins": [{"user": "a", "pwd": "<redacted>"}, ({"Secret": "<redacted>"},), "plain"],
+    }
+    assert all(v not in str(out) for v in ("pw1", "pw2", "pw3"))
+
+
 def test_internal_field_refused_at_top_level_allowed_for_child():
     e = err({"table": "t", "classification": "public"})
     assert "classification" in e.message

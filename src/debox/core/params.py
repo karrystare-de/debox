@@ -334,7 +334,8 @@ def parse[P: Params](
 
 def sanitize(params: Params) -> dict[str, Any]:
     """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>', and
-    in a mapping param the value of each key that names a secret (`SECRET_KEY`)."""
+    the value of each key that names a secret (`SECRET_KEY`) in a mapping param, at any depth
+    of its mappings, lists and tuples."""
     return {
         f.name: _REDACTED
         if f.metadata.get("secret") or f.name in ("binds", "values")
@@ -344,9 +345,13 @@ def sanitize(params: Params) -> dict[str, Any]:
 
 
 def _without_secret_keys(value: Any) -> Any:
-    if not isinstance(value, Mapping):
-        return value
-    return {
-        k: _REDACTED if isinstance(k, str) and SECRET_KEY.fullmatch(k) else v
-        for k, v in value.items()
-    }
+    if isinstance(value, Mapping):
+        return {
+            k: _REDACTED
+            if isinstance(k, str) and SECRET_KEY.fullmatch(k)
+            else _without_secret_keys(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list | tuple):
+        return type(value)(_without_secret_keys(v) for v in value) if value else value
+    return value

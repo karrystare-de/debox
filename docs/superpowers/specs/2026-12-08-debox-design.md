@@ -2283,9 +2283,10 @@ and the end-to-end secret path are Task 17b.
   environment fails while a call is planned, before any worker starts, and `storage.run`
   fails before its task starts.
 - **Run history.** `vault.secret` and `vault.secret_env` keep no report key; the secret param
-  of `add` and `edit` is a secret field. A mapping param's value under a key that names a
-  secret (`password`, `passwd`, `pwd`, `secret*`, any case) is redacted in every operation's
-  run history (`debox.core.params.SECRET_KEY`), so a refused setting is never kept either.
+  of `add` and `edit` is a secret field. A value under a key that names a secret
+  (`password`, `passwd`, `pwd`, `secret*`, any case) in a param's mappings, at any depth
+  (through nested mappings, lists and tuples), is redacted in every operation's run history
+  (`debox.core.params.SECRET_KEY`), so a refused setting is never kept either.
 - **Settings are never secrets.** Each setting is a name of letters, digits and `_` (it
   becomes `<PREFIX>_<SETTING>`) with one text, number or true/false; a key matching
   `SECRET_KEY` is refused with `SECRET_IN_SETTINGS`, which names the key, never the value.
