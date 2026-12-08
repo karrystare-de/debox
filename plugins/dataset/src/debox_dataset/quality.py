@@ -22,13 +22,19 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Outcome, Request
 from debox_dataset import refs
-from debox_dataset.handlers import DatasetHandler, asker, duckdb_engine, find_table
+from debox_dataset.handlers import (
+    DatasetHandler,
+    asker,
+    duckdb_engine,
+    find_table,
+    relationship_targets,
+    rule_labels,
+)
 from debox_dataset.params import CheckParams, ProfileParams, ReconcileParams
 
 if TYPE_CHECKING:
     from debox.dispatch import Planner
 
-_SHOWN = 5  # the failed rules a message names; the report's verdicts hold them all
 _INLINE_FORM = 'debox dataset check sales.orders --rules \'[{"type": "not_null", "column": "id"}]\''
 _FILE_FORM = "debox dataset check sales.orders --rules-scope work/rules --rules-file orders.toml"
 _RULES_FORMS = f"Pass rules inline: {_INLINE_FORM}; or from a TOML file in a scope: {_FILE_FORM}"
@@ -233,7 +239,7 @@ def _setup(
     relationship target. `plan()` and the runtime both call it, so they ask the same things."""
     found = find_table(ask, refs.parse_table(params.table))
     rules = _rules_of(ask, params, found.ref.name)
-    return found, rules, _targets(ask, rules)
+    return found, rules, relationship_targets(ask, rules)
 
 
 def _rules_of(ask: refs.Ask, params: CheckParams, table: str) -> list[dict[str, Any]]:
@@ -294,18 +300,6 @@ def given_rules(
     return read(scope, path)
 
 
-def _targets(ask: refs.Ask, rules: Sequence[Mapping[str, Any]]) -> dict[str, refs.Located]:
-    """Each relationship rule's other table, by the rule's `to`, and it must exist
-    (TABLE_NOT_FOUND, with close names, while planning). Its current version is read: a `to`
-    with `@N` is refused by `load_rules`, which runs first."""
-    targets: dict[str, refs.Located] = {}
-    for rule in rules:
-        if rule["type"] != "relationship" or rule["to"] in targets:
-            continue
-        targets[rule["to"]] = find_table(ask, refs.parse_table(rule["to"]))
-    return targets
-
-
 def _outcome(
     table: str, version: int, verdicts: Sequence[core_rules.Verdict], level: Classification
 ) -> Outcome:
@@ -327,7 +321,7 @@ def _outcome(
 def _failure(errors: Sequence[core_rules.Verdict]) -> Issue:
     return Issue(
         "RULE_FAILED",
-        f"{len(errors)} rule{'s' * (len(errors) != 1)} failed: {_named(errors)}",
+        f"{len(errors)} rule{'s' * (len(errors) != 1)} failed: {rule_labels(errors)}",
         "The report's `verdicts` hold every rule's result and up to `sample_rows` violating "
         "rows each (debox dataset check ... --json); fix the data, or the rule.",
         ErrorCategory.CONFLICT,
@@ -337,16 +331,9 @@ def _failure(errors: Sequence[core_rules.Verdict]) -> Issue:
 def _warning(verdict: core_rules.Verdict) -> Issue:
     return Issue(
         "RULE_WARNING",
-        f"warn rule failed: {_named([verdict])}",
+        f"warn rule failed: {rule_labels([verdict])}",
         "A warn-level rule does not fail the call; the report's `verdicts` hold its sample rows.",
     )
-
-
-def _named(verdicts: Sequence[core_rules.Verdict]) -> str:
-    """The rules' labels and violation counts: never a value from a row."""
-    shown = [f"{v.rule} ({v.detail or f'{v.violations} violations'})" for v in verdicts[:_SHOWN]]
-    more = len(verdicts) - _SHOWN
-    return "; ".join(shown) + (f"; and {more} more" if more > 0 else "")
 
 
 HANDLERS = (Profile, Check, Reconcile)

@@ -6,14 +6,16 @@ producer's exception text), so every error raised here names the exception's typ
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import tempfile
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
 from debox_dataset.refs import DELTA_LOG, Located, table_not_found
 
@@ -21,6 +23,13 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 RUN_ID_KEY = "debox.run_id"  # the commit's custom metadata: which debox run wrote it
+# A table with a contract takes one write at a time: the writer holds an OS lock on this file
+# in the table's folder from the contract check to the commit. Delta never reads it (a
+# reader reads only the files the log names), and vacuum, deltalake's and Spark's, skips
+# every name that starts with `_` as it skips `_delta_log`, so it is never taken for data or
+# removed while held. The writer removes it when it is done.
+WRITE_LOCK = "_debox_write.lock"
+LOCK_WAIT_S = 60.0  # how long a write waits for another one's lock before TABLE_BUSY
 
 
 @dataclass(frozen=True)
@@ -177,7 +186,12 @@ def dry_run(
     """What a write would make (version, rows, batches), writing nothing to the table. An
     append to an existing table is first tried on an empty copy of it in `scratch`, so a
     dry run gives SCHEMA_MISMATCH exactly when the write would."""
-    version = _next_version(found, data.schema, mode, scratch)
+    version = check_schema(found, data.schema, mode, scratch)
+    return Written(version, *count(data, batch_rows))
+
+
+def count(data: pa.Table | pa.RecordBatchReader, batch_rows: int) -> tuple[int, int]:
+    """The rows and the batches a write would pass to deltalake, read through once."""
     pieces = _Pieces(data, batch_rows)
     try:
         for _ in pieces:
@@ -186,10 +200,12 @@ def dry_run(
         if pieces.failed is None:  # not the producer: a bug, reported by its type
             raise
         raise _stream_failed(pieces.failed) from None
-    return Written(version, pieces.rows, pieces.batches)
+    return pieces.rows, pieces.batches
 
 
-def _next_version(found: Located, schema: pa.Schema, mode: str, scratch: Path) -> int:
+def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) -> int:
+    """SCHEMA_MISMATCH unless rows of `schema` can be written with `mode` (an append is tried
+    on an empty copy of the table in `scratch`); the version the write would make."""
     if not exists(found):
         return 0
     dl = deltalake()
@@ -257,6 +273,119 @@ def write(
         ) from None
     written = dl.DeltaTable(str(found.path)) if table is None else table
     return Written(written.version(), pieces.rows, pieces.batches)
+
+
+@contextlib.contextmanager
+def write_lock(found: Located) -> Iterator[None]:
+    """Hold the table's write lock (`WRITE_LOCK`) until the block ends, waiting up to
+    `LOCK_WAIT_S` for another write's: TABLE_BUSY after that. A table folder that is gone
+    (removed by hand) is made for the lock, and removed again if nothing was written."""
+    folder = found.path
+    made = not folder.exists()
+    path = folder / WRITE_LOCK
+    try:
+        folder.mkdir(exist_ok=True)
+        fh = locks.wait_for(lambda: locks.try_lock(path), wait_s=LOCK_WAIT_S)
+    except OSError as exc:
+        _remove_made(found, made)
+        raise DeboxError(
+            ErrorCategory.RESOURCE,
+            "TABLE_LOCK_FAILED",
+            f"the write lock of {found.ref.name} could not be taken ({type(exc).__name__})",
+            "Check free disk space and the permissions of the lake's folder (debox storage "
+            "show SCOPE), then run the write again.",
+        ) from None
+    if fh is None:
+        _remove_made(found, made)
+        raise DeboxError(
+            ErrorCategory.CONFLICT,
+            "TABLE_BUSY",
+            f"{found.ref.name} is being written by another call, which holds its write lock",
+            f"A table with a contract takes one write at a time, and this one waited "
+            f"{LOCK_WAIT_S:g} s. Run it again when the other write is done.",
+        )
+    try:
+        yield
+    finally:
+        locks.drop(fh, path)
+        _remove_made(found, made)
+
+
+def _remove_made(found: Located, made: bool) -> None:
+    """The folder `write_lock` made, if it is still empty (nothing was written)."""
+    if made and not exists(found):
+        with contextlib.suppress(OSError):
+            found.path.rmdir()
+
+
+@dataclass
+class Staged:
+    """New rows a write reads twice, for its contract and for the table: a Table as it is,
+    or a reader's rows spooled once to a Parquet file, read back as a pyarrow dataset."""
+
+    schema: pa.Schema
+    source: Any  # the pa.Table, or the pyarrow dataset: what DuckDB registers
+    _readers: list[Any] = field(default_factory=list)
+
+    def rows(self) -> pa.Table | pa.RecordBatchReader:
+        """The rows again, from the start: for the write, or a dry run's count."""
+        import pyarrow as pa
+
+        if isinstance(self.source, pa.Table):
+            return self.source
+        reader = self.source.scanner().to_reader()
+        self._readers.append(reader)
+        return reader
+
+    def close(self) -> None:
+        for reader in self._readers:
+            reader.close()
+        self._readers.clear()
+
+
+@contextlib.contextmanager
+def staged(
+    data: pa.Table | pa.RecordBatchReader, scratch: Path, batch_rows: int
+) -> Iterator[Staged]:
+    """The new rows, ready to be read twice: a reader is read once, here, into a Parquet
+    file in `scratch` (the call's temp folder), removed when the block ends, after every
+    reader of it is closed (Windows keeps an open file)."""
+    import pyarrow as pa
+
+    if isinstance(data, pa.Table):
+        yield Staged(data.schema, data)
+        return
+    import pyarrow.dataset as pads
+
+    folder = Path(tempfile.mkdtemp(prefix="stage-", dir=scratch))
+    found: Staged | None = None
+    try:
+        path = folder / "rows.parquet"
+        _spool(data, path, batch_rows)
+        rows = pads.dataset(str(path), format="parquet")
+        found = Staged(rows.schema, rows)
+        yield found
+    finally:
+        if found is not None:
+            found.close()
+        # nothing to keep: the call's temp folder goes when the call ends, with any rest
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _spool(data: pa.RecordBatchReader, path: Path, batch_rows: int) -> None:
+    """Every batch of the reader into one Parquet file; a producer that fails is
+    VALUE_STREAM_FAILED (or its own DeboxError), as in a write."""
+    import pyarrow.parquet as pq
+
+    pieces = _Pieces(data, batch_rows)
+    try:
+        with pq.ParquetWriter(str(path), data.schema) as out:
+            for piece in pieces:
+                out.write_batch(piece)
+    except Exception:
+        if pieces.failed is None:  # not the producer: reported by its type
+            raise
+        raise _stream_failed(pieces.failed) from None
 
 
 def _existing(found: Located) -> Any | None:

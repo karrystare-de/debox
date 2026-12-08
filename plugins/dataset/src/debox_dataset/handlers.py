@@ -8,10 +8,15 @@ call's value; reports, metrics and errors carry names, versions and counts.
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from debox.contracts import Issue
+from debox.contracts import Issue, Status
+from debox.core import rules as core_rules
 from debox.core.classification import check_classification, strictest
 from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
@@ -27,6 +32,7 @@ if TYPE_CHECKING:
 # A value's level is its producer's: an operation that writes its rows says so (fetch_all's
 # to= passes `classification`); a value from the top level is internal.
 VALUE_LEVEL: Classification = "internal"
+_SHOWN = 5  # the failed rules a message names; the report's verdicts hold them all
 
 
 def _delta() -> Any:
@@ -72,6 +78,13 @@ class Write(DatasetHandler):
     unless `allow_classification` allows them. From the CLI, write with a fetch:
     `debox dataset fetch-all sales.raw --to sales.orders`.
 
+    A table with a contract (`dataset.contract`) is checked as the write would leave it: an
+    append's existing rows and new rows, an overwrite's new rows. A failed error-level rule
+    writes nothing and fails the call with CONTRACT_FAILED, the verdicts in its report
+    (`report["verdicts"]`, with sample rows); a failed warn-level rule writes, with a
+    CONTRACT_WARNING. A dry run checks the contract too. Such a table takes one write at a
+    time: another waits for the first (TABLE_BUSY after a minute).
+
     The report's `created` means the write registered a new lake_table artifact (none was
     active under alias.table), not that the folder is new: after a lake's alias changes, its
     tables' first writes say created.
@@ -97,6 +110,7 @@ class Write(DatasetHandler):
         # refused here, before a runtime starts or a value (or a query's rows) is sent;
         # on_handle checks again, with the same answers
         _check_level(params, found)
+        _contract_of(planner.ask, ref)  # the rules, from main, and their targets' read paths
         # a new table is registered after the write; a write that is a dry run itself (a
         # child of a call that is not) registers nothing, so it plans no register either
         if refs.artifact_id(planner.ask, ref) is None and not params.dry_run:
@@ -108,10 +122,12 @@ class Write(DatasetHandler):
         ask = asker(self.context)
         found = refs.locate(ask, ref, write=not p.dry_run)
         artifact = refs.artifact_id(ask, ref)
-        created = artifact is None
+        contract = _contract_of(ask, ref)
         delta = _delta()
         data = delta.arrow_value(request.value)
         override = _check_level(p, found)
+        if contract.rules:
+            return self._checked(request, found, data, contract, artifact, override)
         batch_rows = self.context.config.write_batch_rows
         if p.dry_run:
             temp = self.context.tenant.temp
@@ -120,8 +136,75 @@ class Write(DatasetHandler):
             done = delta.write(
                 found, data, mode=p.mode, run_id=request.run_id, batch_rows=batch_rows
             )
-            if created:
-                self.context.dispatch("artifacts.register", type=refs.ARTIFACT_TYPE, name=ref.name)
+        return self._written(p, ref, done, artifact, override)
+
+    def _checked(
+        self,
+        request: Request,
+        found: refs.Located,
+        data: pa.Table | pa.RecordBatchReader,
+        contract: _Contract,
+        artifact: str | None,
+        override: dict[str, str] | None,
+    ) -> Outcome:
+        """A write to a table with a contract, in this order: the table's write lock (held
+        until the commit; a dry run takes none), the new rows staged once, the schema check,
+        the contract over the table as the write would leave it, then the write."""
+        p: WriteParams = request.params
+        delta = _delta()
+        temp = self.context.tenant.temp
+        batch_rows = self.context.config.write_batch_rows
+        # the verdicts' samples hold the table's rows, the new rows and the targets' rows
+        level = strictest(
+            found.level,
+            p.classification or VALUE_LEVEL,
+            *(target.level for target in contract.targets.values()),
+        )
+        with contextlib.ExitStack() as held:
+            if not p.dry_run:
+                held.enter_context(delta.write_lock(found))
+            rows = held.enter_context(delta.staged(data, temp, batch_rows))
+            version = delta.check_schema(found, rows.schema, p.mode, temp)
+            current, verdicts = duckdb_engine().contract(
+                found,
+                rows.source,
+                contract.rules,
+                contract.targets,
+                mode=p.mode,
+                temp=temp,
+                now=datetime.now(UTC),
+                sample=self.context.config.sample_rows,
+            )
+            if any(v.level == "error" and not v.passed for v in verdicts):
+                return _contract_failed(p, found.ref, current, verdicts, level)
+            if p.dry_run:
+                done = delta.Written(version, *delta.count(rows.rows(), batch_rows))
+            else:
+                done = delta.write(
+                    found, rows.rows(), mode=p.mode, run_id=request.run_id, batch_rows=batch_rows
+                )
+        written = self._written(p, found.ref, done, artifact, override)
+        return dataclasses.replace(
+            written,
+            report={**written.report, "verdicts": [v.to_dict() for v in verdicts]},
+            warnings=tuple(_contract_warning(found.ref, v) for v in _warned(verdicts)),
+            metrics={**written.metrics, **_verdict_counts(verdicts)},
+            classification=level,
+        )
+
+    def _written(
+        self,
+        p: WriteParams,
+        ref: refs.TableRef,
+        done: Any,
+        artifact: str | None,
+        override: dict[str, str] | None,
+    ) -> Outcome:
+        """A write that went through (or a dry run): a new table is registered, unless it
+        was a dry run."""
+        created = artifact is None
+        if created and not p.dry_run:
+            self.context.dispatch("artifacts.register", type=refs.ARTIFACT_TYPE, name=ref.name)
         report: dict[str, Any] = {
             "table": ref.name,
             "version": done.version,
@@ -140,6 +223,101 @@ class Write(DatasetHandler):
             metrics={"rows": done.rows, "batches": done.batches},
             artifacts=touched,
         )
+
+
+@dataclass(frozen=True)
+class _Contract:
+    """A table's contract as a write plans it: the rules main keeps, and each relationship
+    target's place (read at its current version)."""
+
+    rules: list[dict[str, Any]]
+    targets: dict[str, refs.Located]
+
+
+def _contract_of(ask: refs.Ask, ref: refs.TableRef) -> _Contract:
+    """The table's contract (`dataset.contract_rules`, answered in main) and its targets:
+    `plan()` and the runtime ask the same things. A rule whose `to` is the table itself
+    reads the table as the write leaves it, so it needs no other place."""
+    rules = list(ask("dataset.contract_rules", table=ref.name)["rules"])
+    return _Contract(rules, relationship_targets(ask, rules, own=ref.name))
+
+
+def _contract_failed(
+    p: WriteParams,
+    ref: refs.TableRef,
+    version: int | None,
+    verdicts: Sequence[core_rules.Verdict],
+    level: Classification,
+) -> Outcome:
+    """CONTRACT_FAILED, returned so the verdicts stay in the report: the message names the
+    failed rules and counts, never a value; nothing was written (`version` is the table's)."""
+    failed = [v for v in verdicts if v.level == "error" and not v.passed]
+    name, n = ref.name, len(failed)
+    return Outcome(
+        status=Status.FAILED,
+        report={
+            "table": name,
+            "version": version,
+            "verdicts": [v.to_dict() for v in verdicts],
+            "dry_run": p.dry_run,
+            "mode": p.mode,
+        },
+        warnings=tuple(_contract_warning(ref, v) for v in _warned(verdicts)),
+        errors=(
+            Issue(
+                "CONTRACT_FAILED",
+                f"{n} contract rule{'s' * (n != 1)} failed on {name}: {rule_labels(failed)}",
+                "Nothing was written. The report's `verdicts` hold every rule's result and up "
+                "to `sample_rows` violating rows each (--json; from Python, OperationError's "
+                f".result.report). Check the table as it is now: debox dataset check {name}; "
+                f"try other rules first: debox dataset check {name} --rules-scope SCOPE "
+                "--rules-file FILE. Then fix the rows, or the contract (debox dataset "
+                "contract).",
+                ErrorCategory.CONFLICT,
+            ),
+        ),
+        metrics=_verdict_counts(verdicts),
+        classification=level,
+    )
+
+
+def _contract_warning(ref: refs.TableRef, verdict: core_rules.Verdict) -> Issue:
+    return Issue(
+        "CONTRACT_WARNING",
+        f"a warn rule of {ref.name}'s contract failed: {rule_labels([verdict])}",
+        "A warn-level rule does not stop the write; the report's `verdicts` hold its sample rows.",
+    )
+
+
+def _warned(verdicts: Sequence[core_rules.Verdict]) -> list[core_rules.Verdict]:
+    return [v for v in verdicts if v.level != "error" and not v.passed]
+
+
+def _verdict_counts(verdicts: Sequence[core_rules.Verdict]) -> dict[str, int]:
+    failed = sum(1 for v in verdicts if v.level == "error" and not v.passed)
+    return {"rules": len(verdicts), "failed": failed, "warned": len(_warned(verdicts))}
+
+
+def relationship_targets(
+    ask: refs.Ask, rules: Sequence[Mapping[str, Any]], *, own: str | None = None
+) -> dict[str, refs.Located]:
+    """Each relationship rule's other table, by the rule's `to`, and it must exist
+    (TABLE_NOT_FOUND, with close names, while planning). Its current version is read: a `to`
+    with `@N` is refused by `load_rules`, which runs first. `own` (a write's table) is left
+    out: a rule naming it reads the table itself."""
+    targets: dict[str, refs.Located] = {}
+    for rule in rules:
+        if rule["type"] != "relationship" or rule["to"] in targets or rule["to"] == own:
+            continue
+        targets[rule["to"]] = find_table(ask, refs.parse_table(rule["to"]))
+    return targets
+
+
+def rule_labels(verdicts: Sequence[core_rules.Verdict]) -> str:
+    """The rules' labels and violation counts (the first few): never a value from a row."""
+    shown = [f"{v.rule} ({v.detail or f'{v.violations} violations'})" for v in verdicts[:_SHOWN]]
+    more = len(verdicts) - _SHOWN
+    return "; ".join(shown) + (f"; and {more} more" if more > 0 else "")
 
 
 def _check_level(params: WriteParams, found: refs.Located) -> dict[str, str] | None:

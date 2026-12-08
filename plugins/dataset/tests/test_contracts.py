@@ -3,6 +3,11 @@ and restore, check with no rules, and the contract every write keeps."""
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+import pyarrow as pa
 import pytest
 from plugins.dataset.tests.dataset_helpers import (
     artifact_ids,
@@ -10,14 +15,26 @@ from plugins.dataset.tests.dataset_helpers import (
     lake_folder,
     ok,
     orders,
+    own,
+    read,
     write,
 )
 
+import debox_dataset
 from debox.contracts import Status
+from debox.core import locks
+from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.params import Params
 from debox.core.tenant import TenantContext
+from debox.dispatch import Handler, ModuleSpec, Outcome, Request
+from debox.testing import inline_session
+from debox_dataset import handlers
 from debox_dataset.catalog import DatasetCatalog
+from debox_dataset.types.delta import tables
 
+SENTINEL = "ROW-SENTINEL-c0d4"
+LOCK = "_debox_write.lock"
 UNIQUE = [{"type": "unique", "columns": ["id"]}]
 NOT_NULL = {"type": "not_null", "column": "id"}
 RULES_TOML = """
@@ -58,6 +75,20 @@ def shown(s, table="sales.orders") -> dict:
 
 def put_rules(s, scope: str, path: str, text: str = RULES_TOML) -> None:
     ok(s.dispatch("storage.write_file", text.encode("utf-8"), scope=scope, path=path))
+
+
+def with_ids(*ids: int, note: str = "x") -> pa.Table:
+    """Orders with these ids (the other columns as `orders()` makes them)."""
+    rows = orders(len(ids), note=note)
+    return rows.set_column(0, "id", pa.array(ids, pa.int64()))
+
+
+def explain(s, operation: str, **params) -> dict:
+    return dict(ok(s.dispatch("runtimes.explain", operation=operation, params=params)).report)
+
+
+def lock_file(s, table: str = "orders"):
+    return lake_folder(s) / table / LOCK
 
 
 # -- the operations ------------------------------------------------------------------------
@@ -236,6 +267,9 @@ def test_contract_survives_alias_change(t):
     assert len(contract_rules(t, "shop.orders")) == 1
     ok(t.dispatch("storage.rename", scope="work/sales", new="store"))
     assert len(contract_rules(t, "shop.orders")) == 1
+    # every write is still checked: a duplicate is refused under the new alias
+    assert error(write(t, "shop.orders", with_ids(1))).code == "CONTRACT_FAILED"
+    assert ok(write(t, "shop.orders", with_ids(2))).report["verdicts"][0]["passed"] is True
     # a new lake that takes the old alias starts with nothing
     ok(t.dispatch("storage.create", scope="work/sales", kind="lake", alias="sales"))
     ok(write(t, "sales.orders", orders(1)))
@@ -290,3 +324,311 @@ def test_check_without_rules_or_contract_is_rules_required(t):
     ok(contract(t, rules=UNIQUE))
     ok(contract(t, clear=True))
     assert error(t.dispatch("dataset.check", table="sales.orders")).code == "RULES_REQUIRED"
+
+
+# -- the contract on every write -----------------------------------------------------------
+
+
+def test_append_duplicate_in_existing_refused_version_unchanged(t):
+    ok(write(t, "sales.orders", orders(2)))  # version 1: ids 0 and 1, twice each
+    ok(contract(t, rules=UNIQUE))
+    res = write(t, "sales.orders", with_ids(7, 8))  # no duplicate among the new rows
+    e = error(res)
+    assert (e.code, e.category) == ("CONTRACT_FAILED", ErrorCategory.CONFLICT)
+    assert e.message == "1 contract rule failed on sales.orders: 1:unique (2 violations)"
+    (v,) = res.report["verdicts"]
+    assert (v["passed"], v["violations"]) == (False, 2)  # ids 0 and 1, both in the old rows
+    assert {k: res.report[k] for k in ("table", "version", "dry_run", "mode")} == {
+        "table": "sales.orders",
+        "version": 1,  # unchanged: nothing was written
+        "dry_run": False,
+        "mode": "append",
+    }
+    assert (res.metrics["rules"], res.metrics["failed"]) == (1, 1)
+    assert (shown(t)["version"], shown(t)["rows"]) == (1, 4)
+    assert not lock_file(t).exists()  # released and removed
+
+
+def test_warn_rule_writes_with_warning(t):
+    ok(contract(t, rules=[{"type": "not_null", "column": "amt", "level": "warn"}]))
+    res = ok(write(t, "sales.orders", orders(2)))  # one null amt in the old rows, one in the new
+    (w,) = res.warnings
+    assert w.code == "CONTRACT_WARNING" and "1:not_null (2 violations)" in w.message
+    assert w.hint and "verdicts" in w.hint
+    assert res.report["version"] == 1 and res.report["rows"] == 2
+    (v,) = res.report["verdicts"]
+    assert (v["passed"], v["level"], len(v["sample"])) == (False, "warn", 2)
+    assert (res.metrics["failed"], res.metrics["warned"]) == (0, 1)
+    assert shown(t)["version"] == 1
+
+
+def test_overwrite_checks_new_only(t):
+    ok(write(t, "sales.orders", orders(2)))  # duplicates in the rows the overwrite replaces
+    ok(contract(t, rules=UNIQUE))
+    res = ok(write(t, "sales.orders", with_ids(0, 1), mode="overwrite"))
+    assert res.report["verdicts"][0]["passed"] is True and res.report["version"] == 2
+    bad = write(t, "sales.orders", with_ids(3, 3), mode="overwrite")
+    assert error(bad).code == "CONTRACT_FAILED"
+    assert (bad.report["version"], bad.report["mode"]) == (2, "overwrite")
+    assert bad.report["verdicts"][0]["violations"] == 1
+    assert sorted(ok(read(t, "sales.orders")).value.column("id").to_pylist()) == [0, 1]
+
+
+def test_dry_run_reports_without_writing(t):
+    ok(contract(t, rules=UNIQUE))
+    good = ok(write(t, "sales.orders", with_ids(7, 8), dry_run=True))
+    assert own(good.report) == {
+        "table": "sales.orders",
+        "version": 1,  # the version a write would make
+        "rows": 2,
+        "mode": "append",
+        "created": False,
+        "dry_run": True,
+        "verdicts": [
+            {
+                "rule": "1:unique",
+                "type": "unique",
+                "name": None,
+                "level": "error",
+                "passed": True,
+                "violations": 0,
+                "sample": [],
+            }
+        ],
+    }
+    assert not good.artifacts  # wrote nothing, touched nothing
+    bad = write(t, "sales.orders", with_ids(0, 9), dry_run=True)
+    assert error(bad).code == "CONTRACT_FAILED"
+    assert (bad.report["dry_run"], bad.report["version"]) == (True, 0)
+    assert bad.report["verdicts"][0]["sample"] == [{"id": 0, "duplicates": 2}]
+    assert shown(t)["version"] == 0
+    # a dry run takes no lock: its plan has only a read path into the lake
+    assert not lock_file(t).exists()
+    other = error(write(t, "sales.orders", pa.table({"code": ["a"]}), dry_run=True))
+    assert other.code == "SCHEMA_MISMATCH"  # the schema is checked before the contract
+
+
+def test_contract_checked_in_runtime_with_rules_from_main(t, monkeypatch):
+    from debox_dataset import contracts
+    from debox_dataset.types.duckdb import engine
+
+    ok(contract(t, rules=UNIQUE))
+    asked, checked = [], []
+    real_rules, real_check = contracts.ContractRules.on_handle, engine.contract
+
+    def answering(self, request):
+        asked.append(type(self.context.tenant).__name__)
+        return real_rules(self, request)
+
+    def checking(found, new, rules, targets, **kwargs):
+        checked.append(rules)
+        return real_check(found, new, rules, targets, **kwargs)
+
+    monkeypatch.setattr(contracts.ContractRules, "on_handle", answering)
+    monkeypatch.setattr(engine, "contract", checking)
+    res = write(t, "sales.orders", with_ids(1))
+    assert error(res).code == "CONTRACT_FAILED"
+    # main answered once, while planning; the runtime got the rules from its ticket
+    assert asked == ["TenantContext"]
+    assert checked == [[{"type": "unique", "columns": ["id"], "level": "error"}]]
+    got = explain(t, "dataset.write", table="sales.orders")
+    assert "dataset.contract_rules" in got["reads"]
+
+
+def test_contract_failed_message_has_no_values(t):
+    ok(write(t, "sales.orders", orders(1, note=SENTINEL)))  # version 1: id 0 again
+    rules = [
+        {"type": "accepted_values", "column": "note", "values": ["x"], "name": "notes"},
+        *UNIQUE,
+        {"type": "row_count", "max": 2},
+    ]
+    ok(contract(t, rules=rules))
+    res = write(t, "sales.orders", orders(1, note=SENTINEL))
+    e = error(res)
+    assert e.message == (
+        "3 contract rules failed on sales.orders: notes (2 violations); "
+        "2:unique (1 violations); 3:row_count (4 rows, max 2)"
+    )
+    assert SENTINEL not in e.message + e.hint
+    assert "verdicts" in e.hint and "debox dataset check sales.orders" in e.hint
+    assert "--rules-scope" in e.hint and "Nothing was written" in e.hint
+    # the FAILED report keeps every verdict and their samples
+    verdicts = res.report["verdicts"]
+    assert [v["passed"] for v in verdicts] == [False, False, False]
+    assert {r["note"] for r in verdicts[0]["sample"]} == {SENTINEL}
+    stored = t.dispatch("runs.list", operation="dataset.write")
+    assert SENTINEL not in stored.to_json()  # run history keeps no row values
+
+
+def test_contract_failed_classification_is_lake_level(t):
+    ok(t.dispatch("storage.mark", scope="work/sales", classification="confidential"))
+    ok(contract(t, rules=UNIQUE))
+    res = write(t, "sales.orders", with_ids(0))
+    assert error(res).code == "CONTRACT_FAILED" and res.classification == "confidential"
+    passed = ok(write(t, "sales.orders", with_ids(5)))  # its verdicts' samples are rows too
+    assert passed.classification == "confidential"
+
+
+def test_relationship_contract_checks_target_and_counts_its_level(t):
+    ok(t.dispatch("storage.create", scope="work/hr", kind="lake", classification="restricted"))
+    people = pa.table({"id": pa.array([0, 1, 2], pa.int64())})
+    ok(write(t, "hr.people", people, allow_classification="restricted"))
+    rel = {"type": "relationship", "column": "id", "to": "hr.people", "to_column": "id"}
+    ok(contract(t, rules=[rel]))
+    planned = explain(t, "dataset.write", table="sales.orders")
+    assert planned["scopes"] == ["work/hr", "work/sales"]  # the target's read path is planned
+    good = ok(write(t, "sales.orders", with_ids(2)))
+    assert good.classification == "restricted"  # the target's level counts
+    bad = write(t, "sales.orders", with_ids(2, 5))
+    e = error(bad)
+    assert e.code == "CONTRACT_FAILED" and "1:relationship (1 violations)" in e.message
+    assert bad.classification == "restricted"
+    assert [row["id"] for row in bad.report["verdicts"][0]["sample"]] == [5]
+    # a target that is gone is refused while planning, with a close name
+    ok(contract(t, rules=[{**rel, "to": "hr.peple"}]))
+    e = error(write(t, "sales.orders", with_ids(3)))
+    assert e.code == "TABLE_NOT_FOUND" and "hr.people" in e.hint
+    assert shown(t)["version"] == 1
+
+
+def test_a_relationship_to_the_table_itself_reads_it_after_the_write(s):
+    tree = pa.table({"id": pa.array([1], pa.int64()), "parent": pa.array([None], pa.int64())})
+    ok(write(s, "sales.tree", tree))
+    rel = {"type": "relationship", "column": "parent", "to": "sales.tree", "to_column": "id"}
+    ok(contract(s, "sales.tree", rules=[rel]))
+    # 3's parent is 2, which this write adds: the table after the write has it
+    more = pa.table({"id": pa.array([2, 3], pa.int64()), "parent": pa.array([1, 2], pa.int64())})
+    ok(write(s, "sales.tree", more))
+    orphan = pa.table({"id": pa.array([4], pa.int64()), "parent": pa.array([9], pa.int64())})
+    assert error(write(s, "sales.tree", orphan)).code == "CONTRACT_FAILED"
+
+
+def test_no_contract_opens_no_duckdb(t, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a write without a contract reached this")
+
+    monkeypatch.setattr(handlers, "duckdb_engine", forbidden)
+    monkeypatch.setattr(tables, "write_lock", forbidden)
+    monkeypatch.setattr(tables, "staged", forbidden)
+    res = ok(write(t, "sales.orders", orders(2)))
+    assert own(res.report) == {
+        "table": "sales.orders",
+        "version": 1,
+        "rows": 2,
+        "mode": "append",
+        "created": False,
+        "dry_run": False,
+    }
+    assert res.classification is None and set(res.metrics) == {"rows", "batches"}
+    ok(write(t, "sales.orders", orders(2), dry_run=True))
+    ok(contract(t, rules=[{"type": "row_count", "min": 1}]))
+    with_contract = write(t, "sales.orders", orders(2))
+    assert with_contract.status is Status.FAILED  # the patched entry points are the ones used
+
+
+def test_a_rule_that_fails_to_run_writes_nothing_and_releases_the_lock(t):
+    ok(contract(t, rules=[{"type": "not_null", "column": "nte"}]))  # not a column
+    e = error(write(t, "sales.orders", orders(2)))
+    assert e.code == "INVALID_RULES" and "note" in e.hint + e.message  # a close name
+    assert shown(t)["version"] == 0 and not lock_file(t).exists()
+    ok(contract(t, rules=[NOT_NULL]))
+    assert ok(write(t, "sales.orders", orders(2))).report["version"] == 1  # the lock is free
+    e = error(write(t, "sales.orders", pa.table({"code": ["a"]})))
+    assert e.code == "SCHEMA_MISMATCH" and not lock_file(t).exists()
+
+
+def test_two_writers_serialised_by_the_table_lock(t, monkeypatch):
+    """A table with a contract takes one write at a time: from the check to the commit, the
+    writer holds an OS lock on `<table>/_debox_write.lock`. Another writer waits for it, up to
+    `tables.LOCK_WAIT_S`, then is refused with TABLE_BUSY."""
+    ok(contract(t, rules=UNIQUE))
+    path = lock_file(t)
+    monkeypatch.setattr(tables, "LOCK_WAIT_S", 0.2)
+    held = locks.try_lock(path)  # a second handle: another writer, mid-write
+    try:
+        e = error(write(t, "sales.orders", with_ids(5)))
+        assert (e.code, e.category) == ("TABLE_BUSY", ErrorCategory.CONFLICT)
+        assert "sales.orders" in e.message and e.hint
+    finally:
+        locks.unlock(held)
+    assert shown(t)["version"] == 0
+    monkeypatch.setattr(tables, "LOCK_WAIT_S", 30.0)
+    held = locks.try_lock(path)
+    releases = threading.Timer(0.3, locks.unlock, args=(held,))
+    releases.start()
+    try:
+        res = ok(write(t, "sales.orders", with_ids(5)))  # waits until the other one is done
+    finally:
+        releases.join()
+    assert res.report["version"] == 1 and not path.exists()
+
+
+@dataclass(frozen=True, kw_only=True)
+class PourParams(Params):
+    table: str = field(metadata={"help": "The lake table to write."})
+    dry_run: bool = field(default=False, metadata={"help": "Write nothing."})
+
+
+PULLED: list[int] = []  # the batches the producer gave, across the runtime's call
+
+
+class Pour(Handler):
+    """Write two batches of three rows to a lake table as a reader, from the runtime."""
+
+    name = "pourer.pour"
+    module = "pourer"
+    params_cls = PourParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("dataset.write", table=params.table, dry_run=params.dry_run)
+
+    def on_handle(self, request: Request) -> Outcome:
+        def batches() -> Iterator[pa.RecordBatch]:
+            for start in (10, 13):
+                PULLED.append(start)
+                yield with_ids(start, start + 1, start + 2).to_batches()[0]
+
+        reader = pa.RecordBatchReader.from_batches(orders(0).schema, batches())
+        p = request.params
+        res = self.context.dispatch("dataset.write", value=reader, table=p.table, dry_run=p.dry_run)
+        return Outcome(report=dict(res.report), metrics=dict(res.metrics))
+
+
+POURER = ModuleSpec("pourer", ModuleConfig, (Pour,))
+
+
+def test_reader_value_is_staged_once_and_written():
+    with inline_session(modules=(debox_dataset.MODULE, POURER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.orders", orders(2)))
+        # the contract sees every row: 2 old and 6 new, all unique
+        ok(contract(s, rules=[*UNIQUE, {"type": "row_count", "min": 8, "max": 8}]))
+        PULLED.clear()
+        dry = ok(s.dispatch("pourer.pour", table="sales.orders", dry_run=True)).report
+        assert (dry["rows"], dry["version"]) == (6, 1) and PULLED == [10, 13]
+        PULLED.clear()
+        res = ok(s.dispatch("pourer.pour", table="sales.orders"))
+        assert PULLED == [10, 13]  # the reader was read once: staged, then read twice from disk
+        assert (res.report["rows"], res.report["version"]) == (6, 1)
+        assert all(v["passed"] for v in res.report["verdicts"])
+        ids = ok(read(s, "sales.orders")).value.column("id").to_pylist()
+        assert sorted(ids) == [0, 1, *range(10, 16)]
+        again = s.dispatch("pourer.pour", table="sales.orders")  # duplicates now
+        assert error(again).code == "CONTRACT_FAILED"
+        assert ok(s.dispatch("dataset.show", table="sales.orders")).report["version"] == 1
+
+
+def test_fetch_all_to_refused_by_contract_names_rules(t):
+    ok(write(t, "sales.raw", orders(2)))  # ids 0 and 1, which sales.orders has too
+    ok(contract(t, rules=UNIQUE))
+    res = t.dispatch("dataset.fetch_all", table="sales.raw", to="sales.orders")
+    e = error(res)
+    assert (e.code, e.category) == ("CONTRACT_FAILED", ErrorCategory.CONFLICT)
+    # the parent cannot see the child's report: its message names the rules that failed
+    assert "1 contract rule failed on sales.orders: 1:unique (2 violations)" in e.message
+    assert "child run" in e.hint
+    assert shown(t)["version"] == 0
+    ok(t.dispatch("dataset.fetch_all", table="sales.raw", to="sales.copy"))  # no contract

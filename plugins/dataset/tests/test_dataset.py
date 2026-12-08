@@ -648,10 +648,15 @@ def test_write_plans_path_and_register(s):
         "runtime",
         ["dataset"],
     )
-    assert got["reads"] == ["artifacts.find", "storage.list", "storage.path", "storage.show"]
+    assert got["reads"] == [
+        "artifacts.find",
+        "dataset.contract_rules",  # the table's contract, read in main (none here)
+        "storage.list",
+        "storage.path",
+        "storage.show",
+    ]
     assert got["writes"] == ["artifacts.register"]  # a new table: registered after the write
     assert got["scopes"] == ["work/sales"] and got["children"] == []
-    assert not [r for r in got["reads"] if "contract" in r]  # contracts come with Task 21
     # the path is asked as a read: explaining must not grant a write (C9)
     handler = s.dispatcher.handler_for("dataset.write")
     planner = Planner.for_explain(s.dispatcher._context_for("dataset"))
