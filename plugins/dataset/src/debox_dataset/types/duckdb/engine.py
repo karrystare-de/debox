@@ -113,7 +113,9 @@ class Query:
         unreadable = _unreadable()
         made: list[TableRef] = []
         found = [
-            Located(TableRef(lake.alias, name), lake.scope, lake.level, lake.root / name)
+            Located(
+                TableRef(lake.alias, name), lake.scope, lake.level, lake.root / name, lake.lake_id
+            )
             for lake in self.lakes
             for name in table_names(lake.root)
         ]

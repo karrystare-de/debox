@@ -44,12 +44,15 @@ class TableRef:
 
 @dataclass(frozen=True)
 class Located:
-    """Where a table is: its lake's scope and effective level, and the table's folder."""
+    """Where a table is: its lake's scope and effective level, the table's folder, and the
+    lake's scope id. `(lake_id, path.name)` keys the table's note and contract: an alias
+    change or a scope rename keeps both."""
 
     ref: TableRef
     scope: str
     level: Classification
     path: Path
+    lake_id: str
 
     @property
     def lake_root(self) -> Path:
@@ -59,12 +62,13 @@ class Located:
 @dataclass(frozen=True)
 class Lake:
     """An active lake an SQL query can see: its alias (the views' schema), scope, effective
-    level and folder."""
+    level, folder and scope id."""
 
     alias: str
     scope: str
     level: Classification
     root: Path
+    lake_id: str
 
 
 def visible_lakes(ask: Ask) -> list[Lake]:
@@ -77,6 +81,7 @@ def visible_lakes(ask: Ask) -> list[Lake]:
             scope=str(row["name"]),
             level=row["level"],
             root=Path(ask("storage.path", scope=row["name"])["path"]),
+            lake_id=str(row["id"]),
         )
         for row in rows
         if row.get("status") != "archived"
@@ -183,13 +188,13 @@ def table_not_found(ref: TableRef, lake_root: Path) -> DeboxError:
 
 
 def locate(ask: Ask, ref: TableRef, *, write: bool = False) -> Located:
-    """Find the table's lake (storage.list), its level (storage.show) and its folder
-    (storage.path; `write`: the owner's write path)."""
+    """Find the table's lake (storage.list: its scope and id), its level (storage.show) and
+    its folder (storage.path; `write`: the owner's write path)."""
     lake = find_lake(ask("storage.list", kind="lake")["scopes"], ref.alias)
     scope = str(lake["name"])
     level = ask("storage.show", scope=scope)["level"]
     path = ask("storage.path", scope=scope, relative=ref.table, write=write)["path"]
-    return Located(ref, scope, level, Path(path))
+    return Located(ref, scope, level, Path(path), str(lake["id"]))
 
 
 def require_table(found: Located) -> None:
