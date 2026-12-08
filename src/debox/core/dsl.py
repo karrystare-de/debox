@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import math
 import re
 from collections.abc import Collection
 
@@ -134,9 +135,11 @@ def _check(node: ast.AST) -> None:
             node.value, bool
         ):
             raise ExpressionError(f"the literal {node.value!r} is not allowed", _SHAPE_HINT)
+        _finite(node.value)
         return
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
         if isinstance(node.operand, ast.Constant) and type(node.operand.value) in (int, float):
+            _finite(node.operand.value)
             return
         raise ExpressionError("'-' is only allowed before a number", _SHAPE_HINT)
     if isinstance(node, ast.Name):
@@ -149,6 +152,15 @@ def _check(node: ast.AST) -> None:
         _check_call(node)
         return
     raise ExpressionError(f"{type(node).__name__} is not allowed in the expression", _SHAPE_HINT)
+
+
+def _finite(value: object) -> None:
+    # repr(inf) is `inf`, which SQL would read as a column name and skip the column check
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ExpressionError(
+            "a number in the expression is too large to use",
+            "Use a number that fits a double, such as 1e300.",
+        )
 
 
 def _check_call(node: ast.Call) -> None:

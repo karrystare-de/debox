@@ -18,15 +18,17 @@ import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Literal, Protocol
+from uuid import UUID
 
 from debox.core import dsl
 from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.sql import (
     SANDBOX_ERROR,
+    SQL_ERROR,
     SQL_TEXT_ERRORS,
     Statements,
     single_select,
@@ -34,7 +36,6 @@ from debox.core.sql import (
 )
 
 INVALID_RULES = "INVALID_RULES"
-SAMPLE_ROWS = 20
 MESSAGE_CHARS = 300
 RULES: dict[str, tuple[set[str], set[str]]] = {
     "not_null": ({"column"}, set()),
@@ -129,7 +130,7 @@ def parse_rules_toml(text: str, *, source: str) -> list[dict[str, Any]]:
             f"{source}: `rules` must be a list of [[rules]] tables",
             "Start each rule with a [[rules]] line, not [rules].",
         )
-    return _iso(rules)
+    return json_safe(rules)
 
 
 def load_rules(rules: object) -> list[dict[str, Any]]:
@@ -150,7 +151,7 @@ def load_rules(rules: object) -> list[dict[str, Any]]:
 
 def _check_rule(n: int, rule: Mapping[str, Any]) -> None:
     kind = rule.get("type")
-    if kind not in RULES:
+    if not isinstance(kind, str) or kind not in RULES:
         raise _invalid(
             f"rule {n}: type {kind!r} is not a rule type",
             _did_you_mean(kind, RULES) or f"The types are {', '.join(RULES)}.",
@@ -158,10 +159,12 @@ def _check_rule(n: int, rule: Mapping[str, Any]) -> None:
     who = _who(n, rule)
     required, optional = RULES[kind]
     allowed = required | optional | COMMON_FIELDS
-    for field in sorted(set(rule) - allowed - {"type"}):
+    unknown = sorted(set(rule) - allowed - {"type"}, key=str)
+    if unknown:
+        tips = [_did_you_mean(f, allowed) for f in unknown]
         raise _invalid(
-            f"{who} has no field {field!r}",
-            _did_you_mean(field, allowed) or f"A {kind} rule takes {', '.join(sorted(allowed))}.",
+            f"{who} has no field {', '.join(repr(f) for f in unknown)}",
+            " ".join(t for t in tips if t) or f"A {kind} rule takes {', '.join(sorted(allowed))}.",
         )
     missing = sorted(required - set(rule))
     if missing:
@@ -354,7 +357,7 @@ def compile_rule(
             cutoff.isoformat(),
         )
     if kind == "sql":
-        return _rows(rule["sql"].strip().rstrip(";").strip())
+        return _rows(re.sub(r"[;\s]+$", "", rule["sql"]))
     if kind == "expect":
         test = dsl.predicate_to_sql(rule["expr"], list(columns))
         return _rows(f"SELECT * FROM {src} WHERE NOT COALESCE({test}, false)")
@@ -421,7 +424,8 @@ def evaluate(
     views: Mapping[str, str] = {},
 ) -> list[Verdict]:
     """Run `rules` over `view` on `con`; one verdict per rule. Up to `sample` violating
-    rows come back per rule (0: none, but the count is still made)."""
+    rows come back per rule (0: none, but the count is still made). A `sql` rule leaves a temp
+    view `data` on `con` (when `view` is not `data`), so give each call its own connection."""
     columns = _describe(con, view)
     verdicts = []
     for n, rule in enumerate(rules, 1):
@@ -454,7 +458,13 @@ def _describe(con: Connection, view: str) -> dict[str, str]:
     except (AttributeError, TypeError):
         raise
     except Exception as exc:  # the driver's boundary
-        raise _driver_error(exc, "the view", "view", {}) from None
+        raise DeboxError(
+            ErrorCategory.INTERNAL,
+            "VIEW_MISSING",
+            f'the view "{view}" could not be read ({type(exc).__name__})',
+            f'Register the view "{view}" on the connection before checking rules: '
+            "the rules are not at fault.",
+        ) from None
 
 
 def _run(
@@ -468,7 +478,12 @@ def _run(
 ) -> tuple[bool, int, list[dict[str, Any]]]:
     """(failed, violation count, sample rows) for one rule."""
     if rule["type"] == "sql":
-        single_select(con, rule["sql"], code=INVALID_RULES)
+        try:
+            single_select(con, rule["sql"], code=INVALID_RULES)
+        except DeboxError as exc:
+            if exc.code != SQL_ERROR:  # single_select maps a parse error to SQL_ERROR
+                raise
+            raise _invalid(exc.message, _RULE_HINTS["sql"]) from None
         if view != "data":  # the rule's SQL reads the view as `data`
             con.execute(f"CREATE OR REPLACE TEMP VIEW data AS SELECT * FROM {_ident(view)}")
     query = compile_rule(rule, now, view=view, columns=columns, views=views)
@@ -503,19 +518,24 @@ def _column_problems(expect: Any, columns: Mapping[str, str]) -> list[dict[str, 
 
 
 def json_safe(value: Any) -> Any:
-    """`value` with what JSON cannot hold made text: Decimal as text, dates and times as
-    ISO text, bytes as hex; lists, tuples and dicts are converted inside."""
-    if isinstance(value, Decimal):
+    """`value` with what JSON cannot hold made text: Decimal, UUID and timedelta (an
+    INTERVAL) as `str()` text, dates and times as ISO text, bytes as hex; lists and tuples
+    become lists, and a mapping's keys become text, converted inside as well."""
+    if isinstance(value, Decimal | UUID | timedelta):
         return str(value)
     if isinstance(value, date | time):  # datetime is a date
         return value.isoformat()
     if isinstance(value, bytes | bytearray | memoryview):
         return bytes(value).hex()
     if isinstance(value, Mapping):
-        return {k: json_safe(v) for k, v in value.items()}
+        return {_key(k): json_safe(v) for k, v in value.items()}
     if isinstance(value, list | tuple):
         return [json_safe(v) for v in value]
     return value
+
+
+def _key(key: Any) -> str:
+    return key if isinstance(key, str) else str(json_safe(key))
 
 
 # -- errors -------------------------------------------------------------------------------
@@ -573,14 +593,3 @@ def _ident(name: Any) -> str:
     if not isinstance(name, str) or not name:
         raise _invalid("a name in a rule must be text", "Write column names in quotes.")
     return '"' + name.replace('"', '""') + '"'
-
-
-def _iso(value: Any) -> Any:
-    """TOML date, time and datetime values as ISO text, inside lists and tables too."""
-    if isinstance(value, date | time):
-        return value.isoformat()
-    if isinstance(value, list):
-        return [_iso(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _iso(v) for k, v in value.items()}
-    return value

@@ -4,9 +4,10 @@ runs on a fake connection that records the SQL and returns canned rows."""
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -64,6 +65,8 @@ BAD_RULES = [
     [],
     ["not a table"],
     [{"type": "nope"}],
+    [{"type": ["not_null"]}],
+    [{"type": "not_null", "column": "id", "a": 1, 2: 3}],
     [{}],
     [{"type": "not_null"}],
     [{"type": "not_null", "column": "id", "colum": "x"}],
@@ -351,6 +354,10 @@ class BinderException(Exception):
     pass
 
 
+class ParserException(Exception):
+    pass
+
+
 class PermissionException(Exception):
     pass
 
@@ -510,3 +517,46 @@ def test_expression_error_from_compile_is_labelled():
         _run([{"type": "expect", "expr": "nope > 1"}])
     assert exc.value.code == "EXPRESSION_INVALID" and exc.value.message.startswith("1:expect: ")
     assert exc.value.hint
+
+
+def test_sql_rule_parse_error_is_invalid_rules_with_label_and_rule_hint():
+    class _Parsing(FakeConnection):
+        def extract_statements(self, sql):
+            raise ParserException("Parser Error: syntax error at or near FORM")
+
+    with pytest.raises(DeboxError) as exc:
+        _run([{"type": "sql", "sql": "SELECT * FORM data", "name": "bad"}], _Parsing())
+    assert exc.value.code == "INVALID_RULES" and exc.value.message.startswith("bad: ")
+    assert "`data`" in exc.value.hint
+
+
+def test_json_safe_uuid_interval_and_map_keys():
+    ident = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    sample = {
+        "u": ident,
+        "iv": timedelta(days=1, hours=2, seconds=3),
+        "map": {1: Decimal("1.5"), date(2024, 1, 1): [b""]},
+        "nested": [(ident, timedelta(0))],
+    }
+    got = json_safe(sample)
+    assert got["u"] == "12345678-1234-5678-1234-567812345678"
+    assert got["iv"] == "1 day, 2:00:03"  # str(timedelta)
+    assert got["map"] == {"1": "1.5", "2024-01-01": ["01"]}
+    json.dumps(got)
+
+
+def test_missing_view_names_the_view_not_the_rules():
+    con = FakeConnection(fail=("DESCRIBE", BinderException("Catalog Error: nope")))
+    with pytest.raises(DeboxError) as exc:
+        _run([{"type": "not_null", "column": "id"}], con)
+    assert exc.value.code == "VIEW_MISSING" and '"v"' in exc.value.hint
+
+
+def test_trailing_semicolons_are_stripped():
+    assert _compile({"type": "sql", "sql": "SELECT 1 ; ;\n"}).sql == "SELECT 1"
+
+
+def test_every_unknown_field_is_reported():
+    with pytest.raises(DeboxError) as exc:
+        load_rules([{"type": "not_null", "column": "id", "colum": 1, "levl": "x"}])
+    assert "colum" in exc.value.message and "levl" in exc.value.message

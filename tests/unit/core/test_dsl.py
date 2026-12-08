@@ -136,3 +136,10 @@ def test_parse_predicate_checks_syntax_only():
     for bad in ("AMT < 1 < 2", "evil(AMT) > 1", "AMT >"):
         with pytest.raises(ExpressionError):
             parse_predicate(bad)
+
+
+@pytest.mark.parametrize("expr", ["round(1e999)", "round(-1e999)", "coalesce(CODE, 1e999)"])
+def test_non_finite_literals_are_refused(expr):
+    with pytest.raises(ExpressionError) as exc:
+        parse(expr)
+    assert exc.value.code == "EXPRESSION_INVALID" and exc.value.hint
