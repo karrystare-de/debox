@@ -219,6 +219,24 @@ def test_table_version_invalid(s):
     assert ok(read(s, "sales.orders")).value.num_rows == 2  # nothing written
 
 
+def test_a_write_reports_its_own_version_when_another_writer_commits_right_after(s, monkeypatch):
+    import deltalake
+
+    ok(write(s, "sales.orders", orders()))
+    folder = str(lake_folder(s) / "orders")
+    real = deltalake.write_deltalake
+
+    def and_then_another_writer(*args, **kwargs):
+        real(*args, **kwargs)
+        real(folder, orders(1), mode="append")  # someone else's commit, version 2
+
+    monkeypatch.setattr(deltalake, "write_deltalake", and_then_another_writer)
+    out = ok(write(s, "sales.orders", orders()))
+    assert out.report["version"] == 1
+    versions = ok(s.dispatch("dataset.history", table="sales.orders")).report["versions"]
+    assert {v["version"]: v["run_id"] for v in versions}[1] == out.run_id
+
+
 def test_overwrite_replaces_columns(s):
     ok(write(s, "sales.orders", orders()))
     new = pa.table({"x": pa.array([1, 2, 3], pa.int32())})

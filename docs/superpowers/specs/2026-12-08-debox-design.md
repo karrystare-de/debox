@@ -2652,7 +2652,9 @@ docs.
     (`debox.run_id`).
   - The report is `table`, `version`, `rows`, `mode`, `created` and `dry_run`, all history
     keys, plus `classification_override` when `allow_classification` let the rows in; its
-    metrics are `rows` and `batches`.
+    metrics are `rows` and `batches`. `version` is the one this write committed, also past
+    another writer's commit: deltalake moves the `DeltaTable` it writes through to its own
+    commit. A table's first write has none to pass and reads the version again.
   - `dry_run=True` finds the table, checks the classification, tries an append's columns on
     an empty copy of the table in the call's temp folder (so it is `SCHEMA_MISMATCH` exactly
     when the write would be), counts the rows and reports the version a write would make. It

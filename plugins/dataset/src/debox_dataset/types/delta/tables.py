@@ -217,16 +217,23 @@ def write(
     batch_rows: int,
 ) -> Written:
     """Append to or overwrite the table (made if missing); overwrite replaces its columns
-    too. The commit carries `run_id`. Batches go to deltalake at most `batch_rows` at a time."""
+    too. The commit carries `run_id`. Batches go to deltalake at most `batch_rows` at a time.
+
+    The version reported is the one this write committed, also when another writer commits
+    to the table at the same time: deltalake moves the DeltaTable it writes through to its
+    own commit. A table's first write has no DeltaTable to pass, so it reads the version
+    again, and a writer racing that first write can make it a later one."""
     import pyarrow as pa
 
     dl = deltalake()
     pieces = _Pieces(data, batch_rows)
     reader = pa.RecordBatchReader.from_batches(data.schema, iter(pieces))
     extra = {"schema_mode": "overwrite"} if mode == "overwrite" else {}
+    table = None
     try:
+        table = _existing(found)  # in the try: a damaged log is TABLE_NOT_WRITTEN, as before
         dl.write_deltalake(
-            str(found.path),
+            str(found.path) if table is None else table,
             reader,
             mode=mode,
             commit_properties=dl.CommitProperties(custom_metadata={RUN_ID_KEY: run_id}),
@@ -248,8 +255,17 @@ def write(
             f"with: debox dataset show {found.ref.name}), or replace the table with "
             "--mode overwrite; if it repeats, report it with the run id.",
         ) from None
-    version = dl.DeltaTable(str(found.path)).version()
-    return Written(version, pieces.rows, pieces.batches)
+    written = dl.DeltaTable(str(found.path)) if table is None else table
+    return Written(written.version(), pieces.rows, pieces.batches)
+
+
+def _existing(found: Located) -> Any | None:
+    """The table a write goes to, or None when it has none yet (the write makes it)."""
+    dl = deltalake()
+    try:
+        return dl.DeltaTable(str(found.path))
+    except dl.exceptions.TableNotFoundError:
+        return None
 
 
 def _from_the_writer(exc: Exception) -> bool:
