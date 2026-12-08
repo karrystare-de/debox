@@ -506,6 +506,38 @@ def test_no_row_values_in_history(s, tmp_path):
     assert all(SENTINEL.encode() not in p.read_bytes() for p in catalogs)
 
 
+@pytest.mark.parametrize(
+    ("raised", "code"),
+    [
+        (TypeError, "UNEXPECTED_ERROR"),  # a bug, not the table: the Dispatcher names its type
+        (KeyError, "UNEXPECTED_ERROR"),
+        (pa.ArrowInvalid, "TABLE_NOT_WRITTEN"),
+        (Exception, "TABLE_NOT_WRITTEN"),  # deltalake 1.7's own, for a value that does not cast
+    ],
+)
+def test_only_what_the_writer_raises_is_table_not_written(s, monkeypatch, raised, code):
+    import deltalake
+
+    def broken(*args, **kwargs):
+        raise raised(f"failed at {SENTINEL}")
+
+    monkeypatch.setattr(deltalake, "write_deltalake", broken)
+    res = write(s, "sales.orders", orders())
+    assert error(res).code == code
+    assert SENTINEL not in res.to_json()
+
+
+def test_a_delta_error_from_the_writer_is_table_not_written(s, monkeypatch):
+    import deltalake
+
+    def broken(*args, **kwargs):
+        raise deltalake.exceptions.DeltaError(f"failed at {SENTINEL}")
+
+    monkeypatch.setattr(deltalake, "write_deltalake", broken)
+    res = write(s, "sales.orders", orders())
+    assert error(res).code == "TABLE_NOT_WRITTEN" and SENTINEL not in res.to_json()
+
+
 def test_a_damaged_delta_log_is_named_by_type_only(s):
     ok(write(s, "sales.orders", orders()))
     log = lake_folder(s) / "orders" / "_delta_log" / "00000000000000000000.json"

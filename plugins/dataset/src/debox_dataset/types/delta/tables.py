@@ -215,9 +215,11 @@ def write(
             commit_properties=dl.CommitProperties(custom_metadata={RUN_ID_KEY: run_id}),
             **extra,
         )
-    except Exception as exc:  # the boundary: deltalake's text can hold values; the type only
+    except Exception as exc:  # deltalake's text can hold values: report the type only
         if pieces.failed is not None:
             raise _stream_failed(pieces.failed) from None
+        if not _from_the_writer(exc):
+            raise  # a bug, not the table: the Dispatcher names its type (UNEXPECTED_ERROR)
         if isinstance(exc, dl.exceptions.SchemaMismatchError):
             current = dl.DeltaTable(str(found.path)).to_pyarrow_dataset().schema
             raise schema_mismatch(found, current, data.schema) from None
@@ -231,6 +233,15 @@ def write(
         ) from None
     version = dl.DeltaTable(str(found.path)).version()
     return Written(version, pieces.rows, pieces.batches)
+
+
+def _from_the_writer(exc: Exception) -> bool:
+    """A failed write as deltalake reports it: a DeltaError, an Arrow error, or a bare
+    Exception, which deltalake 1.7 raises when a value does not cast to its column."""
+    import pyarrow as pa
+
+    delta_error = deltalake().exceptions.DeltaError
+    return isinstance(exc, delta_error | pa.ArrowException) or type(exc) is Exception
 
 
 def _stream_failed(failed: BaseException | None) -> DeboxError:
