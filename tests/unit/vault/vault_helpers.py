@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -128,3 +129,21 @@ class RefusingSecrets(MemorySecrets):
     def delete(self, service: str, key: str) -> None:
         self._check("delete")
         super().delete(service, key)
+
+
+# PYTHON_KEYRING_BACKEND values keyring can't load (its load_env catches only KeyError)
+UNLOADABLE_BACKENDS = (
+    "no_such_module.Keyring",  # ModuleNotFoundError
+    "keyring.backends.fail.NoSuchClass",  # AttributeError
+    "nodot",  # ValueError: an empty module name
+    "keyring.backends.macOS.Keyring" if sys.platform != "darwin" else "nodot",  # RuntimeError
+)
+
+
+def backend_from_env(monkeypatch, named: str) -> None:
+    """Make keyring load its backend again, from PYTHON_KEYRING_BACKEND=`named` (monkeypatch
+    puts the loaded one back)."""
+    import keyring.core
+
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", named)

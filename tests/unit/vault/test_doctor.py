@@ -3,8 +3,6 @@ reads only and never shows a secret."""
 
 from __future__ import annotations
 
-import sys
-
 import keyring.backends.fail
 import keyring.backends.null
 import keyring.core
@@ -12,7 +10,9 @@ import pytest
 from tests.unit.vault.vault_helpers import (
     ASKER,
     SECRET,
+    UNLOADABLE_BACKENDS,
     RefusingSecrets,
+    backend_from_env,
     no_leak,
     ok,
     session,
@@ -75,8 +75,7 @@ def test_an_unusable_store_with_no_secret_to_keep_is_a_note_not_a_finding(plain)
 
 
 def test_a_keyring_that_does_not_load_is_a_note_too(monkeypatch):
-    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
-    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "no_such_module.Keyring")
+    backend_from_env(monkeypatch, "no_such_module.Keyring")
     with session(secrets=KeyringStore()) as s:
         res = s.dispatch("vault.doctor")  # no crash
         assert res.status is Status.SUCCESS and res.warnings == ()
@@ -105,20 +104,11 @@ def test_keyrings_fail_and_null_backends_are_unusable(os_keyring, backend):
     assert why and backend.__module__ in why
 
 
-@pytest.mark.parametrize(
-    "named",
-    [
-        "no_such_module.Keyring",  # ModuleNotFoundError
-        "keyring.backends.fail.NoSuchClass",  # AttributeError
-        "nodot",  # ValueError: an empty module name
-        "keyring.backends.macOS.Keyring" if sys.platform != "darwin" else "nodot",  # RuntimeError
-    ],
-)
+@pytest.mark.parametrize("named", UNLOADABLE_BACKENDS)
 def test_a_keyring_backend_that_does_not_load_is_unusable(monkeypatch, named):
     """PYTHON_KEYRING_BACKEND names a backend keyring can't load: keyring raises (its
     `load_env` catches only KeyError). The reason names the variable, never its value."""
-    monkeypatch.setattr(keyring.core, "_keyring_backend", None)  # load it again, from the env
-    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", named)
+    backend_from_env(monkeypatch, named)
     why = KeyringStore().unusable()
     assert why and "PYTHON_KEYRING_BACKEND" in why and named not in why
 

@@ -2410,9 +2410,11 @@ person using it.
   `fix`). *(Ruled in fix round 1:)* an unusable store is a finding (a warning, with its fix)
   only when an active profile has a secret; otherwise only `secret_store` says so, so `debox
   doctor` on a fresh headless machine whose profiles hold no secret exits 0 (it exits 5 on any
-  warning). `KeyringStore.unusable()` also names a `PYTHON_KEYRING_BACKEND` that does not load
-  (keyring raises `ImportError`, `AttributeError`, `ValueError` or `RuntimeError`: its
-  `load_env` catches only `KeyError`), by the variable, never its value.
+  warning). A `PYTHON_KEYRING_BACKEND` that does not load (keyring raises `ImportError`,
+  `AttributeError`, `ValueError` or `RuntimeError`: its `load_env` catches only `KeyError`) is
+  a reason in `KeyringStore.unusable()` and `KEYRING_UNAVAILABLE` from `get`, `set` and
+  `delete` (one loader, `_backend()`), naming the variable and the error's type, never the
+  variable's value; a `vault add --secret` that meets it leaves nothing.
 - **The facade keyword rule.** An operation whose suffix is a Python keyword gets a trailing
   underscore as its facade method, for every module: `s.vault.import_(...)`. The CLI and the
   operation name keep `import`.

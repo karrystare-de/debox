@@ -11,7 +11,14 @@ import keyring.backends.fail
 import keyring.core
 import keyring.errors
 import pytest
-from tests.unit.vault.vault_helpers import SECRET, failed, ok, session
+from tests.unit.vault.vault_helpers import (
+    SECRET,
+    UNLOADABLE_BACKENDS,
+    backend_from_env,
+    failed,
+    ok,
+    session,
+)
 
 import debox_echo
 from debox import modules
@@ -105,3 +112,27 @@ def test_a_missing_keyring_says_how_to_install_it(monkeypatch):
         assert refused.value.code == "NOT_INSTALLED"
         assert refused.value.hint == "Run: uv sync --extra main"
         assert SECRET not in str(refused.value)
+
+
+@pytest.mark.parametrize("named", UNLOADABLE_BACKENDS)
+def test_a_keyring_backend_that_does_not_load_is_keyring_unavailable(monkeypatch, named):
+    """PYTHON_KEYRING_BACKEND names a backend keyring can't load: each store call is
+    KEYRING_UNAVAILABLE with its hint (naming the variable and the error's type, never the
+    variable's value), and a failed add leaves nothing."""
+    backend_from_env(monkeypatch, named)
+    with session(secrets=KeyringStore()) as s:
+        res = s.dispatch("vault.add", name="erp", platform="echo", secret=SECRET)
+        e = failed(res, "KEYRING_UNAVAILABLE")
+        assert "PYTHON_KEYRING_BACKEND" in e.message and "PYTHON_KEYRING_BACKEND" in e.hint
+        assert named not in f"{e.message} {e.hint}" and SECRET not in res.to_json()
+        assert ok(s.dispatch("vault.list"))["profiles"] == []
+        assert ok(s.dispatch("artifacts.find", type="profile", status="all"))["artifacts"] == []
+    for call in (
+        lambda store: store.get("debox/t", "k"),
+        lambda store: store.set("debox/t", "k", SECRET),
+        lambda store: store.delete("debox/t", "k"),
+    ):
+        with pytest.raises(DeboxError) as refused:
+            call(KeyringStore())
+        assert refused.value.code == "KEYRING_UNAVAILABLE"
+        assert named not in str(refused.value) and SECRET not in str(refused.value)
