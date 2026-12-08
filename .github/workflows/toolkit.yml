@@ -35,6 +35,7 @@ jobs:
       everything: ${{ steps.pick.outputs.everything }}
       names: ${{ steps.pick.outputs.names }}
       tests: ${{ steps.pick.outputs.tests }}
+      bundle_parts: ${{ steps.pick.outputs.bundle_parts }}
     steps:
       # The repository uses the SHA-256 object format, which actions/checkout
       # cannot fetch (it initializes a SHA-1 repository). Check out with git directly.
@@ -110,27 +111,34 @@ jobs:
         if: needs.changes.outputs.tests != ''
         run: uv run pytest -m "not integration" ${{ needs.changes.outputs.tests }}
 
-  # Builds real package bundles (uv, Python and wheels downloaded) for every tool and runs them
-  # as a user would. Each package must create its venv without network; the run then stops at
-  # the placeholder .env with exit code 2, which proves the bundled runtime and wheels work.
+  # Builds real package bundles (uv, Python and wheels downloaded) for every selected item and
+  # runs them as a user would. Each package must create its venv without network; the run then
+  # stops at the placeholder .env with exit code 2, which proves the bundled runtime and wheels
+  # work. changed_items.py deals the items over up to three runners per system (bundle_parts),
+  # and each runner builds and runs four at a time, one per vCPU: every item takes about the
+  # same 10-13 s, so a full selection (183 items, 25-44 min on one runner) splits evenly.
   bundles:
-    name: Toolkit bundles (${{ matrix.target }})
+    name: Toolkit bundles (${{ matrix.target }}, part ${{ matrix.part.part }} of ${{ matrix.part.of }})
     needs: changes
     if: needs.changes.outputs.names != ''
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        target: [linux, windows]
+        part: ${{ fromJSON(needs.changes.outputs.bundle_parts) }}
         include:
-          - os: ubuntu-latest
-            target: linux
-          - os: windows-latest
-            target: windows
+          - target: linux
+            os: ubuntu-latest
+          - target: windows
+            os: windows-latest
     defaults:
       run:
         shell: bash
     env:
       DEBOX_KIT_CACHE: ${{ github.workspace }}/.kit-cache
+      NAMES: ${{ matrix.part.names }}
+      TARGET: ${{ matrix.target }}
     steps:
       # See the test job: actions/checkout cannot fetch a SHA-256 repository.
       - name: Checkout (SHA-256 repository)
@@ -146,82 +154,109 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+      # One cache per part, so the parts never race to save one key; a part with no cache of
+      # its own yet starts from any cache of its system.
       - uses: actions/cache@v4
         with:
           path: .kit-cache
-          key: kit-${{ matrix.target }}-${{ hashFiles('toolkit/tools/*/pyproject.toml', 'toolkit/utils/*/pyproject.toml', 'toolkit/src/debox_kit/runtimes.py') }}
-          restore-keys: kit-${{ matrix.target }}-
-      - name: Build a package bundle for each changed item
-        env:
-          NAMES: ${{ needs.changes.outputs.names }}
+          key: kit-${{ matrix.target }}-${{ matrix.part.part }}of${{ matrix.part.of }}-${{ hashFiles('toolkit/tools/*/pyproject.toml', 'toolkit/utils/*/pyproject.toml', 'toolkit/src/debox_kit/runtimes.py') }}
+          restore-keys: |
+            kit-${{ matrix.target }}-${{ matrix.part.part }}of${{ matrix.part.of }}-
+            kit-${{ matrix.target }}-
+      - name: Install the kit
+        run: uv sync --locked --project toolkit
+      - name: Build a package bundle for each item of this part
         run: |
+          mkdir -p "$RUNNER_TEMP/log"
+          build() {
+            uv run --no-sync --project toolkit kit fetch "$1" --mode package --target "$TARGET" \
+              --out "$RUNNER_TEMP/kit" > "$RUNNER_TEMP/log/build-$1.txt" 2>&1 \
+              || echo "$1" >> "$RUNNER_TEMP/build-failed.txt"
+          }
+          export -f build
+          set -- $NAMES
+          # The first build fills the cache with uv and Python, which the kit writes without a
+          # lock; the others only read them, four at a time.
+          build "$1"
+          shift
+          printf '%s\n' "$@" | xargs -r -P 4 -I {} bash -c 'build "$1"' _ {}
           for tool in $NAMES; do
-            echo "::group::$tool"
-            uv run --locked --project toolkit kit fetch "$tool" --mode package \
-              --target ${{ matrix.target }} --out "$RUNNER_TEMP/kit"
-            echo "::endgroup::"
+            echo "::group::$tool"; cat "$RUNNER_TEMP/log/build-$tool.txt"; echo "::endgroup::"
           done
+          if [ -s "$RUNNER_TEMP/build-failed.txt" ]; then
+            echo "::error::not built: $(tr '\n' ' ' < "$RUNNER_TEMP/build-failed.txt")"
+            exit 1
+          fi
       - name: Run them offline (Linux, network namespace without interfaces)
         if: matrix.target == 'linux'
         run: |
-          failed=0
-          for zip in "$RUNNER_TEMP"/kit/*-package-linux.zip; do
-            tool=$(basename "$zip" -package-linux.zip)
-            unzip -q "$zip" -d "$RUNNER_TEMP/pkg"
+          check() {
+            local tool=$1 run="$RUNNER_TEMP/pkg/$1/run.sh" err="$RUNNER_TEMP/log/err-$1.txt"
+            local failed=0 code
+            unzip -q "$RUNNER_TEMP/kit/$tool-package-linux.zip" -d "$RUNNER_TEMP/pkg"
             if [ -d "toolkit/utils/$tool" ]; then
               # Utilities have no required settings: --help and --self-test must pass offline.
               for flag in --help --self-test; do
-                if ! sudo unshare --net -- "$RUNNER_TEMP/pkg/$tool/run.sh" $flag > "$RUNNER_TEMP/err.txt" 2>&1; then
-                  echo "::error::$tool: $flag failed"; cat "$RUNNER_TEMP/err.txt"; failed=1
+                if ! sudo unshare --net -- "$run" $flag > "$err" 2>&1; then
+                  echo "::error::$tool: $flag failed"; cat "$err"; failed=1
                 fi
               done
-              echo "$tool: ok"
-              continue
-            fi
-            set +e
-            # Placeholder settings stop the check early, so its report ("[failed] before the
-            # first step") is expected; only the exit code and the error matter here.
-            sudo unshare --net -- "$RUNNER_TEMP/pkg/$tool/run.sh" > /dev/null 2> "$RUNNER_TEMP/err.txt"
-            code=$?
-            set -e
-            if [ "$code" -eq 2 ] && grep -q PLACEHOLDER_SETTING "$RUNNER_TEMP/err.txt"; then
-              echo "$tool: ok"
             else
-              echo "::error::$tool: exit $code"; cat "$RUNNER_TEMP/err.txt"; failed=1
+              # Placeholder settings stop the check early, so its report ("[failed] before the
+              # first step") is expected; only the exit code and the error matter here.
+              sudo unshare --net -- "$run" > /dev/null 2> "$err"
+              code=$?
+              if [ "$code" -ne 2 ] || ! grep -q PLACEHOLDER_SETTING "$err"; then
+                echo "::error::$tool: exit $code"; cat "$err"; failed=1
+              fi
+              # --self-test imports every bundled driver, so a missing native library fails here.
+              if ! sudo unshare --net -- "$run" --self-test > "$err" 2>&1; then
+                echo "::error::$tool: --self-test failed"; cat "$err"; failed=1
+              fi
             fi
-            # --self-test imports every bundled driver, so a missing native library fails here.
-            if ! sudo unshare --net -- "$RUNNER_TEMP/pkg/$tool/run.sh" --self-test > "$RUNNER_TEMP/err.txt" 2>&1; then
-              echo "::error::$tool: --self-test failed"; cat "$RUNNER_TEMP/err.txt"; failed=1
-            fi
-          done
-          exit $failed
+            if [ "$failed" -eq 0 ]; then echo "$tool: ok"; fi
+            return "$failed"
+          }
+          export -f check
+          mkdir -p "$RUNNER_TEMP/pkg"
+          printf '%s\n' $NAMES | xargs -P 4 -I {} bash -c \
+            'check "$1" > "$RUNNER_TEMP/log/run-$1.txt" 2>&1 || echo "$1" >> "$RUNNER_TEMP/run-failed.txt"' _ {}
+          for tool in $NAMES; do cat "$RUNNER_TEMP/log/run-$tool.txt"; done
+          [ ! -s "$RUNNER_TEMP/run-failed.txt" ]
       - name: Run them (Windows, offline settings)
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
-          # Native stderr must not stop the step; the exit code is checked below.
+          # Native stderr must not stop the step; the exit codes are checked below.
           $ErrorActionPreference = 'Continue'
-          $failed = 0
-          foreach ($zip in Get-ChildItem "$env:RUNNER_TEMP\kit\*-package-windows.zip") {
-            $tool = $zip.Name -replace '-package-windows\.zip$', ''
-            Expand-Archive $zip.FullName "$env:RUNNER_TEMP\pkg"
-            if (Test-Path "toolkit\utils\$tool") {
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\pkg" | Out-Null
+          $results = -split $env:NAMES | ForEach-Object -ThrottleLimit 4 -Parallel {
+            $ErrorActionPreference = 'Continue'
+            $tool = $_
+            $run = "$env:RUNNER_TEMP\pkg\$tool\run.cmd"
+            $err = "$env:RUNNER_TEMP\log\err-$tool.txt"
+            $problems = @()
+            Expand-Archive "$env:RUNNER_TEMP\kit\$tool-package-windows.zip" "$env:RUNNER_TEMP\pkg"
+            if (Test-Path "$env:GITHUB_WORKSPACE\toolkit\utils\$tool") {
               # Utilities have no required settings: --help and --self-test must pass offline.
               foreach ($flag in @('--help', '--self-test')) {
-                & cmd.exe /d /c "$env:RUNNER_TEMP\pkg\$tool\run.cmd $flag >$env:RUNNER_TEMP\err.txt 2>&1"
-                if ($LASTEXITCODE -ne 0) { Write-Output "::error::${tool}: $flag failed"; Get-Content "$env:RUNNER_TEMP\err.txt"; $failed = 1 }
+                & cmd.exe /d /c "$run $flag >$err 2>&1"
+                if ($LASTEXITCODE -ne 0) { $problems += "::error::${tool}: $flag failed"; $problems += @(Get-Content $err) }
               }
-              Write-Output "${tool}: ok"
-              continue
+            } else {
+              # The expected "[failed] before the first step" report goes to NUL, as on Linux.
+              & cmd.exe /d /c "$run >NUL 2>$err"
+              $code = $LASTEXITCODE
+              $placeholder = Select-String -Quiet -Path $err -Pattern PLACEHOLDER_SETTING
+              if (-not ($code -eq 2 -and $placeholder)) { $problems += "::error::${tool}: exit $code"; $problems += @(Get-Content $err) }
+              # --self-test imports every bundled driver, so a missing native library fails here.
+              & cmd.exe /d /c "$run --self-test >$err 2>&1"
+              if ($LASTEXITCODE -ne 0) { $problems += "::error::${tool}: --self-test failed"; $problems += @(Get-Content $err) }
             }
-            # The expected "[failed] before the first step" report goes to NUL, as on Linux.
-            & cmd.exe /d /c "$env:RUNNER_TEMP\pkg\$tool\run.cmd >NUL 2>$env:RUNNER_TEMP\err.txt"
-            $code = $LASTEXITCODE
-            $placeholder = Select-String -Quiet -Path "$env:RUNNER_TEMP\err.txt" -Pattern PLACEHOLDER_SETTING
-            if ($code -eq 2 -and $placeholder) { Write-Output "${tool}: ok" }
-            else { Write-Output "::error::${tool}: exit $code"; Get-Content "$env:RUNNER_TEMP\err.txt"; $failed = 1 }
-            # --self-test imports every bundled driver, so a missing native library fails here.
-            & cmd.exe /d /c "$env:RUNNER_TEMP\pkg\$tool\run.cmd --self-test >$env:RUNNER_TEMP\err.txt 2>&1"
-            if ($LASTEXITCODE -ne 0) { Write-Output "::error::${tool}: --self-test failed"; Get-Content "$env:RUNNER_TEMP\err.txt"; $failed = 1 }
+            [pscustomobject]@{ Tool = $tool; Problems = $problems }
+          }
+          $failed = 0
+          foreach ($result in $results | Sort-Object Tool) {
+            if ($result.Problems.Count -gt 0) { $result.Problems; $failed = 1 } else { "$($result.Tool): ok" }
           }
           exit $failed

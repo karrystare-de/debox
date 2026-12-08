@@ -19,6 +19,9 @@ Some shared files select only the items they affect, when git can show both vers
 - pyproject.toml selects nothing more when only its [dependency-groups] changed (uv.lock
   carries the effect).
 
+It also deals the selected items over the bundle job's runners (bundle_parts: one runner per
+20 items, at most three per system).
+
 With --live-workflow it also names the live-check jobs to run: the jobs that run a selected
 item, and the jobs whose own text changed.
 """
@@ -26,6 +29,7 @@ item, and the jobs whose own text changed.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -34,6 +38,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOLKIT_DIR = Path(__file__).resolve().parents[1]
+# The bundle job deals the selected items over up to three runners per system. A runner's own
+# start (checkout, uv, cache) costs about a minute, about what 20 items take on it.
+BUNDLE_RUNNERS = 3
+ITEMS_PER_BUNDLE_RUNNER = 20
 KINDS = ("tools", "utils")
 # Paths (relative to the repository) whose change means every item must be tested again.
 SHARED = (
@@ -73,6 +81,16 @@ class Selection:
     def names(self) -> list[str]:
         return [item.split("/", 1)[1] for item in self.items]
 
+    def bundle_parts(self) -> list[dict[str, int | str]]:
+        """The bundle job's matrix: the selected items dealt round-robin over its runners.
+        Every item takes about as long to build and run, so dealing them out evens the parts."""
+        names = self.names()
+        count = min(BUNDLE_RUNNERS, max(1, -(-len(names) // ITEMS_PER_BUNDLE_RUNNER)))
+        return [
+            {"part": part + 1, "of": count, "names": " ".join(names[part::count])}
+            for part in range(count)
+        ]
+
     def test_paths(self) -> list[str]:
         if self.everything:
             return ["tests", *KINDS]
@@ -87,6 +105,7 @@ class Selection:
             f"items={' '.join(self.items)}",
             f"names={' '.join(self.names())}",
             f"tests={' '.join(self.test_paths())}",
+            f"bundle_parts={json.dumps(self.bundle_parts(), separators=(',', ':'))}",
         ] + ([] if self.live is None else [f"live= {' '.join(self.live)} "])
 
 

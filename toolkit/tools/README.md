@@ -152,7 +152,9 @@ values could be committed.
   items whose packages changed (directly or through a package they use), and a test helper
   such as `tests/s3_fixtures.py` runs the items whose tests import it. Then it builds a
   package bundle of each changed item for Linux and Windows and runs it with no network: it
-  must stop at `PLACEHOLDER_SETTING` (exit 2) and pass `--self-test` (exit 0). The main CI
+  must stop at `PLACEHOLDER_SETTING` (exit 2) and pass `--self-test` (exit 0). Each runner
+  builds and runs four items at a time, and a large change is dealt over up to three runners
+  per system (one per 20 items). The main CI
   (`ci.yml`) skips changes that only touch `toolkit/` or `docs/`.
 - **Live checks** (`.github/workflows/toolkit-live.yml`): real servers in containers. Only
   the jobs that run a changed item, or whose own steps changed, start. Add a step for your

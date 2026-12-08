@@ -66,7 +66,21 @@ def test_deleted_item_is_skipped():
 def test_github_output_lines():
     lines = pick("toolkit/utils/sqlrun/sqlrun.py").github_output()
     assert lines == ["run=true", "everything=false", "framework=false", "items=utils/sqlrun",
-                     "names=sqlrun", "tests=utils/sqlrun/tests"]  # fmt: skip
+                     "names=sqlrun", "tests=utils/sqlrun/tests",
+                     'bundle_parts=[{"part":1,"of":1,"names":"sqlrun"}]']  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("count", "runners"), [(0, 1), (1, 1), (20, 1), (21, 2), (40, 2), (41, 3), (183, 3)]
+)
+def test_bundles_are_dealt_over_up_to_three_runners(count, runners):
+    names = [f"u{i:03}" for i in range(count)]
+    parts = ci.Selection(items=[f"utils/{name}" for name in names]).bundle_parts()
+    assert [part["part"] for part in parts] == list(range(1, runners + 1))
+    assert {part["of"] for part in parts} == {runners}
+    dealt = [part["names"].split() for part in parts]
+    assert sorted(name for names_ in dealt for name in names_) == names  # each item once
+    assert max(map(len, dealt)) - min(map(len, dealt)) <= 1  # evenly
 
 
 def test_unknown_base_falls_back_to_everything(tmp_path, capsys):
