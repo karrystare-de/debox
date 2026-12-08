@@ -4,6 +4,7 @@ import dataclasses
 import difflib
 import json
 import math
+import re
 import types
 import typing
 from collections.abc import Mapping, Sequence
@@ -16,6 +17,9 @@ from debox.core.errors import DeboxError, ErrorCategory
 _TRUE = {"true", "yes", "1"}
 _FALSE = {"false", "no", "0"}
 _REDACTED = "<redacted>"
+# A key that names a secret. Run history redacts its value in a mapping param, and the vault
+# refuses it in a profile's settings (SECRET_IN_SETTINGS): secrets go to the vault's store.
+SECRET_KEY = re.compile(r"^(password|passwd|pwd|secret.*)$", re.IGNORECASE)
 
 # The CLI's global flags (--json, --tenant, ...). A public field may share one of these names
 # only if it is an option block: the CLI spells it --<name>-opts (FileSource.json).
@@ -305,10 +309,20 @@ def parse[P: Params](
 
 
 def sanitize(params: Params) -> dict[str, Any]:
-    """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>'."""
+    """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>', and
+    in a mapping param the value of each key that names a secret (`SECRET_KEY`)."""
     return {
         f.name: _REDACTED
         if f.metadata.get("secret") or f.name in ("binds", "values")
-        else getattr(params, f.name)
+        else _without_secret_keys(getattr(params, f.name))
         for f in dataclasses.fields(params)
+    }
+
+
+def _without_secret_keys(value: Any) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    return {
+        k: _REDACTED if isinstance(k, str) and SECRET_KEY.fullmatch(k) else v
+        for k, v in value.items()
     }

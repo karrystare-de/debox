@@ -96,6 +96,20 @@ def test_sanitize_drops_secret_and_binds():
     assert out["table"] == "t" and "pw" not in str(out)
 
 
+def test_sanitize_redacts_secret_looking_keys_of_a_mapping():
+    """Run history keeps no value under a key that looks like a secret, even one an operation
+    refuses (the vault's SECRET_IN_SETTINGS): the call is recorded before it fails."""
+    raw = {"settings": {"host": "db1", "Password": "pw1", "secret_key": "pw2", "pwd": "pw3"}}
+    out = sanitize(parse(Pairs, raw))
+    assert out["settings"] == {
+        "host": "db1",
+        "Password": "<redacted>",
+        "secret_key": "<redacted>",
+        "pwd": "<redacted>",
+    }
+    assert sanitize(parse(Pairs, {})) == {"settings": {}, "anything": None}
+
+
 def test_internal_field_refused_at_top_level_allowed_for_child():
     e = err({"table": "t", "classification": "public"})
     assert "classification" in e.message
