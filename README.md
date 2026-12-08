@@ -122,8 +122,8 @@ uv run ruff check . && uv run ruff format --check .
 ```
 
 Main's base dependencies are `pyarrow` (and `tzdata` on Windows). The `main` extra adds what
-main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and `notebook` adds
-JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
+main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and the first-party
+plugins (`debox-dataset`), and `notebook` adds JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
 (for example `debox-db[oracle]`), installed in a runtime. Disposable test databases run in Docker; tests that need them are marked `integration` and are skipped
 unless selected. See [`connections/oracle/`](connections/oracle/README.md) for the Oracle tools.
 
@@ -791,6 +791,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | --- | --- |
 | `src/debox/` | Package source: core, runtime, contracts, cli, api and the managing modules |
 | `plugins/<name>/` | One plugin per folder (`debox-<name>`), a uv workspace member; see [plugins/README.md](plugins/README.md) |
+| `plugins/dataset/` | Lake tables: Delta tables in lake scopes, written, read and versioned (`debox-dataset`) |
 | `plugins/echo/` | Test fixture plugin that proves runtime routing; never installed for users |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
 | `src/debox/runtime/` | Handler base class (lifecycle and state), the Dispatcher, and the ticket path to runtimes: planner, grants, stand-ins, effects, the inline executor, the worker channel (`channel`, framed messages over a worker's stdin and stdout) and value files (`values`, Arrow IPC in the call's temp folder) |

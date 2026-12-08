@@ -51,8 +51,12 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
   only for tests carry `[tool.debox] internal = true` (`plugins/echo/`).
 - **Main's environment is light.** Base dependencies are `pyarrow` and `tzdata` (Windows only).
   The `main` extra adds what main itself uses (duckdb, keyring, requests, cryptography,
-  defusedxml) and `notebook` adds JupyterLab. Runtimes install `debox` with no extras plus the
+  defusedxml) and every first-party plugin (`debox-dataset`, a workspace source, never a base
+  dependency); `notebook` adds JupyterLab. Runtimes install `debox` with no extras plus the
   plugin features a call needs. Drivers live in plugin extras, never in main's.
+- `debox.modules.MANAGING` lists the managing modules; the worker reads it and loads a plugin
+  by name. `MODULES` adds the first-party plugins' `MODULE`s, imported on its first read. A
+  new first-party plugin goes in the `main` extra, `[tool.uv.sources]` and `MODULES`.
 - A module lives in `src/debox/<module>/` and exports `MODULE` (a `ModuleSpec`: name,
   `config_cls`, `handlers`, `owns_scope`, `artifact_types`, `connector_configs`). Engines live in
   `<module>/types/<engine>/`.

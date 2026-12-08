@@ -1200,7 +1200,8 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
 ## Phase 6: dataset plugin (PR 6a: Tasks 18–19, PR 6b: Tasks 20–21)
 
 Each new plugin from here on is:
-- added to the root `dependencies` (no extras) and to `debox/modules.py`;
+- added to the root `main` extra (a workspace source, never the base `dependencies`) and to
+  `MODULES` in `debox/modules.py` (Task 18a: the worker reads `MANAGING` only);
 - given a generated README;
 - tested through `debox.testing.inline_session`.
 
@@ -1966,7 +1967,7 @@ function on an Arrow table. It replaces main's `mapping.*`.
     yet.
 - Modify `src/debox/core/dsl.py` (Task 20): widen it and add variables. `to_sql`'s new return
   value also changes the `expect` rule's call in `src/debox/core/rules.py`.
-- Modify the root `dependencies` and `src/debox/modules.py`, and generate the plugin's README,
+- Modify the root `main` extra and `src/debox/modules.py`, and generate the plugin's README,
   as for every new plugin (Phase 6).
 - Test: `tests/unit/core/test_dsl.py` (the DSL) and `plugins/pipeline/tests/test_dsl.py` (each
   allowed function run in DuckDB).

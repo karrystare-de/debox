@@ -379,13 +379,18 @@ plugins/<name>/         one folder per plugin, package `debox-<name>`, import na
 toolkit/                the instant toolkit, a separate project (`debox-kit`)
 ```
 - **Packaging.** The root `pyproject.toml` makes the repository a uv workspace
-  (`[tool.uv.workspace] members = ["plugins/*"]`). Main depends on every first-party plugin
-  **without extras**, so their light parts are importable in main. `debox/modules.py` lists
-  their `MODULE`s next to the managing modules.
+  (`[tool.uv.workspace] members = ["plugins/*"]`). Main's `main` extra holds every first-party
+  plugin, without its extras, from the workspace (`[tool.uv.sources] debox-<name> = {
+  workspace = true }`), never the base dependencies: their light parts are importable in main,
+  and a runtime gets a plugin only through a call's features. `debox/modules.py` keeps the
+  managing modules in `MANAGING`, which the worker reads, and `MODULES` adds the first-party
+  plugins' `MODULE`s, imported when main first reads it (see "Settled when it was built (Task
+  18a)").
 - **Main's dependencies.** The base dependencies are `pyarrow` and `tzdata` (Windows only).
   The `main` extra adds what main itself uses (duckdb, keyring, requests, cryptography,
-  defusedxml), and `notebook` adds JupyterLab. Runtimes install `debox` with no extras, plus the
-  features a call needs. Drivers live in plugin extras, never in main's.
+  defusedxml, the first-party plugins), and `notebook` adds JupyterLab. Runtimes install
+  `debox` with no extras, plus the features a call needs. Drivers live in plugin extras, never
+  in main's.
 - **The managing modules stay in `src/debox/`:** tenants, storage, notebook, runs, artifacts,
   vault and runtimes.
 - **These are plugins:** db (with the oracle, postgres and sqlite engines), dataset, query,
@@ -446,6 +451,10 @@ debox code a module or plugin may import.
     compilation to SQL text over a named view (see "Quality rules"); `expect` compiles with
     `debox.core.dsl`. It runs nothing: dataset and the pipeline's `check` step each run the
     compiled SQL with their own DuckDB, under `types/duckdb/`.
+- **`debox.core.classification`** (Task 18a): `LEVELS`, `strictest(*levels)` and
+  `check_classification(value, target, allow, scope=)`, which refuses data stricter than its
+  target with `CLASSIFICATION_BLOCKED` (hint: `--allow-classification`) or returns the
+  override `allow` granted. Storage, the vault and dataset use them.
 - **Shared helpers** (built in Phase 4, used by storage and runtimes alike): `debox.core.names`
   (the scope segment rule, `SEGMENT`, `is_reserved`), `debox.core.locks` (`try_lock`,
   `wait_for`, `LockFolder`, `remove`), `debox.core.paths.path_too_long` and
@@ -807,8 +816,9 @@ after it.
   - `profile` (vault);
   - `notebook` (notebook);
   - `runtime` (runtimes).
-- A runtime may register an artifact only as a deferred write, with the id main allocates
-  (`planner.defer(..., allocate=...)`).
+- A runtime may register an artifact only as a deferred write. `register` takes an `id` from
+  storage alone (`NOT_OWNER`), so the write is deferred without `allocate` and artifacts gives
+  it its id when main applies it.
 
 ## Runs (module `runs`)
 
@@ -2518,8 +2528,8 @@ All plan read paths with `ask storage.path(lake, name)` as dataset.
 
 | Operation | Plans as well | Was |
 |---|---|---|
-| `fetch_*(table=None, sql=None, version=None)` | exactly one of `table` or `sql`. `sql` plans read paths for every lake of the tenant (views over every table, as on main). | `read`, `sql` |
-| `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)`; for a new table, `defer artifacts.register(type=lake_table, name=table, id=<allocated>)` | |
+| `fetch_*(table=None, sql=None)` | exactly one of `table` or `sql`; `table="alias.table@N"` reads version N. `sql` plans read paths for every lake of the tenant (views over every table, as on main). | `read`, `sql` |
+| `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)`; for a new table, `defer artifacts.register(type=lake_table, name=table)` | |
 | `show(table)` | the note and the contract | `describe` |
 | `history(table)`, `profile(table)` | | |
 | `check(table, rules=None, rules_file=None, version=None)` | the rules (inline, or the file read in main) | |
@@ -2586,6 +2596,76 @@ rule means the same thing in both and no rule code is copied.
 `debox.core.sql`) in the old DuckDB sandbox: external access off, allowed directories only,
 no extension autoload. How it builds its views over many lakes is left to the builder, as on
 main.
+
+### Settled when it was built (Task 18a)
+
+The plugin, its packaging and `dataset.write`, with reads, `show` and `history`. Task 18b
+builds `tables`, `drop`, `restore`, `fetch_all(to=)`, completion, the facade and the user
+docs.
+
+- **Packaging.** First-party plugins go in the root `main` extra, from the workspace, never
+  in the base dependencies. `debox.modules.MANAGING` holds the managing modules, and the
+  worker reads it alone: it loads any plugin, a first-party one too, by importing
+  `debox_<name>`. `MODULES` is `MANAGING` plus the first-party plugins' `MODULE`s, built on
+  its first read (a module `__getattr__`), so reading `MANAGING` imports no plugin. Main
+  without its plugins is `NOT_INSTALLED` (hint: `uv sync --extra main`). `inline_session`
+  registers once a module `debox.modules` already lists (the same `ModuleSpec`); another
+  module with that name is `MODULE_EXISTS`.
+- **The module.** `MODULE = ModuleSpec("dataset", DatasetConfig, ..., owns_scope=False,
+  artifact_types=("lake_table",))`: storage gives lakes to `dataset` (`LAKE_OWNER`), and the
+  module has no scope of its own. `DatasetConfig.write_batch_rows` is the most rows
+  `dataset.write` passes to deltalake per batch; a bigger batch, or a reader's, is cut.
+  `sample_rows` comes with Task 20, `DatasetCatalog` with Task 21. Every operation runs in a
+  runtime; deltalake is imported only in `types/delta/`.
+- **Table names.** `table="alias.table"`, split on the first dot (aliases have no dots).
+  `alias.table@N` names version N, for every read and `show`: `version` is a reserved global
+  flag, so no operation has a `version` param. One parser, in the plugin's light part, refuses
+  a version that is not a whole number (`TABLE_VERSION_INVALID`, hint `alias.table@3` and
+  `debox dataset history`), `@N` on `write` and `history` (the same code), and a table name
+  outside the lake alias rule or a Windows device name (`INVALID_NAME`).
+- **Finding a table.** `plan()` and the runtime make the same calls: `storage.list(kind="lake")`
+  maps the alias to its scope (`LAKE_NOT_FOUND`, with the closest alias), `storage.show` gives
+  the lake's effective `level`, and `storage.path(scope, table)` the folder, a write path only
+  for a write that is neither a dry run nor explained. A read, `show` and `history` check
+  while planning that the folder holds a Delta log: `TABLE_NOT_FOUND`, with the closest table
+  names, before a runtime starts. A missing version is `TABLE_VERSION_NOT_FOUND`.
+- **`dataset.write`** (S1):
+  - `merge` is refused while planning with `MERGE_NOT_YET` (use append or overwrite; Task 44
+    builds merge), and `keys` with another mode with `KEYS_NEED_MERGE`.
+  - The value is a `pyarrow.Table` (or `RecordBatch`) from the top level, and may be a
+    `pyarrow.RecordBatchReader` only from an operation running in the same runtime: a
+    top-level value travels to the runtime as an Arrow file. Anything else is
+    `VALUE_NOT_ARROW`.
+  - A new table is one with no active `lake_table` artifact of exactly its name
+    (`artifacts.find` matches a part of a name), in plan and runtime alike. Its artifact is a
+    deferred `artifacts.register(type="lake_table", name=table)` without an id.
+  - Until a producer's level reaches a write (Task 18b), the value is `internal`, compared
+    with the lake's level by `check_classification`.
+  - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
+    naming the columns, hint `--mode overwrite`. Each commit carries its run id
+    (`debox.run_id`).
+  - The report is `table`, `version`, `rows`, `mode`, `created` and `dry_run`, all history
+    keys, plus `classification_override` when `allow_classification` let the rows in; its
+    metrics are `rows` and `batches`.
+  - `dry_run=True` finds the table, checks the classification, tries an append's columns on
+    an empty copy of the table in the call's temp folder (so it is `SCHEMA_MISMATCH` exactly
+    when the write would be), counts the rows and reports the version a write would make. It
+    asks a read path, writes nothing and defers nothing.
+  - deltalake's messages can hold row values, so a failed write names the exception's type
+    only: `VALUE_STREAM_FAILED` when the value's producer failed (a producer's own `DeboxError`
+    passes through), `TABLE_NOT_WRITTEN` otherwise (a value that does not cast, for one).
+- **Reads.** `dataset.fetch_*(table)` are the built fetch verbs; their report is the `table`
+  and the `version` read, and `source_classification` gives them the lake's level.
+  `dataset.show(table)` reports `table`, `lake`, `scope`, `version`, `rows`, `files`, `bytes`,
+  `columns` (`name`, `type`), `level` and `artifact_id`, from the Delta log; it never reports
+  a file's minimum and maximum values. `dataset.history(table, limit=50)` reports `versions`
+  (`version`, `at`, `operation`, `rows` added, `run_id`), newest first, never an operation's
+  parameters, which can hold values.
+- **In core and storage.** `FetchHandler.source_classification(params)` sets the level of what
+  every fetch verb returns, on a cursor's run too. `storage.show` and `storage.list` report
+  `level`, the effective level, next to the scope's own `classification`.
+- **`fetch_all(to=)`** plans the real `dataset.write` as its child, whose plan checks the
+  target, and still refuses at run time with `NEEDS_DATASET` until Task 18b wires it.
 
 ## Files and fetchers
 

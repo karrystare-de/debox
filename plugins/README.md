@@ -264,8 +264,13 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   `TRUNCATED` at `max_rows`), and a `Cursor` from `fetch_many` in a notebook
   (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the
   Dispatcher, the result's report holds the cursor's id (`cursor`) and whether it is `done`;
-  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it. `fetch_all(to=...)` needs
-  the dataset plugin, which is not in debox yet (`NEEDS_DATASET`, when planned and when run).
+  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it. `fetch_all(to=...)`
+  plans `dataset.write` as its child, whose plan checks the lake table; until the verbs write
+  to the lake, the call is refused when it runs (`NEEDS_DATASET`). Get the table and write it
+  with `dataset.write` instead.
+- **`source_classification(params)`** (optional) is the level of the data the source gives
+  (a lake's, a profile's): every verb sets it on what it returns, a cursor's run too. Return
+  None (the default) when the source names none.
 - **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
   `close()` in one could run while the other's batch is read). Hold your own lock if you must.
 - **A later batch gets only what the plan granted,** like the first: a child call `plan()`
