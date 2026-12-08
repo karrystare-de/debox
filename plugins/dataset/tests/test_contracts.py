@@ -564,6 +564,20 @@ def test_two_writers_serialised_by_the_table_lock(t, monkeypatch):
     assert res.report["version"] == 1 and not path.exists()
 
 
+def test_a_lock_that_cannot_be_taken_is_table_lock_failed(t, monkeypatch):
+    ok(contract(t, rules=UNIQUE))
+
+    def refused(path):
+        raise PermissionError(f"{path} is not yours")
+
+    monkeypatch.setattr(tables.locks, "try_lock", refused)
+    e = error(write(t, "sales.orders", with_ids(5)))
+    assert (e.code, e.category) == ("TABLE_LOCK_FAILED", ErrorCategory.RESOURCE)
+    assert e.message == "the write lock of sales.orders could not be taken (PermissionError)"
+    assert "debox storage show work/sales" in e.hint  # the lake's own scope
+    assert shown(t)["version"] == 0
+
+
 @dataclass(frozen=True, kw_only=True)
 class PourParams(Params):
     table: str = field(metadata={"help": "The lake table to write."})

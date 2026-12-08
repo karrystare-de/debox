@@ -293,7 +293,7 @@ def write_lock(found: Located) -> Iterator[None]:
             "TABLE_LOCK_FAILED",
             f"the write lock of {found.ref.name} could not be taken ({type(exc).__name__})",
             "Check free disk space and the permissions of the lake's folder (debox storage "
-            "show SCOPE), then run the write again.",
+            f"show {found.scope}), then run the write again.",
         ) from None
     if fh is None:
         _remove_made(found, made)
