@@ -750,17 +750,28 @@ def test_move_refuses_links(d, tmp_path):
     assert link.is_symlink() and target.read_bytes() == b"a,b\n1,2\n"
     assert (folder / "x").exists() and (folder / "sub/out.csv").is_symlink()
     assert sorted((files() / "proj").rglob("*")) == scaffold  # nothing moved in
-    if sys.platform == "win32":  # a junction is a link too
-        import _winapi
 
-        junction = tmp_path / "drop" / "g"
-        junction.mkdir()
-        _winapi.CreateJunction(str(tmp_path / "drop" / "f"), str(junction / "j"))
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows'")
+def test_move_refuses_junctions(d, tmp_path):
+    """A junction is a link too (and needs no privilege to make, unlike a symlink)."""
+    import _winapi
+
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    scaffold = sorted((files() / "proj").rglob("*"))
+    target = tmp_path / "drop" / "f"
+    target.mkdir(parents=True)
+    (target / "x").write_bytes(b"1")
+    holder = tmp_path / "drop" / "g"
+    holder.mkdir()
+    _winapi.CreateJunction(str(target), str(holder / "j"))
+    for source in (holder, holder / "j"):  # a folder holding a junction, and a junction
         err(
-            d.dispatch("storage.copy_in", scope="proj", source=str(junction), mode="move"),
+            d.dispatch("storage.copy_in", scope="proj", source=str(source), mode="move"),
             "MOVE_SOURCE_HAS_LINKS",
         )
-        assert (junction / "j").is_junction()
+    assert (holder / "j").is_junction() and _tree(target) == {"x": b"1"}
+    assert sorted((files() / "proj").rglob("*")) == scaffold  # nothing moved in
 
 
 def test_move_hard_linked_file_copies(d, tmp_path, monkeypatch):
@@ -877,6 +888,39 @@ def test_move_source_changed_keeps_original(d, tmp_path, monkeypatch):
     assert e.category.value == "CONFLICT" and "move it again" in e.hint
     assert src.read_bytes() == b"a,b\n1,2\n3,4\n"
     assert not (files() / "proj/a.csv").exists() and _no_temp_files()
+
+
+def test_move_folder_changed_meanwhile_keeps_original(d, tmp_path, monkeypatch):
+    """A file or a folder that arrives in the folder while it is copied stops the move: the
+    copy is removed and the original stays whole."""
+    from debox.storage import reading
+
+    _across_disks(monkeypatch)
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    (folder / "y").write_bytes(b"2")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    real = reading.sha256_of
+    for arrives, kind in ((folder / "z", "file"), (folder / "new", "folder")):
+
+        def meanwhile(path, arrives=arrives, kind=kind):  # while the copy is checked
+            if not arrives.exists():
+                arrives.mkdir() if kind == "folder" else arrives.write_bytes(b"new")
+            return real(path)
+
+        monkeypatch.setattr(reading, "sha256_of", meanwhile)
+        e = err(
+            d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"),
+            "SOURCE_CHANGED",
+        )
+        assert e.hint == (
+            "Something added or changed a file in the folder while it was copied; move it "
+            "again when it is finished."
+        )
+        assert (folder / "x").read_bytes() == b"1" and (folder / "y").read_bytes() == b"2"
+        assert arrives.exists() and not (files() / "proj/f").exists()
+        assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
 
 
 @pytest.mark.parametrize("winerror", [32, 33])  # a sharing, or a lock, violation

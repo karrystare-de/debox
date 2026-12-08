@@ -710,12 +710,17 @@ def _stamp(path: Path) -> tuple[int, int] | None:
     return st.st_size, st.st_mtime_ns
 
 
-def _changed(label: str) -> DeboxError:
+def _changed(label: str, *, folder: bool = False) -> DeboxError:
     return _err(
         ErrorCategory.CONFLICT,
         "SOURCE_CHANGED",
         f"{label} changed while it was copied, so the copy was removed",
-        "Something wrote to the file while it was copied; move it again when it is finished.",
+        (
+            "Something added or changed a file in the folder while it was copied; "
+            if folder
+            else "Something wrote to the file while it was copied; "
+        )
+        + "move it again when it is finished.",
     )
 
 
@@ -942,7 +947,7 @@ def copy_in(
                 _check_copy(staged / r, copier.digests[s], s, stamps[s], str(s))
             now, now_dirs, _ = _move_listing(src, source)
             if [r for _, r in now] != [r for _, r in pairs] or now_dirs != dirs:
-                raise _changed(source)  # a file or folder came or went meanwhile
+                raise _changed(source, folder=True)  # a file or folder came or went meanwhile
 
         _copy_folder(tenant, root, pairs, dest, exists, copier, check, dirs)
     if progress is not None:
