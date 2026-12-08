@@ -7,6 +7,7 @@ Core imports no driver: `single_select` takes the caller's connection through `S
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
@@ -20,6 +21,11 @@ SQL_SANDBOX_REFUSED = "SQL_SANDBOX_REFUSED"
 SQL_TEXT_ERRORS = frozenset({"ParserException", "BinderException", "CatalogException"})
 SANDBOX_ERROR = "PermissionException"  # DuckDB's, when the sandbox refuses an access
 SPILL_FOLDER = "duckdb"  # under the caller's temp folder: DuckDB's spill files
+# DuckDB's error kinds that hold no value themselves. A failure while a result streams
+# reaches the caller as Arrow's plain OSError whose text starts "<kind> Error: ..."; only a
+# kind on this list is kept, and nothing after it.
+STREAM_ERROR_KINDS = ("Conversion", "Invalid Input", "Out of Range", "Out of Memory", "IO")
+_STREAM_KIND = re.compile("(" + "|".join(map(re.escape, STREAM_ERROR_KINDS)) + ") Error:")
 
 _ONE_SELECT = (
     "Pass exactly one SELECT statement (a WITH ... SELECT is one): no ;-joined statements, "
@@ -69,7 +75,8 @@ def sql_error(exc: BaseException) -> DeboxError:
     """A DuckDB error as a DeboxError that is safe to keep in run history. Errors about the
     SQL text and the schema keep DuckDB's words (without the query excerpt); the sandbox's
     refusal is SQL_SANDBOX_REFUSED; any other error names its type only, because DuckDB puts
-    row values in conversion, constraint and range errors."""
+    row values in conversion, constraint and range errors. A failure while a result streams
+    comes as Arrow's OSError: it names DuckDB's kind instead, when that is on the allowlist."""
     kind = type(exc).__name__
     if kind in SQL_TEXT_ERRORS:
         return DeboxError(
@@ -89,9 +96,11 @@ def sql_error(exc: BaseException) -> DeboxError:
     return DeboxError(
         ErrorCategory.INVALID_INPUT,
         SQL_ERROR,
-        f"the query failed ({kind}); DuckDB's message is not kept, as it can hold row values",
-        "Check the query's casts and functions against the columns' types, and narrow it to "
-        "the rows that fail.",
+        f"the query failed ({_stream_kind(exc) or kind}); DuckDB's message is not kept, as it "
+        "can hold row values",
+        "Check the query's casts, conversions and functions against the columns' types, and "
+        "narrow it to the rows that fail. If the runtime ran out of memory or disk, read fewer "
+        "rows or columns, or free disk space for the runtime's temp folder.",
     )
 
 
@@ -111,6 +120,14 @@ def sandbox_statements(allowed: Sequence[Path], temp: Path) -> list[str]:
         "SET enable_external_access = false",
         "SET lock_configuration = true",
     ]
+
+
+def _stream_kind(exc: BaseException) -> str | None:
+    """`<kind> Error` from the start of an OSError's text, for an allowlisted kind only."""
+    if not isinstance(exc, OSError):
+        return None
+    found = _STREAM_KIND.match(str(exc))
+    return f"{found.group(1)} Error" if found else None
 
 
 def _quoted(path: Path) -> str:

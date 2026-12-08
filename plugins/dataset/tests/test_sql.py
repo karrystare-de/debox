@@ -253,6 +253,8 @@ def test_sql_error_keeps_values_out_of_history(lakes):
         assert (e.code, e.category) == ("SQL_ERROR", ErrorCategory.INVALID_INPUT), query
         assert "row values" in e.message, query
         results += [res, lakes.dispatch("dataset.fetch_one", sql=query)]
+    # the last one failed while its rows streamed: Arrow's OSError, DuckDB's kind recovered
+    assert "(Conversion Error)" in e.message, e.message
     for res in results:  # a fetch_one may stop before the failing row
         assert SENTINEL not in res.to_json() and SENTINEL not in repr(res)
     home = Path(os.environ["DEBOX_HOME"])

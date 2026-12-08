@@ -448,7 +448,10 @@ debox code a module or plugin may import.
     - `sql_error(exc)`: a DuckDB error as a `DeboxError`, judged by its class name.
       `ParserException`, `BinderException` and `CatalogException` keep DuckDB's words
       (`SQL_ERROR`); `PermissionException` is `SQL_SANDBOX_REFUSED`; any other names its type
-      only (`SQL_ERROR`), because DuckDB puts row values in its other messages.
+      only (`SQL_ERROR`), because DuckDB puts row values in its other messages. A plain
+      `OSError` (Arrow's, for a failure while a result streams) names DuckDB's kind from the
+      start of its text instead, when the kind is on `STREAM_ERROR_KINDS` (Conversion,
+      Invalid Input, Out of Range, Out of Memory, IO); nothing after the kind is kept.
     - `sandbox_statements(allowed, temp)`: the `SET`s that lock a connection in (see "SQL").
 
     `dataset.fetch_*(sql=...)`, the `sql` rule and the pipeline's `sql` step use all three.
@@ -2830,8 +2833,9 @@ SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
   `FetchHandler.source_warnings()`, asked once the source is closed (as `source_report`), on
   every verb's result, a failed one's and a cursor's close.
 - **Errors.** `sql_error` maps DuckDB's errors (see "`debox.core`"); a failure while the
-  result streams comes through Arrow as an `OSError` carrying DuckDB's message, so it is
-  mapped by its type too. An unknown table (`CatalogException`, `BinderException`) gets the
+  result streams comes through Arrow as an `OSError` carrying DuckDB's message, so it names
+  DuckDB's kind when that is on the allowlist (`the query failed (Conversion Error)`), else
+  `OSError`, and keeps nothing after it. An unknown table (`CatalogException`, `BinderException`) gets the
   closest view in the hint (`Did you mean "sales"."orders"?`), else the views it can read; an
   unknown column points to `debox dataset show`. A sandbox refusal is `SQL_SANDBOX_REFUSED`
   (PERMISSION); anything but one `SELECT` is `READ_ONLY_SQL`.

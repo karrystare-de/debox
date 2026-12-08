@@ -174,7 +174,8 @@ def test_the_sandbox_refusal_is_hinted_and_quotes_nothing():
     "exc",
     [
         ConversionException(f"Conversion Error: Could not convert string '{SENTINEL}' to INT32"),
-        OSError(f"Invalid Input Error: {SENTINEL}"),  # a failure while a result streams
+        OSError(f"Mystery Error: {SENTINEL}"),  # not a kind on the allowlist
+        OSError(f"Detail: Conversion Error: {SENTINEL}"),  # a kind only at the start counts
         RuntimeError(""),
     ],
 )
@@ -184,6 +185,27 @@ def test_any_other_error_names_only_its_type(exc):
     assert type(exc).__name__ in e.message
     assert SENTINEL not in e.message and SENTINEL not in e.hint
     assert "row values" in e.message and e.hint
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        (f"Conversion Error: Could not convert string '{SENTINEL}' to INT32", "Conversion"),
+        (f"Invalid Input Error: {SENTINEL}", "Invalid Input"),
+        (f"Out of Range Error: {SENTINEL} is out of range", "Out of Range"),
+        (f"Out of Memory Error: failed to allocate ({SENTINEL})", "Out of Memory"),
+        (f"IO Error: could not write {SENTINEL}", "IO"),
+    ],
+)
+def test_a_failure_while_rows_stream_names_duckdbs_kind_only(text, kind):
+    """Arrow hands a failure while a result streams over as an OSError whose text starts
+    with DuckDB's kind: the kind is kept when it is on the allowlist, nothing after it."""
+    e = sql_error(OSError(f"{text}\n\nLINE 1: SELECT '{SENTINEL}'"))
+    assert (e.code, e.category) == ("SQL_ERROR", ErrorCategory.INVALID_INPUT)
+    assert f"({kind} Error)" in e.message and "OSError" not in e.message
+    assert SENTINEL not in e.message and SENTINEL not in e.hint
+    for cause in ("cast", "memory", "disk"):
+        assert cause in e.hint
 
 
 def test_sandbox_statements_lock_duckdb_into_its_folders(tmp_path):
