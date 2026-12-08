@@ -200,7 +200,7 @@ def test_mains_old_export_imports_without_a_passphrase_each_needing_its_secret(t
             "leaky": "SECRET_IN_SETTINGS",
         }
         by_code = {w.code: w for w in res.warnings}
-        assert "debox storage copy-in" in by_code["PLATFORM_REMOVED"].hint
+        assert "debox storage copy-in SCOPE PATH" in by_code["PLATFORM_REMOVED"].hint
         assert "echo" in by_code["PROFILE_PLATFORM_UNOWNED"].hint
         assert "debox vault edit dev --secret -" in by_code["NEEDS_SECRET"].hint
         assert all("hunter2" not in f"{w.message} {w.hint}" for w in res.warnings)

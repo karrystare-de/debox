@@ -303,7 +303,7 @@ class Import(VaultHandler):
             "PLATFORM_REMOVED",
             f"profile {entry.name!r} has platform 'local', which debox no longer has",
             "Local files need no profile now: copy them into a storage scope, e.g. debox "
-            "storage copy-in PATH --scope SCOPE, and read them from there.",
+            "storage copy-in SCOPE PATH, and read them from there.",
         )
 
     def apply(
