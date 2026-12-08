@@ -50,9 +50,8 @@ Tab completes the names.
 **Settings are never secrets.** A setting named like a secret (`password`, `passwd`, `pwd`,
 `passphrase`, `secret...`, `token` or `..._token`, `api_key`, `private_key`, `credential(s)`;
 any case, `apikey` and `privatekey` too) is refused with `SECRET_IN_SETTINGS`; give the
-secret with `--secret`. `token_url` or `keyspace` are fine.
-A project gets each setting as `<PREFIX>_<SETTING>` and the secret as `<PREFIX>_SECRET`
-(`debox storage approve_secrets`).
+secret with `--secret`. `token_url` or `keyspace` are fine. A project gets each setting as
+`<PREFIX>_<SETTING>` and the secret as `<PREFIX>_SECRET` (`debox storage approve_secrets`).
 
 **Connector values** are checked by the plugin that provides the platform
 (`<module>.connector_schema`): a wrong key is `INVALID_CONFIG`, with the close name. A
@@ -89,8 +88,8 @@ its export). If the keyring refuses, the profile is archived anyway and the warn
 - Windows: the keyring is Credential Manager, which keeps at most 2560 bytes per entry, and
   the secret is stored as UTF-16: 1280 characters, fewer when some take two code units
   (emoji). A longer secret is refused with `SECRET_TOO_LONG` before anything is kept; debox
-  never splits a secret across entries. For key material, keep it in a file and name the
-  file in the profile's settings.
+  never splits a secret across entries. Key material that long (a private key) belongs in a
+  file, not in the keyring.
 - Any error the keyring raises (a locked keyring, or Credential Manager's own errors) is
   `KEYRING_UNAVAILABLE`, naming the error's type only, and `vault doctor` reports it as one
   finding.
@@ -158,9 +157,9 @@ file`) is read once.
 An old debox's export (plain JSON, schema version 1, profiles without secrets) imports
 without a passphrase: its `params` become settings and its `environment` the tag, and each
 profile that had a secret (`rebind_required`) is listed in `needs_secret` (fix: `debox vault
-edit NAME --secret -`). A setting that
-looks like a secret is refused, never dropped silently; a `local` profile is
-`PLATFORM_REMOVED` (copy its files into a storage scope instead: `debox storage copy-in`).
+edit NAME --secret -`). A setting that looks like a secret is refused, never dropped
+silently; a `local` profile is `PLATFORM_REMOVED` (copy its files into a storage scope
+instead: `debox storage copy-in`).
 
 ### The export format
 

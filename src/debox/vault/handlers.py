@@ -458,6 +458,7 @@ class Edit(VaultHandler):
         if p.secret is None:
             cat.update(row.id, **changes, updated_at=profiles.timestamp())
         else:
+            changes["has_secret"] = True
             self.replace_secret(cat, row, p.secret, changes)
         now = profiles.find(cat, row.name)
         warnings = self.reclassify(row, now)
@@ -466,14 +467,13 @@ class Edit(VaultHandler):
         return Outcome(report=report, warnings=warnings, artifacts=artifacts)
 
     def replace_secret(
-        self, cat: VaultCatalog, row: ProfileRow, secret: str, changes: dict[str, Any]
+        self, cat: VaultCatalog, row: ProfileRow, secret: str, changes: Mapping[str, Any]
     ) -> None:
-        """Keep the new secret, then update the row. The secret goes first: if the store
-        refuses, nothing has changed. If the update fails, the old secret is put back (the
-        entry is deleted when there was none), so the profile and its secret still agree."""
+        """Keep the new secret, then make the row's `changes`. The secret goes first: if the
+        store refuses, nothing has changed. If the update fails, the old secret is put back
+        (the entry is deleted when there was none), so the profile and its secret agree."""
         old = self.store.get(self.service, row.id)
         self.store.set(self.service, row.id, secret)
-        changes["has_secret"] = True
         try:
             cat.update(row.id, **changes, updated_at=profiles.timestamp())
         except BaseException as exc:  # Ctrl-C too

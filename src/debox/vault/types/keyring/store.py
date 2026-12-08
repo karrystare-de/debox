@@ -117,9 +117,9 @@ def _check_fits(backend: Any, value: str) -> None:
             "SECRET_TOO_LONG",
             f"the secret is {size} bytes as UTF-16, and Windows keeps {WINDOWS_MAX_BYTES} at "
             "most in one keyring entry",
-            "Windows Credential Manager keeps a secret of up to 1280 characters. Give a "
-            "shorter one; for key material, keep it in a file and name the file in the "
-            "profile's settings.",
+            "Windows Credential Manager keeps a secret of up to 1280 characters (fewer when "
+            "some take two UTF-16 code units, as emoji do): give a shorter one. Key material "
+            "that long (a private key) belongs in a file, not in the keyring.",
         )
 
 

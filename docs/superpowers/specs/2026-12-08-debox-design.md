@@ -2293,16 +2293,16 @@ and the end-to-end secret path are Task 17b.
   (`password`, `passwd`, `pwd`, `secret*`, any case; *widened in the final review:*
   `passphrase`, `token` and `*_token`, `api_key`/`apikey`, `private_key`/`privatekey`,
   `credential`/`credentials`, while `token_url` or `keyspace` are no secret's name) in a
-  param's mappings, at any depth
-  (through nested mappings, lists and tuples), is redacted in every operation's run history
-  (`debox.core.params.SECRET_KEY`), so a refused setting is never kept either.
+  param's mappings, at any depth (through nested mappings, lists and tuples), is redacted in
+  every operation's run history (`debox.core.params.SECRET_KEY`), so a refused setting is
+  never kept either.
 - **Settings are never secrets.** Each setting is a name of letters, digits and `_` (it
   becomes `<PREFIX>_<SETTING>`) with one text, number or true/false; a key matching
   `SECRET_KEY` is refused with `SECRET_IN_SETTINGS`, which names the key, never the value.
   Two names that differ only in case (`host`, `HOST`) would be one variable:
   `SETTING_NAME_CLASH`.
-- **The secret store.** `SecretStore` (`get`, `set`, `delete`) in `debox.vault.store`; the OS
-  keyring in `vault/types/keyring/store.py` imports `keyring` lazily. An entry is service
+- **The secret store.** `SecretStore` (`get`, `set`, `delete`) in `debox.vault.store`; the
+  OS keyring in `vault/types/keyring/store.py` imports `keyring` lazily. An entry is service
   `debox/<tenant>`, user the profile's id (stable across edits; a re-added name gets a new
   id, so an old entry never answers for it). *(Ruled in the final review, reversing ruling
   A7's "archive keeps the entry":)* `vault.archive` deletes the profile's entry, since
@@ -2316,17 +2316,17 @@ and the end-to-end secret path are Task 17b.
   `KeyringError` (Windows' backend lets win32's error through): the store is a reporting
   boundary around a driver. On Windows' backend (`WinVaultKeyring`, by class name) a secret
   over 2560 bytes as UTF-16 (Credential Manager's limit, 1280 characters) is refused before
-  it is kept, `SECRET_TOO_LONG`; a secret is never split across entries. Tests give the store in
-  `VaultConfig.secret_store` (a Python-only field): `debox.testing.inline_session` uses a
-  `MemorySecrets`, and the root `conftest.py` sets `PYTHON_KEYRING_BACKEND` to keyring's fail
-  backend, so a missed injection fails loud.
+  it is kept, `SECRET_TOO_LONG`; a secret is never split across entries. Tests give the
+  store in `VaultConfig.secret_store` (a Python-only field): `debox.testing.inline_session`
+  uses a `MemorySecrets`, and the root `conftest.py` sets `PYTHON_KEYRING_BACKEND` to
+  keyring's fail backend, so a missed injection fails loud.
 - **A failed add leaves nothing.** `vault.add` writes the row, keeps the secret, then
   registers the artifact (child dispatch). If keeping or registering fails, the row and the
   secret are undone. `vault.edit --secret` keeps the new secret first (a refused store
   changes nothing), then updates the row; *(ruled in the final review:)* if the update
-  fails, the old secret is put back, or the new entry deleted when there was none.
-  `archive` sets the artifact's status to `archived`; a classification
-  change is passed to the artifact. Either failing is a warning, never a lost change.
+  fails, the old secret is put back, or the new entry deleted when there was none. `archive`
+  sets the artifact's status to `archived`; a classification change is passed to the
+  artifact. Either failing is a warning, never a lost change.
 - **Connector values: one core operation.** A module that lists `connector_configs` adds
   `debox.runtime.connector_schema_handler(<module>)` to its handlers and gets
   `<module>.connector_schema(platform, values=None)` (S0, hidden): `{platform, fields: [{name,
@@ -2342,20 +2342,20 @@ and the end-to-end secret path are Task 17b.
   refuses a `ConnectorConfig` field without a default (`CONNECTOR_FIELD_WITHOUT_DEFAULT`,
   naming the module, platform and fields).
 - **Generic CLI.** *(Added in the final review:)* a field marked `confirm`
-  (`metadata={"confirm": True}`) is typed twice in a terminal, at the prompt and for
-  `--NAME -` read from a terminal (a pipe gives one line, read once); a mismatch asks again,
-  three times at most, then fails `CONFIRM_MISMATCH` (nothing was done). Fields are asked in
-  their declaration order. An optional choice (`Literal[...] | None`, e.g. `--on-conflict`,
+  (`metadata={"confirm": True}`) is typed twice in a terminal, at the prompt and for `--NAME
+  -` read from a terminal (a pipe gives one line, read once); a mismatch asks again, three
+  times at most, then fails `CONFIRM_MISMATCH` (nothing was done). Fields are asked in their
+  declaration order. An optional choice (`Literal[...] | None`, e.g. `--on-conflict`,
   `--classification`) lists its choices in help and completes them on Tab, as a bare
-  `Literal` does. A field marked `ask` (`metadata={"ask": True}`) is asked for in a
-  terminal when it is optional and left out; Enter leaves it out, and a secret field is typed
-  hidden. `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no
-  secret, and the report's `note` says how to give one (`debox vault edit NAME --secret -`). A
-  mapping param with text keys (`settings`, `connector`) takes a repeated `--settings
-  KEY=VALUE`, as `runs.list --where` does; each VALUE is JSON when it is JSON and every number
-  in it reads back the same (`1521`, `2.5`, `true`, `null`, `[1,2]`), else the text as typed:
-  `3.10` (a version), `1e3`, `-0`, `01` and `True` stay text, never silently changed, and so
-  does JSON nested too deep for Python to read. One JSON object still works.
+  `Literal` does. A field marked `ask` (`metadata={"ask": True}`) is asked for in a terminal
+  when it is optional and left out; Enter leaves it out, and a secret field is typed hidden.
+  `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no
+  secret, and the report's `note` says how to give one (`debox vault edit NAME --secret -`).
+  A mapping param with text keys (`settings`, `connector`) takes a repeated `--settings
+  KEY=VALUE`, as `runs.list --where` does; each VALUE is JSON when it is JSON and every
+  number in it reads back the same (`1521`, `2.5`, `true`, `null`, `[1,2]`), else the text
+  as typed: `3.10` (a version), `1e3`, `-0`, `01` and `True` stay text, never silently
+  changed, and so does JSON nested too deep for Python to read. One JSON object still works.
 - **Completion and `@last`.** Profile names complete from `artifacts.find type=profile` (as
   runtimes do) and take `@last`; `--platform` completes from the registered
   `connector_configs` keys.
@@ -2389,60 +2389,60 @@ person using it.
   `schema_version`, `exported_at`, `profiles` (each `id`, `name`, `platform`, `environment`
   (the tag), `settings`, `connector`, `classification`, `secret` or null, `needs_secret`).
   *(Added in the final review:)* `id` is the profile's id where it was exported, an additive
-  field (readers ignore unknown fields, so schema 2 stays); `vault.import` ignores it. Readers
-  ignore unknown fields and refuse other versions (`EXPORT_UNSUPPORTED`, with how to get one
-  this debox reads). Schema 2 is always encrypted; plain JSON at schema 2, a non-export, a
-  file over main's `MAX_IMPORT_BYTES` (10 MiB, refused before it is read) and duplicate names
-  are `EXPORT_INVALID`. Main's old metadata-only export (plain JSON, schema 1) is read without
-  a passphrase: `params` become settings, `environment` the tag, an archived profile is
-  refused (`PROFILE_ARCHIVED`), and *(ruled in the final review)* a profile with
-  `rebind_required: true` (it had a secret) needs it set again, while `false` or no flag
-  has none.
+  field (readers ignore unknown fields, so schema 2 stays); `vault.import` ignores it.
+  Readers ignore unknown fields and refuse other versions (`EXPORT_UNSUPPORTED`, with how to
+  get one this debox reads). Schema 2 is always encrypted; plain JSON at schema 2, a
+  non-export, a file over main's `MAX_IMPORT_BYTES` (10 MiB, refused before it is read) and
+  duplicate names are `EXPORT_INVALID`. Main's old metadata-only export (plain JSON, schema
+  1) is read without a passphrase: `params` become settings, `environment` the tag, an
+  archived profile is refused (`PROFILE_ARCHIVED`), and *(ruled in the final review)* a
+  profile with `rebind_required: true` (it had a secret) needs it set again, while `false`
+  or no flag has none.
 - **`vault.export(passphrase, path=None)`**, S1: the passphrase is a required secret param
-  (asked hidden in a terminal; empty is `INVALID_PARAMS`). *(Ruled in the final review:)*
-  it is marked `confirm`, so a terminal asks for it twice (a typo would seal the export with
-  a passphrase nobody knows), and `path` is declared before it and marked `ask`, so a
-  terminal asks for the file first; the handler's path checks still run after both prompts.
-  With `path` it writes a new file:
-  staged beside it (`0o600`), then `os.replace`; an existing file is `FILE_EXISTS`, a path in
-  a git worktree (a folder with `.git` above it) `PATH_IN_SOURCE_TREE`, a missing folder
-  `FOLDER_NOT_FOUND`, each before any secret is read; a folder that refuses the stage or the
-  move is `EXPORT_NOT_WRITTEN` (RESOURCE, naming the file and the error's type; the stage is
-  removed). Without `path` a top-level call is
-  `EXPORT_PATH_REQUIRED`; a child gets the encrypted bytes as the call's value, which the
-  Dispatcher never records (for backup, Task 35). Active profiles only. A profile whose
-  keyring entry is gone is exported without a secret, `needs_secret: true`, and listed with a
-  `NEEDS_SECRET` warning. Run history keeps `path` and the count.
+  (asked hidden in a terminal; empty is `INVALID_PARAMS`). *(Ruled in the final review:)* it
+  is marked `confirm`, so a terminal asks for it twice (a typo would seal the export with a
+  passphrase nobody knows), and `path` is declared before it and marked `ask`, so a terminal
+  asks for the file first; the handler's path checks still run after both prompts. With
+  `path` it writes a new file: staged beside it (`0o600`), then `os.replace`; an existing
+  file is `FILE_EXISTS`, a path in a git worktree (a folder with `.git` above it)
+  `PATH_IN_SOURCE_TREE`, a missing folder `FOLDER_NOT_FOUND`, each before any secret is
+  read; a folder that refuses the stage or the move is `EXPORT_NOT_WRITTEN` (RESOURCE,
+  naming the file and the error's type; the stage is removed). Without `path` a top-level
+  call is `EXPORT_PATH_REQUIRED`; a child gets the encrypted bytes as the call's value,
+  which the Dispatcher never records (for backup, Task 35). Active profiles only. A profile
+  whose keyring entry is gone is exported without a secret, `needs_secret: true`, and listed
+  with a `NEEDS_SECRET` warning. Run history keeps `path` and the count.
 - **`vault.import(path=None, passphrase=None, on_conflict=None, dry_run=False)`**, S1, plus
   `data` (bytes; internal and secret, so only a module passes it and no run keeps it).
   Exactly one of `path` and `data` (`INVALID_PARAMS` with the hint `--path FILE`); a missing
   file is `FILE_NOT_FOUND`, one that can't be read `IMPORT_NOT_READ` (RESOURCE, naming the
   file and the error's type). `path` is `ask` and asked first. `passphrase` is optional,
   secret and `ask`: a terminal asks for it (Enter for none), and an encrypted file without
-  one is `PASSPHRASE_REQUIRED`. Every entry is
-  checked before any is written, with `vault.add`'s rules (name, tag, settings, classification,
-  the platform's owners and `connector_schema`); `local` is `PLATFORM_REMOVED` (hint `debox
-  storage copy-in`). A refused entry is a warning with its code and fix, listed in `refused`,
-  and the call is PARTIAL; the rest import. A name an active profile has is a conflict:
-  without `on_conflict` the call writes nothing and fails `PROFILE_EXISTS`, listing the names
-  (hint `--on-conflict skip|rename|replace`). `skip` keeps the one here; `rename` takes the
-  first `<name>-N` (N from 2) that no profile here, no entry of the file and no other rename
-  has; `replace` archives the one here and its artifact first (the new artifact takes its
-  name), then adds the new one; if that fails, the old profile and its artifact are active
-  again. *(Ruled in the final review:)* when the incoming entry needs a secret it lacks
+  one is `PASSPHRASE_REQUIRED`. Every entry is checked before any is written, with
+  `vault.add`'s rules (name, tag, settings, classification, the platform's owners and
+  `connector_schema`); `local` is `PLATFORM_REMOVED` (hint `debox storage copy-in`). A
+  refused entry is a warning with its code and fix, listed in `refused`, and the call is
+  PARTIAL; the rest import. A name an active profile has is a conflict: without
+  `on_conflict` the call writes nothing and fails `PROFILE_EXISTS`, listing the names (hint
+  `--on-conflict skip|rename|replace`). `skip` keeps the one here; `rename` takes the first
+  `<name>-N` (N from 2) that no profile here, no entry of the file and no other rename has;
+  `replace` archives the one here and its artifact first (the new artifact takes its name),
+  then adds the new one; if that fails, the old profile and its artifact are active again.
+  *(Ruled in the final review:)* when the incoming entry needs a secret it lacks
   (`needs_secret`) and the profile it replaces has one, that secret is carried over to the
   new profile's id (read before anything changes; a dry run counts on it, and only an entry
   that turns out gone leaves it in `needs_secret`); an entry without a secret on purpose
-  replaces it with none. Then the old profile's entry is deleted. Each entry goes in through `vault.add`'s own path (`VaultHandler.insert`: row,
-  secret, artifact, undone together), so a failed entry is refused and leaves nothing.
-  *(Ruled in the final review:)* an entry that needs a secret (`needs_secret`, no `secret`)
-  is added with `has_secret` and no keyring entry, so `vault.secret` gives
-  `SECRET_UNAVAILABLE` with the edit hint and `vault doctor` lists it until it is set; an
-  entry with a secret stores it, and one with neither has none. `dry_run` reports `added`, `renamed` (`{from, to}`), `replaced`, `skipped`, `refused`
+  replaces it with none. Then the old profile's entry is deleted. Each entry goes in through
+  `vault.add`'s own path (`VaultHandler.insert`: row, secret, artifact, undone together), so
+  a failed entry is refused and leaves nothing. *(Ruled in the final review:)* an entry that
+  needs a secret (`needs_secret`, no `secret`) is added with `has_secret` and no keyring
+  entry, so `vault.secret` gives `SECRET_UNAVAILABLE` with the edit hint and `vault doctor`
+  lists it until it is set; an entry with a secret stores it, and one with neither has none.
+  `dry_run` reports `added`, `renamed` (`{from, to}`), `replaced`, `skipped`, `refused`
   (`{name, code}`), `needs_secret` and `conflicts`, and writes nothing; without
   `on_conflict` its conflicts are a `PROFILE_EXISTS` warning and the call is PARTIAL. The
-  report also says `path`, `schema_version` and `encrypted`; the call's artifacts are the new
-  profiles'.
+  report also says `path`, `schema_version` and `encrypted`; the call's artifacts are the
+  new profiles'.
 - **`vault.doctor`**, S0, reads only and never shows a secret. Findings, each with its fix:
   `SECRET_STORE_UNUSABLE` (the store's new `SecretStore.unusable()`: `KeyringStore` names
   keyring's fail or null backend, `MemorySecrets` is always usable), `SECRET_UNAVAILABLE` (a
