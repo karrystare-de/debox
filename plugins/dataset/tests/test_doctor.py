@@ -183,6 +183,29 @@ def test_doctor_ignores_os_litter_and_refuses_unknown_lake(s):
     assert "Did you mean `sales`?" in e.hint
 
 
+def test_lake_folder_missing_blocks_its_repairs(s, tmp_path):
+    """A lake whose folder was moved away holds no table the doctor can see, but its notes
+    and contracts are not orphans: the doctor says the folder is missing, and repairs
+    nothing of that lake until it is back."""
+    ok(write(s, "sales.orders", orders()))
+    ok(s.dispatch("dataset.annotate", table="sales.orders", note="kept"))
+    lake, away = lake_folder(s), tmp_path / "away"
+    lake.rename(away)
+    res = doctor(s)
+    assert codes(res) == ["CONTRACT_ORPHAN", "LAKE_FOLDER_MISSING"]
+    (w,) = found(res, "LAKE_FOLDER_MISSING")
+    assert w.message == "the folder of lake sales (work/sales) is missing"
+    assert "debox storage show work/sales" in w.hint and "debox storage trash work/sales" in w.hint
+    (orphan,) = found(res, "CONTRACT_ORPHAN")
+    assert "LAKE_FOLDER_MISSING" in orphan.hint and REPAIR not in orphan.hint
+    assert res.report["lakes"][0]["issues"] == 2
+    fixed = doctor(s, repair=True)
+    assert codes(fixed) == codes(res) and fixed.report["repaired"] == []
+    assert stored(s) == [(lake_id(s), "orders", None)]
+    away.rename(lake)
+    assert doctor(s).warnings == () and note_of(s) == "kept"
+
+
 def test_cli_doctor(s, cli):
     ok(write(s, "sales.orders", orders()))
     code, out, _ = cli("dataset", "doctor")

@@ -44,6 +44,8 @@ if TYPE_CHECKING:
 REPAIR = "debox dataset doctor --repair"
 _KNOWN = frozenset({LAKE_TOML, *OS_LITTER})
 _LOCK_LEFT = frozenset({refs.WRITE_LOCK, *OS_LITTER})
+# findings that say a table is gone: while its lake's folder is missing, that is not known
+_FOLDER_BOUND = frozenset({"CONTRACT_ORPHAN", "ENTRY_TRASH_GONE", "ALIAS_ORPHAN"})
 
 
 @dataclass(frozen=True)
@@ -107,6 +109,8 @@ class Doctor(InMain):
         trash = {str(item["trash_id"]) for item in ask("storage.trash_list")["trash"]}
         found += self._catalog(ask, lakes, trash)
         found += self._artifacts(ask, lakes, trash)
+        missing = {lake.lake_id: lake for lake in lakes if not lake.root.is_dir()}
+        found = [_blocked(f, missing) for f in found]
         found = [f for f in found if named is None or f.lakes is None or named in f.lakes]
         return self._outcome(p, checked, tables, opened, found)
 
@@ -389,12 +393,13 @@ def _lake_root(ask: refs.Ask, alias: str) -> tuple[Mapping[str, Any], Path]:
 
 def _folder(lake: _Lake) -> tuple[list[str], list[_Finding]]:
     """The lake's tables (well-named folders that hold a Delta log), and what else is in
-    its folder: STRAY_ENTRY, BAD_TABLE_NAME. A lake whose folder is gone holds nothing."""
+    its folder: STRAY_ENTRY, BAD_TABLE_NAME. A lake whose folder is missing holds nothing:
+    LAKE_FOLDER_MISSING."""
+    mine = frozenset({lake.lake_id})
     if not lake.root.is_dir():
-        return [], []
+        return [], [_Finding(_folder_missing(lake), mine)]
     tables: list[str] = []
     found: list[_Finding] = []
-    mine = frozenset({lake.lake_id})
     for entry in sorted(lake.root.iterdir(), key=lambda entry: entry.name):
         # quoted: a name in the folder is whatever its maker typed (a newline, a space)
         name, where = entry.name, repr(f"{lake.scope}/{entry.name}")
@@ -437,6 +442,19 @@ def _targets(ask: refs.Ask, row: Stored, lake: _Lake) -> list[_Finding]:
         issue = Issue("CONTRACT_TARGET_GONE", exc.message, exc.hint)
         return [_Finding(issue, frozenset({lake.lake_id}))]
     return []
+
+
+def _blocked(f: _Finding, missing: Mapping[str, _Lake]) -> _Finding:
+    """The finding without its repair when it says a table is gone and its lake's folder is
+    missing: moved away, the folder may come back with the table in it."""
+    gone = sorted(missing[i].alias for i in (f.lakes or ()) if i in missing)
+    if f.fix is None or not gone or f.issue.code not in _FOLDER_BOUND:
+        return f
+    hint = (
+        f"The folder of lake {', '.join(gone)} is missing (LAKE_FOLDER_MISSING): put it back "
+        "first. Until then the repair leaves this."
+    )
+    return _Finding(Issue(f.issue.code, f.issue.message, hint), f.lakes, f.what)
 
 
 def _label(row: Stored, lake: _Lake | None) -> str:
@@ -484,6 +502,16 @@ def _stray(where: str, scope: str) -> Issue:
         f"{where} is not a Delta table: a lake holds only tables",
         f"Move it out of the lake's folder by hand (debox storage show {scope} shows where "
         "the folder is): debox never removes what it did not write.",
+    )
+
+
+def _folder_missing(lake: _Lake) -> Issue:
+    return Issue(
+        "LAKE_FOLDER_MISSING",
+        f"the folder of lake {lake.alias} ({lake.scope}) is missing",
+        f"Put it back where it was (debox storage show {lake.scope} shows where), or, if the "
+        f"lake is gone for good, trash it: debox storage trash {lake.scope}. Until then the "
+        "doctor repairs none of its notes, contracts or artifacts.",
     )
 
 
