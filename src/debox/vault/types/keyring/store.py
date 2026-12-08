@@ -8,22 +8,33 @@ from typing import Any
 
 from debox.core.errors import DeboxError, ErrorCategory
 
+# Windows' Credential Manager keeps a secret of at most CRED_MAX_CREDENTIAL_BLOB_SIZE bytes
+# (5 * 512), and keyring writes it as UTF-16: 1280 characters, fewer with wide ones
+WINDOWS_BACKEND = "WinVaultKeyring"
+WINDOWS_MAX_BYTES = 2560
+
 
 class KeyringStore:
-    """Secrets in the OS keyring, through `keyring`."""
+    """Secrets in the OS keyring, through `keyring`.
+
+    Each backend call is a reporting boundary around a driver (AGENTS.md allows a broad
+    `except` there): a backend raises its own errors, not only `KeyringError` (Windows' lets
+    win32's error through), and every one is KEYRING_UNAVAILABLE naming its type, never its
+    text, which may hold the value."""
 
     def get(self, service: str, key: str) -> str | None:
-        backend, errors = _backend()
+        backend, _ = _backend()
         try:
             return backend.get_password(service, key)
-        except errors.KeyringError as exc:
+        except Exception as exc:
             raise _unavailable("read", exc) from None
 
     def set(self, service: str, key: str, value: str) -> None:
-        backend, errors = _backend()
+        backend, _ = _backend()
+        _check_fits(backend, value)
         try:
             backend.set_password(service, key, value)
-        except errors.KeyringError as exc:
+        except Exception as exc:
             raise _unavailable("keep", exc) from None
 
     def delete(self, service: str, key: str) -> None:
@@ -32,7 +43,7 @@ class KeyringStore:
             backend.delete_password(service, key)
         except errors.PasswordDeleteError:
             return  # no entry: nothing to forget
-        except errors.KeyringError as exc:
+        except Exception as exc:
             raise _unavailable("delete", exc) from None
 
     def unusable(self) -> str | None:
@@ -92,6 +103,24 @@ def _backend() -> tuple[Any, ModuleType]:
             f"({type(exc).__name__})",
             _HINT,
         ) from None
+
+
+def _check_fits(backend: Any, value: str) -> None:
+    """SECRET_TOO_LONG for a secret Windows' Credential Manager can't hold, before it is
+    kept: one entry per profile, never split across several."""
+    if type(backend).__name__ != WINDOWS_BACKEND:
+        return
+    size = len(value.encode("utf-16-le"))
+    if size > WINDOWS_MAX_BYTES:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "SECRET_TOO_LONG",
+            f"the secret is {size} bytes as UTF-16, and Windows keeps {WINDOWS_MAX_BYTES} at "
+            "most in one keyring entry",
+            "Windows Credential Manager keeps a secret of up to 1280 characters. Give a "
+            "shorter one; for key material, keep it in a file and name the file in the "
+            "profile's settings.",
+        )
 
 
 def _unavailable(what: str, exc: Exception) -> DeboxError:

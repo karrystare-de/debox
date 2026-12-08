@@ -14,6 +14,7 @@ import pytest
 from tests.unit.vault.vault_helpers import (
     SECRET,
     UNLOADABLE_BACKENDS,
+    ask,
     backend_from_env,
     failed,
     ok,
@@ -22,6 +23,7 @@ from tests.unit.vault.vault_helpers import (
 
 import debox_echo
 from debox import modules
+from debox.contracts import Status
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.session import Session
@@ -112,6 +114,100 @@ def test_a_missing_keyring_says_how_to_install_it(monkeypatch):
         assert refused.value.code == "NOT_INSTALLED"
         assert refused.value.hint == "Run: uv sync --extra main"
         assert SECRET not in str(refused.value)
+
+
+class CredError(Exception):
+    """What Windows' backend lets through (win32ctypes' `pywintypes.error`): an Exception,
+    no KeyringError."""
+
+
+def break_backend(backend, monkeypatch, *methods: str) -> None:
+    """Make the backend's `methods` raise a CredError whose text holds the secret."""
+
+    def fail(*args):
+        raise CredError(1783, "CredWrite", f"failed while handling {SECRET}")
+
+    for method in methods:
+        monkeypatch.setattr(backend, method, fail)
+
+
+def test_any_backend_error_on_add_is_keyring_unavailable_and_leaves_nothing(
+    os_keyring, monkeypatch
+):
+    break_backend(os_keyring, monkeypatch, "set_password")
+    with session(secrets=KeyringStore()) as s:
+        res = s.dispatch("vault.add", name="erp", platform="echo", secret=SECRET)
+        e = failed(res, "KEYRING_UNAVAILABLE")
+        assert "CredError" in e.message and "Unlock" in e.hint
+        assert SECRET not in res.to_json()
+        assert ok(s.dispatch("vault.list"))["profiles"] == []
+        assert ok(s.dispatch("artifacts.find", type="profile", status="all"))["artifacts"] == []
+    assert os_keyring.entries == {}
+
+
+def test_any_backend_error_on_read_is_keyring_unavailable_and_doctor_reports_it(
+    os_keyring, monkeypatch
+):
+    with session(secrets=KeyringStore()) as s:
+        add_profile(s, "erp", "echo", secret=SECRET)
+        break_backend(os_keyring, monkeypatch, "get_password", "delete_password")
+        res = ask(s, "vault.secret", name="erp")
+        e = failed(res, "KEYRING_UNAVAILABLE")
+        assert "CredError" in e.message and SECRET not in res.to_json()
+        res = s.dispatch("vault.doctor")  # reports, never fails
+        assert res.status is Status.SUCCESS, res.errors
+        (finding,) = res.report["findings"]
+        assert (finding["code"], finding["profile"]) == ("KEYRING_UNAVAILABLE", None)
+        assert "CredError" in finding["why"] and finding["fix"]
+        assert SECRET not in res.to_json()
+    for call in (
+        lambda store: store.get("debox/t", "k"),
+        lambda store: store.delete("debox/t", "k"),
+    ):
+        with pytest.raises(DeboxError) as refused:
+            call(KeyringStore())
+        assert refused.value.code == "KEYRING_UNAVAILABLE" and refused.value.hint
+        assert refused.value.__cause__ is None and refused.value.__suppress_context__
+        assert SECRET not in str(refused.value)
+
+
+@pytest.fixture
+def win_keyring(os_keyring):
+    """A memory backend named as Windows' (`WinVaultKeyring`): the length rule goes by the
+    backend's class name, so it is tested on any system. `os_keyring` puts the old one back."""
+
+    class WinVaultKeyring(type(os_keyring)):
+        pass
+
+    backend = WinVaultKeyring()
+    keyring.set_keyring(backend)
+    return backend
+
+
+def test_a_secret_windows_cannot_hold_is_refused_before_it_is_kept(win_keyring):
+    """Credential Manager keeps 2560 bytes of UTF-16 at most: 1280 characters, or fewer when
+    a character takes two code units."""
+    with session(secrets=KeyringStore()) as s:
+        add_profile(s, "fits", "echo", secret="x" * 1280)
+        add_profile(s, "wide", "echo", secret="\U0001f511" * 640)  # 2 code units each
+        for too_long in ("x" * 1281, "\U0001f511" * 641):
+            res = s.dispatch("vault.add", name="erp", platform="echo", secret=too_long)
+            e = failed(res, "SECRET_TOO_LONG")
+            assert "2560" in e.message and "Credential Manager" in e.hint
+            assert too_long not in res.to_json()
+        res = s.dispatch("vault.edit", name="fits", secret="y" * 1281)
+        failed(res, "SECRET_TOO_LONG")
+        assert sorted(p["name"] for p in ok(s.dispatch("vault.list"))["profiles"]) == [
+            "fits",
+            "wide",
+        ]
+    assert sorted(win_keyring.entries.values()) == ["x" * 1280, "\U0001f511" * 640]
+
+
+def test_other_keyrings_keep_a_long_secret(os_keyring):
+    with session(secrets=KeyringStore()) as s:
+        add_profile(s, "pem", "echo", secret="k" * 5000)
+    assert list(os_keyring.entries.values()) == ["k" * 5000]
 
 
 @pytest.mark.parametrize("named", UNLOADABLE_BACKENDS)

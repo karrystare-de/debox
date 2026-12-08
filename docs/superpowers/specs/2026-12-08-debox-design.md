@@ -2300,7 +2300,12 @@ and the end-to-end secret path are Task 17b.
   keyring in `vault/types/keyring/store.py` imports `keyring` lazily. An entry is service
   `debox/<tenant>`, user the profile's id (stable across edits; an archived profile keeps its
   entry, and a re-added name gets a new id, so an old entry never answers for it). A keyring
-  failure is `KEYRING_UNAVAILABLE`, naming the failure's type only. Tests give the store in
+  failure is `KEYRING_UNAVAILABLE`, naming the failure's type only. *(Ruled in the final
+  review:)* that is any exception a backend call raises, not only keyring's own
+  `KeyringError` (Windows' backend lets win32's error through): the store is a reporting
+  boundary around a driver. On Windows' backend (`WinVaultKeyring`, by class name) a secret
+  over 2560 bytes as UTF-16 (Credential Manager's limit, 1280 characters) is refused before
+  it is kept, `SECRET_TOO_LONG`; a secret is never split across entries. Tests give the store in
   `VaultConfig.secret_store` (a Python-only field): `debox.testing.inline_session` uses a
   `MemorySecrets`, and the root `conftest.py` sets `PYTHON_KEYRING_BACKEND` to keyring's fail
   backend, so a missed injection fails loud.

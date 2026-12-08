@@ -81,6 +81,14 @@ profile with a new id, so an old entry never answers for it.
   `KEYRING_UNAVAILABLE`, and `vault doctor` notes the store as unusable in its report. That is
   a finding (`SECRET_STORE_UNUSABLE`, and `debox doctor` exits 5) only once a profile has a
   secret the store should keep, so a machine whose profiles hold no secret stays clean.
+- Windows: the keyring is Credential Manager, which keeps at most 2560 bytes per entry, and
+  the secret is stored as UTF-16: 1280 characters, fewer when some take two code units
+  (emoji). A longer secret is refused with `SECRET_TOO_LONG` before anything is kept; debox
+  never splits a secret across entries. For key material, keep it in a file and name the
+  file in the profile's settings.
+- Any error the keyring raises (a locked keyring, or Credential Manager's own errors) is
+  `KEYRING_UNAVAILABLE`, naming the error's type only, and `vault doctor` reports it as one
+  finding.
 - Tests never touch the real keychain: `debox.testing.inline_session` gives the vault a
   `MemorySecrets`.
 
