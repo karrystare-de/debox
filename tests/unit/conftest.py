@@ -1,4 +1,5 @@
-"""A dummy `echo` module for the CLI and session tests."""
+"""A dummy `echo` module for the CLI and session tests, and `os_keyring`, an in-memory OS
+keyring."""
 
 from __future__ import annotations
 
@@ -143,3 +144,46 @@ def dummy(monkeypatch):
 
     monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, ECHO))
     return ECHO
+
+
+@pytest.fixture
+def os_keyring():
+    """The process's keyring backend, for this test: an in-memory one (never this machine's
+    keychain), set through keyring's own API and put back after. Its `entries` map (service,
+    user) to the secret. `keyring` is imported here only: a light-main test must not find it
+    imported already."""
+    import keyring
+
+    before = keyring.get_keyring()  # the fail backend (root conftest), or one set before
+    backend = _memory_keyring()
+    keyring.set_keyring(backend)
+    try:
+        yield backend
+    finally:
+        keyring.set_keyring(before)
+
+
+def _memory_keyring():
+    import keyring.backend
+    import keyring.errors
+
+    class MemoryKeyring(keyring.backend.KeyringBackend):
+        """An OS keyring stand-in: the real KeyringStore talks to it through `keyring`."""
+
+        priority = 1
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.entries: dict[tuple[str, str], str] = {}
+
+        def get_password(self, service: str, username: str) -> str | None:
+            return self.entries.get((service, username))
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            self.entries[(service, username)] = password
+
+        def delete_password(self, service: str, username: str) -> None:
+            if self.entries.pop((service, username), None) is None:
+                raise keyring.errors.PasswordDeleteError("no such entry")
+
+    return MemoryKeyring()

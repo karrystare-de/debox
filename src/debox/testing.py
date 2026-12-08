@@ -34,6 +34,8 @@ class Secrets(Protocol):
 
     def delete(self, service: str, key: str) -> None: ...
 
+    def unusable(self) -> str | None: ...
+
 
 class MemorySecrets:
     """A vault `SecretStore` in memory: `entries` maps (service, key) to the secret, for a
@@ -53,6 +55,9 @@ class MemorySecrets:
 
     def delete(self, service: str, key: str) -> None:
         self.entries.pop((service, key), None)
+
+    def unusable(self) -> str | None:
+        return None  # memory always keeps
 
 
 def inline_session(

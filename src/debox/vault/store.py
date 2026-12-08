@@ -31,6 +31,11 @@ class SecretStore(Protocol):
         """Forget the entry; no entry is no error."""
         ...
 
+    def unusable(self) -> str | None:
+        """Why the store can keep no secret (for `vault doctor`; never a value), or None when
+        it can."""
+        ...
+
 
 def service_for(tenant: str) -> str:
     """The store service of a tenant's profile secrets: `debox/<tenant>`."""

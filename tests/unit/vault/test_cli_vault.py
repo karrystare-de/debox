@@ -119,16 +119,8 @@ def test_platform_and_profile_names_complete_with_last(secrets, monkeypatch, cap
     for op in ("show", "test"):
         assert complete("--tenant", "acme", "vault", op, "") == ["erp", "warehouse", "@last"]
     ops = complete("vault", "")
-    assert ops == [
-        "add",
-        "archive",
-        "edit",
-        "export",
-        "import",
-        "list",
-        "show",
-        "test",
-    ]  # answers hidden
+    every = ["add", "archive", "doctor", "edit", "export", "import", "list", "show", "test"]
+    assert ops == every  # the planner's and storage's answers are hidden
     code, out, err = run(capsys, "vault", "show", "@last", "--json")
     assert code == 0, err
     assert json.loads(out)["report"]["name"] == "warehouse"

@@ -4,7 +4,8 @@ their secrets in a `SecretStore`, and the answers the planner and storage rely o
 - `add`, `edit`, `show`, `list`, `archive` and `test` are for people. A profile is an artifact
   of type `profile` (`@last`, completion). Connector values are checked by the module that owns
   the platform (`<module>.connector_schema`, child dispatch), never by importing it, and `test`
-  child-dispatches that module's `probe`, which runs in a runtime.
+  child-dispatches that module's `probe`, which runs in a runtime. `export` and `import` are in
+  `exports.py`, `doctor` in `doctor.py`; they share `VaultHandler`.
 - `resolve`, `secret` and `secret_env` are child-only: the planner asks `resolve` and `secret`
   for a runtime call's profile (`planner.profile`), storage asks `secret_env` for a project's
   task. Each applies the environment rule, so a profile of another environment fails when the

@@ -34,6 +34,18 @@ class KeyringStore:
         except errors.KeyringError as exc:
             raise _unavailable("delete", exc) from None
 
+    def unusable(self) -> str | None:
+        """Why the OS keyring can keep no secret: its backend is keyring's fail one (this
+        system has no keyring `keyring` can use) or its null one (set so on purpose)."""
+        keyring, _ = _keyring()  # NOT_INSTALLED first, when it is missing
+        from keyring.backends import fail, null
+
+        backend = keyring.get_keyring()
+        if not isinstance(backend, fail.Keyring | null.Keyring):
+            return None
+        name = f"{type(backend).__module__}.{type(backend).__qualname__}"
+        return f"the OS keyring's backend is {name}, which keeps no secret"
+
 
 def _keyring() -> tuple[ModuleType, ModuleType]:
     try:
