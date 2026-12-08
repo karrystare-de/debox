@@ -1498,9 +1498,12 @@ Test: `plugins/db/tests/` with fake drivers.
     call_timeout_ms=None, number_scale=10)`;
   - `PostgresConfig(itersize=10_000, statement_timeout_ms=None, number_scale=10)`;
   - `SqliteConfig()`;
-  - in `connector_configs`.
+  - in `connector_configs`. Every field has a default (Task 17a: `Dispatcher.register`
+    refuses one without, `CONNECTOR_FIELD_WITHOUT_DEFAULT`); dsn, host, service and user go
+    in the profile's settings, not here.
 - **Operations:**
-  - `db.connector_schema(platform)` (main, hidden, S0);
+  - `db.connector_schema(platform)` (main, hidden, S0): list
+    `debox.runtime.connector_schema_handler("db")` in the handlers;
   - `db.probe(profile)`, `db.list(profile, schema=None, pattern=None)` and
     `db.show(profile, object)` (runtime, S0, reports).
 - **Precedence:** class default < the profile's `connector` < per call (`oracle={}`,

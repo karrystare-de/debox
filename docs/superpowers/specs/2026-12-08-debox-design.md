@@ -2311,6 +2311,11 @@ and the end-to-end secret path are Task 17b.
   planner uses too. An unowned platform is `PROFILE_PLATFORM_UNOWNED`, with the close name and
   the platforms there are. The internal `echo` plugin owns platform `echo`
   (`EchoConnector`), for tests.
+- **Connector fields are tuning knobs, so each has a default.** A profile may leave every
+  connector value out (`from_dict` refuses a missing field without a default); connection
+  details (dsn, host, service, user) go in the profile's settings. `Dispatcher.register`
+  refuses a `ConnectorConfig` field without a default (`CONNECTOR_FIELD_WITHOUT_DEFAULT`,
+  naming the module, platform and fields).
 - **Generic CLI.** A field marked `ask` (`metadata={"ask": True}`) is asked for in a
   terminal when it is optional and left out; Enter leaves it out, and a secret field is typed
   hidden. `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no

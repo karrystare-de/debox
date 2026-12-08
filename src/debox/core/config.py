@@ -108,8 +108,13 @@ def _check_keys(cls: type, keys: Any) -> None:
             )
 
 
+def fields_without_default(cls: type) -> list[str]:
+    """The fields of dataclass `cls` that have no default (or default factory)."""
+    return [f.name for f in dataclasses.fields(cls) if _no_default(f)]
+
+
 def _check_required(cls: type, data: Mapping[str, Any], hints: dict[str, Any]) -> None:
-    missing = [f.name for f in dataclasses.fields(cls) if _no_default(f) and f.name not in data]
+    missing = [name for name in fields_without_default(cls) if name not in data]
     if missing:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,

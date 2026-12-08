@@ -53,7 +53,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from debox.contracts import DispatchResult, Issue, Status
-from debox.core.config import ModuleConfig
+from debox.core.config import ModuleConfig, fields_without_default
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import GLOBAL_FLAG_NAMES, Params, global_flag_clashes, parse, sanitize
@@ -309,6 +309,7 @@ class Dispatcher:
                         f"Only one module may provide the executor; `{holder}` already has it. "
                         f"Remove it from `{spec.name}`.",
                     )
+            _check_connector_defaults(spec)
             cfg = self._configs.get(spec.name)
             if cfg is not None and not isinstance(cfg, spec.config_cls):
                 raise _err(
@@ -1006,3 +1007,20 @@ def _result(
         artifacts=o.artifacts,
         executor_keys=tuple(added),
     )
+
+
+def _check_connector_defaults(spec: ModuleSpec) -> None:
+    """Every connector config field has a default: a profile's `connector` values are tuning
+    knobs it may leave out, and connection details (host, service) go in its settings."""
+    for platform, cls in spec.connector_configs.items():
+        missing = fields_without_default(cls)
+        if missing:
+            raise _err(
+                ErrorCategory.INTERNAL,
+                "CONNECTOR_FIELD_WITHOUT_DEFAULT",
+                f"module {spec.name!r}, platform {platform!r}: {cls.__name__} has no default "
+                "for " + ", ".join(f"`{m}`" for m in missing),
+                "Give each connector field a default: a profile may leave every connector "
+                "value out. Put connection details (host, service, user) in the profile's "
+                "settings instead.",
+            )

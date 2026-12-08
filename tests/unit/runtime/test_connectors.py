@@ -17,7 +17,7 @@ from debox.runtime.connectors import connector_schema_handler, platform_owners
 
 @dataclass(frozen=True, kw_only=True)
 class FakeOracle(ConnectorConfig):
-    service: str = field(metadata={"help": "The service name."})
+    service: str = field(default="ORCL", metadata={"help": "The service name."})
     port: int = field(default=1521, metadata={"help": "The listener's port."})
     tags: tuple[str, ...] = ()
 
@@ -61,7 +61,7 @@ def test_it_lists_the_fields_of_a_platform():
     assert res.report == {
         "platform": "oracle",
         "fields": [
-            {"name": "service", "type": "str", "default": None, "help": "The service name."},
+            {"name": "service", "type": "str", "default": "ORCL", "help": "The service name."},
             {"name": "port", "type": "int", "default": 1521, "help": "The listener's port."},
             {"name": "tags", "type": "tuple[str, ...]", "default": [], "help": ""},
         ],
@@ -79,7 +79,7 @@ def test_good_values_pass_where_the_class_lives():
     [
         ({"service": "ERP", "prot": 1}, "Did you mean `port`?"),
         ({"service": "ERP", "port": "x"}, "type int"),
-        ({}, "service"),
+        ({"tags": "a"}, "tags"),
     ],
 )
 def test_bad_values_are_invalid_config_with_the_cores_hint(values, says):
@@ -113,3 +113,23 @@ def test_an_unowned_platform_names_the_owned_ones():
     with pytest.raises(DeboxError) as e:
         platform_owners([], "oracle", "erp")
     assert e.value.code == "PROFILE_PLATFORM_UNOWNED" and "available" not in e.value.hint
+
+
+@dataclass(frozen=True, kw_only=True)
+class NeedsHost(ConnectorConfig):
+    host: str = field(metadata={"help": "A connection detail: it belongs in settings."})
+    user: str
+    port: int = 1
+
+
+def test_a_connector_field_without_a_default_is_refused_at_register():
+    """A connector config is tuning knobs a profile may leave out; connection details go in
+    the profile's settings. So every field has a default, checked when a module registers."""
+    spec = ModuleSpec("needy", ModuleConfig, (), connector_configs={"needy": NeedsHost})
+    d = Dispatcher(TenantContext("acme", Path("/nowhere"), None, False), {}, NullRunStore())
+    with d, pytest.raises(DeboxError) as e:
+        d.register(spec)
+    assert e.value.code == "CONNECTOR_FIELD_WITHOUT_DEFAULT"
+    assert "`host`, `user`" in e.value.message and "needy" in e.value.message
+    assert "default" in e.value.hint and "settings" in e.value.hint
+    assert [s.name for s in d.modules()] == []  # nothing registered
