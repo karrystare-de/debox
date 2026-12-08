@@ -210,6 +210,35 @@ class Count(FetchHandler):
         yield pa.record_batch({"i": pa.array(range(params.n))})
 
 
+class Classified(Count):
+    """Count to n, from a confidential source."""
+
+    module = "secretive"
+
+    def source_classification(self, params):
+        return "confidential"
+
+
+def test_source_classification_reaches_every_verb_and_the_cursor():
+    """A module's `source_classification` is the level of what its verbs return: on the
+    result of fetch_one and fetch_all, and on a cursor's run (main has it when it closes)."""
+    spec = ModuleSpec("secretive", FetchConfig, Classified.verbs())
+    with inline_session(modules=(spec,)) as s:
+        assert s.dispatch("secretive.fetch_one", n=3).classification == "confidential"
+        whole = s.dispatch("secretive.fetch_all", n=3)
+        assert whole.classification == "confidential"
+        assert run_of(s, whole.run_id)["result"]["classification"] == "confidential"
+        at_once = s.dispatch("secretive.fetch_many", n=2, size=5)  # done in its first batch
+        assert at_once.report["done"] is True and at_once.classification == "confidential"
+        opened = s.dispatch("secretive.fetch_many", n=3, size=2)
+        assert opened.report["done"] is False
+        closed = s.dispatcher.close_cursor(opened.run_id)
+        assert closed.status is Status.SUCCESS and closed.classification == "confidential"
+        assert run_of(s, opened.run_id)["result"]["classification"] == "confidential"
+    with inline_session(modules=(debox_echo.MODULE,)) as s:  # by default a source names none
+        assert s.dispatch("echo.fetch_all", n=2).classification is None
+
+
 def test_fetch_param_clash_refused():
     class Sized(Count):
         source_cls = SizedParams

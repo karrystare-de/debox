@@ -203,6 +203,12 @@ class FetchHandler(Handler):
         """Optional: what the call's report says about the source, asked once it is closed."""
         return {}
 
+    def source_classification(self, params: Params) -> Classification | None:
+        """Optional: the level of the data the source gives (the scope's or the lake's, the
+        profile's), set on what every verb returns (`Outcome.classification`) and on a
+        cursor's run. Asked once the first rows are read. None: the source names none."""
+        return None
+
     @classmethod
     def verbs(cls) -> tuple[type[Handler], type[Handler], type[Handler]]:
         """`<module>.fetch_one`, `fetch_many` and `fetch_all`, built from this source."""
@@ -254,7 +260,11 @@ class _Verb(FetchHandler):
             log.warning("%s in %s: %s", problem.code, self.name, problem.message)
 
     def _outcome(
-        self, table: pa.Table, warnings: list[Issue], status: Status = Status.SUCCESS
+        self,
+        params: Params,
+        table: pa.Table,
+        warnings: list[Issue],
+        status: Status = Status.SUCCESS,
     ) -> Outcome:
         return Outcome(
             status,
@@ -262,6 +272,7 @@ class _Verb(FetchHandler):
             tuple(warnings),
             metrics={"rows": table.num_rows},
             value=table,
+            classification=self.source_classification(params),
         )
 
 
@@ -291,7 +302,7 @@ class FetchOne(_Verb):
             self._abort(reader)
             raise
         problem = reader.close()
-        return self._outcome(table, [problem] if problem else [])
+        return self._outcome(request.params, table, [problem] if problem else [])
 
 
 class FetchMany(_Verb):
@@ -321,7 +332,9 @@ class FetchMany(_Verb):
         except BaseException:
             self._abort(reader)
             raise
-        return Outcome(value=SourceCursor(self, reader, size, first))
+        # the cursor's run keeps the level: main reads it from the call when the cursor closes
+        level = self.source_classification(request.params)
+        return Outcome(value=SourceCursor(self, reader, size, first), classification=level)
 
 
 class FetchAll(_Verb):
@@ -376,14 +389,14 @@ class FetchAll(_Verb):
         problem = reader.close()
         warnings = [problem] if problem else []
         if not more:
-            return self._outcome(table, warnings)
+            return self._outcome(request.params, table, warnings)
         truncated = Issue(
             "TRUNCATED",
             f"{self.name} stopped at max_rows={cap:_}: the source has more rows",
             f"Read it in batches with {self.module}.fetch_many, write it to a lake table "
             "with to=..., or pass a larger max_rows.",
         )
-        return self._outcome(table, [truncated, *warnings], Status.PARTIAL)
+        return self._outcome(request.params, table, [truncated, *warnings], Status.PARTIAL)
 
 
 def _verb(source: type[FetchHandler], verb: type[_Verb]) -> type[Handler]:
