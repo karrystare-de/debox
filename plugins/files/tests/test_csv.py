@@ -11,6 +11,8 @@ import pyarrow as pa
 import pytest
 from plugins.files.tests.files_helpers import error, fetch, never_shown, ok, put
 
+from debox.core.errors import ErrorCategory
+
 
 def codes(res) -> list[str]:
     return [w.code for w in res.warnings]
@@ -215,3 +217,67 @@ def test_csv_reads_through_every_verb(s, verb):
     put(s, "a.csv", "id\n1\n2\n3\n")
     res = ok(fetch(s, "a.csv", verb=verb, **({"size": 2} if verb == "fetch_many" else {})))
     assert res.value.column("id").to_pylist() == ([1] if verb == "fetch_one" else [1, 2])
+
+
+def test_csv_quote_that_never_closes_names_its_row(s):
+    put(s, "q.csv", 'id,note\n1,ok\n\n2,"SECRETQ never closes\n3,x\n4,y\n')
+    res = fetch(s, "q.csv")
+    e = error(res)
+    assert (e.code, e.category) == ("CSV_UNTERMINATED_QUOTE", ErrorCategory.INVALID_INPUT)
+    assert "q.csv, row 3" in e.message  # the header is row 1; a blank line is no row
+    assert "cut short" in e.hint and "csv={'quote':" in e.hint
+    never_shown(s, res, "SECRETQ")
+    # another quote character
+    put(s, "single.csv", "id,n\n1,'SECRETQ\n")
+    e = error(fetch(s, "single.csv", csv={"quote": "'"}))
+    assert e.code == "CSV_UNTERMINATED_QUOTE" and "row 2" in e.message
+    assert ok(fetch(s, "single.csv")).value.column("n").to_pylist() == ["'SECRETQ"]
+
+
+def test_csv_quotes_that_close_read_as_pyarrow_reads_them(s):
+    text = 'id,note\n1,"a ""b"" c"\n2,"two\nlines"\n3,5" pipe\n4,"x"y"\n5,""\n'
+    put(s, "fine.csv", text)
+    notes = ok(fetch(s, "fine.csv")).value.column("note").to_pylist()
+    assert notes == ['a "b" c', "two\nlines", '5" pipe', 'xy"', None]
+    # a skipped line is not parsed: its quote opens nothing
+    put(s, "title.csv", '"Report of SECRETQ\nid\n1\n')
+    assert ok(fetch(s, "title.csv", csv={"skip_rows": 1})).value.num_rows == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "open_"),
+    [
+        ('a,"b""\r\n","c"\r\n', False),
+        ('a,"b"""\n"c', True),
+        ('"x"\r\n"y""z"', False),
+        ('a,b\r\n,"', True),
+        ('a,5"\n"""', True),  # a quote opens, then "" is a quote in the value
+        ('a,5"\n""""', False),
+        ('\ufeff"a\nb"', False),
+        ('\ufeff"a\nb', True),
+    ],
+)
+def test_csv_quote_scan_gives_one_answer_however_the_text_is_cut(text, open_):
+    from debox_files.types.csv.reader import _Quotes
+
+    whole = _Quotes('"', ",", 0)
+    whole.feed(text, final=True)
+    assert whole.open is open_
+    for cut in range(len(text) + 1):
+        for second in range(cut, len(text) + 1):
+            scan = _Quotes('"', ",", 0)
+            for part in (text[:cut], text[cut:second], text[second:]):
+                scan.feed(part, final=False)
+            scan.feed("", final=True)
+            assert scan.open is open_, (cut, second)
+
+
+@pytest.mark.parametrize("text", ['"t\r\n"u\r\nx,"y"\n', '"t\r"u\rx\n', '"t\n"u\nx\r\n'])
+def test_csv_quote_scan_skips_lines_however_they_end(text):
+    from debox_files.types.csv.reader import _Quotes
+
+    for cut in range(len(text) + 1):
+        scan = _Quotes('"', ",", 2)
+        scan.feed(text[:cut], final=False)
+        scan.feed(text[cut:], final=True)
+        assert scan.open is False, cut

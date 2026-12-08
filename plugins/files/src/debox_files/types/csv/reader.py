@@ -14,7 +14,9 @@ a pattern reads (the old DuckDB reader's decisions, without a silent double):
 - `csv={'types': {column: type}}` sets a column's type instead.
 
 Values are trimmed before they are cast. The bytes are decoded strictly first: one that is
-not `encoding` fails with its offset (ENCODING_MISMATCH), never a guess. Rows count from 1
+not `encoding` fails with its offset (ENCODING_MISMATCH), never a guess; and a quote that
+opens a value and never closes (a file cut short) fails with its row (CSV_UNTERMINATED_QUOTE)
+instead of reading the rest of the file into one value. Rows count from 1
 with the header and the skipped rows; blank lines are not rows. Messages name the file, the
 column and the row, never a value.
 """
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -82,11 +85,13 @@ class _File:
 
     def __init__(self, item: Input, options: CsvOptions) -> None:
         self.item, self.options = item, options
-        _check_decoding(item, options.encoding)
+        unclosed = _check_decoding(item, options)
         name = codecs.lookup(options.encoding).name
         # pyarrow reads UTF-8 itself (a BOM included); other encodings through Python's codec
         self.encoding = "utf8" if name in ("utf-8", "utf-8-sig") else options.encoding
         self.count = self._count()
+        if unclosed:
+            raise self._unclosed()
         self.header = self._header() if options.header else None
         self.names, self.renamed = column_names(self.header, self.count)
 
@@ -198,6 +203,39 @@ class _File:
         if text.startswith("Empty CSV file"):
             return _empty(f"{self.item.label} is empty")
         return unreadable("CSV_UNREADABLE", self.item.label, exc)
+
+    def _unclosed(self) -> DeboxError:
+        """CSV_UNTERMINATED_QUOTE naming the row the quote opened on: pyarrow reads the rest
+        of the file into that value, so it is the last row pyarrow reads."""
+        import pyarrow as pa
+
+        rows = 0
+
+        def count(row: Any) -> str:
+            nonlocal rows
+            rows += 1
+            return "skip"
+
+        reader = self._open({f"f{i}": pa.string() for i in range(self.count)}, count)
+        try:
+            while True:
+                try:
+                    rows += reader.read_next_batch().num_rows
+                except StopIteration:
+                    break
+                except pa.ArrowException as exc:
+                    raise unreadable("CSV_UNREADABLE", self.item.label, exc) from None
+        finally:
+            reader.close()
+        return DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "CSV_UNTERMINATED_QUOTE",
+            f"{self.item.label}, row {self.options.skip_rows + rows}: a quoted value opens "
+            "there and never closes",
+            "The file may be cut short: copy it again. If its values are quoted with another "
+            "character, say which: csv={'quote': \"'\"} (a quote inside a quoted value is "
+            "written twice).",
+        )
 
     def _bad_row(self, row: Any) -> DeboxError:
         where = "the header has" if self.options.header else "the first row has"
@@ -451,10 +489,69 @@ def _widest(values: pa.Array, pattern: str, replacement: str) -> int:
     return pc.max(pc.utf8_length(kept)).as_py() or 0
 
 
-def _check_decoding(item: Input, encoding: str) -> None:
-    """Every byte decodes as `encoding` (ENCODING_MISMATCH with the offset of the first that
-    does not), and the file holds more than blanks (CSV_EMPTY)."""
+class _Quotes:
+    """Whether a CSV text ends inside a quoted value, read as pyarrow reads it: a quote opens
+    a value only where the value starts (after a delimiter or a line end), "" inside one is a
+    quote, and the next quote closes it; any other quote is a character. The first `skip`
+    lines are passed over unread, as pyarrow skips them. The text comes in pieces (`feed`);
+    one regex takes each stretch of whole values, so the scan runs at the regex engine's
+    speed, never a Python loop per character."""
+
+    def __init__(self, quote: str, delimiter: str, skip: int) -> None:
+        q, starts = re.escape(quote), f"[{re.escape(delimiter)}\\r\\n]"
+        # plain text, a quoted value that closes, or a quote that opens nothing
+        self._whole = re.compile(
+            f"(?:[^{q}]++|(?<={starts}){q}(?:[^{q}]++|{q}{q})*+{q}|(?<!{starts}){q})*+"
+        )
+        self._rest = re.compile(f"(?:[^{q}]++|{q}{q})*+{q}")  # the rest of an open value
+        self._line = re.compile(r"\r\n?|\n")
+        self.quote, self.skip = quote, skip
+        self.open = False  # inside a quoted value
+        self._before = "\n"  # the character before the text held: the file starts a value
+        self._held = ""  # what the next piece decides: trailing quotes, a CR while skipping
+        self._started = False
+
+    def feed(self, piece: str, final: bool) -> None:
+        if piece and not self._started:
+            piece, self._started = piece.removeprefix("\ufeff"), True  # pyarrow drops a BOM
+        text, self._held = self._held + piece, ""
+        pos = 0
+        while self.skip and pos < len(text):
+            line = self._line.search(text, pos)
+            if line is None:
+                return
+            if line.group() == "\r" and line.end() == len(text) and not final:
+                self._held = "\r"  # a CR LF may be cut between the pieces
+                return
+            self.skip, pos = self.skip - 1, line.end()
+        if self.skip:
+            return
+        self._scan(self._before + text[pos:], final)
+
+    def _scan(self, text: str, final: bool) -> None:
+        # a quote at the end may be the first of "" or close a value: the next piece says
+        end = len(text) if final else max(len(text.rstrip(self.quote)), 1)
+        pos = 1
+        while pos < end:
+            if self.open:
+                closed = self._rest.match(text, pos, end)
+                if closed is None:
+                    break
+                self.open, pos = False, closed.end()
+            else:
+                pos = self._whole.match(text, pos, end).end()  # type: ignore[union-attr]
+                if pos < end:  # stopped at a quote whose value does not close here
+                    self.open, pos = True, pos + 1
+        self._before, self._held = text[end - 1], text[end:]
+
+
+def _check_decoding(item: Input, options: CsvOptions) -> bool:
+    """Every byte decodes as the encoding (ENCODING_MISMATCH with the offset of the first that
+    does not), and the file holds more than blanks (CSV_EMPTY). Returns whether the text
+    ends inside a quoted value."""
+    encoding = options.encoding
     decoder = codecs.getincrementaldecoder(encoding)()
+    quotes = _Quotes(options.quote, options.delimiter, options.skip_rows)
     offset, text = 0, False
     try:
         with item.path.open("rb") as file:
@@ -466,6 +563,7 @@ def _check_decoding(item: Input, encoding: str) -> None:
                 except UnicodeDecodeError as exc:
                     raise _mismatch(item, encoding, offset - pending + exc.start) from None
                 text = text or bool(decoded.strip(BLANK))
+                quotes.feed(decoded, final=not chunk)
                 if not chunk:
                     break
                 offset += len(chunk)
@@ -473,6 +571,7 @@ def _check_decoding(item: Input, encoding: str) -> None:
         raise unreadable("CSV_UNREADABLE", item.label, exc) from None
     if not text:
         raise _empty(f"{item.label} is empty")
+    return quotes.open
 
 
 def _mismatch(item: Input, encoding: str, offset: int) -> DeboxError:
