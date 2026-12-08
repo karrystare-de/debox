@@ -61,21 +61,32 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **Notes and contracts.** `annotate` and `contract` keep a note and quality rules with a
   table, in main's dataset catalog (`catalog.py`, keyed by the lake's scope id and the
   table's folder, so an alias change keeps them; `drop` hides them, `restore` brings them
-  back). Every write checks the contract in its runtime, on the table as the write would
-  leave it, before it commits: `CONTRACT_FAILED` writes nothing and keeps the verdicts in
-  the report; a warn rule gives `CONTRACT_WARNING`. Such a write holds the table's
-  `_debox_write.lock` (`TABLE_BUSY` after a minute) and reads a `RecordBatchReader` value
-  once, into Parquet in the call's temp folder. `check` with no rules checks the contract:
+  back). `contract` looks up each relationship rule's other table when it is set (a
+  missing one is `TABLE_NOT_FOUND` with the close name). Every write checks the contract
+  in its runtime, on the table as the write would leave it, before it commits:
+  `CONTRACT_FAILED` writes nothing and keeps the verdicts in the report (a
+  `fetch_all(to=)`'s too, under `written`); a warn rule gives `CONTRACT_WARNING`; a rule
+  that cannot run says it is the contract's (`INVALID_RULES`, "rule ... of TABLE's
+  contract"). Such a write refuses other columns before it reads a row
+  (`SCHEMA_MISMATCH`), holds the table's `_debox_write.lock` (`TABLE_BUSY` after a
+  minute), reads a `RecordBatchReader` value once, into Parquet in the call's temp folder,
+  and confirms the table is still there before it commits (`TABLE_GONE`: dropped
+  meanwhile). `drop` takes the same lock first (`TABLE_BUSY` after a few seconds). A
+  damaged contract is `CONTRACT_UNREADABLE`: writes and `check` are refused until it is
+  set again or cleared, and `show` reports `contract: {"unreadable": true}`. `check` with
+  no rules checks the contract:
   `debox dataset contract sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'`.
 - **The doctor.** `doctor` (`doctor.py`) runs in main and opens no table, so `debox doctor`
-  stays offline: a lake's folder (`STRAY_ENTRY`, `BAD_TABLE_NAME`, `LAKE_FOLDER_MISSING`),
-  the catalog (`CONTRACT_ORPHAN`, `ENTRY_TRASH_GONE`, `CONTRACT_TARGET_GONE`,
-  `CONTRACT_UNREADABLE`) and the `lake_table` artifacts (`ARTIFACT_TRASH_GONE`,
-  `ALIAS_ORPHAN`, `ALIAS_ORPHAN_AMBIGUOUS`). A table's
+  stays offline: a lake's folder (`STRAY_ENTRY`, `BAD_TABLE_NAME`, `LAKE_FOLDER_MISSING`,
+  `LAKE_UNREADABLE`), the catalog (`CONTRACT_ORPHAN`, `ENTRY_TRASH_GONE`,
+  `CONTRACT_TARGET_GONE`, `CONTRACT_UNREADABLE`) and the `lake_table` artifacts
+  (`ARTIFACT_TRASH_GONE`, `ALIAS_ORPHAN`, `ALIAS_ORPHAN_AMBIGUOUS`). A table's
   artifact is tagged `lake-<scope id>` when it is registered, so an alias change still
   says which lake it is of. `--repair` fixes the catalog and the artifacts, never a folder
-  or a contract. `--deep` child-dispatches the hidden `inspect_tables` per lake, which opens
-  each table with deltalake in a runtime (`BAD_TABLE`, the error's type only); a runtime
+  or a contract, and nothing of a lake whose folder is missing or unreadable, or that is in
+  the trash (its scope artifact is archived; the hint names the trash item to restore).
+  `--deep` child-dispatches the hidden `inspect_tables` per lake, which opens each table
+  with deltalake in a runtime (`BAD_TABLE`, the error's type only); a runtime
   that cannot start is `INSPECT_SKIPPED` for the lakes left, any other failure that lake's
   `INSPECT_FAILED`. `debox dataset doctor --lake sales --deep`.
 <!-- notes: end -->

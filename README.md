@@ -711,14 +711,26 @@ contract. A table with a
 contract takes one write at a time: another write waits for the first, up to a minute, then
 gives `TABLE_BUSY`. A write to a table with no contract works as before.
 
+A `fetch-all --to` that the contract refuses keeps the write's report, verdicts too, under
+`written`. Data with other columns is refused before a row is read (`SCHEMA_MISMATCH`). A
+rule that cannot run on the table, such as one naming a column it does not have, is
+`INVALID_RULES` naming the contract's rule ("rule 1:not_null of sales.orders's contract:
+..."), with the engine's close names. `drop` waits a few seconds for a running write, then
+gives `TABLE_BUSY`; a write that finds its table dropped right before it commits writes
+nothing (`TABLE_GONE`). A contract the catalog cannot read, damaged, is
+`CONTRACT_UNREADABLE`: every write and `check` of the contract are refused until you set it
+again or `--clear` it, and `show` reports `"contract": {"unreadable": true}`.
+
 Notes and contracts are kept in main's dataset catalog, by the lake's id and the table's
 folder name, so they survive `storage mark SCOPE --alias NAME`, except a `relationship`
 rule's `to`: it names its other table by alias, so after that lake's alias changes, every
 write to the table is refused (`LAKE_NOT_FOUND`, naming the rule) until you update the
-contract to name the table as it is now. `show` prints them, `drop`
-hides them with the table, and `restore` brings them back. A contract replaces the last one,
-and `--clear` removes it; an empty note clears the note. A write is checked in its runtime
-with the rules main read; a relationship rule's other table is read at its current version.
+contract to name the table as it is now. `contract` looks the other table up when you set
+it: one that is not there is `TABLE_NOT_FOUND` (or `LAKE_NOT_FOUND`), with the close name.
+`show` prints them, `drop` hides them with the table, and `restore` brings them back. A
+contract replaces the last one, and `--clear` removes it; an empty note clears the note. A
+write is checked in its runtime with the rules main read; a relationship rule's other table
+is read at its current version.
 
 ```sh
 uv run debox dataset annotate sales.orders "The web shop's orders, one row per order."
@@ -790,8 +802,14 @@ changes a folder or a contract: their findings say what to do by hand.
   `Thumbs.db`, `desktop.ini`) and a table's `_debox_write.lock` are known; `lake.toml` itself
   is `storage.doctor`'s. `LAKE_FOLDER_MISSING`: the lake's folder is gone (put it back, or
   `storage trash` the lake); until it is back, `--repair` changes nothing of that lake.
+  `LAKE_UNREADABLE`: debox cannot list the lake's folder or look into it (the error's type
+  only; check its permissions); the doctor goes on with the other lakes, and `--repair`
+  changes nothing of that lake until it can read it.
+- **A lake in the trash** (`storage trash`) can come back with its tables, so `--repair`
+  changes nothing of it: its findings name the trash item to restore (`debox storage
+  restore ID`). Once the trash is emptied, the lake is gone and `--repair` does its work.
 - **Notes and contracts.** `CONTRACT_ORPHAN`: a note or contract whose table, or whole lake,
-  is gone (`--repair` removes it; restore a trashed lake first if you want them back).
+  is gone (`--repair` removes it; while the lake is in the trash it is kept).
   `ENTRY_TRASH_GONE`: a dropped table's note or contract whose trash item is gone
   (`--repair` removes it; a new table of the name never gets it, and a table that was
   restored gets its note and contract set again with `dataset annotate` and `dataset
@@ -802,8 +820,8 @@ changes a folder or a contract: their findings say what to do by hand.
 - **`lake_table` artifacts.** `ARTIFACT_TRASH_GONE`: a dropped table's archived artifact
   whose trash item is gone (`--repair` removes it). `ALIAS_ORPHAN`: an artifact still named
   after a lake's old alias (`--repair` renames it `NEWALIAS.table`, or archives it when that
-  name has an artifact already or no lake holds its table; if its lake is in the trash,
-  restore the lake first). `ALIAS_ORPHAN_AMBIGUOUS`: an
+  name has an artifact already or no lake holds its table; while its lake is in the trash
+  it is kept). `ALIAS_ORPHAN_AMBIGUOUS`: an
   older artifact with no lake tag, whose table two lakes hold: never repaired; archive it
   (`debox artifacts set_status ID archived`) and the table's next write registers it.
   `DOCTOR_LIST_CUT`: only the newest 10000 artifacts of a status were checked. Debox tags a
