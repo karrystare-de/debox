@@ -14,7 +14,7 @@ from typing import Any
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import Handler, HandlerContext, Outcome, Request
+from debox.dispatch import Handler, HandlerContext, Outcome, Request
 from debox_dataset import refs
 from debox_dataset.params import DropParams, RestoreParams, TablesParams
 

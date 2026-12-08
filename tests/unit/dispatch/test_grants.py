@@ -24,8 +24,8 @@ from debox.contracts import (
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.tenant import TenantContext
+from debox.dispatch import Grants, TicketRun, apply_result, call_of
 from debox.runs.catalog import RunCatalog
-from debox.runtime import Grants, TicketRun, apply_result, call_of
 from debox.storage.handlers import PathParams, WriteFileParams
 from debox.testing import inline_session
 

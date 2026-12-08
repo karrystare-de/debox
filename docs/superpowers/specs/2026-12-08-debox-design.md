@@ -400,7 +400,7 @@ toolkit/                the instant toolkit, a separate project (`debox-kit`)
 
 ## Core packages and contracts
 
-The core packages are `debox.core`, `debox.runtime` and `debox.contracts`. They are the only
+The core packages are `debox.core`, `debox.dispatch` and `debox.contracts`. They are the only
 debox code a module or plugin may import.
 
 ### `debox.core`
@@ -489,7 +489,7 @@ debox code a module or plugin may import.
 
 - **Every call goes through a handler and the Dispatcher** (CLI, notebooks, scripts,
   sessions). Only unit tests may drive a handler or internals directly.
-- **Lifecycle.** `Handler` (in `debox.runtime`) keeps the lifecycle `on_init` / `on_handle` /
+- **Lifecycle.** `Handler` (in `debox.dispatch`) keeps the lifecycle `on_init` / `on_handle` /
   `on_shutdown` and the tracked state machine. `on_shutdown` must tolerate a partial init.
   Nobody calls the hooks but the Dispatcher.
 - **What a handler declares:** a stable `<module>.<operation>` name, `params_cls`,
@@ -558,7 +558,7 @@ No module may be named `session` (`MODULE_NAME_RESERVED`).
 `plugins/*/src/` with `ast`, and fails the build in these cases:
 - **A cross-module import:** a module or plugin (any top-level package except `core`,
   `runtime`, `contracts`, `cli` and `api`) imports debox code other than itself, `debox.core.*`,
-  `debox.runtime` or `debox.contracts`. Another module is reached through child dispatch
+  `debox.dispatch` or `debox.contracts`. Another module is reached through child dispatch
   (`context.dispatch`), never by import.
 - **A driver outside its engine:** a driver package (`oracledb`, `psycopg`, `paramiko`,
   `exchangelib`, `keyring`, `deltalake`, `duckdb`) imported outside `<module>/types/<engine>/`
@@ -1124,7 +1124,7 @@ and is not redacted.
 `python -m debox.worker` is part of the main package, so every runtime has it.
 - **Start.** `storage.env_spawn` starts it with a clean environment: the `ENV_ALLOW` system
   variables, `TEMP`/`TMP`/`TMPDIR` set to the ticket's temp scope, and no `DEBOX_*`.
-- **The channel** (`debox.runtime.channel`). Main and the worker exchange length-prefixed
+- **The channel** (`debox.dispatch.channel`). Main and the worker exchange length-prefixed
   frames on the worker's stdin and stdout: `DBX`, one kind byte (`T` ticket, `Q` request, `B`
   batch, `R` result), the payload's length (4 bytes, big-endian, at most 64 MiB), then the
   contract's JSON. A larger payload is refused both ways, when it is written and when it is
@@ -1132,7 +1132,7 @@ and is not redacted.
   limit goes back as a failed result carrying `FRAME_TOO_LARGE`, without its report, value
   and child runs, and with its effects unless even they are over the limit (the error then
   says they were dropped). Bytes that are not a frame are `CHANNEL_CORRUPT`. Values never
-  travel in frames: they are Arrow IPC files in the temp scope (`debox.runtime.values`). Main's
+  travel in frames: they are Arrow IPC files in the temp scope (`debox.dispatch.values`). Main's
   end is `WorkerChannel(process)`: `send_ticket`, `request` and `receive`.
 - **Keeping the protocol channel clean.** First, it takes its own copies of stdin and stdout
   for the channel. Then it points file descriptor 0 at the null device, and descriptor 1 (and
@@ -1528,7 +1528,7 @@ Running a call in a worker; cursors are 15c.
   whole. A value main cannot read back (outside the temp scope, not Arrow)
   fails the call on top of what was applied, whose effects and files stay in the report. A
   call that opened a cursor was refused (`CURSOR_NOT_READY`) until 15c built cursors.
-- **Shared with the inline executor** (`debox.runtime.calls`): the plan and ticket, the
+- **Shared with the inline executor** (`debox.dispatch.calls`): the plan and ticket, the
   NOT_JSON check, and `TempScopes`, which holds a call's temp scope for the call and for the
   value read from it (a holds count, a finalizer on the value, a queue for values released
   inside a call drained at the next step, TEMP_NOT_REMOVED when it stays). Every read of a
@@ -1812,7 +1812,7 @@ Maintenance operations, list size, recent runs, completion.
 
 `explain`, `doctor`, the POSIX check and the end-to-end test.
 
-- **explain plans as the executor does.** `explain_plan` (`debox.runtime.calls`) finds the
+- **explain plans as the executor does.** `explain_plan` (`debox.dispatch.calls`) finds the
   handler (`UNKNOWN_OPERATION` with a close name), parses the params as a top-level call
   would (its own `INVALID_PARAMS`, never a value), and runs `Planner.for_explain` as the
   plugin. Only the executor's module may call it (`NOT_EXECUTOR`, like `dispatch_for`):
@@ -2072,7 +2072,7 @@ cur.close()
   the module's `fetch_size`, 10,000 *(call)*). Each later call on the cursor returns the next
   `size` rows, until it is empty.
 - **One implementation per module *(call)*.** A module writes one method, `batches(params,
-  context)`, that yields `pyarrow.RecordBatch`es. A shared base in `debox.runtime`
+  context)`, that yields `pyarrow.RecordBatch`es. A shared base in `debox.dispatch`
   (`FetchHandler`) builds the three operations from it. No module writes its own cursor.
 - **The cursor lives in the runtime's worker,** which stays open while the cursor does (see
   "Cursors (`fetch_many`)").
@@ -2084,7 +2084,7 @@ cur.close()
 
 Every file a processor reads or writes is named the same way: the storage scope, the folder
 inside it, and the file name *(owner: "path, file name and such")*. Two shared params classes
-in `debox.runtime` hold them *(call on the names)*.
+in `debox.dispatch` hold them *(call on the names)*.
 
 #### Reading a file (`FileSource`)
 
@@ -2157,7 +2157,7 @@ in `debox.runtime` hold them *(call on the names)*.
 
 #### Format options *(call)*
 
-Each format has a frozen options class in `debox.runtime`, passed per call the way db takes
+Each format has a frozen options class in `debox.dispatch`, passed per call the way db takes
 `oracle={...}`. At least:
 - `csv`: `delimiter=","`, `quote='"'`, `header=True`, `encoding="utf-8"`, `skip_rows=0`,
   `null_values=("",)`;
@@ -2220,7 +2220,7 @@ also be called on its own.
 
 ### Shared params and planning (no copies) *(call)*
 
-`debox.runtime` holds the bases every module extends:
+`debox.dispatch` holds the bases every module extends:
 - **A module's source params** name what to read: a profile and a query, an endpoint, a remote
   file, a scope and a path. `FetchHandler` adds the verb's own params:
   - `fetch_many`: `size`;
@@ -2360,11 +2360,11 @@ and the end-to-end secret path are Task 17b.
   sets the artifact's status to `archived`; a classification change is passed to the
   artifact. Either failing is a warning, never a lost change.
 - **Connector values: one core operation.** A module that lists `connector_configs` adds
-  `debox.runtime.connector_schema_handler(<module>)` to its handlers and gets
+  `debox.dispatch.connector_schema_handler(<module>)` to its handlers and gets
   `<module>.connector_schema(platform, values=None)` (S0, hidden): `{platform, fields: [{name,
   type, default, help}]}`, or with `values` the class's own `from_dict` check
   (`INVALID_CONFIG` with the close name). `vault.add` and `vault.edit` child-dispatch it to
-  every owner of the platform, found by `debox.runtime.platform_owners`, the one lookup the
+  every owner of the platform, found by `debox.dispatch.platform_owners`, the one lookup the
   planner uses too. An unowned platform is `PROFILE_PLATFORM_UNOWNED`, with the close name and
   the platforms there are. The internal `echo` plugin owns platform `echo`
   (`EchoConnector`), for tests.
@@ -2811,7 +2811,7 @@ explain in `inline_session`.
   dataset fetch-all ... --to alias.table`. The CLI never has a value, so it refuses such an
   operation itself (`OperationInfo.value_required`, the same error) before it prompts for a
   missing param or opens a session.
-- **Explain in tests.** The explain handler and its report live in `debox.runtime.explain`;
+- **Explain in tests.** The explain handler and its report live in `debox.dispatch.explain`;
   the runtimes module's `runtimes.explain` adds the runtime part, and `inline_session`'s
   stand-in executor module has an `explain` of its own without it.
 

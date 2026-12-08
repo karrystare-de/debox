@@ -42,8 +42,8 @@ from typing import Any, Literal
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.shell import word
-from debox.runtime import HandlerContext
-from debox.runtime.planner import debox_version
+from debox.dispatch import HandlerContext
+from debox.dispatch.planner import debox_version
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.common import (
     check_name,

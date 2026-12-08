@@ -5,7 +5,7 @@ One call, in order:
 
 1. a temp scope for the call (`storage.temp_create`): the worker works in it, and main
    reads the call's value from it;
-2. the plan (`debox.runtime.calls.plan_call`): features, questions answered in main,
+2. the plan (`debox.dispatch.calls.plan_call`): features, questions answered in main,
    children, deferred writes;
 3. the runtime, made ready and held (`ensure_runtime`): its use lock is released when the
    call ends, in a `finally`, never by a finalizer;
@@ -91,7 +91,7 @@ from typing import Any, cast
 
 from debox.contracts import BatchRequest, Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import (
+from debox.dispatch import (
     HISTORY_TEXT_MAX,
     HandlerContext,
     Outcome,
@@ -99,13 +99,13 @@ from debox.runtime import (
     apply_result,
     debugging,
 )
-from debox.runtime import channel as worker_channel
-from debox.runtime.calls import Temp, TempScopes, logged, plan_call, ticket_for, with_issue
-from debox.runtime.channel import check_hint
-from debox.runtime.dispatcher import unexpected
-from debox.runtime.executor import cursor_not_found
-from debox.runtime.fetch import opens_cursor
-from debox.runtime.ticketrun import fail_result
+from debox.dispatch import channel as worker_channel
+from debox.dispatch.calls import Temp, TempScopes, logged, plan_call, ticket_for, with_issue
+from debox.dispatch.channel import check_hint
+from debox.dispatch.dispatcher import unexpected
+from debox.dispatch.executor import cursor_not_found
+from debox.dispatch.fetch import opens_cursor
+from debox.dispatch.ticketrun import fail_result
 from debox.runtimes import process
 from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.ensure import Ready, ensure_runtime

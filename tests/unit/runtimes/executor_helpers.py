@@ -33,10 +33,10 @@ from debox.contracts import (
     Ticket,
 )
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.dispatch import Dispatcher, Handler, Outcome, Request
+from debox.dispatch.channel import read_frame, write_frame
+from debox.dispatch.values import write_value
 from debox.runs import MODULE as RUNS
-from debox.runtime import Dispatcher, Handler, Outcome, Request
-from debox.runtime.channel import read_frame, write_frame
-from debox.runtime.values import write_value
 from debox.runtimes import MODULE as RUNTIMES
 from debox.storage import handlers as real
 from debox.storage import procs, projects, scopes

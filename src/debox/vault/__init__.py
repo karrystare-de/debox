@@ -7,7 +7,7 @@ handler starts in main."""
 
 from __future__ import annotations
 
-from debox.runtime import ModuleSpec
+from debox.dispatch import ModuleSpec
 from debox.vault.configs import VaultConfig
 from debox.vault.doctor import HANDLERS as DOCTOR
 from debox.vault.exports import HANDLERS as EXPORTS

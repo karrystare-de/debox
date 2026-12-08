@@ -12,10 +12,10 @@ from tests.unit.worker.worker_helpers import TIMEOUT_S, errors_of, make_ticket
 from debox.artifacts.handlers import RegisterParams  # a test builds the plan's grant
 from debox.contracts import BatchMessage, BatchRequest, DeferredGrant, RuntimeResult
 from debox.core.ids import new_id
-from debox.runtime import channel as channel_module
-from debox.runtime.channel import write_frame
-from debox.runtime.planner import call_of
-from debox.runtime.values import read_value
+from debox.dispatch import channel as channel_module
+from debox.dispatch.channel import write_frame
+from debox.dispatch.planner import call_of
+from debox.dispatch.values import read_value
 from debox.worker import __main__ as worker_main
 
 

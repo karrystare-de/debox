@@ -31,7 +31,7 @@ from tests.unit.runtimes.runtimes_helpers import (  # noqa: F401 (pytest fixture
 
 from debox.api import Cursor, OperationError
 from debox.contracts import Status
-from debox.runtime import channel as channel_module
+from debox.dispatch import channel as channel_module
 from debox.runtimes import process as process_module
 from debox.runtimes.configs import RuntimesConfig
 from debox.storage import procs, scopes

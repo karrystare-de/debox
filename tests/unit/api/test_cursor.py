@@ -16,7 +16,7 @@ from debox.api import Cursor, OperationError
 from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime import FetchConfig, FetchHandler, Handler, ModuleSpec, Outcome, Request
+from debox.dispatch import FetchConfig, FetchHandler, Handler, ModuleSpec, Outcome, Request
 from debox.testing import inline_session
 
 NOTES: list[str] = []  # the effects applied in main

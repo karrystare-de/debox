@@ -14,7 +14,7 @@ from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.params import Params
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
+from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.storage import MODULE
 from debox.tenants import service
 

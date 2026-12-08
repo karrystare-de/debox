@@ -33,12 +33,12 @@ from typing import Any
 from debox.contracts import Issue, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import parse
-from debox.runtime.dispatcher import in_call
-from debox.runtime.executor import RuntimeCall
-from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
-from debox.runtime.planner import Plan, Planner, ticket_params
-from debox.runtime.values import read_value, value_path, write_value_in
-from debox.runtime.wire import fields_to_json
+from debox.dispatch.dispatcher import in_call
+from debox.dispatch.executor import RuntimeCall
+from debox.dispatch.handler import Handler, HandlerContext, Outcome, Request
+from debox.dispatch.planner import Plan, Planner, ticket_params
+from debox.dispatch.values import read_value, value_path, write_value_in
+from debox.dispatch.wire import fields_to_json
 
 log = logging.getLogger("debox.calls")
 

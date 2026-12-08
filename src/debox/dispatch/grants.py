@@ -28,8 +28,8 @@ from typing import Any, Literal
 from debox.contracts import Answer, Call, DeferredGrant, DispatchResult, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.paths import same_name_key
-from debox.runtime.handler import Planned
-from debox.runtime.wire import FOLDER_WRITE, to_json, under
+from debox.dispatch.handler import Planned
+from debox.dispatch.wire import FOLDER_WRITE, to_json, under
 
 GrantKind = Literal["child", "answer", "deferred"]
 _LOOSE = ("path", "from_file", "staged")  # the params a folder grant checks itself

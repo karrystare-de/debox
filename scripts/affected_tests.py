@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-CORE = {"core", "runtime", "contracts"}
+CORE = {"core", "dispatch", "contracts"}
 BASE = "main"
 ALL = "tests/unit"
 E2E = "tests/e2e"

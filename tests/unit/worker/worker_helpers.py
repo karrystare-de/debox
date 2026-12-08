@@ -12,8 +12,8 @@ from pathlib import Path
 
 from debox.contracts import RuntimeResult, Ticket
 from debox.core.ids import new_id
-from debox.runtime.channel import WorkerChannel
-from debox.runtime.planner import debox_version
+from debox.dispatch.channel import WorkerChannel
+from debox.dispatch.planner import debox_version
 
 SECRET = "TICKET-SECRET-9c4e"
 TIMEOUT_S = 120  # a hung worker is killed, so the test fails instead of hanging

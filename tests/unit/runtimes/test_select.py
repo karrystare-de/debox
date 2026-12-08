@@ -27,7 +27,7 @@ from tests.unit.runtimes.test_locks import kill, start_holder
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.runtime.planner import debox_version
+from debox.dispatch.planner import debox_version
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.configs import RuntimesConfig

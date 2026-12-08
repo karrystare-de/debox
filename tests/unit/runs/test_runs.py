@@ -17,8 +17,8 @@ from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
+from debox.dispatch import BufferedRunStore, Dispatcher, Handler, ModuleSpec, Outcome, Request
 from debox.runs.catalog import RunCatalog, RunHistory, iso, pid_alive
-from debox.runtime import BufferedRunStore, Dispatcher, Handler, ModuleSpec, Outcome, Request
 
 MARKER = "SECRET-MARKER-7Q"
 

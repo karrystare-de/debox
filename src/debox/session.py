@@ -19,7 +19,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import describe
 from debox.core.tenant import TenantContext, check_name, debox_home, resolve_tenant, tenant_statuses
-from debox.runtime import (
+from debox.dispatch import (
     Dispatcher,
     ModuleSpec,
     NullRunStore,

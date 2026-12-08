@@ -28,8 +28,8 @@ from debox.core.params import Params
 from debox.core.tenant import TenantContext
 
 if TYPE_CHECKING:
-    from debox.runtime.dispatcher import Dispatcher
-    from debox.runtime.planner import Planner
+    from debox.dispatch.dispatcher import Dispatcher
+    from debox.dispatch.planner import Planner
 
 HandlerError = DeboxError
 SafetyTier = Literal["S0", "S1", "S2"]

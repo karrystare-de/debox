@@ -18,8 +18,8 @@ from debox import modules as registry
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import check_name, debox_home, resolve_tenant, tenant_statuses
-from debox.runtime import HandlerContext, InlineExecutor, ModuleSpec
-from debox.runtime.explain import Explain
+from debox.dispatch import HandlerContext, InlineExecutor, ModuleSpec
+from debox.dispatch.explain import Explain
 from debox.session import Session
 
 EXECUTOR_MODULE = "runtimes"

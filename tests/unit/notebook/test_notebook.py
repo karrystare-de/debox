@@ -10,8 +10,8 @@ import pytest
 from debox.contracts import Status
 from debox.core import jupyter
 from debox.core.tenant import TenantContext, debox_home, resolve_tenant
+from debox.dispatch import Dispatcher, NullRunStore
 from debox.notebook import MODULE, handlers
-from debox.runtime import Dispatcher, NullRunStore
 from debox.storage import MODULE as STORAGE
 from debox.tenants import service
 

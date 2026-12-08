@@ -33,12 +33,12 @@ from debox.core.classification import LEVELS, strictest
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
+from debox.dispatch.handler import Handler, HandlerContext, Outcome, Request
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from debox.runtime.planner import Planner
+    from debox.dispatch.planner import Planner
 
 log = logging.getLogger("debox.fetch")
 
@@ -283,7 +283,7 @@ class _Verb(FetchHandler):
                 ErrorCategory.INTERNAL,
                 "NOT_A_FETCH_CONFIG",
                 f"module {self.module!r} has a {type(config).__name__}, not a FetchConfig",
-                f"Make the config class of `{self.module}` extend debox.runtime.FetchConfig.",
+                f"Make the config class of `{self.module}` extend debox.dispatch.FetchConfig.",
             )
         return config
 

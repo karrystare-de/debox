@@ -1,7 +1,7 @@
 """Runtimes module: the environments runtime operations run in, made through storage, and
 the executor that runs every runtime call in one of them (`RuntimeExecutor`)."""
 
-from debox.runtime import ModuleSpec
+from debox.dispatch import ModuleSpec
 from debox.runtimes.configs import RuntimesConfig
 from debox.runtimes.doctor import HANDLERS as DOCTOR
 from debox.runtimes.executor import RuntimeExecutor

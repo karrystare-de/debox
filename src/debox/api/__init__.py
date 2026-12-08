@@ -13,7 +13,7 @@ from debox.api.errors import OperationError, checked
 from debox.api.rows import Item, Rows, shape_of
 from debox.contracts import DispatchResult
 from debox.core.params import describe
-from debox.runtime import ModuleSpec, opens_cursor
+from debox.dispatch import ModuleSpec, opens_cursor
 
 __all__ = [
     "Cursor",

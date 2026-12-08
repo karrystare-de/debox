@@ -13,7 +13,7 @@ from typing import Protocol
 
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime.handler import Handler, Outcome, Request
+from debox.dispatch.handler import Handler, Outcome, Request
 
 
 @dataclass(frozen=True)

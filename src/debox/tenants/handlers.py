@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from debox.core.params import Params
 from debox.core.tenant import debox_home
-from debox.runtime import Handler, Outcome, Request
+from debox.dispatch import Handler, Outcome, Request
 from debox.tenants import service
 
 _NAME = {"help": "Tenant name.", "positional": True, "complete": "tenants"}

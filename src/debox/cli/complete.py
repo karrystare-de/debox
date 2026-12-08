@@ -7,7 +7,7 @@ import typing
 
 from debox.cli.render import GLOBAL_FLAGS, flag
 from debox.core.params import FieldInfo, describe
-from debox.runtime import OperationInfo
+from debox.dispatch import OperationInfo
 from debox.session import NAMES
 
 GLOBAL_VALUES = {"--tenant": "active-tenants", "--environment": None}  # flag -> `complete` type

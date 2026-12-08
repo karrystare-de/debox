@@ -31,10 +31,10 @@ from debox.artifacts import MODULE as ARTIFACTS
 from debox.contracts import Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.dispatch import Dispatcher, NullRunStore
+from debox.dispatch.planner import debox_version
 from debox.runs import MODULE as RUNS
 from debox.runs.catalog import RunHistory
-from debox.runtime import Dispatcher, NullRunStore
-from debox.runtime.planner import debox_version
 from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import common as runtimes_common
 from debox.runtimes import handlers as runtimes_handlers

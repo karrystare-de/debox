@@ -40,8 +40,8 @@ from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params, describe
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runs import MODULE as RUNS
-from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog

@@ -14,7 +14,7 @@ from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import debox_home
-from debox.runtime import Handler, HandlerContext, Outcome, Request
+from debox.dispatch import Handler, HandlerContext, Outcome, Request
 
 
 @dataclass(frozen=True, kw_only=True)

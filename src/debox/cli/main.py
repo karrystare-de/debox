@@ -35,8 +35,8 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import FieldInfo, check_cli, describe, list_type, pairs_type, parse
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.runtime import OperationInfo, missing_value
-from debox.runtime.files import split_dir_name
+from debox.dispatch import OperationInfo, missing_value
+from debox.dispatch.files import split_dir_name
 from debox.session import Session, operations, session
 
 PREFIX = "p_"  # argparse dest of a field, so fields never clash with global options

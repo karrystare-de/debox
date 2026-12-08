@@ -17,8 +17,8 @@ from debox.artifacts import MODULE as ARTIFACTS
 from debox.contracts import Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runs import MODULE as RUNS
-from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes import common as runtimes_common
 from debox.runtimes import locks

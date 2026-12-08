@@ -64,9 +64,9 @@ from debox.core.tenant import (
     tenant_required,
     tenant_statuses,
 )
-from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
-from debox.runtime.grants import Grants, not_granted
-from debox.runtime.handler import (
+from debox.dispatch.executor import Executor, RuntimeCall, cursor_not_found
+from debox.dispatch.grants import Grants, not_granted
+from debox.dispatch.handler import (
     Handler,
     HandlerContext,
     Outcome,
@@ -74,8 +74,8 @@ from debox.runtime.handler import (
     RunsIn,
     SafetyTier,
 )
-from debox.runtime.module import ModuleSpec
-from debox.runtime.planner import call_of
+from debox.dispatch.module import ModuleSpec
+from debox.dispatch.planner import call_of
 
 log = logging.getLogger("debox.dispatcher")
 
@@ -407,7 +407,7 @@ class Dispatcher:
 
     def _context_for(self, module: str) -> HandlerContext:
         """A context for `module` (its config, this tenant), for planning on its behalf.
-        Private to debox.runtime (the planner and the executor): a context dispatches as its
+        Private to debox.dispatch (the planner and the executor): a context dispatches as its
         module, so handing one out would let any code act as any module."""
         with self._lock:
             spec = self._specs.get(module)

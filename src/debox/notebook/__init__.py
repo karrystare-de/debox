@@ -2,7 +2,7 @@
 (which this module owns)."""
 
 from debox.core.config import ModuleConfig
+from debox.dispatch import ModuleSpec
 from debox.notebook.handlers import HANDLERS
-from debox.runtime import ModuleSpec
 
 MODULE = ModuleSpec("notebook", ModuleConfig, HANDLERS, owns_scope=True, scope="notebooks")

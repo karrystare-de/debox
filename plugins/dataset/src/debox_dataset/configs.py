@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import FetchConfig
+from debox.dispatch import FetchConfig
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -12,8 +12,8 @@ import pytest
 
 from debox.contracts import BatchMessage, BatchRequest, RuntimeResult, Ticket
 from debox.core.errors import DeboxError
-from debox.runtime import channel as channel_module
-from debox.runtime.channel import WorkerChannel, read_frame, write_frame
+from debox.dispatch import channel as channel_module
+from debox.dispatch.channel import WorkerChannel, read_frame, write_frame
 
 CRASH_HINT = "debox runtimes check NAME, then debox runtimes reset NAME"
 
@@ -513,7 +513,7 @@ def test_a_worker_waiting_on_stdin_after_its_result_does_not_hang_main(tmp_path)
         [
             "import sys",
             "from debox.contracts import RuntimeResult, Ticket",
-            "from debox.runtime.channel import read_frame, write_frame",
+            "from debox.dispatch.channel import read_frame, write_frame",
             "_, raw = read_frame(sys.stdin.buffer)",
             "ticket_id = Ticket.from_bytes(raw).ticket_id",
             "write_frame(sys.stdout.buffer, 'result', RuntimeResult(ticket_id, {}).to_bytes())",

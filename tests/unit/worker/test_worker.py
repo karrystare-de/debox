@@ -40,11 +40,11 @@ from debox.contracts import (
 )
 from debox.core.errors import DeboxError
 from debox.core.params import parse
-from debox.runtime import channel as channel_module
-from debox.runtime import planner as planner_module
-from debox.runtime.channel import WorkerChannel, write_frame
-from debox.runtime.planner import debox_version
-from debox.runtime.values import read_value
+from debox.dispatch import channel as channel_module
+from debox.dispatch import planner as planner_module
+from debox.dispatch.channel import WorkerChannel, write_frame
+from debox.dispatch.planner import debox_version
+from debox.dispatch.values import read_value
 from debox.session import operations
 from debox.worker import __main__ as worker_main
 
@@ -409,7 +409,7 @@ from dataclasses import dataclass
 
 from debox.core.config import ModuleConfig
 from debox.core.params import Params
-from debox.runtime import Handler, ModuleSpec, Outcome
+from debox.dispatch import Handler, ModuleSpec, Outcome
 
 
 @dataclass(frozen=True, kw_only=True)

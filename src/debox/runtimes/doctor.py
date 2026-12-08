@@ -15,7 +15,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError
 from debox.core.params import Params
 from debox.core.shell import quoted
-from debox.runtime import Outcome
+from debox.dispatch import Outcome
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.common import REMOVING, STORE, human_size
 from debox.runtimes.ensure import behind

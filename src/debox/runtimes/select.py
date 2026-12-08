@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from debox.core.checkout import feature_text, split_feature
-from debox.runtime.planner import debox_version
+from debox.dispatch.planner import debox_version
 from debox.runtimes.catalog import RuntimeRow
 
 AUTO = "auto-"  # the runtimes made for features that can't share `default`

@@ -32,8 +32,8 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse
 from debox.core.tenant import tenant_archived
-from debox.runtime.connectors import platform_owners
-from debox.runtime.files import (
+from debox.dispatch.connectors import platform_owners
+from debox.dispatch.files import (
     FileTarget,
     LakeTarget,
     check_folder,
@@ -41,8 +41,8 @@ from debox.runtime.files import (
     plan_fetch_targets,
     plan_stage,
 )
-from debox.runtime.handler import Handler, HandlerContext
-from debox.runtime.wire import FOLDER_WRITE, fields_to_json, to_json
+from debox.dispatch.handler import Handler, HandlerContext
+from debox.dispatch.wire import FOLDER_WRITE, fields_to_json, to_json
 
 
 def ticket_params(params: Params, caller: str | None) -> dict[str, Any]:

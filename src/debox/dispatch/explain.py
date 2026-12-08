@@ -17,10 +17,10 @@ from typing import Any
 
 from debox.contracts import Call, Issue
 from debox.core.params import Params
-from debox.runtime.calls import explain_plan
-from debox.runtime.dispatcher import Dispatcher
-from debox.runtime.handler import Handler, Outcome, Request
-from debox.runtime.planner import Plan
+from debox.dispatch.calls import explain_plan
+from debox.dispatch.dispatcher import Dispatcher
+from debox.dispatch.handler import Handler, Outcome, Request
+from debox.dispatch.planner import Plan
 
 
 @dataclass(frozen=True, kw_only=True)

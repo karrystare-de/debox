@@ -28,7 +28,7 @@ from debox.core.ids import new_id
 from debox.core.packages import check_packages
 from debox.core.paths import path_too_long
 from debox.core.tenant import TenantContext
-from debox.runtime.planner import debox_version
+from debox.dispatch.planner import debox_version
 from debox.storage import envgc, procs, projects, scopes, temp, wheels
 from debox.storage import uv as uvmod
 from debox.storage.catalog import StorageCatalog

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from debox.runtime import ModuleSpec
+from debox.dispatch import ModuleSpec
 from debox_dataset import handlers, manage
 from debox_dataset.configs import DatasetConfig
 from debox_dataset.facade import DatasetFacade

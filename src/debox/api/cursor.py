@@ -22,7 +22,7 @@ from debox.core.errors import ErrorCategory
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from debox.runtime import Dispatcher
+    from debox.dispatch import Dispatcher
 
 
 def _gone(result: DispatchResult) -> bool:

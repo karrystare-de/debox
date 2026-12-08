@@ -109,7 +109,7 @@ def test_architecture_flags_dispatch_bypass(tmp_path):
         "def f(c):\n    c.dispatcher.dispatch('x')\n    c.dispatcher._child('a', 'b', None, {})\n"
     )
     _write(tmp_path, "a/x.py", body)
-    _write(tmp_path, "runtime/x.py", "def f(c):\n    c.dispatcher._child('a', 'b', None, {})\n")
+    _write(tmp_path, "dispatch/x.py", "def f(c):\n    c.dispatcher._child('a', 'b', None, {})\n")
     _write(tmp_path, "session.py", "def f(s):\n    s.dispatcher.dispatch('x')\n")
     vs = arch.check(tmp_path)
     assert len(vs) == 2 and all("a/x.py" in v and "context.dispatch" in v for v in vs)
@@ -118,7 +118,7 @@ def test_architecture_flags_dispatch_bypass(tmp_path):
 def test_architecture_dispatcher_dispatch_only_in_session(tmp_path):
     _write(tmp_path, "cli/main.py", "def f(s):\n    s.dispatcher.dispatch('x')\n")
     _write(tmp_path, "session.py", "def f(s):\n    s.dispatcher.dispatch('x')\n    s._child()\n")
-    _write(tmp_path, "runtime/handler.py", "def f(s):\n    s.dispatcher._child()\n")
+    _write(tmp_path, "dispatch/handler.py", "def f(s):\n    s.dispatcher._child()\n")
     vs = sorted(arch.check(tmp_path))
     assert len(vs) == 2
     assert vs[0].startswith("cli/main.py") and vs[1].startswith("session.py:3")
@@ -147,7 +147,7 @@ def test_architecture_allows_plugin_self_core_and_relative(tmp_path):
         "x.py",
         "from debox_a.y import z\nfrom .y import z\nfrom debox.core import ids\n",
     )
-    _plugin(tmp_path, "a", "y.py", "import debox.runtime\nimport debox.contracts\nz = 1\n")
+    _plugin(tmp_path, "a", "y.py", "import debox.dispatch\nimport debox.contracts\nz = 1\n")
     assert _check_plugins(tmp_path) == []
 
 

@@ -15,14 +15,14 @@ from debox.contracts import Issue
 from debox.core.classification import check_classification, strictest
 from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import FetchHandler, Handler, HandlerContext, Outcome, Request
+from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox_dataset import refs
 from debox_dataset.params import HistoryParams, RowsParams, TableParams, WriteParams
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    from debox.runtime import Planner
+    from debox.dispatch import Planner
 
 # A value's level is its producer's: an operation that writes its rows says so (fetch_all's
 # to= passes `classification`); a value from the top level is internal.

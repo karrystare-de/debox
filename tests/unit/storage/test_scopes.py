@@ -10,7 +10,7 @@ import pytest
 from debox.contracts import Status
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.runtime import Dispatcher, NullRunStore
+from debox.dispatch import Dispatcher, NullRunStore
 from debox.storage import MODULE
 from debox.storage.configs import LakeConfig, ProjectConfig, StorageConfig
 from debox.tenants import service

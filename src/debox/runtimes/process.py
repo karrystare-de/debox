@@ -21,7 +21,7 @@ from typing import IO, Any, TypeVar
 
 from debox.contracts import BatchMessage, BatchRequest, RuntimeResult, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime.channel import WorkerChannel, WorkerProcess, check_hint
+from debox.dispatch.channel import WorkerChannel, WorkerProcess, check_hint
 
 JOIN_S = 5.0  # how long main waits for its own helper threads once the worker is gone
 POLL_S = 0.1  # main waits for the worker in steps this long, so Ctrl-C is felt at once
