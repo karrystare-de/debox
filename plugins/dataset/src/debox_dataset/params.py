@@ -23,6 +23,28 @@ class TableParams(Params):
 
 
 @dataclass(frozen=True, kw_only=True)
+class RowsParams(Params):
+    """What the fetch verbs read: one table, or one SELECT over every lake's tables."""
+
+    table: str | None = field(
+        default=None,
+        metadata={
+            "help": f"{_TABLE}; alias.table@3 reads version 3 (default: the latest). Not with sql.",
+            "positional": True,
+            "complete": "lake_table",
+        },
+    )
+    sql: str | None = field(
+        default=None,
+        metadata={
+            "help": 'One SELECT over every lake\'s tables, each a view "alias"."table" (e.g. '
+            "SELECT * FROM sales.orders); it reads no file or database, and timestamps come "
+            "back in UTC. The result is as strict as the strictest lake. Not with table."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
 class HistoryParams(Params):
     table: str = field(
         metadata={"help": f"{_TABLE}.", "positional": True, "complete": "lake_table"}

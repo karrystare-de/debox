@@ -56,6 +56,33 @@ class Located:
         return self.path.parent
 
 
+@dataclass(frozen=True)
+class Lake:
+    """An active lake an SQL query can see: its alias (the views' schema), scope, effective
+    level and folder."""
+
+    alias: str
+    scope: str
+    level: Classification
+    root: Path
+
+
+def visible_lakes(ask: Ask) -> list[Lake]:
+    """Every lake but the archived ones: one `storage.list(kind="lake")` and one read
+    `storage.path` per lake. The plan and the runtime make the same calls."""
+    rows = ask("storage.list", kind="lake")["scopes"]
+    return [
+        Lake(
+            alias=str(row["alias"]),
+            scope=str(row["name"]),
+            level=row["level"],
+            root=Path(ask("storage.path", scope=row["name"])["path"]),
+        )
+        for row in rows
+        if row.get("status") != "archived"
+    ]
+
+
 def parse_table(text: str) -> TableRef:
     """`alias.table` or `alias.table@N`; INVALID_NAME or TABLE_VERSION_INVALID otherwise."""
     name, at, version = text.partition("@")

@@ -8,15 +8,16 @@ call's value; reports, metrics and errors carry names, versions and counts.
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from debox.core.classification import check_classification
+from debox.contracts import Issue
+from debox.core.classification import check_classification, strictest
 from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox_dataset import refs
-from debox_dataset.params import HistoryParams, TableParams, WriteParams
+from debox_dataset.params import HistoryParams, RowsParams, TableParams, WriteParams
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -33,6 +34,13 @@ def _delta() -> Any:
     from debox_dataset.types.delta import tables
 
     return tables
+
+
+def _duckdb() -> Any:
+    """The DuckDB engine, imported when an SQL fetch runs (it imports duckdb)."""
+    from debox_dataset.types.duckdb import engine
+
+    return engine
 
 
 def _asker(context: HandlerContext) -> refs.Ask:
@@ -216,38 +224,99 @@ def _history_of(ask: refs.Ask, params: HistoryParams) -> refs.Located:
 
 
 class Rows(FetchHandler):
-    """A lake table's rows, at its latest version or at alias.table@N."""
+    """A lake table's rows, at its latest version or at alias.table@N; or the rows of one
+    SELECT over every active lake's tables (sql=...), each a view "alias"."table".
+
+    An SQL result is as strict as the strictest lake the query can see, even when it reads
+    none of them (fail-closed: telling which tables a query reads would take a parse). A
+    table that cannot be read is left out of the query, with a warning."""
 
     module = "dataset"
-    source_cls = TableParams
+    source_cls = RowsParams
     history_keys = ("table", "version")
 
     def __init__(self) -> None:
         super().__init__()
         self._read: dict[str, Any] = {}  # the table and version read, for the report
-        self._levels: dict[str, Classification] = {}  # by `table` as given
+        self._query: Any = None  # an SQL fetch's engine.Query: its versions and skipped tables
+        self._levels: dict[tuple[str, str], Classification] = {}  # by `_source(params)`
 
     @classmethod
-    def plan(cls, params: TableParams, planner: Planner) -> None:
-        _find(planner.ask, refs.parse_table(params.table))
+    def plan(cls, params: RowsParams, planner: Planner) -> None:
+        kind, text = _source(params)
+        if kind == "sql":
+            refs.visible_lakes(planner.ask)  # the paths the runtime reads; no scratch database
+        else:
+            _find(planner.ask, refs.parse_table(text))
         super().plan(params, planner)
 
-    def batches(self, params: TableParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
-        found = _find(_asker(context), refs.parse_table(params.table))
-        self._levels[params.table] = found.level
+    def batches(self, params: RowsParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
+        kind, text = _source(params)
+        self._read, self._query = {}, None
+        if kind == "sql":
+            yield from self._select(text, context)
+            return
+        found = _find(_asker(context), refs.parse_table(text))
+        self._levels[(kind, text)] = found.level
         version, batches = _delta().read_batches(found, context.config.fetch_size)
         self._read = {"table": found.ref.name, "version": version}
         yield from batches
 
+    def _select(self, sql: str, context: HandlerContext) -> Iterator[pa.RecordBatch]:
+        """The SELECT's rows, on a DuckDB connection of the call's own whose spill files go
+        to the call's temp folder (and nothing else to any folder)."""
+        lakes = refs.visible_lakes(_asker(context))
+        self._levels[("sql", sql)] = _strictest(lakes)
+        temp = context.tenant.temp  # the call's own in a runtime
+        self._query = _duckdb().Query(sql, lakes, temp=temp, size=context.config.fetch_size)
+        yield from self._query.batches()
+
     def source_report(self) -> Mapping[str, Any]:
+        if self._query is not None:  # what the query could see, at which version
+            return {"versions": dict(sorted(self._query.versions.items()))}
         return dict(self._read)
 
-    def source_classification(self, params: TableParams) -> Classification | None:
-        return self._levels.get(params.table)  # the lake's effective level
+    def source_warnings(self) -> Sequence[Issue]:
+        return () if self._query is None else tuple(self._query.skipped)
+
+    def source_classification(self, params: RowsParams) -> Classification | None:
+        return self._levels.get(_source(params))  # the lake's (or the lakes') effective level
 
     @classmethod
-    def planned_classification(cls, params: TableParams, ask: refs.Ask) -> Classification:
-        return _find(ask, refs.parse_table(params.table)).level  # the questions plan() asks
+    def planned_classification(cls, params: RowsParams, ask: refs.Ask) -> Classification:
+        """The questions plan() asks, so the answer is the run's too."""
+        kind, text = _source(params)
+        if kind == "sql":
+            return _strictest(refs.visible_lakes(ask))
+        return _find(ask, refs.parse_table(text)).level
+
+
+def _source(params: RowsParams) -> tuple[str, str]:
+    """("table", alias.table) or ("sql", the query): exactly one, TABLE_OR_SQL otherwise."""
+    if (params.table is None) == (params.sql is None):
+        both = params.table is not None
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "TABLE_OR_SQL",
+            "pass table or sql, not both" if both else "pass a table or an SQL query to read",
+            "Read one table with table= (debox dataset fetch-all sales.orders), or query the "
+            "lakes with sql= (debox dataset fetch-all --sql 'SELECT * FROM sales.orders').",
+        )
+    if params.sql is None:
+        return ("table", str(params.table))
+    if not params.sql.strip():
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            "`sql` is empty",
+            "Pass one SELECT, e.g. sql='SELECT * FROM sales.orders', or read a table with table=.",
+        )
+    return ("sql", params.sql)
+
+
+def _strictest(lakes: Sequence[refs.Lake]) -> Classification:
+    """An SQL result's level: the strictest lake it can see (internal when there is none)."""
+    return strictest(*(lake.level for lake in lakes))
 
 
 HANDLERS = (Write, Show, History, *Rows.verbs())
