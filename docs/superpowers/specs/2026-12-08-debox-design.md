@@ -2616,6 +2616,10 @@ copied. Each rule gives one `Verdict`.
   the table's folder name, never by `alias.table`: `storage mark --alias` and
   `storage rename` keep them, and a new lake given an old alias inherits nothing. `show`,
   `contract_rules` and `entry` find the lake by alias through `storage.list` when they run.
+  The exception is a `relationship` rule, whose `to` names its other table by alias: after
+  that lake's alias changes, the target is not found, so every write to the table (and a
+  `check` of its contract) is refused, naming the rule and how to update the contract
+  (fail-closed), until the contract names the table as it is now.
 - **Drop and restore.** `drop` marks the entry with the trash id (hidden from `show`, writes
   and `check`); `restore` unmarks it. A new table made under a dropped one's name, then given
   a note or a contract, replaces the marked entry, with a `DROPPED_ENTRY_REPLACED` warning
@@ -3021,7 +3025,10 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` is st
   `handlers.py`'s `Write` checks the contract; `types/delta/tables.py` gains `write_lock`,
   `staged`, `check_schema` and `count`; `types/duckdb/engine.py` gains `contract`.
 - **The key** is the lake's scope id (`refs.Located.lake_id`, from `storage.list`) and the
-  table's folder name. An alias change or a scope rename keeps a table's entry.
+  table's folder name. An alias change or a scope rename keeps a table's entry. A
+  relationship rule's `to` stays an `alias.table` the user wrote; a target not found while
+  planning a write, or a check of the contract, keeps its code (`LAKE_NOT_FOUND`,
+  `TABLE_NOT_FOUND`) and says which rule of which contract to update.
 - **A note** is stripped; an empty one clears it; more than 4000 characters, or a lone
   surrogate, is `INVALID_PARAMS`. An entry with neither a note nor rules is deleted.
 - **Drop and restore** (ruling C4). `drop` marks the entry after the trash. The table is in

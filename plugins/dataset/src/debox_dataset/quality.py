@@ -238,13 +238,16 @@ def _setup(
     """What a check needs, in the order its refusals come: the table, the rules, then each
     relationship target. `plan()` and the runtime both call it, so they ask the same things."""
     found = find_table(ask, refs.parse_table(params.table))
-    rules = _rules_of(ask, params, found.ref.name)
-    return found, rules, relationship_targets(ask, rules)
+    rules, contract_of = _rules_of(ask, params, found.ref.name)
+    return found, rules, relationship_targets(ask, rules, contract_of=contract_of)
 
 
-def _rules_of(ask: refs.Ask, params: CheckParams, table: str) -> list[dict[str, Any]]:
+def _rules_of(
+    ask: refs.Ask, params: CheckParams, table: str
+) -> tuple[list[dict[str, Any]], str | None]:
     """The rules given (inline, or the file's: main reads and validates it), else the
-    table's contract (`dataset.contract_rules`); RULES_REQUIRED when there are none."""
+    table's contract (`dataset.contract_rules`, and the table, whose contract they are);
+    RULES_REQUIRED when there are none."""
 
     def read(scope: str, path: str) -> list[dict[str, Any]]:
         return list(ask("dataset.read_rules", scope=scope, path=path)["rules"])
@@ -252,8 +255,9 @@ def _rules_of(ask: refs.Ask, params: CheckParams, table: str) -> list[dict[str, 
     rules = given_rules(
         params.rules, params.rules_scope, params.rules_file, read=read, file_form=_FILE_FORM
     )
+    contract_of = None
     if rules is None:  # no rules given: the table's contract, if it has one
-        rules = list(ask("dataset.contract_rules", table=table)["rules"])
+        rules, contract_of = list(ask("dataset.contract_rules", table=table)["rules"]), table
     if not rules:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
@@ -261,7 +265,7 @@ def _rules_of(ask: refs.Ask, params: CheckParams, table: str) -> list[dict[str, 
             f"dataset.check needs rules to check, and {table} has no contract",
             f"{_RULES_FORMS}. Or give the table a contract, which check then uses: {_CONTRACT}",
         )
-    return rules
+    return rules, contract_of
 
 
 def given_rules(

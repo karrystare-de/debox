@@ -241,7 +241,7 @@ def _contract_of(ask: refs.Ask, ref: refs.TableRef) -> _Contract:
     `plan()` and the runtime ask the same things. A rule whose `to` is the table itself
     reads the table as the write leaves it, so it needs no other place."""
     rules = list(ask("dataset.contract_rules", table=ref.name)["rules"])
-    return _Contract(rules, relationship_targets(ask, rules, own=ref.name))
+    return _Contract(rules, relationship_targets(ask, rules, own=ref.name, contract_of=ref.name))
 
 
 def _contract_failed(
@@ -301,18 +301,45 @@ def _verdict_counts(verdicts: Sequence[core_rules.Verdict]) -> dict[str, int]:
 
 
 def relationship_targets(
-    ask: refs.Ask, rules: Sequence[Mapping[str, Any]], *, own: str | None = None
+    ask: refs.Ask,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    own: str | None = None,
+    contract_of: str | None = None,
 ) -> dict[str, refs.Located]:
     """Each relationship rule's other table, by the rule's `to`, and it must exist
     (TABLE_NOT_FOUND, with close names, while planning). Its current version is read: a `to`
     with `@N` is refused by `load_rules`, which runs first. `own` (a write's table) is left
-    out: a rule naming it reads the table itself."""
+    out: a rule naming it reads the table itself. `contract_of`: the table whose contract
+    holds the rules, which a refusal then says to update."""
     targets: dict[str, refs.Located] = {}
-    for rule in rules:
-        if rule["type"] != "relationship" or rule["to"] in targets or rule["to"] == own:
+    for n, rule in enumerate(rules, 1):
+        to = rule["to"] if rule["type"] == "relationship" else None
+        if to is None or to in targets or to == own:
             continue
-        targets[rule["to"]] = find_table(ask, refs.parse_table(rule["to"]))
+        try:
+            targets[to] = find_table(ask, refs.parse_table(to))
+        except DeboxError as exc:
+            if contract_of is None or exc.category is not ErrorCategory.NOT_FOUND:
+                raise
+            label = rule.get("name") or f"{n}:relationship"
+            raise _stale_target(exc, contract_of, label, to) from None
     return targets
+
+
+def _stale_target(exc: DeboxError, table: str, label: str, to: str) -> DeboxError:
+    """A contract's relationship target that is not there: the rule names it by alias, so a
+    lake's alias change leaves it behind. Every write stays refused (fail-closed) until the
+    contract names the table as it is now."""
+    return DeboxError(
+        exc.category,
+        exc.code,
+        f"rule {label} of {table}'s contract names {to}: {exc.message}",
+        f"A relationship rule names its other table by its lake's alias, which an alias "
+        f"change does not follow. Update the contract to name the table as it is now: debox "
+        f"dataset contract {table} --rules-scope SCOPE --rules-file FILE (or --rules "
+        f"'[...]'); see it with debox dataset show {table}. {exc.hint}".rstrip(),
+    )
 
 
 def rule_labels(verdicts: Sequence[core_rules.Verdict]) -> str:

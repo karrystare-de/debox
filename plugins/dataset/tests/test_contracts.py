@@ -308,6 +308,32 @@ def test_contract_survives_alias_change(t):
     assert (shown(t)["note"], contract_rules(t)) == (None, [])
 
 
+def test_a_relationship_rule_names_its_target_by_alias_and_must_be_updated(t):
+    """A contract survives an alias change, except a relationship rule: it names its other
+    table by alias, so after the change it names no lake. Every write is then refused (it
+    fails closed), and the refusal says which rule and how to update the contract."""
+    ok(t.dispatch("storage.create", scope="work/hr", kind="lake"))
+    ok(write(t, "hr.people", pa.table({"id": pa.array([0, 1, 2], pa.int64())})))
+    rel = {"type": "relationship", "column": "id", "to": "hr.people", "to_column": "id"}
+    ok(contract(t, rules=[*UNIQUE, rel]))
+    ok(t.dispatch("storage.mark", scope="work/hr", alias="staff"))
+    for res in (
+        write(t, "sales.orders", with_ids(2)),
+        t.dispatch("dataset.check", table="sales.orders"),  # the contract, checked
+    ):
+        e = error(res)
+        assert e.code == "LAKE_NOT_FOUND" and "2:relationship" in e.message
+        assert "sales.orders's contract" in e.message and "hr.people" in e.message
+        assert "debox dataset contract sales.orders --rules-scope SCOPE" in e.hint
+        assert "debox storage list --kind lake" in e.hint  # the lake's own hint is kept
+    assert shown(t)["version"] == 0
+    # rules given to check name their own tables: no contract to update
+    e = error(t.dispatch("dataset.check", table="sales.orders", rules=[rel]))
+    assert e.code == "LAKE_NOT_FOUND" and "contract" not in e.message + e.hint
+    ok(contract(t, rules=[*UNIQUE, {**rel, "to": "staff.people"}]))  # updated: writes again
+    assert ok(write(t, "sales.orders", with_ids(2))).report["version"] == 1
+
+
 def test_run_history_keeps_every_key_annotate_and_contract_name(t):
     from debox_dataset import contracts
 

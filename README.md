@@ -593,7 +593,8 @@ DuckDB, which defaults to the last segment of the scope name (`work/2026.q3` bec
 lake's tables are registered under its alias (`sales.orders` is a `lake_table` artifact), so
 changing the alias leaves them unregistered under the new name until the planned
 `dataset.doctor` puts them right: change it before the lake has tables. Their notes and
-contracts are kept by the lake's id, not its alias, so they stay with the tables. Like
+contracts are kept by the lake's id, not its alias, so they stay with the tables (but a
+relationship rule names its other table by alias: see "Notes and contracts"). Like
 projects, lakes hold plain folders only. Deleting the scope deletes its tables; their notes
 and contracts stay in main's dataset catalog, under an id no other lake gets, until the
 planned `dataset.doctor` reports them.
@@ -708,7 +709,10 @@ contract takes one write at a time: another write waits for the first, up to a m
 gives `TABLE_BUSY`. A write to a table with no contract works as before.
 
 Notes and contracts are kept in main's dataset catalog, by the lake's id and the table's
-folder name, so they survive `storage mark SCOPE --alias NAME`. `show` prints them, `drop`
+folder name, so they survive `storage mark SCOPE --alias NAME`, except a `relationship`
+rule's `to`: it names its other table by alias, so after that lake's alias changes, every
+write to the table is refused (`LAKE_NOT_FOUND`, naming the rule) until you update the
+contract to name the table as it is now. `show` prints them, `drop`
 hides them with the table, and `restore` brings them back. A contract replaces the last one,
 and `--clear` removes it; an empty note clears the note. A write is checked in its runtime
 with the rules main read; a relationship rule's other table is read at its current version.
