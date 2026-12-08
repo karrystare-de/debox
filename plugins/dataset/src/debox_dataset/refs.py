@@ -23,6 +23,7 @@ ARTIFACT_TYPE = "lake_table"
 DELTA_LOG = "_delta_log"
 # a table is a folder name, and SQL views use it: the lake alias rule (storage's ALIAS)
 TABLE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
+MAX_VERSION = 2**63 - 1  # a Delta version is a signed 64-bit integer
 _LIST_LAKES = "debox storage list --kind lake"
 
 # `planner.ask` in main, or a runtime's child dispatch returning the report
@@ -77,15 +78,27 @@ def parse_table(text: str) -> TableRef:
         )
     if not at:
         return TableRef(alias, table)
+    hint = (
+        f"Name a version as {alias}.{table}@3, or leave out @ for the latest. See the "
+        f"versions with: debox dataset history {alias}.{table}"
+    )
     if not (version.isascii() and version.isdigit()):
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "TABLE_VERSION_INVALID",
             f"the version after @ in {text!r} is not a whole number",
-            f"Name a version as {alias}.{table}@3, or leave out @ for the latest. See the "
-            f"versions with: debox dataset history {alias}.{table}",
+            hint,
         )
-    return TableRef(alias, table, int(version))
+    digits = version.lstrip("0") or "0"  # int() refuses a string of over 4300 digits
+    if len(digits) > len(str(MAX_VERSION)) or int(digits) > MAX_VERSION:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "TABLE_VERSION_INVALID",
+            f"the version after @ in {alias}.{table} is above {MAX_VERSION}, the largest a "
+            "Delta table can have",
+            hint,
+        )
+    return TableRef(alias, table, int(digits))
 
 
 def no_version(ref: TableRef, why: str) -> None:

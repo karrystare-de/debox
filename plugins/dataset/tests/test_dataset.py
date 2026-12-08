@@ -21,7 +21,7 @@ from debox.core.errors import ErrorCategory
 from debox.core.params import Params
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Planner, Request
 from debox.testing import inline_session
-from debox_dataset import handlers
+from debox_dataset import handlers, refs
 from debox_dataset.configs import DatasetConfig
 
 SENTINEL = "ROW-SENTINEL-91c2"
@@ -172,7 +172,37 @@ def test_fetch_all_table_version(s):
     assert ok(s.dispatch("dataset.show", table="sales.orders@0")).report["rows"] == 2
     e = error(read(s, "sales.orders@7"))
     assert (e.code, e.category) == ("TABLE_VERSION_NOT_FOUND", ErrorCategory.NOT_FOUND)
+    assert "newest is 1" in e.message and "sales.orders@1" in e.hint
     assert "debox dataset history sales.orders" in e.hint
+
+
+def test_a_version_must_fit_a_signed_64_bit_integer(s):
+    ok(write(s, "sales.orders", orders()))
+    for big in ("9223372036854775808", "99999999999999999999", "9" * 5000):
+        e = error(read(s, f"sales.orders@{big}"))
+        assert (e.code, e.category) == ("TABLE_VERSION_INVALID", ErrorCategory.INVALID_INPUT)
+        assert "9223372036854775807" in e.message and big not in e.message
+    assert refs.parse_table("sales.orders@" + "0" * 5000 + "1").version == 1
+
+
+def test_the_largest_version_is_compared_with_the_newest_before_it_is_loaded(s):
+    ok(write(s, "sales.orders", orders()))
+    e = error(read(s, "sales.orders@9223372036854775807"))  # deltalake would take ages
+    assert e.code == "TABLE_VERSION_NOT_FOUND" and "newest is 0" in e.message
+
+
+def test_a_version_whose_log_entry_is_gone(s):
+    import deltalake
+
+    for n in (1, 2, 3):
+        ok(write(s, "sales.orders", orders(n)))
+    folder = lake_folder(s) / "orders"
+    deltalake.DeltaTable(str(folder)).create_checkpoint()  # the newest no longer needs 0
+    (folder / "_delta_log" / "00000000000000000000.json").unlink()
+    e = error(read(s, "sales.orders@0"))
+    assert (e.code, e.category) == ("TABLE_VERSION_NOT_FOUND", ErrorCategory.NOT_FOUND)
+    assert "log entry is gone" in e.message
+    assert ok(read(s, "sales.orders")).value.num_rows == 6
 
 
 def test_table_version_invalid(s):
@@ -542,7 +572,12 @@ def test_a_damaged_delta_log_is_named_by_type_only(s):
     ok(write(s, "sales.orders", orders()))
     log = lake_folder(s) / "orders" / "_delta_log" / "00000000000000000000.json"
     log.write_bytes(f"not json {SENTINEL}".encode())
-    for res in (s.dispatch("dataset.show", table="sales.orders"), read(s, "sales.orders")):
+    for res in (
+        s.dispatch("dataset.show", table="sales.orders"),
+        read(s, "sales.orders"),
+        read(s, "sales.orders@0"),  # damaged, not a missing version
+        s.dispatch("dataset.history", table="sales.orders"),
+    ):
         e = error(res)
         assert (e.code, e.category) == ("TABLE_UNREADABLE", ErrorCategory.EXTERNAL)
         assert SENTINEL not in res.to_json()

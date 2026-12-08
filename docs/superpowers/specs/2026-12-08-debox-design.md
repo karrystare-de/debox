@@ -2621,15 +2621,19 @@ docs.
 - **Table names.** `table="alias.table"`, split on the first dot (aliases have no dots).
   `alias.table@N` names version N, for every read and `show`: `version` is a reserved global
   flag, so no operation has a `version` param. One parser, in the plugin's light part, refuses
-  a version that is not a whole number (`TABLE_VERSION_INVALID`, hint `alias.table@3` and
-  `debox dataset history`), `@N` on `write` and `history` (the same code), and a table name
-  outside the lake alias rule or a Windows device name (`INVALID_NAME`).
+  a version that is not a whole number or is above 2^63 - 1, a Delta version's limit
+  (`TABLE_VERSION_INVALID`, hint `alias.table@3` and `debox dataset history`), `@N` on `write`
+  and `history` (the same code), and a table name outside the lake alias rule or a Windows
+  device name (`INVALID_NAME`).
 - **Finding a table.** `plan()` and the runtime make the same calls: `storage.list(kind="lake")`
   maps the alias to its scope (`LAKE_NOT_FOUND`, with the closest alias), `storage.show` gives
   the lake's effective `level`, and `storage.path(scope, table)` the folder, a write path only
   for a write that is neither a dry run nor explained. A read, `show` and `history` check
   while planning that the folder holds a Delta log: `TABLE_NOT_FOUND`, with the closest table
-  names, before a runtime starts. A missing version is `TABLE_VERSION_NOT_FOUND`.
+  names, before a runtime starts. An `@N` read opens the newest version first, so a damaged
+  log is `TABLE_UNREADABLE` whatever N is. N above the newest is `TABLE_VERSION_NOT_FOUND`,
+  naming the newest, before deltalake looks for it (it can search for a huge N for minutes);
+  an older N whose log entry is gone is the same code.
 - **`dataset.write`** (S1):
   - `merge` is refused while planning with `MERGE_NOT_YET` (use append or overwrite; Task 44
     builds merge), and `keys` with another mode with `KEYS_NEED_MERGE`.

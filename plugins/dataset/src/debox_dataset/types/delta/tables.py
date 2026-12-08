@@ -52,21 +52,17 @@ def exists(found: Located) -> bool:
 
 
 def open_table(found: Located) -> Any:
-    """The table at its version (`@N`) or the latest."""
+    """The table at its version (`@N`) or the latest. The latest is opened first, also for
+    `@N`: a damaged log is TABLE_UNREADABLE whatever version is asked for, and an N above
+    the newest is refused before deltalake looks for it (it can search for a huge N for
+    minutes)."""
     dl = deltalake()
     ref = found.ref
     try:
-        return dl.DeltaTable(str(found.path), version=ref.version)
+        table = dl.DeltaTable(str(found.path))
     except dl.exceptions.TableNotFoundError:
         raise table_not_found(ref, found.lake_root) from None
     except dl.exceptions.DeltaError as exc:
-        if ref.version is not None:
-            raise DeboxError(
-                ErrorCategory.NOT_FOUND,
-                "TABLE_VERSION_NOT_FOUND",
-                f"{ref.name} has no version {ref.version}",
-                f"See its versions with: debox dataset history {ref.name}",
-            ) from None
         raise DeboxError(
             ErrorCategory.EXTERNAL,
             "TABLE_UNREADABLE",
@@ -74,6 +70,27 @@ def open_table(found: Located) -> Any:
             "If the lake's folder was changed outside debox, put the table back from a "
             "backup; otherwise report it with the run id.",
         ) from None
+    newest = table.version()
+    if ref.version is None or ref.version == newest:
+        return table
+    history = f"See its versions with: debox dataset history {ref.name}"
+    if ref.version > newest:
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "TABLE_VERSION_NOT_FOUND",
+            f"{ref.name} has no version {ref.version}: its newest is {newest}",
+            f"Read {ref.name}@{newest} or an older one, or leave out @ for the newest. {history}",
+        )
+    try:
+        table.load_as_version(ref.version)
+    except dl.exceptions.DeltaError:  # TableNotFoundError too: deltalake's word for it
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "TABLE_VERSION_NOT_FOUND",
+            f"version {ref.version} of {ref.name} cannot be read: its log entry is gone",
+            f"A cleaned-up log keeps only the newer versions. {history}",
+        ) from None
+    return table
 
 
 def arrow_value(value: Any) -> pa.Table | pa.RecordBatchReader:
