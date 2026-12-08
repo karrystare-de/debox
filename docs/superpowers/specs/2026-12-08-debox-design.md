@@ -2521,7 +2521,8 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
 - **Lakes** are storage scopes of kind `lake`, owned by `dataset` (see "Lakes").
 - **Facade:** `debox.Datasets`.
 - **CLI.** `debox dataset profile|check|reconcile|annotate|contract ...`. Rules come inline as
-  JSON, or from a TOML file with the `[[rules]]` format (`rules_file`).
+  JSON (`--rules`), or from a TOML file with the `[[rules]]` format (`--rules-scope` and
+  `--rules-file`). A failed check exits 1 and prints its verdicts.
 
 ### In main
 
@@ -2532,6 +2533,9 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
   shown by `show`, and removed with `clear=True`. Rules are parsed and validated in main. The
   rule schema is plain Python. `annotate` and `contract` refuse a missing table with
   `TABLE_NOT_FOUND`.
+- `read_rules(scope, path)`: S0, hidden, child-only. It reads a TOML rules file (at most 1 MiB:
+  `RULES_TOO_LARGE`; `RULES_UNREADABLE` when it is missing or not UTF-8 text) through
+  `storage.path` and parses it with `core.rules`, and `check` plans it. *(Task 20b)*
 - `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for.
 - `drop(table, dry_run=False)`: `storage.trash(lake_table=True)` as owner, then tags the
   `lake_table` artifact `trash-<trash_id>` and archives it (Task 18b: not `artifacts.remove`,
@@ -2556,7 +2560,7 @@ All plan read paths with `ask storage.path(lake, name)` as dataset.
 | `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)`; for a new table, `defer artifacts.register(type=lake_table, name=table)` | |
 | `show(table)` | the note and the contract | `describe` |
 | `history(table)`, `profile(table)` | | |
-| `check(table, rules=None, rules_file=None, version=None)` | the rules (inline, or the file read in main) | |
+| `check(table, rules=None, rules_scope=None, rules_file=None)` | the rules (inline, or `ask dataset.read_rules`), and each relationship target's read path; `table="alias.table@N"` reads version N | |
 | `reconcile(left, right, keys, group_by=(), measures=(), exclude=(), float_tolerance=1e-9)` | both tables' read paths | |
 | `inspect_tables(lake)` | hidden; read paths | |
 
@@ -2646,7 +2650,8 @@ docs.
   artifact_types=("lake_table",))`: storage gives lakes to `dataset` (`LAKE_OWNER`), and the
   module has no scope of its own. `DatasetConfig.write_batch_rows` is the most rows
   `dataset.write` passes to deltalake per batch; a bigger batch, or a reader's, is cut.
-  `sample_rows` comes with Task 20, `DatasetCatalog` with Task 21. Every operation runs in a
+  `sample_rows` (the violating rows a check keeps per rule, 0 to 1000) came with Task 20b,
+  `DatasetCatalog` comes with Task 21. Every operation runs in a
   runtime; deltalake is imported only in `types/delta/`.
 - **Table names.** `table="alias.table"`, split on the first dot (aliases have no dots).
   `alias.table@N` names version N, for every read and `show`: `version` is a reserved global
@@ -2900,6 +2905,33 @@ The expression language and the rule engine in `debox.core`.
 - **Ages take seconds** (`90s`), so an old `max_age = "90s"` still loads.
 - **Core imports only `debox.core.*`.** `scripts/architecture.py` refuses any other debox
   import in a file under `src/debox/core/`.
+
+### Settled when it was built (Task 20b)
+
+`dataset.profile`, `dataset.check` and `dataset.read_rules`.
+
+- **Where it lives.** `quality.py` holds the two handlers and the verdict-to-outcome rules;
+  `types/duckdb/engine.py` gains `profile` and `check`, which open one sandboxed DuckDB
+  connection per call, register the table as view `data` and each relationship target as
+  `__to_N`, and close it on every path.
+- **A failed check is returned, not raised.** An error-level rule that fails gives
+  `Outcome(status=FAILED, report, errors=(RULE_FAILED,))`: the Dispatcher drops the report of a
+  raised error, and the verdicts are the point. `RULE_FAILED` (`CONFLICT`) names the rules'
+  labels and violation counts (never a value); the sample rows are in `report["verdicts"]`. A
+  failed `warn`-level rule is a `RULE_WARNING` and the call succeeds. The CLI prints a failed
+  call's report (stdout) beside its errors (stderr) and exits 1; `s.dataset.check(...)` raises
+  `OperationError` whose `.result.report["verdicts"]` holds them.
+- **Rules.** Neither `rules` nor the file pair is `RULES_REQUIRED` (Task 21 will make that
+  "the table's contract"); both is `INVALID_PARAMS`; one of `rules_scope`/`rules_file` is
+  `INVALID_PARAMS` naming the other. Inline rules are validated while planning, so a bad rule
+  starts no runtime. A relationship's `to` with `@N` is refused by `load_rules`
+  (`INVALID_RULES`, naming the rule) before the target is looked up.
+- **Classification** of a check is the strictest of the table's lake and its relationship
+  targets' lakes. A `sql` rule sees the table as `data` and no other lake table (their names
+  are not views on its connection), so it widens nothing. Profile's is the table's lake.
+- **Facade.** `Facade.as_rows(records, result)` (in `debox.api`) lets the dataset facade return
+  `Rows` over `columns` and `verdicts` without importing `debox.api`, which a plugin may not;
+  `table` and `version` stay on `rows.result.report`.
 
 ## Files and fetchers
 

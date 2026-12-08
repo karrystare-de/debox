@@ -1228,8 +1228,8 @@ Each new plugin from here on is:
       - `ask storage.path(lake, name, write=True)`, except in dry run;
       - `ask dataset.contract_rules(table)`;
       - for a new table, `defer artifacts.register(type="lake_table", name=table)`;
-    - `dataset.fetch_*(table=None, sql=None, version=None)`, exactly one of `table` and
-      `sql` (`sql` comes in Task 19);
+    - `dataset.fetch_*(table=None, sql=None)`, exactly one of `table` and
+      `sql` (`table="alias.table@N"` reads version N) (`sql` comes in Task 19);
     - `dataset.show(table)`, `dataset.history(table)`.
   - **Runs in main:** `dataset.tables(lake=None)`, and `dataset.drop(table)`
     (`storage.trash(lake_table=True)` as owner, `artifacts.remove`).
@@ -1309,14 +1309,16 @@ Each new plugin from here on is:
 
 **Interfaces:**
 - **Run in a runtime:**
-  - `dataset.profile(table, version=None)`;
-  - `dataset.check(table, rules=None, rules_file=None, version=None)`;
+  - `dataset.profile(table)`: `table="alias.table@N"` reads version N (no `version` param);
+  - `dataset.check(table, rules=None, rules_scope=None, rules_file=None)`: the rules inline,
+    or the file as `rules_scope` and `rules_file` (a path in a scope), never both;
   - `dataset.reconcile(left, right, keys, group_by=(), measures=(), exclude=(),
     float_tolerance=1e-9)`.
 
   They return reports, not data.
 - **Rules from a file:** `dataset.read_rules(scope, path)` is hidden, child-only and runs in
-  main. `check`'s plan asks it for the rules file's parsed rules.
+  main. `check`'s plan asks it for the rules file's parsed rules. *Built in Task 20b, with
+  `profile` and `check`; `reconcile` is Task 20c.*
 - **The rule types:** the ten (`not_null unique accepted_values range relationship freshness
   sql row_count columns expect`), each with a `level`. Duplicate keys count as a difference
   for `TABLES_DIFFER`.
@@ -2157,8 +2159,8 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
     `record_run`'s job (Task 41). A dry run's folder is in the call's temp scope, so it also
     goes when that scope is discarded.
   - Run history records `dry_run: true` for dry runs.
-- **Ops in this task** (to prove the runner): `lake(table, version=None)` (a child
-  `dataset.fetch_all`, written to Parquet; classification = the lake's), `filter(expr)`, and
+- **Ops in this task** (to prove the runner): `lake(table)`, `table="alias.table@N"` for
+  version N (a child `dataset.fetch_all`, written to Parquet; classification = the lake's), `filter(expr)`, and
   `write(table, mode="append"|"overwrite")`.
 
 - [ ] Step 1: Write the tests.

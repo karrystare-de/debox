@@ -660,6 +660,32 @@ uv run debox dataset fetch-all --sql "SELECT id FROM sales.orders ORDER BY id DE
 uv run debox dataset fetch-one --sql "SELECT max(id) AS newest FROM sales.orders"
 ```
 
+**Profile and check.** `profile` summarizes every column of a table version (type, range,
+distinct count, nulls, quartiles); `check` runs quality rules over it and gives one verdict
+per rule, with up to `sample_rows` (default 20, 0 to 1000 in the dataset config) violating
+rows. The rule types are `not_null`, `unique`, `accepted_values`, `range`, `relationship`,
+`freshness`, `sql`, `row_count`, `columns` and `expect`; a rule's `level` is `error` (the
+default) or `warn`. A `sql` rule selects the violating rows from the view `data`, the table
+being checked, and sees no other lake table. Rules come inline or from a TOML file of
+`[[rules]]` tables in a scope; a relationship's other table is read at its current version.
+`alias.table@N` profiles or checks version N. A failed `error` rule fails the call (exit 1)
+and the report keeps every verdict; a failed `warn` rule is a `RULE_WARNING` and the call
+succeeds.
+
+```sh
+uv run debox dataset profile sales.orders
+uv run debox dataset check sales.orders --rules '[{"type": "not_null", "column": "id"}]'
+uv run debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml
+uv run debox dataset check sales.orders@0 --rules-scope work --rules-file rules/orders.toml --json
+```
+
+```python
+with debox.session() as s:
+    s.dataset.profile(table="sales.orders")  # Rows, one per column
+    rows = s.dataset.check(table="sales.orders", rules=[{"type": "row_count", "min": 1}])
+    # a failed rule raises OperationError; its .result.report["verdicts"] has them all
+```
+
 A write appends (or `mode="overwrite"` replaces the table, columns too; older versions stay
 readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
 the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
@@ -693,8 +719,7 @@ DuckDB scratch file: an SQL fetch's DuckDB lives in memory for one call.
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
 as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
 SQL over every lake table at once among them. Planned in the plan's Phase 6, and not built
-yet: `dataset.profile`, `dataset.check` and `dataset.reconcile` (Task 20), and notes,
-contracts and `dataset.doctor` (Task 21). The design,
+yet: `dataset.reconcile` (Task 20c), and notes, contracts and `dataset.doctor` (Task 21). The design,
 `docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
@@ -787,9 +812,11 @@ annotate|expire` find and inspect them (`customers`, `customers@2` or a version 
 returns the newest identical, intact version instead of extracting again. When it cannot,
 `report.cache.reason` says why (for example `PARAMS_CHANGED:run_date` or `SCHEMA_CHANGED:AMOUNT`).
 
-`debox dataset profile NAME` summarizes every column of a version; `debox dataset check NAME
---rules rules.toml` runs quality rules (`not_null`, `unique`, `accepted_values`, `range`,
-`relationship`, `freshness`, `sql`) and exits 5 when any fails.
+`debox dataset profile sales.orders` summarizes every column of a lake table version;
+`debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml` runs
+quality rules (`not_null`, `unique`, `accepted_values`, `range`, `relationship`, `freshness`,
+`sql`, `row_count`, `columns`, `expect`) and exits 1 when an error-level rule fails; a `sql`
+rule sees only the checked table, as `data`.
 `debox dataset reconcile A B --key id [--group-by branch,currency --measure balance]`
 compares two versions (for example the same table from two engines) after normalizing
 types, and reports each differing key, column and group.
