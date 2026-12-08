@@ -512,10 +512,15 @@ def deepest_scope(cat: Cat, name: str) -> str | None:
 
 def scope_level(cat: Cat, scope: str) -> str:
     """The strictest level of the scope and its ancestors; `internal` when none is set."""
-    rows = [
-        cat.one("SELECT classification FROM scopes WHERE name = ?", (p,)) for p in _prefixes(scope)
-    ]
-    return classification.strictest(*(r["classification"] for r in rows if r))
+    prefixes = _prefixes(scope)
+    marks = ", ".join("?" * len(prefixes))
+    rows = cat.rows(f"SELECT name, classification FROM scopes WHERE name IN ({marks})", prefixes)
+    return _level_from({r["name"]: r["classification"] for r in rows}, scope)
+
+
+def _level_from(own: Mapping[str, str | None], scope: str) -> str:
+    """`scope_level`, from every scope's own classification (`{name: classification}`)."""
+    return classification.strictest(*(own.get(p) for p in _prefixes(scope)))
 
 
 def check_classification(
@@ -892,8 +897,12 @@ def list_scopes(
     rows = cat.rows(
         sql + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY name", args
     )
-    # next to the raw `classification`: the strictest over the scope and its ancestors
-    return [{**r, "level": scope_level(cat, r["name"])} for r in rows]
+    # next to the raw `classification`: the strictest over the scope and its ancestors, from
+    # one read of every scope (a listed scope's ancestors may be filtered out of `rows`)
+    own = {
+        r["name"]: r["classification"] for r in cat.rows("SELECT name, classification FROM scopes")
+    }
+    return [{**r, "level": _level_from(own, r["name"])} for r in rows]
 
 
 def mark(
