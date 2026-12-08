@@ -14,6 +14,7 @@ from debox.core.checkout import checkout
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.names import SEGMENT, is_reserved, slug
 from debox.core.params import Params
+from debox.core.sizes import human_size  # noqa: F401 (the runtimes modules import it from here)
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.plugins import Catalog, plugin_catalog
 
@@ -80,17 +81,6 @@ def progress(name: str, what: str) -> None:
     """One line on stderr saying what is done to runtime `name`, and why, or what it waits
     for: `runtime default: installing db[oracle] (first use)`."""
     print(f"runtime {name}: {what}", file=sys.stderr, flush=True)
-
-
-UNITS = ("B", "KiB", "MiB", "GiB", "TiB")
-
-
-def human_size(count: int) -> str:
-    """Bytes as people read them: 512 B, 3.0 MiB, 1.2 GiB."""
-    size, unit = float(count), 0
-    while size >= 1024 and unit < len(UNITS) - 1:
-        size, unit = size / 1024, unit + 1
-    return f"{count} B" if unit == 0 else f"{size:.1f} {UNITS[unit]}"
 
 
 def failure_code(exc: BaseException) -> str:
