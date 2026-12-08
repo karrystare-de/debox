@@ -27,7 +27,7 @@ import codecs
 import difflib
 import itertools
 import json
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from typing import TYPE_CHECKING, Any
@@ -36,7 +36,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import JsonOptions
 from debox.dispatch.files import arrow_type
-from debox_files.reading import Tagged, Warn, same_columns
+from debox_files.reading import Tagged, Warn, chunks, same_columns
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
@@ -77,7 +77,7 @@ def _read(
     sample = list(itertools.islice(found, options.sample_rows))
     schema = plan.infer(sample)
     last: int | None = None  # the input read last
-    for chunk in _chunks(itertools.chain(sample, found), size):
+    for chunk in chunks(itertools.chain(sample, found), size):
         index = chunk[0].index
         if last is not None and index != last:
             plan.ended(last)
@@ -87,18 +87,6 @@ def _read(
         yield 0, pa.RecordBatch.from_pylist([], schema=schema)
     else:
         plan.ended(last)
-
-
-def _chunks(records: Iterable[_Record], size: int) -> Iterator[list[_Record]]:
-    """`size` records at most, all from one input."""
-    chunk: list[_Record] = []
-    for record in records:
-        if chunk and (len(chunk) >= size or record.index != chunk[0].index):
-            yield chunk
-            chunk = []
-        chunk.append(record)
-    if chunk:
-        yield chunk
 
 
 def _lines(index: int, item: Input, options: JsonOptions, plan: _Plan) -> Iterator[_Record]:

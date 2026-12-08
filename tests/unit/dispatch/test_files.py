@@ -185,6 +185,51 @@ def test_options_the_readers_need():
     assert e.value.code == "INVALID_CONFIG"
 
 
+def test_excel_sheet_is_a_name_or_a_position_from_zero():
+    assert ExcelOptions(sheet=1).sheet == 1 and ExcelOptions(sheet="Q1").sheet == "Q1"
+    assert ExcelOptions.from_dict({"sheet": 0}).sheet == 0  # JSON on the CLI
+    for bad in ({"sheet": -1}, {"sheet": ""}, {"sheet": True}):
+        with pytest.raises(DeboxError) as e:
+            ExcelOptions.from_dict(bad)
+        assert e.value.code == "INVALID_CONFIG" and e.value.hint, bad
+
+
+@pytest.mark.parametrize(
+    ("text", "bounds"),
+    [
+        ("B2:F100", (2, 2, 6, 100)),
+        ("b2:f100", (2, 2, 6, 100)),
+        ("$A$1:$C$9", (1, 1, 3, 9)),
+        ("F100:B2", (2, 2, 6, 100)),  # the same cells, whichever corner comes first
+        ("A1:XFD1048576", (1, 1, 16_384, 1_048_576)),
+    ],
+)
+def test_excel_range_gives_its_bounds(text, bounds):
+    assert ExcelOptions(range=text).bounds() == bounds
+    assert ExcelOptions().bounds() is None
+
+
+@pytest.mark.parametrize("text", ["B2", "A:C", "B0:C3", "A1:XFE2", "A1:B1048577", "x", ""])
+def test_excel_range_that_names_no_cells_is_refused(text):
+    with pytest.raises(DeboxError) as e:
+        ExcelOptions(range=text)
+    assert e.value.code == "INVALID_CONFIG" and "B2:F100" in e.value.hint
+
+
+def test_excel_range_and_header_row_are_not_both_given():
+    """A range's first row is its header: a header_row beside it would be ignored."""
+    with pytest.raises(DeboxError) as e:
+        ExcelOptions(range="A3:F9", header_row=3)
+    assert e.value.code == "INVALID_CONFIG" and "first row" in e.value.hint
+
+
+def test_xlsm_workbooks_are_excel():
+    assert format_of("book.xlsm") == "xlsx" and format_of("BOOK.XLSM") == "xlsx"
+    assert FileSource(scope="s", name="b.xlsm", excel={"sheet": 0}).options() == ExcelOptions(
+        sheet=0
+    )
+
+
 def test_json_options_apply_to_json_lines_without_records():
     lines = FileSource(scope="s", name="a.jsonl", json={"flatten": "none", "sample_rows": 5})
     lines.check()
@@ -996,7 +1041,8 @@ def test_download_targets_defers_the_write_with_the_level():
     [
         CsvOptions(delimiter=";", null_values=("", "NA")),
         CsvOptions(),
-        ExcelOptions(sheet="Q1", header_row=2, range="A1:C9"),
+        ExcelOptions(sheet="Q1", range="A1:C9"),
+        ExcelOptions(sheet=2, header_row=2),
         JsonOptions(records="data.rows"),
         JsonOptions(flatten="struct", types={"id": "string"}, sample_rows=5),
         CsvOptions(types={"amount": "decimal128(10, 2)"}),

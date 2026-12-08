@@ -78,8 +78,8 @@ def test_a_folder_is_not_a_file(s):
 
 
 def test_formats_this_plugin_cannot_read_yet(s):
-    put(s, "book.xlsx", b"PK\x03\x04")
-    e = error(fetch(s, "book.xlsx"))
+    put(s, "feed.xml", b"<a/>")
+    e = error(fetch(s, "feed.xml"))
     assert e.code == "FORMAT_NOT_SUPPORTED"
     assert e.category == ErrorCategory.UNSUPPORTED
 

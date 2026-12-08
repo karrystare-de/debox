@@ -34,7 +34,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import CsvOptions
 from debox.dispatch.files import TYPE_NAMES, arrow_type
-from debox_files.reading import Tagged, Warn, same_columns, unreadable
+from debox_files.reading import Tagged, Warn, column_names, same_columns, unreadable
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
@@ -249,23 +249,6 @@ class _File:
             "';'}) and the quotes: a value holding the delimiter or a line break must be "
             "quoted.",
         )
-
-
-def column_names(header: Sequence[str | None] | None, count: int) -> tuple[list[str], list[str]]:
-    """The columns' names: the header's; `column_N` for a column without one (every column,
-    with no header); `a_2` for a second `a`. And the names that differ from the header."""
-    names: list[str] = []
-    renamed: list[str] = []
-    for i in range(count):
-        given = header[i] if header is not None and i < len(header) else None
-        base = given if given and given.strip() else f"column_{i + 1}"
-        name, n = base, 2
-        while name in names:
-            name, n = f"{base}_{n}", n + 1
-        names.append(name)
-        if header is not None and name != given:
-            renamed.append(name)
-    return names, renamed
 
 
 def _warn_about_names(first: _File, options: CsvOptions, warn: Warn) -> None:

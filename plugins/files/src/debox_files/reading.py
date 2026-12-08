@@ -12,8 +12,8 @@ with a DeboxError whose message names the file, the column and the row, never a 
 from __future__ import annotations
 
 import difflib
-from collections.abc import Callable, Iterator, Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Protocol
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
@@ -24,6 +24,25 @@ if TYPE_CHECKING:
 
 Warn = Callable[[Issue], None]
 Tagged = Iterator[tuple[int, "pa.RecordBatch"]]
+
+
+class FromInput(Protocol):
+    """A record or a row a reader made, and the input it came from."""
+
+    @property
+    def index(self) -> int: ...
+
+
+def chunks[Item: FromInput](items: Iterable[Item], size: int) -> Iterator[list[Item]]:
+    """`items` in lists of `size` at most, each from one input: a batch names one file."""
+    chunk: list[Item] = []
+    for item in items:
+        if chunk and (len(chunk) >= size or item.index != chunk[0].index):
+            yield chunk
+            chunk = []
+        chunk.append(item)
+    if chunk:
+        yield chunk
 
 
 def rows(
@@ -73,6 +92,23 @@ def _check_names(
         )
 
 
+def column_names(header: Sequence[str | None] | None, count: int) -> tuple[list[str], list[str]]:
+    """The columns' names: the header's; `column_N` for a column without one (every column,
+    with no header); `a_2` for a second `a`. And the names that differ from the header."""
+    names: list[str] = []
+    renamed: list[str] = []
+    for i in range(count):
+        given = header[i] if header is not None and i < len(header) else None
+        base = given if given and given.strip() else f"column_{i + 1}"
+        name, n = base, 2
+        while name in names:
+            name, n = f"{base}_{n}", n + 1
+        names.append(name)
+        if header is not None and name != given:
+            renamed.append(name)
+    return names, renamed
+
+
 def same_columns(first: Input, item: Input, want: Sequence[str], got: Sequence[str]) -> None:
     """A file of a pattern must have the first file's columns (in any order):
     SCHEMA_MISMATCH naming the file and the columns that differ."""
@@ -114,4 +150,17 @@ def unreadable(code: str, label: str, exc: BaseException) -> DeboxError:
         f"{label} could not be read ({type(exc).__name__})",
         "Check that the file is complete and in the format its name says; pass format= "
         "if the extension is wrong.",
+    )
+
+
+def unsafe_xml(label: str, hint: str) -> DeboxError:
+    """XML that declares entities or points at an outside resource, which defusedxml refuses:
+    an entity can expand without limit (a billion laughs), an outside one read another file.
+    Neither the entity's name nor its text is named: both come from the file."""
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "XML_UNSAFE",
+        f"{label} declares XML entities or refers to an outside resource, which are never "
+        "read: they can expand without limit or read other files",
+        hint,
     )

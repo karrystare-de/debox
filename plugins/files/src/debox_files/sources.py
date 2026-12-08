@@ -14,7 +14,7 @@ import fnmatch
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, get_args
 
 from debox.contracts import Issue
@@ -27,7 +27,9 @@ from debox_files.params import SourceParams
 # a read-only question to main: `planner.ask` while planning, the ticket's answer in a runtime
 Ask = Callable[..., Mapping[str, Any]]
 
-READABLE = ("csv", "json", "jsonl", "parquet")  # the formats this plugin reads
+READABLE = ("csv", "json", "jsonl", "parquet", "xlsx")  # the formats this plugin reads
+# the plugin's extra a format needs in the runtime, beyond pyarrow (`files[excel]`)
+FEATURES = {"xlsx": "excel"}
 
 
 @dataclass(frozen=True)
@@ -69,8 +71,13 @@ def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxErro
 
 def check(params: SourceParams) -> None:
     """`FileSource.check` and what this plugin adds: `columns` and `add_file_column` that name
-    something."""
+    something, and no Excel 97-2003 workbook (`.xls`) read by its extension."""
     params.check()
+    named = params.name if params.name is not None else params.outside
+    if params.format is None and named is not None:
+        last = PurePosixPath(named.replace("\\", "/")).name
+        if last.lower().endswith(".xls"):
+            raise xls_refused(last)
     if params.add_file_column is not None and not params.add_file_column.strip():
         raise _invalid(
             "`add_file_column` is empty",
@@ -91,6 +98,16 @@ def check(params: SourceParams) -> None:
             f"`columns` names `{twice[0]}` twice",
             "Name each column once.",
         )
+
+
+def xls_refused(label: str) -> DeboxError:
+    """XLS_NOT_SUPPORTED: an Excel 97-2003 workbook, which openpyxl cannot read."""
+    return _err(
+        ErrorCategory.UNSUPPORTED,
+        "XLS_NOT_SUPPORTED",
+        f"{label}: files does not read Excel 97-2003 workbooks (.xls)",
+        "Open it in Excel or LibreOffice and save it as .xlsx, then read that file.",
+    )
 
 
 def readable(fmt: str) -> str:

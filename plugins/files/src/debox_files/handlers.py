@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
+from debox.core.checkout import feature_text
 from debox.core.config import Classification, Config
 from debox.dispatch import FetchHandler, HandlerContext
 from debox.dispatch.files import check_outside
@@ -33,6 +34,7 @@ READERS = {
     "json": ("json", "read"),
     "jsonl": ("json", "read_lines"),
     "parquet": ("parquet", "read"),
+    "xlsx": ("excel", "read"),
 }
 
 
@@ -70,10 +72,13 @@ class Read(FetchHandler):
         sources.check(params)
         if params.outside is not None:
             check_outside(planner.context.tenant, params.outside)  # where, then what
-            sources.readable(params.source_format())  # before anything is copied
+            fmt = sources.readable(params.source_format())  # before anything is copied
             planner.stage(params.outside)
         else:
-            sources.in_scope(params, planner.ask)
+            fmt = sources.in_scope(params, planner.ask).format
+        extra = sources.FEATURES.get(fmt)
+        if extra is not None:  # the packages that read it, which main never installs
+            planner.feature(feature_text(cls.module, [extra]))
         super().plan(params, planner)
 
     def batches(self, params: SourceParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:

@@ -49,6 +49,7 @@ _EXTENSIONS: dict[str, FileFormat] = {
     ".ndjson": "jsonl",
     ".parquet": "parquet",
     ".xlsx": "xlsx",
+    ".xlsm": "xlsx",  # a workbook with macros: read as data, its macros never run
     ".xml": "xml",
 }
 _BLOCK_FORMATS: dict[str, tuple[str, ...]] = {  # option block -> formats it applies to
@@ -199,15 +200,64 @@ class CsvOptions(Config):
         _check_types("CsvOptions", self.types)
 
 
+_CELL_RANGE = re.compile(r"^\$?([A-Z]{1,3})\$?(\d+):\$?([A-Z]{1,3})\$?(\d+)$", re.IGNORECASE)
+MAX_COLUMN, MAX_ROW = 16_384, 1_048_576  # XFD, the last of a worksheet's columns; its rows
+
+
+def cell_range(text: str) -> tuple[int, int, int, int] | None:
+    """`B2:F100` as (first column, first row, last column, last row), counted from 1, with
+    either corner first (`$` and any case allowed); None when it names no cells of a sheet."""
+    match = _CELL_RANGE.match(text.strip())
+    if match is None:
+        return None
+    cols = sorted((column_number(match[1]), column_number(match[3])))
+    rows = sorted((int(match[2]), int(match[4])))
+    if rows[0] < 1 or cols[1] > MAX_COLUMN or rows[1] > MAX_ROW:
+        return None
+    return cols[0], rows[0], cols[1], rows[1]
+
+
+def column_number(letters: str) -> int:
+    """A column's letters as its number from 1: A is 1, Z 26, AA 27."""
+    number = 0
+    for letter in letters.upper():
+        number = number * 26 + ord(letter) - ord("A") + 1
+    return number
+
+
 @dataclass(frozen=True, kw_only=True)
 class ExcelOptions(Config):
-    sheet: str | None = None  # None: the first sheet
+    """Excel workbooks. `sheet`: a name, or a position counted from 0 (None: the first);
+    `range` (`B2:F100`) reads those cells only, its first row the header."""
+
+    sheet: str | int | None = None
     header_row: int = 1
     range: str | None = None
     skip_rows: int = 0  # rows after the header to skip before the data
 
     def __post_init__(self) -> None:
         super().__post_init__()
+        if self.sheet == "" or (isinstance(self.sheet, int) and self.sheet < 0):
+            raise _invalid(
+                f"ExcelOptions.sheet: {self.sheet!r} names no sheet",
+                "Set `sheet` to a sheet's name, or its position counted from 0 (0 is the "
+                "first); leave it out to read the first sheet.",
+                "INVALID_CONFIG",
+            )
+        if self.range is not None and cell_range(self.range) is None:
+            raise _invalid(
+                f"ExcelOptions.range: {self.range!r} is not a range of cells",
+                "Name the cells by their corners, e.g. range='B2:F100' (columns A to XFD, rows "
+                "1 to 1048576); its first row is the header.",
+                "INVALID_CONFIG",
+            )
+        if self.range is not None and self.header_row != 1:
+            raise _invalid(
+                "ExcelOptions: both `range` and `header_row` say where the header is",
+                "A range's first row is its header: start the range on the header's row "
+                "(range='A3:F100' for a header in row 3), and drop header_row.",
+                "INVALID_CONFIG",
+            )
         if self.header_row < 1:
             raise _invalid(
                 "ExcelOptions.header_row must be 1 or more",
@@ -220,6 +270,10 @@ class ExcelOptions(Config):
                 "Set `skip_rows` to the number of rows to skip below the header (0 for none).",
                 "INVALID_CONFIG",
             )
+
+    def bounds(self) -> tuple[int, int, int, int] | None:
+        """`range` as (first column, first row, last column, last row); None without one."""
+        return None if self.range is None else cell_range(self.range)
 
 
 @dataclass(frozen=True, kw_only=True)

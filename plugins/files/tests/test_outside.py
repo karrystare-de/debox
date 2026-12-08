@@ -87,8 +87,8 @@ def test_outside_folder_is_refused(s, tmp_path):
 
 
 def test_outside_format_is_checked_before_copying(s, tmp_path):
-    source = tmp_path / "book.xlsx"
-    source.write_bytes(b"PK\x03\x04")
+    source = tmp_path / "feed.xml"
+    source.write_bytes(b"<a/>")
     assert error(s.dispatch("files.fetch_all", outside=str(source))).code == (
         "FORMAT_NOT_SUPPORTED"
     )
