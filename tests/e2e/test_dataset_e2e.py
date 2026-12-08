@@ -5,7 +5,8 @@ extra: deltalake and duckdb); it is the only step that may use the network. Then
 the first dataset call makes the `default` runtime and installs the `dataset` feature into
 it, and the worker loads `debox_dataset` by name. A table goes in from a value made here
 (it travels to the runtime as an Arrow file), comes back, and `fetch_all(to=)` copies it
-into a second table inside the runtime (a `dataset.write` child fed a RecordBatchReader)."""
+into a second table inside the runtime (a `dataset.write` child fed a RecordBatchReader).
+One SQL fetch (Task 19) queries the lake through DuckDB's sandbox in the same runtime."""
 
 from __future__ import annotations
 
@@ -25,6 +26,10 @@ from debox.vault.configs import VaultConfig
 pytestmark = pytest.mark.e2e
 
 ROWS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["a", "b", "c"]})
+SQL = (
+    "SELECT o.id, c.name FROM sales.orders o JOIN sales.copy c USING (id)"
+    " WHERE o.id > 1 ORDER BY o.id"
+)
 
 
 @dataclass
@@ -36,6 +41,7 @@ class World:
     copy: DispatchResult
     tables: list[dict[str, Any]]
     copied_run: dict[str, Any]
+    queried: DispatchResult
 
 
 @pytest.fixture(scope="module")
@@ -57,7 +63,8 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
             copy = s.dispatch("dataset.fetch_all", table="sales.copy")
             tables = [dict(t) for t in ok(s.dispatch("dataset.tables")).report["tables"]]
             copied_run = dict(s.dispatch("runs.show", run_id=copied.run_id).report)
-            yield World(dict(fetched), written, back, copied, copy, tables, copied_run)
+            queried = s.dispatch("dataset.fetch_all", sql=SQL)
+            yield World(dict(fetched), written, back, copied, copy, tables, copied_run, queried)
 
 
 def _sorted(table: pa.Table) -> pa.Table:
@@ -91,3 +98,11 @@ def test_fetch_all_to_writes_one_more_table_inside_the_runtime(world: World) -> 
         ("sales.copy", True),
         ("sales.orders", True),
     ]
+
+
+def test_sql_queries_the_lake_in_the_runtime(world: World) -> None:
+    queried = ok(world.queried)
+    assert queried.value.to_pydict() == {"id": [2, 3], "name": ["b", "c"]}
+    assert queried.report["runtime"] == "default"
+    assert queried.report["versions"] == {"sales.copy": 0, "sales.orders": 0}
+    assert queried.classification == "internal"  # the strictest active lake's level
