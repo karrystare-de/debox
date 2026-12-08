@@ -397,6 +397,7 @@ def test_a_table_keeps_its_artifact_among_many_newer_names_that_contain_it():
 class FeedParams(Params):
     table: str = field(metadata={"help": "The lake table to write."})
     fail: bool = field(default=False, metadata={"help": "Break the stream after a batch."})
+    dry_run: bool = field(default=False, metadata={"help": "Write nothing; say what would be."})
 
 
 class Feed(Handler):
@@ -410,7 +411,7 @@ class Feed(Handler):
 
     @classmethod
     def plan(cls, params, planner):
-        planner.child("dataset.write", table=params.table)
+        planner.child("dataset.write", table=params.table, dry_run=params.dry_run)
 
     def on_handle(self, request: Request) -> Outcome:
         schema = orders(0).schema
@@ -424,7 +425,8 @@ class Feed(Handler):
                     raise ValueError(f"the source broke at {SENTINEL}")
 
         reader = pa.RecordBatchReader.from_batches(schema, batches())
-        res = self.context.dispatch("dataset.write", value=reader, table=request.params.table)
+        p = request.params
+        res = self.context.dispatch("dataset.write", value=reader, table=p.table, dry_run=p.dry_run)
         return Outcome(report=dict(res.report), metrics=dict(res.metrics))
 
 
@@ -448,6 +450,38 @@ def test_write_batches():
         assert (e.code, e.category) == ("VALUE_STREAM_FAILED", ErrorCategory.INVALID_INPUT)
         assert "ValueError" in e.message and SENTINEL not in broken.to_json()
         assert "sales.broken" not in lake_table_artifacts(s)
+
+
+def test_a_dry_run_fed_a_reader_in_the_runtime_checks_the_table_and_writes_nothing():
+    with inline_session(modules=(debox_dataset.MODULE, FEEDER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        new = ok(s.dispatch("feeder.feed", table="sales.fed", dry_run=True)).report
+        assert (new["dry_run"], new["version"], new["rows"], new["created"]) == (True, 0, 6, True)
+        assert not (lake_folder(s) / "fed").exists()
+        assert lake_table_artifacts(s) == []
+
+        ok(write(s, "sales.fed", orders()))
+        again = ok(s.dispatch("feeder.feed", table="sales.fed", dry_run=True)).report
+        assert (again["version"], again["rows"], again["created"]) == (1, 6, False)
+        assert ok(s.dispatch("dataset.show", table="sales.fed")).report["version"] == 0
+
+        ok(write(s, "sales.other", pa.table({"code": pa.array(["a"])})))
+        for dry_run in (True, False):  # other columns: the dry run refuses as the write does
+            e = error(s.dispatch("feeder.feed", table="sales.other", dry_run=dry_run))
+            assert (e.code, e.category) == ("SCHEMA_MISMATCH", ErrorCategory.INVALID_INPUT)
+        assert ok(s.dispatch("dataset.show", table="sales.other")).report["version"] == 0
+
+
+def test_a_dry_run_and_the_write_agree_on_an_int32_column_into_an_int64_table(s):
+    ok(write(s, "sales.orders", orders()))
+    narrow = orders(3).set_column(0, "id", pa.array([7, 8, 9], pa.int32()))
+    dry = ok(write(s, "sales.orders", narrow, dry_run=True)).report
+    assert (dry["version"], dry["rows"]) == (1, 3)
+    done = ok(write(s, "sales.orders", narrow)).report
+    assert (done["version"], done["rows"]) == (1, 3)
+    back = ok(read(s, "sales.orders")).value
+    assert back.schema.field("id").type == pa.int64()  # the table keeps its type
+    assert sorted(back.column("id").to_pylist()) == [0, 1, 7, 8, 9]
 
 
 def test_no_row_values_in_history(s, tmp_path):
