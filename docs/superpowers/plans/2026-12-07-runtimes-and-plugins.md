@@ -119,9 +119,9 @@ likewise). Task numbers here are this plan's own.
 5. Shell completion (`debox completion bash|zsh|powershell`, through the hidden
    `debox _complete`), with name completion through each field's `complete` artifact type.
 6. `@last` (the last artifact of that type this tenant touched) and `@last-run`.
-7. Notebook niceties: `_repr_html_`, `to_arrow()` and `to_pandas()` (pandas only if
-   installed), and real facade signatures and docstrings, so `?` and tab completion work in
-   Jupyter.
+7. Notebook niceties: facade results (`Rows`, `Item`) have `_repr_html_`, `to_arrow()` and
+   `to_pandas()` (pandas only if installed), and facade methods have real signatures and
+   docstrings, so `?` and tab completion work in Jupyter.
 8. `dry_run=True` on every S1+ operation that changes or deletes several things; it reports
    what it would do.
 9. `debox doctor` includes the module's `doctor` and prints one summary with fixes.
@@ -1240,16 +1240,25 @@ Each new plugin from here on is:
 
 ### Task 19: SQL over lake tables
 
-**Files:** `plugins/dataset/src/debox_dataset/types/duckdb/engine.py` (port
-`main:src/debox/lake/engine.py` and the SQL checks); Test: `plugins/dataset/tests/test_sql.py`.
+**Files:**
+- `plugins/dataset/src/debox_dataset/types/duckdb/engine.py` (port
+  `main:src/debox/lake/engine.py` and its sandbox).
+- Create `src/debox/core/sql.py`, the single-`SELECT` check, ported from
+  `main:src/debox/lake/handlers.py` and `rules.py`. This task is its first user.
+- Test: `plugins/dataset/tests/test_sql.py`, `tests/unit/core/test_sql.py`.
 
 **Interfaces:**
 - **`dataset.fetch_*(sql=...)`:**
   - plans read paths for every lake table of the tenant (`ask storage.list(kind="lake")`,
     then `ask storage.path` for each);
-  - one `SELECT` only, with the sandbox settings from `main`;
+  - one `SELECT` only, checked with `debox.core.sql`, with the sandbox settings from `main`;
   - the result takes the strictest classification of the tables it reads;
   - DuckDB spills into the ticket's temp scope.
+- **Shared in `debox.core` (owner):** `sql.single_select(con, sql: str) -> None` refuses
+  anything but exactly one `SELECT` with a hinted `HandlerError`. `con` is the caller's DuckDB
+  connection, typed by a `Protocol` with `extract_statements`, so core imports no driver.
+  `fetch_*(sql=...)` uses it here; the `sql` rule (Task 20) and the pipeline's `sql` step
+  (Task 42) use it later. Dataset and pipeline import it from core, never from each other.
 - **QoL:** an unknown table gets a "did you mean" hint.
 
 - [ ] Step 1: Write the tests.
@@ -1259,15 +1268,28 @@ Each new plugin from here on is:
   - `test_read_text_refused_by_sandbox`.
   - `test_spill_in_temp_scope`.
   - `test_table_and_sql_together_refused`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit `Add SQL fetches over lake tables`.
-- [ ] Step 6: Open **PR 6a**.
+  - In `tests/unit/core/test_sql.py`, `test_single_select_refuses_other_statements`, with a
+    fake connection (no driver).
+- [ ] Steps 2–5: Fail, implement, pass (a core change: run what
+  `uv run python scripts/affected_tests.py` selects), and commit
+  `Add SQL fetches over lake tables, with the SQL check in core`.
+- [ ] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `sql`), and
+  commit `List the SQL check among the core packages`.
+- [ ] Step 7: Open **PR 6a**.
 
-### Task 20: Rules, profile, check, reconcile
+### Task 20: Rules, profile, check, reconcile, and the core DSL and rule engine
 
-**Files:** `plugins/dataset/src/debox_dataset/{rules,reconcile}.py`, ported from
-`main:src/debox/lake/rules.py` and `reconcile.py` as merged in #104, with the fixes from the
-stashed `lake.reconcile` branch (view names, temp names, finite tolerance, `TABLES_DIFFER`);
-Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`.
+**Files:**
+- `plugins/dataset/src/debox_dataset/reconcile.py`, ported from
+  `main:src/debox/lake/reconcile.py` as merged in #104, with the fixes from the stashed
+  `lake.reconcile` branch (view names, temp names, finite tolerance, `TABLES_DIFFER`).
+- Create `src/debox/core/dsl.py`, ported from `main:src/debox/mapping/dsl.py`, and
+  `src/debox/core/rules.py`, the rule engine, ported from `main:src/debox/lake/rules.py` as
+  merged in #104 (everything but `evaluate`, which needs DuckDB).
+- Create `plugins/dataset/src/debox_dataset/types/duckdb/rules.py`: dataset runs the compiled
+  SQL with its own DuckDB (the old `evaluate`).
+- Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`;
+  `tests/unit/core/test_dsl.py`, `test_rules.py`.
 
 **Interfaces:**
 - **Run in a runtime:**
@@ -1282,11 +1304,35 @@ Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`.
 - **The rule types:** the ten (`not_null unique accepted_values range relationship freshness
   sql row_count columns expect`), each with a `level`. Duplicate keys count as a difference
   for `TABLES_DIFFER`.
+- **Shared in `debox.core` (owner):** pure Python, no driver. Dataset and pipeline import
+  these from core, never from each other (the import boundary):
+  - `dsl.to_sql(expr: str, columns: Collection[str]) -> str`, `dsl.parse` and
+    `ExpressionError`, with the old 10 functions. `to_python` is not ported: only mapping
+    used it. Task 36 widens the DSL for the pipeline;
+  - `rules`: the rule definitions (`RULES`) and their validation (`load_rules`, which
+    `dataset.read_rules` and, in Task 21, `dataset.contract` use in main);
+  - `rules.violations(rule, now, views={}, view=...)`, which compiles a rule to SQL text over
+    a named view and returns it with its bound values, plus the `columns` rule's schema
+    comparison. `expect` compiles with `dsl`, and `freshness` reads its age with
+    `debox.core.ages`. The `sql` rule is checked with `sql.single_select` (Task 19) when it
+    runs.
+- **Running the rules** is each user's own job, with its own DuckDB under `types/duckdb/`:
+  dataset's `check` here and its contracts in Task 21, the pipeline's `check` step in
+  Task 42.
 
 - [ ] Step 1: Write the tests. Port them from `main` and the stash, then add:
   - `test_duplicate_keys_differ`;
-  - `test_rules_file_read_in_main_and_answered`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit `Add profile, check and reconcile`.
+  - `test_rules_file_read_in_main_and_answered`;
+  - in `tests/unit/core/test_dsl.py`, the SQL cases of `main:tests/unit/test_mapping_dsl.py`;
+  - in `tests/unit/core/test_rules.py`, `test_expect_rule_compiles_with_core_dsl` and
+    `test_same_rules_compile_to_same_sql_for_both_users`: the same rules compiled for a
+    dataset table's view and for a pipeline step's view give the same SQL, apart from the
+    view name.
+- [ ] Steps 2–5: Fail, implement, pass (a core change: run what
+  `uv run python scripts/affected_tests.py` selects), and commit
+  `Add profile, check and reconcile, with the DSL and rule engine in core`.
+- [ ] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `dsl` and
+  `rules`), and commit `List the DSL and the rule engine among the core packages`.
 
 ### Task 21: Notes, contracts, doctor
 
@@ -1298,7 +1344,8 @@ Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`.
   - `dataset.annotate(table, note)` and
     `dataset.contract(table, rules=None, rules_file=None, clear=False)`, kept in
     `DatasetCatalog` (tables `notes(table PK, note, updated_at)` and
-    `contracts(table PK, rules_json, updated_at)`);
+    `contracts(table PK, rules_json, updated_at)`). Both refuse a missing table with
+    `TABLE_NOT_FOUND`;
   - `dataset.contract_rules(table)`: S0, hidden, child-only;
   - `dataset.doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN`. It
     child-dispatches `dataset.inspect_tables(lake)`, a hidden runtime operation that runs the
@@ -1321,6 +1368,7 @@ Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`.
     - `test_overwrite_checks_new_only`;
     - `test_drop_removes_note_and_contract`;
     - `test_dry_run_reports_without_writing`.
+  - `test_annotate_and_contract_refuse_missing_table` (`TABLE_NOT_FOUND`).
   - `test_contract_checked_in_runtime_with_rules_from_main`.
   - `test_doctor_dispatches_inspect_tables`.
   - `test_contract_orphan`.
@@ -1503,7 +1551,8 @@ Test: `plugins/db/tests/` with fake drivers.
 - **Operations:**
   - `query.save(name, sql, engine, description=None)` registers a `query` artifact;
   - `show`, `list`, `search`, `diff(name, a, b)`, `rename`;
-  - `query.text(name, rev=None)`: hidden, child-only;
+  - `query.text(name, rev=None)`: hidden, child-only. An unknown name or revision gives
+    `QUERY_NOT_FOUND` (the old code's);
   - `query.fetch_*(name, profile, binds={}, rev=None)`:
     - checks the declared bind names against `binds` exactly;
     - child-dispatches the same verb on db, which goes to a runtime;
@@ -1798,23 +1847,29 @@ function on an Arrow table. It replaces main's `mapping.*`.
   - Saved pipelines run only when the owner runs them (`debox pipeline run NAME`, `p.run()`).
   - No scheduler code.
 - **Runs in main:**
-  - `save`, `load`, `list`, `show` (the step graph as text) and `diff`;
-  - `record_run`: hidden, the deferred bookkeeping target;
+  - `save` (which pins the saved queries a document names), `load`, `list`, `show` (the step
+    graph as text) and `diff`;
+  - `record_run`: hidden, the deferred bookkeeping target, which also prunes old failed run
+    folders;
   - the direct functions (`pipeline.trim(table)` and the like), through `pipeline.step`.
 
   The direct functions' DuckDB code lives in `debox_pipeline/types/duckdb/` and is imported
   lazily, so the light part stays driver-free.
-- **`pipeline.run(name, rev=None, vars={}, dry_run=False)` runs in a runtime.** Its `plan()`
-  walks the saved document, as the design's table under "Running a pipeline: `pipeline.run`" says. Task 41 builds the plan, and
-  the step tasks add their rows (lake read and `write`: Task 39; `source` and `api`: Task 42):
+- **`pipeline.run(name=None, rev=None, vars={}, dry_run=False, document=None, rows=None)`
+  runs in a runtime.** It takes a saved `name`, or a draft `document` in a dry run only.
+  Its `plan()` walks the document, as the design's table under "Running a pipeline:
+  `pipeline.run`" says. Task 41 builds the plan, and the step tasks add their rows (lake read
+  and `write`: Task 39; `source`, `api`, `file` and `check`: Task 42):
 
   | Step | Plans |
   |---|---|
-  | `source` | profile; `child db.fetch_all`; a saved query's SQL from `ask query.text` |
+  | `source` | profile; `child db.fetch_all`; a saved query's SQL from `ask query.text(name, rev=<pinned rev>)` |
   | `api` | profile; `child httpapi.fetch_all` |
+  | `file` | `child files.fetch_all` |
   | lake read | `child dataset.fetch_all` |
+  | `check` | no child: the rules, compiled by `debox.core.rules`, run on the step's Parquet with the run's DuckDB, in the runtime |
   | `write` | `child dataset.write`, without a write answer when `dry_run` |
-  | run folder | `ask storage.path(pipeline, runs/<run_id>, write=not dry_run)` |
+  | run folder | `ask storage.path(pipeline, runs/<run_id>, write=not dry_run)`; a dry run puts its step files in the call's temp scope instead |
   | lookups in expressions | `ask lookups.get` |
   | bookkeeping | `defer pipeline.record_run`, `defer artifacts.link(type=produced_by)` |
 
@@ -1824,8 +1879,12 @@ function on an Arrow table. It replaces main's `mapping.*`.
     included; the CLI holds no logic;
   - lakes change only through `dataset.write`, `dataset.drop`, `dataset.contract` and
     `dataset.annotate`, and contracts can't be bypassed;
-  - rules are checked by child calls to dataset, never imported;
-  - the expression DSL is ported into `debox_pipeline/dsl.py`;
+  - a write's contract is checked by `dataset.write`. A `check` step compiles its rules with
+    `debox.core.rules` and runs the SQL on the step's Parquet with the run's own DuckDB, in
+    the pipeline's runtime; it makes no dataset call and copies no rule code;
+  - the single-`SELECT` check, the expression DSL and the rule engine are `debox.core.sql`
+    (Task 19), `debox.core.dsl` and `debox.core.rules` (Task 20) (owner). The pipeline
+    imports them from core, and Task 36 widens the DSL;
   - a pipeline is strictly local. Only `source` and `api` steps reach external systems, and
     files are read through the files plugin. Slices and variables never reach a source query,
     and source binds are saved constants or `p.run` scalar overrides.
@@ -1864,16 +1923,18 @@ function on an Arrow table. It replaces main's `mapping.*`.
 - Create `plugins/pipeline/`:
   - `pyproject.toml`: `debox-pipeline`; `run` = pyarrow, duckdb, defusedxml;
   - `src/debox_pipeline/{__init__,configs}.py`: `MODULE` with `PipelineConfig`, no operations
-    yet;
-  - `src/debox_pipeline/dsl.py`, ported from `main:src/debox/mapping/dsl.py` and widened.
+    yet.
+- Modify `src/debox/core/dsl.py` (Task 20): widen it and add variables. `to_sql`'s new return
+  value also changes the `expect` rule's call in `src/debox/core/rules.py`.
 - Modify the root `dependencies` and `src/debox/modules.py`, and generate the plugin's README,
   as for every new plugin (Phase 6).
-- Test: `plugins/pipeline/tests/test_dsl.py`.
+- Test: `tests/unit/core/test_dsl.py` (the DSL) and `plugins/pipeline/tests/test_dsl.py` (each
+  allowed function run in DuckDB).
 
 **Interfaces:**
-- **`to_sql(expr: str, columns: Collection[str], *, variables: Mapping[str, VarKind] = {})
-  -> tuple[str, list[str]]`** returns the SQL and the names of the scalar parameters it uses,
-  in order. `VarKind = Literal["scalar", "list"]`.
+- **`debox.core.dsl.to_sql(expr: str, columns: Collection[str], *, variables:
+  Mapping[str, VarKind] = {}) -> tuple[str, list[str]]`** returns the SQL and the names of
+  the scalar parameters it uses, in order. `VarKind = Literal["scalar", "list"]`.
 - **Variables:** `:name` becomes `$name` for a scalar. For a list it becomes
   `(SELECT v FROM read_parquet($__list_name))`, and the runner binds that path. `x in :ids`
   and `x in (1, 2)` are allowed.
@@ -1889,18 +1950,22 @@ function on an Arrow table. It replaces main's `mapping.*`.
   - JSON: `json_get(x, path)` (→ `json_extract_string`), `to_json`, `parse_json`;
   - lists: `list_contains list_distinct len`.
 - **Anything else** raises `ExpressionError`.
-- **Not ported:** `to_python`, which only mapping used. No other module or plugin imports the
-  DSL (the import boundary), and there is no mapping module to keep in step.
+- **Shared (owner):** the DSL lives in `debox.core.dsl` (Task 20). The rule engine's `expect`
+  rule (`debox.core.rules`) and the pipeline both use it from core, as the import boundary
+  allows; neither plugin imports the other. `to_python` stays unported, and there is no
+  mapping module to keep in step.
 
 - [ ] Step 1: Write the tests.
-  - `test_each_allowed_function_runs_in_duckdb`: parametrized over the allow-list, executed on
-    a one-row view.
-  - `test_scalar_variable_is_parameter`: the SQL contains `$since` and no value.
-  - `test_list_variable_is_parquet_subquery`.
-  - `test_disallowed[read_csv('x')|getvariable('a')|x.attr|lambda|(select 1)|__import__]`.
-  - `test_unknown_variable`.
-- [ ] Steps 2–5: Run `uv run pytest plugins/pipeline -q` (FAIL), implement, run again (PASS)
-  and ruff, then commit `Add the pipeline plugin and its expression DSL`.
+  - `test_each_allowed_function_runs_in_duckdb` (in `plugins/pipeline/tests/test_dsl.py`):
+    parametrized over the allow-list, executed on a one-row view.
+  - In `tests/unit/core/test_dsl.py`:
+    - `test_scalar_variable_is_parameter`: the SQL contains `$since` and no value;
+    - `test_list_variable_is_parquet_subquery`;
+    - `test_disallowed[read_csv('x')|getvariable('a')|x.attr|lambda|(select 1)|__import__]`;
+    - `test_unknown_variable`.
+- [ ] Steps 2–5: Run the affected tests and see them FAIL, implement, run them again (PASS)
+  and ruff, then commit `Add the pipeline plugin and widen the DSL`. This is a core change,
+  so `uv run python scripts/affected_tests.py` selects every unit and plugin test.
 
 ### Task 37: Document model and op registry
 
@@ -1980,9 +2045,11 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
 - Create `plugins/pipeline/src/debox_pipeline/types/duckdb/runner.py` (DuckDB is imported
   only under `types/duckdb/`, lazily).
 - Modify `plugins/dataset/src/debox_dataset/handlers.py`:
-  - `dataset.write` accepts a `parquet` param (a path inside a pipeline run folder, checked)
-    instead of a value. It streams it with `pyarrow.dataset.dataset(path).scanner()
-    .to_reader()` into `write_deltalake`, and the contract view reads it with `read_parquet`;
+  - `dataset.write` accepts a `parquet` param instead of a value: a path inside a pipeline
+    run folder or, when `dry_run=True`, inside the call's own temp scope, where a dry run's
+    step files are. Any other path is refused. It streams the file with
+    `pyarrow.dataset.dataset(path).scanner().to_reader()` into `write_deltalake`, and the
+    contract view reads it with `read_parquet`;
   - classification comes from the internal `classification` param, which only a child
     dispatch (the pipeline's) sets. A user param of that name is refused.
 - Test: `plugins/pipeline/tests/test_runner.py`.
@@ -1992,8 +2059,8 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
   classification: str | None)`.**
 - **`Runner(folder, context, run_id, *, dry_run: bool, sample_rows: int = 1000)`:**
   - `folder` is the run folder the plan granted, and `context` makes the planned child calls
-    (a runtime never sees `DEBOX_HOME`). `sample_rows` comes from
-    `PipelineConfig.dry_run_rows`;
+    (a runtime never sees `DEBOX_HOME`). `sample_rows`, the rows a dry run reads from each
+    source, comes from the call's `rows`, or else `PipelineConfig.dry_run_rows`;
   - `run(doc: Document, overrides: Mapping[str, Any]) -> dict`;
   - the report is `{"run_id", "dry_run", "steps": [{"id","op","rows","columns","seconds",
     "findings"?,"sample"? (dry run: 5 rows)}], "variables": {...},
@@ -2011,8 +2078,10 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
     evaluates the contract only, so nothing is written.
   - **Classification** is the strictest of the inputs.
   - **Clean-up:** close DuckDB, then delete the folder on success or a dry run. On failure
-    keep it and name it in the report. The runtime is granted only its own run folder, so
-    pruning old folders is `record_run`'s job (Task 41).
+    keep it and name it in the report. The runner holds a lock file in the run folder while
+    it runs. The runtime is granted only its own run folder, so pruning old folders is
+    `record_run`'s job (Task 41). A dry run's folder is in the call's temp scope, so it also
+    goes when that scope is discarded.
   - Run history records `dry_run: true` for dry runs.
 - **Ops in this task** (to prove the runner): `lake(table, version=None)` (a child
   `dataset.fetch_all`, written to Parquet; classification = the lake's), `filter(expr)`, and
@@ -2029,6 +2098,8 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
   - `test_failed_run_keeps_folder_and_closes_duckdb`: a later `shutil.rmtree` succeeds.
   - `test_classification_param_not_user_settable`.
   - `test_parquet_param_outside_runs_refused`.
+  - `test_dry_run_parquet_in_call_temp_scope_accepted`: a dry run's `dataset.write` takes a
+    step file from the call's temp scope; the same path without `dry_run` is refused.
   - `test_confidential_join_into_internal_lake_blocked` needs `join`, so Task 42 adds it.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline plugins/dataset -q`,
   then commit `Run pipeline documents over Parquet step files`.
@@ -2051,11 +2122,14 @@ op, generated from `OPS`); Test: `plugins/pipeline/tests/test_builder.py`.
   - `Handle.pipeline` returns the owner, so `.dry_run()`/`.save()` work at the end of a
     chain;
   - the list, chain and handle forms all save one DAG.
-- **`p.dry_run() -> Item`, `p.run(**vars) -> Item`, `p.save() -> Item`,
+- **`p.dry_run(rows=None) -> Item`, `p.run(**vars) -> Item`, `p.save() -> Item`,
   `p.document -> Document`:**
-  - `run` and `dry_run` dispatch `pipeline.run` on the saved revision (`dry_run=True` for a
-    dry run, which reads `PipelineConfig.dry_run_rows` rows). A pipeline not saved yet gives
-    `PIPELINE_NOT_FOUND` with the hint `p.save()`;
+  - `run` and `dry_run` dispatch `pipeline.run` (`dry_run=True` for a dry run). When `p` has
+    no unsaved changes they pass its name and saved revision; otherwise they pass
+    `document=p.document`. So `p.dry_run()` works on a draft, and `p.run()` on a draft is
+    refused with the hint `p.save()`;
+  - `p.dry_run(rows=...)` passes `rows`, the cap on rows read from each source, which
+    defaults to `PipelineConfig.dry_run_rows`;
   - `p.dry_run()` renders a per-step table in Jupyter.
 - **Direct call:** `pipeline.filter(table: pa.Table, expr)` (on a session's `pipeline`
   facade) dispatches `pipeline.step` with the Arrow value and returns an Arrow table.
@@ -2087,15 +2161,27 @@ op, generated from `OPS`); Test: `plugins/pipeline/tests/test_builder.py`.
   - `pipeline.step` (value in, value out): the direct functions;
   - `pipeline.record_run` (hidden, child-only), the deferred target: it writes the run index,
     then prunes failed run folders older than `keep_failed_days` (as owner, through
-    `storage.path(write=True)`), skipping any whose lock file is held.
-- **Runs in a runtime:** `pipeline.run(name, rev=None, vars={}, dry_run=False)` (S1). There
-  is no separate dry-run operation. Its `plan()` walks the saved document by the table in this
-  phase's rules: the run folder, each step's row, the lookups its expressions name
-  (`ask lookups.get`), and the bookkeeping (`defer pipeline.record_run`,
-  `defer artifacts.link(type=produced_by)`).
+    `storage.path(write=True)`), skipping any whose lock file is held. Every real run asks
+    for it once as it ends, failed or not (in a `finally`), so a run that fails early still
+    records and prunes. A run whose worker never starts or crashes sends no effects; the
+    next recorded run prunes its folder. A dry run defers nothing.
+- **Runs in a runtime:** `pipeline.run(name=None, rev=None, vars={}, dry_run=False,
+  document=None, rows=None)` (S1). There is no separate dry-run operation.
+  - A dry run stays S1 (owner): it is a flag on `pipeline.run`, as the design has it, so an
+    archived tenant refuses it like any run.
+  - It takes exactly one of `name` (a saved revision) and `document` (a draft). `document`
+    without `dry_run=True` is refused with `INVALID_PARAMS` and the hint to save first
+    (`p.save()`).
+  - `rows` caps the rows read from each source in this dry run, and defaults to
+    `PipelineConfig.dry_run_rows`. It too is refused without `dry_run=True`.
+  - Its `plan()` walks the document (the saved revision's, or the draft) by the table in this
+    phase's rules: the run folder, each step's row, the lookups its expressions name
+    (`ask lookups.get`), and the bookkeeping (`defer pipeline.record_run`,
+    `defer artifacts.link(type=produced_by)`).
 - **CLI:** `debox pipeline list|show NAME|diff NAME A B|run NAME [--var k=v] [--rev N]
-  [--dry-run]`, and `debox pipeline run @last`. `--var k=v` values are parsed as JSON when
-  valid, otherwise as strings. Lists are allowed only for variables declared as lists.
+  [--dry-run [--rows N]]`, and `debox pipeline run @last`. `--var k=v` values are parsed as
+  JSON when valid, otherwise as strings. Lists are allowed only for variables declared as
+  lists.
 
 - [ ] Step 1: Write the tests.
   - `test_saved_pipeline_reruns_from_fresh_session`: save in one session, close it, then
@@ -2106,6 +2192,16 @@ op, generated from `OPS`); Test: `plugins/pipeline/tests/test_builder.py`.
   - `test_unknown_pipeline` (`PIPELINE_NOT_FOUND`).
   - `test_old_run_folders_pruned`: `record_run` prunes failed folders older than
     `keep_failed_days` and keeps one whose lock file is held.
+  - `test_failed_run_records_and_prunes`: a run that fails at its first step still writes
+    the run index and prunes old failed folders.
+  - `test_dry_run_draft_never_saved`: `p.dry_run()` on a pipeline never saved runs every
+    step, writes nothing and saves no revision.
+  - `test_document_without_dry_run_refused`: `pipeline.run(document=...)` without `dry_run`
+    gives `INVALID_PARAMS` with the hint `p.save()`, and `rows` without `dry_run` is refused
+    too.
+  - `test_dry_run_rows_caps_each_source`: `rows=2` reads 2 rows from each source, whatever
+    `dry_run_rows` says.
+  - `test_cli_rows_reaches_dry_run`: `--dry-run --rows 2` dispatches `rows=2`.
   - `test_run_plan_names_folder_steps_and_bookkeeping`: `runtimes.explain` lists them.
   - `test_show_renders_step_graph_as_text`.
   - `test_run_at_last`.
@@ -2115,7 +2211,9 @@ op, generated from `OPS`); Test: `plugins/pipeline/tests/test_builder.py`.
 ### Task 42: Core step catalogue and sources
 
 **Files:** Create `plugins/pipeline/src/debox_pipeline/steps/{columns,cleaning,rows,combine,
-checks,io,sources}.py` (each registers into `OPS`); Test:
+checks,io,sources}.py` (each registers into `OPS`); Modify
+`plugins/pipeline/src/debox_pipeline/handlers.py` (`pipeline.save` pins saved queries) and
+`types/duckdb/runner.py` (runs a `check` step's compiled rules); Test:
 `plugins/pipeline/tests/test_steps_core.py`, `test_sources.py`.
 
 **Ops (args):**
@@ -2137,18 +2235,25 @@ checks,io,sources}.py` (each registers into `OPS`); Test:
   - `lookup(column, mapping | table, to, on_missing="error"|"null")`, where `error` uses
     DuckDB `error()` with `debox pipeline: a lookup has no entry for a source key`.
 - **checks:** `check(rules)`, where error-level failures stop the run with `CHECK_FAILED` and
-  the verdicts. The rules run through a planned child call to dataset, never by importing its
-  rules code. The output is the input, unchanged; the step reuses the file.
+  the verdicts. The rules are compiled by `debox.core.rules` (Task 20), the engine dataset
+  uses, and run on the step's Parquet with the run's own DuckDB, inside the pipeline's
+  runtime (owner). The step makes no dataset call, plans no child and copies no rule code.
+  The output is the input, unchanged; the step reuses the file.
 - **io:**
   - `file(scope, path, format="csv"|"parquet"|"json")`: planned as `child files.fetch_all`
     (Task 23), with `path` split into `dir` and `name`, so the files plugin refuses paths
     that leave the scope;
-  - `sql(query)`: one `SELECT` (the statement type checked as in `dataset.fetch_*(sql=...)`,
-    Task 19), with inputs visible as views named by step id.
+  - `sql(query)`: one `SELECT`, checked with `debox.core.sql` (Task 19) as
+    `dataset.fetch_*(sql=...)` is, with inputs visible as views named by step id.
 - **sources:**
   - `source(profile, query | saved_query, binds)`: plans the profile and
-    `child db.fetch_all`. A saved query's SQL comes from `ask query.text(name, rev)` and goes
-    into the child's params;
+    `child db.fetch_all`;
+  - saved queries are pinned (owner). `pipeline.save` reads each saved query's current
+    revision with a child call to `query.show(name)` and stores `saved_query` and `rev` in
+    the step. The plan reads the SQL with `ask query.text(name, rev=<pinned rev>)` and puts
+    it in the child's params. A pinned revision that is gone fails the plan with
+    `QUERY_NOT_FOUND`, and the hint names the pipeline, the step and the revision and says
+    to save the pipeline again. A draft's dry run reads the current revision;
   - `api(profile, ...)`: plans the profile and `child httpapi.fetch_all`;
   - `SOURCE_TRUNCATED` unless `max_rows` is set;
   - binds are only constants or scalar `p.run` overrides.
@@ -2159,11 +2264,17 @@ checks,io,sources}.py` (each registers into `OPS`); Test:
   - `test_sql_step_refuses_non_select`;
   - `test_file_source_outside_scope_refused`;
   - `test_check_step_stops_run`;
+  - `test_check_step_plans_no_child`;
+  - `test_check_step_verdicts_match_dataset_check`: the same rules on the same rows give the
+    same verdicts through a `check` step and through `dataset.check`;
   - `test_confidential_join_into_internal_lake_blocked` (deferred from Task 39): a join of a
     `confidential` lake table with an `internal` one, written to an `internal` lake, raises
     `CLASSIFICATION_BLOCKED`;
   - `test_source_plans_profile_and_db_fetch_all`;
-  - `test_saved_query_sql_asked_from_query_text`;
+  - `test_save_pins_saved_query_revision`: a query changed after the save doesn't change the
+    rerun;
+  - `test_saved_query_sql_asked_from_query_text` (at the pinned revision);
+  - `test_pinned_query_revision_gone_fails_with_hint` (`QUERY_NOT_FOUND`);
   - `test_source_truncated_unless_max_rows`;
   - `test_api_plans_httpapi_fetch_all`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit

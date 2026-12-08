@@ -6,8 +6,8 @@ request in the conversation conflicts with it, ask, then do what the person says
 
 ## Read first
 
-- Design: `docs/superpowers/specs/2026-12-08-debox-design.md`, the one design. It merged the foundation,
-  pipeline, runtimes, plugins and projects designs on 2026-12-08.
+- Design: `docs/superpowers/specs/2026-12-08-debox-design.md`, the one design. It merged
+  the foundation, pipeline, runtimes, plugins and projects designs on 2026-12-08.
 - Plan: `docs/superpowers/plans/2026-12-07-runtimes-and-plugins.md`. Phases 1–3 were built
   from an earlier plan, now removed; the old plans and designs stay readable with
   `git show c2b9c7d:docs/superpowers/<plans|specs>/<file>`.

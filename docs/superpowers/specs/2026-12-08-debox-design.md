@@ -1,6 +1,7 @@
 # debox design
 
-Status: approved. Merged on 2026-12-08 from five approved designs, which it replaces:
+Status: approved by the owner with the PR that adds it (2026-12-08). Merged on 2026-12-08 from
+five approved designs, which it replaces:
 - the foundation design, `2026-12-06-foundation-design.md` (approved 2026-12-06);
 - the pipeline design, `2026-12-06-pipeline-design.md` (2026-12-06; adopted, with changes, by
   the foundation design);
@@ -10,6 +11,9 @@ Status: approved. Merged on 2026-12-08 from five approved designs, which it repl
 
 Read any of them with `git show c2b9c7d:docs/superpowers/specs/<file>`. Phases 1–4 are built;
 the plan in `docs/superpowers/plans/` builds the rest (see "Build order").
+
+This design says what to build and AGENTS.md says how to work. Where they disagree, ask the
+owner and fix the one that is wrong.
 
 This is a greenfield build: nothing is deployed and there is no existing state to keep.
 Decisions marked *(owner)* were made by the owner, and those marked *(call)* were made without
@@ -238,7 +242,8 @@ runs the project's own tools inside the project's folder, and never processes da
     document; **a dry run** of every step that writes nothing; **saved, immutable revisions**
     that run by hand. See "Pipeline".
 26. **A saved pipeline is self-contained.** It reruns from any notebook or the CLI with only
-    debox, the lakes it names and the vault profiles it names.
+    debox, the lakes it names, the vault profiles it names and the saved queries it names (at
+    the revisions it pinned when it was saved).
 
 **Projects**
 
@@ -363,7 +368,7 @@ DEBOX_HOME/
 - Keyring entries are namespaced `debox/<tenant>/<profile>`.
 - Git holds fresh source only. State lives under `DEBOX_HOME`, never in the repository.
 
-### The repository
+### The repository *(call)*
 
 ```
 src/debox/              main package `debox`: core, runtime, contracts, cli, api, session,
@@ -425,6 +430,21 @@ debox code a module or plugin may import.
   - `TenantCatalog` holds the global list.
 - **`debox.core.ids`:** `new_id() -> str`, a 26-character time-ordered ULID from `os.urandom`
   and the clock.
+- **Shared by dataset and pipeline** *(owner)*, built in Phase 6 and ported from the old code.
+  They are pure Python and import no driver. Both plugins import them from core, which the
+  import boundary allows; neither imports the other.
+  - **`debox.core.sql`** (plan Task 19, for `dataset.fetch_*(sql=...)`):
+    `single_select(con, sql)`, the old single-`SELECT` statement check (`src/debox/lake/`).
+    `con` is the caller's DuckDB connection, typed by a `Protocol` with `extract_statements`.
+    `dataset.fetch_*(sql=...)`, the `sql` rule and the pipeline's `sql` step use it.
+  - **`debox.core.dsl`** (plan Task 20): the expression language, from the old
+    `src/debox/mapping/dsl.py` (see "Expressions"): `to_sql(expr, columns)` and
+    `ExpressionError`. `ast` in, DuckDB SQL text out.
+  - **`debox.core.rules`** (plan Task 20): the rule engine, from the old
+    `src/debox/lake/rules.py`. It holds the rule definitions, their validation and their
+    compilation to SQL text over a named view (see "Quality rules"); `expect` compiles with
+    `debox.core.dsl`. It runs nothing: dataset and the pipeline's `check` step each run the
+    compiled SQL with their own DuckDB, under `types/duckdb/`.
 - **Shared helpers** (built in Phase 4, used by storage and runtimes alike): `debox.core.names`
   (the scope segment rule, `SEGMENT`, `is_reserved`), `debox.core.locks` (`try_lock`,
   `wait_for`, `LockFolder`, `remove`), `debox.core.paths.path_too_long` and
@@ -2248,7 +2268,8 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
 - `annotate(table, note)`: a note kept with the table, shown by `dataset.show`.
 - `contract(table, rules=None, rules_file=None, clear=False)`: rules stored with the table,
   shown by `show`, and removed with `clear=True`. Rules are parsed and validated in main. The
-  rule schema is plain Python.
+  rule schema is plain Python. `annotate` and `contract` refuse a missing table with
+  `TABLE_NOT_FOUND`.
 - `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for.
 - `drop(table)`: `storage.trash(lake_table=True)` as owner, `artifacts.remove`, and the
   catalog rows (its note and contract). Delta handles live in short-lived workers, so
@@ -2298,6 +2319,12 @@ The rules are the old six (`not_null`, `unique`, `accepted_values`, `range`, `re
 `row_count`, `columns` (expected names and types) and `expect` (a boolean expression). Each has
 `level="error"|"warn"`, default `error`. Their semantics are the old code's.
 
+The engine is `debox.core.rules` *(owner)*: the rule definitions, their validation and their
+compilation to SQL text, with `debox.core.dsl` for `expect` (see "`debox.core`"). The `sql`
+rule is checked with `debox.core.sql`. Dataset runs the compiled SQL with its own DuckDB for
+`check` and contracts, and the pipeline's `check` step runs the same SQL with its own, so a
+rule means the same thing in both and no rule code is copied.
+
 ### Contracts
 
 - **Every write to a table checks its contract before committing:** `dataset.write`, a
@@ -2322,9 +2349,10 @@ The rules are the old six (`not_null`, `unique`, `accepted_values`, `range`, `re
 
 ### SQL
 
-`dataset.fetch_*(sql=...)` runs one `SELECT` only (the old statement-type check) in the old
-DuckDB sandbox: external access off, allowed directories only, no extension autoload. How it
-builds its views over many lakes is left to the builder, as on main.
+`dataset.fetch_*(sql=...)` runs one `SELECT` only (the old statement-type check, now
+`debox.core.sql`) in the old DuckDB sandbox: external access off, allowed directories only,
+no extension autoload. How it builds its views over many lakes is left to the builder, as on
+main.
 
 ## Files and fetchers
 
@@ -2401,7 +2429,8 @@ Ported from `git show dc3289409f21:src/debox/queries/`.
 - **Operations:**
   - `save(name, sql, engine, description=None)`, which registers a `query` artifact;
   - `show`, `list`, `search`, `diff(name, a, b)`, `rename`;
-  - `text(name, rev=None)`: hidden, child-only, for the pipeline planner;
+  - `text(name, rev=None)`: hidden, child-only, for the pipeline planner. An unknown name or
+    revision gives `QUERY_NOT_FOUND` (the old query module's code);
   - `fetch_*(name, profile, binds={}, rev=None)`, which replaces `run`. It reads the SQL,
     checks the declared bind names against `binds` exactly, then child-dispatches the same
     verb on db (`db.fetch_many` for `fetch_many`), which goes to a runtime. It returns db's
@@ -2677,16 +2706,20 @@ does. Secrets the project asks for must be approved first (`SECRET_NOT_APPROVED`
   ```
   In the list and chain forms each step takes the previous step's output. Handles allow
   fan-in, fan-out and joins.
-- **`p.dry_run(rows=1000)`** reads at most `rows` from each source and runs every step. It
-  computes variables and evaluates checks and contracts, and writes nothing. For each step it
-  reports the row count, output columns and types, 5 sample rows, timing, and check or
-  contract findings.
+- **`p.dry_run(rows=None)`** reads at most `rows` from each source (by default
+  `PipelineConfig.dry_run_rows`, 1000) and runs every step. It computes variables and
+  evaluates checks and contracts, and writes nothing. For each step it reports the row count,
+  output columns and types, 5 sample rows, timing, and check or contract findings. It works on
+  a draft too: a pipeline with unsaved changes is passed as `document` (see "Running a
+  pipeline: `pipeline.run`").
 - **`p.save()`** stores the pipeline in the catalog as an immutable revision.
-  `pipeline.load(name, rev=None)` returns it. `p.run(**vars)` executes it; the CLI is
-  `debox pipeline run NAME [--var k=v] [--dry-run]`. `pipeline.list()` and
-  `pipeline.show(name)` list and show pipelines; `show` renders the step graph as text.
+  `pipeline.load(name, rev=None)` returns it. `p.run(**vars)` executes it; a draft is refused
+  with the hint `p.save()`. The CLI is `debox pipeline run NAME [--var k=v] [--dry-run
+  [--rows N]]`. `pipeline.list()` and `pipeline.show(name)` list and show pipelines; `show`
+  renders the step graph as text.
 - **A saved pipeline is self-contained.** It reruns from any notebook or the CLI with only
-  debox, the lakes it names and the vault profiles it names.
+  debox, the lakes it names, the vault profiles it names and the saved queries it names, at
+  the revisions it pinned (see "The pipeline document").
 
 ### Locality (decided by the owner)
 
@@ -2724,15 +2757,27 @@ the pipeline's own process, in DuckDB or Python, and nothing else leaves the mac
   JSON. `PipelineCatalog` indexes documents, revisions and the run index. Renaming, archiving
   and superseding a pipeline go through the artifact registry, as for every other kind.
 - **Source queries.** A `source` step with inline SQL stores the SQL text and its sha256, plus
-  the vault profile name, never credentials. A step that names a saved query gets its SQL at
-  plan time from `ask query.text(name, rev)`, and the SQL goes into the child's params.
+  the vault profile name, never credentials.
+- **Saved queries are pinned *(owner)*.** When a pipeline is saved, each saved query it names
+  is pinned to its current revision: `pipeline.save` reads the revision with a child call to
+  `query.show(name)` and stores the name and the revision in the step (`saved_query`, `rev`).
+  At plan time the SQL comes from `ask query.text(name, rev=<pinned rev>)` and goes into the
+  child's params. So a changed query never changes a rerun; saving the pipeline again pins
+  the new revision.
+  - **A pinned revision that is gone** (the query was renamed or removed) fails the plan with
+    `QUERY_NOT_FOUND`, new to this design (the old query module's code, which `query.text`
+    gives). The hint names the pipeline, the step and the revision, and says to save the
+    pipeline again to pin the current one.
+  - **A draft is not pinned yet,** so its dry run reads each saved query's current revision.
 
 ### Expressions
 
-- The old DSL (`src/debox/mapping/dsl.py` in the old code) is ported to
-  `debox_pipeline/dsl.py` and keeps its approach: expressions are parsed with `ast`, only
-  allowed nodes and functions pass, and the output is DuckDB SQL. Nothing is ever `eval`'d.
-- Its functions grow from 10 to a wide allow-list covering:
+- The old DSL (`src/debox/mapping/dsl.py` in the old code) is ported to `debox.core.dsl` in
+  Phase 6, where the `expect` rule (`debox.core.rules`) first uses it, and the pipeline
+  imports it from there *(owner)*. It keeps its approach: expressions are parsed with `ast`,
+  only allowed nodes and functions pass, and the output is DuckDB SQL. Nothing is ever
+  `eval`'d.
+- In Phase 9 its functions grow from 10 to a wide allow-list covering:
   - **strings:** trim, upper, lower, pad, replace, regexp extract and replace, split, concat,
     length, and slice (`slice(col, start, end)`, also on lists);
   - **numbers:** round, floor, ceil, abs, safe divide, power, sqrt, log, exp;
@@ -2752,7 +2797,7 @@ Every step is also a direct function.
 
 | Group | Steps |
 |---|---|
-| Sources | `source(profile, query \| saved_query, binds)` (through `db.fetch_all`), `api(profile, ...)` (through `httpapi.fetch_all`), `file(scope, path, format)`, `lake(table, version=None)` (through `dataset.fetch_all`) |
+| Sources | `source(profile, query \| saved_query, binds)` (through `db.fetch_all`), `api(profile, ...)` (through `httpapi.fetch_all`), `file(scope, path, format)` (through `files.fetch_all`), `lake(table, version=None)` (through `dataset.fetch_all`) |
 | Columns | `select`, `drop`, `rename`, `map`/`add` (expressions), `cast`, `reorder` |
 | Cleaning | `trim` (all text or named columns), `blank_to_null`, `fill_null`, `standardize_case`, `dedupe(keys, keep="first"\|"last", order_by)`, `drop_empty_rows` |
 | Rows | `filter(expr)`, `sort`, `limit`, `top_n(n, by, per=keys)`, `sample` |
@@ -2761,8 +2806,8 @@ Every step is also a direct function.
 | Analytics | `window` with `row_number`, `rank`, `dense_rank`, `lag`/`lead`, `first`/`last`, cumulative `sum`/`count`/`min`/`max`/`product`, moving average; `ratio_to_total(col, per)`; `pct_change(col, order_by, per)`; geometric mean (`geomean`), compound growth (`cagr`) |
 | JSON | `json_flatten(col, prefix)`, `json_explode(col, path)` |
 | XML | `xml_get(col, path)`, `xml_explode(col, path, fields)`: parsed in Python with `defusedxml`; paths are an XPath subset (element steps, `//`, `@attr`, `text()`) |
-| Escape hatch | `sql("select ... from input")`; inputs are visible as views by step id; only one `SELECT` statement is allowed, using the old statement-type check |
-| Checks | the ten rules (see "Quality rules"), each `level="error"\|"warn"` (an error stops the run) |
+| Escape hatch | `sql("select ... from input")`; inputs are visible as views by step id; only one `SELECT` statement is allowed, using the old statement-type check (`debox.core.sql`) |
+| Checks | the ten rules (see "Quality rules"), each `level="error"\|"warn"` (an error stops the run); they are compiled by `debox.core.rules` and run on the step's Parquet with the run's DuckDB, inside the pipeline's runtime, with no dataset call |
 | Slices and variables | `slice(name, from_=step or table, where=expr, columns=[...], offset=, length=, distinct=True)`: an operation that cuts rows and columns out of its input and **stores the result under `name`, not in the step chain**. One column gives a variable: a distinct list (the usual case, for example the customer ids touched today) or a scalar. Later steps use it as `filter("id IN :ids")`, or `:ids` in a `sql` step. A list compiles to a subquery over its Parquet file, and a scalar to a bound parameter. Several columns give a temporary table, visible by `name` to later `sql`, `join` and `lookup` steps for the rest of the run. `var(name, value)` sets a constant. Any variable can be overridden with `p.run(name=value)` |
 | Writes | `write(table, mode=append\|overwrite\|merge, keys=...)` through `dataset.write`; `merge` is a Delta upsert by keys |
 
@@ -2788,10 +2833,19 @@ Every step is also a direct function.
     parameter: `customer_id IN :ids` compiles to `IN (SELECT v FROM read_parquet(<file>))`.
     Only scalars (constants, `p.run` overrides, one-value slices) are bound as parameters.
   - **The run folder** is deleted after a successful run. After a failure it is kept for
-    inspection, and the report names the run id. Folders older than `keep_failed_days` (7) are
-    pruned when the next run starts *(call)*. A dry run uses its own run folder, deleted when
-    it ends: it is planned without write access to the `pipeline` scope, so that folder is in
-    the call's temp scope.
+    inspection, and the report names the run id. The runner holds a lock file in it while the
+    run lasts.
+  - **Old run folders are pruned by `pipeline.record_run`** in main *(call: the runtime may
+    write only its own run folder, and planning may only read, so the deferred bookkeeping
+    write is the one place that can prune)*. Every real run asks for `record_run` once as it
+    ends, failed or not, so a run that fails early still records itself and prunes. It
+    writes the run index, then deletes failed run folders older than `keep_failed_days` (7),
+    skipping any whose lock is held. A run whose worker never starts or crashes sends no
+    effects; the next recorded run prunes its folder once it is old enough.
+  - **A dry run's folder** is in the call's temp scope, because a dry run is planned without
+    write access to the `pipeline` scope. It is deleted when the dry run ends, and goes with
+    the temp scope in any case. A dry run defers nothing, so it records no run and prunes
+    nothing.
   - **Direct functions** (`pipeline.trim(table)`) still take and return Arrow tables, because
     the caller passed one in.
 - A run report lists each step's row count, timing and findings, plus each write's table and
@@ -2817,16 +2871,27 @@ Every step is also a direct function.
 
 ### Running a pipeline: `pipeline.run`
 
-`pipeline.run(name, rev=None, vars={}, dry_run=False)` is a runtime operation. Its `plan()`
-walks the saved document, which names everything:
+`pipeline.run(name=None, rev=None, vars={}, dry_run=False, document=None, rows=None)` is a
+runtime operation *(owner)*.
+- **It takes exactly one of `name` and `document`.** `name` (with `rev`) runs a saved
+  revision. `document` is an unsaved draft, allowed only with `dry_run=True`; without it the
+  call is refused with `INVALID_PARAMS` and the hint to save the pipeline first (`p.save()`).
+- **`rows`** caps the rows read from each source in this dry run, and defaults to
+  `PipelineConfig.dry_run_rows`. It too is refused without `dry_run=True`.
+- **A dry run stays S1** *(owner)*: it is a flag on `pipeline.run`, not an operation of its
+  own, so an archived tenant refuses it like any run.
+
+Its `plan()` walks the document (the saved revision's, or the draft), which names everything:
 
 | Step | Plans |
 |---|---|
-| `source(profile, query \| saved_query, binds)` | profile; `child db.fetch_all`. A saved query's SQL comes from `ask query.text(name, rev)` and goes into the child's params. |
+| `source(profile, query \| saved_query, binds)` | profile; `child db.fetch_all`. A saved query's SQL comes from `ask query.text(name, rev=<pinned rev>)` and goes into the child's params. |
 | `api(...)` source | profile; `child httpapi.fetch_all` |
+| `file(scope, path, format)` | `child files.fetch_all` |
 | lake read | `child dataset.fetch_all` |
+| `check(rules)` | no child: the rules, compiled by `debox.core.rules`, run on the step's Parquet with the run's DuckDB, in the runtime |
 | `write(table, mode)` | `child dataset.write`, without a write answer when `dry_run` |
-| run folder | `ask storage.path(pipeline, runs/<run_id>, write=not dry_run)` as pipeline |
+| run folder | `ask storage.path(pipeline, runs/<run_id>, write=not dry_run)` as pipeline; a dry run puts its step files in the call's temp scope instead |
 | lookups in expressions | `ask lookups.get` |
 | bookkeeping | `defer pipeline.record_run(...)`, `defer artifacts.link(type=produced_by, ...)` |
 
@@ -2834,7 +2899,7 @@ walks the saved document, which names everything:
   children, answers and deferred writes above.
 - **Its own runtime, one ticket *(owner)*.** The whole pipeline runs in one runtime with one
   ticket. Anything the document doesn't name is `NOT_GRANTED`: a pipeline can't reach a
-  profile, table or file that isn't in its saved document.
+  profile, table or file that isn't in its document.
 - **A dry run writes nothing by construction:** it is planned without write answers or
   deferred writes.
 
@@ -2882,14 +2947,16 @@ runtime.
   scope holds documents and the `runs/<run_id>/` folders.
 - **Artifacts.** Pipelines are artifacts, and runs link to them with `produced_by`.
 - **In main:**
-  - `save`, which validates the document and its DSL expressions (plain Python);
+  - `save`, which validates the document and its DSL expressions (plain Python) and pins the
+    saved queries it names (see "The pipeline document");
   - `load`, `list`, `show` (the step graph as text) and `diff`;
   - `prepare(name, rev=None, dry_run=False)` (S1): builds or updates the pipeline's own
     runtime for that revision, through `runtimes` (and so through storage), so the first run
     doesn't wait for an install. `dry_run` lists what it would install;
-  - `record_run`: hidden, the deferred target that writes the run index;
+  - `record_run`: hidden, the deferred target that writes the run index and prunes old failed
+    run folders (see "Execution");
   - the direct functions.
-- **In a runtime:** `run`.
+- **In a runtime:** `run`, a saved revision or, in a dry run, a draft.
 
 ## Backup (`debox-backup`)
 
@@ -3009,7 +3076,8 @@ The plan in `docs/superpowers/plans/` holds the tasks. Phases 1–3 went through
    pipeline runtimes once the pipeline phase builds `pipeline.run` and `pipeline.prepare`.
 5. **Vault:** profiles, keyring per tenant, connector configs, environments.
 6. **Dataset plugin:** lake tables, SQL, quality rules, profile, reconcile, notes and
-   contracts.
+   contracts, plus `debox.core.sql`, `debox.core.dsl` and `debox.core.rules`, which the
+   pipeline reuses.
 7. **Files and fetchers:** files, db, query, lookups, httpapi, transfer, mail.
 8. **Toolkit, kits, projects and backup.**
 9. **Pipeline:** a catalog of DAGs run by hand, each in its own runtime.
