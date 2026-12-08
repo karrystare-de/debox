@@ -104,6 +104,25 @@ def test_single_select_refuses_other_statements(types):
     assert SENTINEL not in e.message and SENTINEL not in e.hint
 
 
+@pytest.mark.parametrize(
+    ("kind", "says"),
+    [
+        ("EXPLAIN", "an EXPLAIN statement cannot run here"),
+        ("INSERT", "an INSERT statement cannot run here"),
+        ("CREATE", "a CREATE statement cannot run here"),
+    ],
+)
+def test_one_other_statement_is_named_in_plain_english(kind, says):
+    assert refused(FakeConnection(kind), "x").message == f"{says}: only one SELECT may"
+
+
+def test_a_dynamic_pivot_is_told_to_list_its_values():
+    """DuckDB runs a PIVOT whose values it must find first as several statements (MULTI);
+    one that lists them is a SELECT."""
+    e = refused(FakeConnection("MULTI"), "PIVOT t ON c USING sum(x)")
+    assert "PIVOT" in e.hint and "IN (" in e.hint and "one SELECT" in e.hint
+
+
 def test_the_caller_names_the_refusal_code():
     e = refused(FakeConnection("SELECT", "DROP"), "SELECT 1; DROP VIEW v", code="INVALID_RULES")
     assert e.code == "INVALID_RULES" and "2 statements" in e.message

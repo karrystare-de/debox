@@ -114,12 +114,15 @@ def test_single_select_enforced(lakes):
         # the multi-statement exploit (#104): replace a view between two harmless SELECTs
         "SELECT 1; CREATE OR REPLACE VIEW sales.orders AS SELECT 666 AS id; SELECT 1",
         "-- only a comment",
+        "EXPLAIN SELECT * FROM sales.orders",
+        "PIVOT sales.orders ON id USING count(*)",  # DuckDB finds the values first: MULTI
     ):
         for verb in VERBS:
             res = lakes.dispatch(verb, sql=query)
             e = error(res)
             assert (e.code, e.category) == ("READ_ONLY_SQL", ErrorCategory.INVALID_INPUT), query
             assert "one SELECT" in e.hint and res.value is None
+            assert ("IN (" in e.hint) == query.startswith("PIVOT"), query
     # #104 as first found: a query meant to be wrapped in SELECT ... FROM (<sql>)
     wrapped = (
         "SELECT * FROM data WHERE false); CREATE OR REPLACE VIEW sales.orders AS "
@@ -133,6 +136,7 @@ def test_single_select_enforced(lakes):
         "SELECT 1;",
         "WITH t AS (SELECT id FROM sales.orders) SELECT count(*) AS n FROM t",
         "FROM sales.orders SELECT id",
+        "PIVOT sales.orders ON id IN (0, 1) USING count(*)",  # its values listed: a SELECT
     ):
         assert ok(sql(lakes, query)).value.num_rows >= 1, query
 

@@ -31,6 +31,11 @@ _ONE_SELECT = (
     "Pass exactly one SELECT statement (a WITH ... SELECT is one): no ;-joined statements, "
     "and nothing that changes, sets, loads or attaches anything."
 )
+# DuckDB parses a PIVOT whose values it must find first as several statements (MULTI)
+_LIST_THE_VALUES = (
+    "A PIVOT without IN (...) runs as more than one statement: list its values, as in "
+    "PIVOT sales.orders ON status IN ('open', 'paid') USING count(*). "
+)
 
 
 class StatementType(Protocol):
@@ -65,10 +70,12 @@ def single_select(con: Statements, sql: str, *, code: str = READ_ONLY_SQL) -> No
     if not types:
         why = "the SQL holds no statement"
     elif len(types) == 1:
-        why = f"a {types[0]} statement cannot run here: only one SELECT may"
+        article = "an" if types[0][:1] in "AEIOU" else "a"
+        why = f"{article} {types[0]} statement cannot run here: only one SELECT may"
     else:
         why = f"the SQL holds {len(types)} statements ({', '.join(types)}): only one SELECT may run"
-    raise DeboxError(ErrorCategory.INVALID_INPUT, code, why, _ONE_SELECT)
+    hint = (_LIST_THE_VALUES if "MULTI" in types else "") + _ONE_SELECT
+    raise DeboxError(ErrorCategory.INVALID_INPUT, code, why, hint)
 
 
 def sql_error(exc: BaseException) -> DeboxError:
