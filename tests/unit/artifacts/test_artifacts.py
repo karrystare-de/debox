@@ -120,6 +120,26 @@ def test_get_by_prefix_name_and_find(s):
     assert "Did you mean `archived`?" in e.hint
 
 
+def test_find_exact_matches_the_whole_name_before_the_limit(s):
+    """A part of a name matches many artifacts, newest first, cut at `limit`; `exact` asks
+    for one name, so newer names that contain it never push it out."""
+    orders = reg(s, "sales.orders")
+    for n in range(3):  # newer, and each contains "sales.orders"
+        reg(s, f"sales.orders_{n:03}")
+    reg(s, "Sales.Orders", "note")  # another type, and another case
+    found = lambda **kw: [r["name"] for r in ok(s.dispatch("artifacts.find", **kw))["artifacts"]]  # noqa: E731
+    assert found(type="report", name="sales.orders", limit=2) == [
+        "sales.orders_002",
+        "sales.orders_001",
+    ]
+    hit = ok(s.dispatch("artifacts.find", type="report", name="sales.orders", exact=True, limit=1))
+    assert [(r["id"], r["name"]) for r in hit["artifacts"]] == [(orders, "sales.orders")]
+    assert found(name="sales.orders", exact=True) == ["sales.orders"]  # the case is kept
+    assert found(name="sales.order", exact=True) == []  # a part is not the name
+    e = err(s.dispatch("artifacts.find", exact=True), "INVALID_PARAMS")
+    assert "--name" in e.hint
+
+
 def test_link_and_related_both_ways(s):
     a, b, c = reg(s, "a"), reg(s, "b"), reg(s, "c", "note")
     link = ok(s.dispatch("artifacts.link", source=a, type="derived_from", target=b))["link_id"]

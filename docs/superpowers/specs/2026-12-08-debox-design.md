@@ -806,8 +806,9 @@ after it.
 - **Operations:**
   - **owner-only** (`request.caller` must equal the artifact's module): `register`, `rename`,
     `remove`, `set_classification`;
-  - **open:** `get`, `find` (type, name, tags, text), `recent`, `related` (both directions),
-    `tag`, `untag`, `describe`, `set_status` (archive, supersede), `link`, `unlink`, `doctor`.
+  - **open:** `get`, `find` (type, part of a name or with `exact` the whole name, tags,
+    text), `recent`, `related` (both directions), `tag`, `untag`, `describe`, `set_status`
+    (archive, supersede), `link`, `unlink`, `doctor`.
 - **Types registered by modules:**
   - `scope`, `project`, `lake` (storage);
   - `lake_table` (dataset);
@@ -2636,8 +2637,9 @@ docs.
     `pyarrow.RecordBatchReader` only from an operation running in the same runtime: a
     top-level value travels to the runtime as an Arrow file. Anything else is
     `VALUE_NOT_ARROW`.
-  - A new table is one with no active `lake_table` artifact of exactly its name
-    (`artifacts.find` matches a part of a name), in plan and runtime alike. Its artifact is a
+  - A new table is one with no active `lake_table` artifact of exactly its name, in plan and
+    runtime alike: `artifacts.find(type="lake_table", name=table, exact=True)`, because a
+    plain `find` matches a part of a name and keeps the newest 100. Its artifact is a
     deferred `artifacts.register(type="lake_table", name=table)` without an id.
   - Until a producer's level reaches a write (Task 18b), the value is `internal`, compared
     with the lake's level by `check_classification`.

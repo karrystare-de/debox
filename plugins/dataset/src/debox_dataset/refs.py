@@ -160,7 +160,9 @@ def require_table(found: Located) -> None:
 
 
 def artifact_id(ask: Ask, ref: TableRef) -> str | None:
-    """The table's `lake_table` artifact; None for a new table. `find` matches part of a
-    name, so only the exact name counts."""
-    found = ask("artifacts.find", type=ARTIFACT_TYPE, name=ref.name)["artifacts"]
-    return next((str(a["id"]) for a in found if a["name"] == ref.name), None)
+    """The table's active `lake_table` artifact; None for a new table. `exact`: a plain
+    `find` matches part of a name and keeps the newest 100, so newer names that contain
+    this one could hide it. (`artifacts.get` would fail for a new table, and a failed ask
+    is no answer the runtime could get again.)"""
+    found = ask("artifacts.find", type=ARTIFACT_TYPE, name=ref.name, exact=True)["artifacts"]
+    return next((str(a["id"]) for a in found if a["name"] == ref.name), None)  # a guard

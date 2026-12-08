@@ -264,7 +264,13 @@ class FindParams(Params):
     type: str | None = field(
         default=None, metadata={"help": "Only this type.", "complete": "artifact_type"}
     )
-    name: str | None = field(default=None, metadata={"help": "Part of the name, any case."})
+    name: str | None = field(
+        default=None, metadata={"help": "Part of the name, any case (--exact: the whole name)."}
+    )
+    exact: bool = field(
+        default=False,
+        metadata={"help": "Match --name exactly, case too: the name it was registered with."},
+    )
     tags: list[str] | str = field(default_factory=list, metadata={"help": "Has all these tags."})
     text: str | None = field(
         default=None, metadata={"help": "Text in name, description or tags, any case."}
@@ -520,7 +526,7 @@ class Get(_Artifacts):
 
 
 class Find(_Artifacts):
-    """Find artifacts by type, name, tags or text (any case), newest change first."""
+    """Find artifacts by type, name (or --exact name), tags or text, newest change first."""
 
     name = "artifacts.find"
     params_cls = FindParams
@@ -530,11 +536,17 @@ class Find(_Artifacts):
     def run(self, cat, p, r):
         if p.limit < 1:
             raise _invalid(f"limit {p.limit} is below 1", "Pass --limit 1 or more.")
+        if p.exact and p.name is None:
+            raise _invalid(
+                "--exact matches --name exactly, and no name is given",
+                "Pass --name NAME with --exact, or leave out --exact.",
+            )
         status = None if p.status == "all" else p.status
+        exact = p.name if p.exact else None  # in SQL, so newer partial matches never crowd it
         rows = cat.rows(
             "SELECT * FROM artifacts WHERE (? IS NULL OR type = ?) AND (? IS NULL OR status = ?) "
-            "ORDER BY updated_at DESC, id DESC",
-            (p.type, p.type, status, status),
+            "AND (? IS NULL OR name = ?) ORDER BY updated_at DESC, id DESC",
+            (p.type, p.type, status, status, exact, exact),
         )
         want = {t.casefold() for t in _tags(p.tags)} if p.tags else set()
         out = []

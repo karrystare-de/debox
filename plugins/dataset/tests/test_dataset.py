@@ -335,6 +335,45 @@ def test_new_table_artifact_registered_via_effect(s):
 
 
 @dataclass(frozen=True, kw_only=True)
+class FillParams(Params):
+    prefix: str = field(metadata={"help": "Names start with it."})
+    count: int = field(metadata={"help": "How many to register."})
+
+
+class Fill(Handler):
+    """Register `count` lake_table artifacts named PREFIX_000, PREFIX_001, and so on."""
+
+    name = "lakefill.fill"
+    module = "lakefill"
+    params_cls = FillParams
+    safety_tier = "S1"
+
+    def on_handle(self, request: Request) -> Outcome:
+        p = request.params
+        for n in range(p.count):
+            name = f"{p.prefix}_{n:03}"
+            self.context.dispatch("artifacts.register", type="lake_table", name=name)
+        return Outcome()
+
+
+LAKEFILL = ModuleSpec("lakefill", ModuleConfig, (Fill,), artifact_types=("lake_table",))
+
+
+def test_a_table_keeps_its_artifact_among_many_newer_names_that_contain_it():
+    """`artifacts.find` matches a part of a name and returns the newest 100: the table's
+    own artifact must still be found among 100 newer names that contain its name."""
+    with inline_session(modules=(debox_dataset.MODULE, LAKEFILL)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.orders", orders()))
+        (mine,) = s.dispatch("artifacts.find", type="lake_table").report["artifacts"]
+        ok(s.dispatch("lakefill.fill", prefix="sales.orders", count=100))
+        again = ok(write(s, "sales.orders", orders()))
+        assert again.report["created"] is False and "effects" not in again.report
+        shown = ok(s.dispatch("dataset.show", table="sales.orders")).report
+        assert shown["artifact_id"] == mine["id"] and shown["version"] == 1
+
+
+@dataclass(frozen=True, kw_only=True)
 class FeedParams(Params):
     table: str = field(metadata={"help": "The lake table to write."})
     fail: bool = field(default=False, metadata={"help": "Break the stream after a batch."})

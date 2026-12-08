@@ -41,6 +41,7 @@ renames or removes it. Links go to another artifact or to a run (`run:RUN_ID`).
 
 ```sh
 uv run debox artifacts find --text finance            # name, description, tags; any case
+uv run debox artifacts find --name sales.orders --exact   # that whole name only, case too
 uv run debox artifacts get work/q3                    # an id, its first characters or a name
 uv run debox artifacts tag @last finance,q3
 uv run debox artifacts link sales derived_from work/q3
