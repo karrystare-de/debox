@@ -3,8 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import statistics
-from collections.abc import Iterable, Iterator, Mapping
+import zlib
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -35,9 +35,12 @@ def _debox_env(tmp_path, monkeypatch):
     monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")
 
 
-# The CI split: `--part I/N` keeps the tests of the whole files dealt to part I, so N runners
-# share one run (.github/workflows/ci.yml). Every part, and every xdist worker in it, collects
-# the same files and deals them the same way, so each file runs in exactly one part.
+# The CI split: `--part I/N` runs only the whole test files of part I, so N runners share one
+# run (.github/workflows/ci.yml). A file's part depends on its path alone (and the committed
+# DURATIONS), never on what else a run collects, so every part, and every xdist worker in it,
+# puts each file in the same one part.
+
+_SPLIT = pytest.StashKey[tuple[int, int, dict[str, int]]]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -72,39 +75,61 @@ def read_durations(root: Path) -> dict[str, float]:
     return {str(f): float(s) for f, s in json.loads(path.read_text(encoding="utf-8")).items()}
 
 
-def deal(files: Iterable[str], seconds: Mapping[str, float], count: int) -> list[list[str]]:
-    """Whole test files dealt over `count` parts that take about as long: the longest file
-    first, each to the part with the least time so far. A file without a stored time counts as
-    the mean of the stored ones, so a new file lands in one part like any other."""
-    default = statistics.fmean(seconds.values()) if seconds else 1.0
-    weight = {f: seconds.get(f, default) for f in set(files)}
-    parts: list[list[str]] = [[] for _ in range(count)]
+def deal(seconds: Mapping[str, float], count: int) -> dict[str, int]:
+    """The part, 1 to `count`, of each file with a stored time, so the parts take about as
+    long: the longest file first, each to the part with the least time so far."""
+    parts: dict[str, int] = {}
     totals = [0.0] * count
-    for f in sorted(weight, key=lambda f: (-weight[f], f)):
+    for f in sorted(seconds, key=lambda f: (-seconds[f], f)):
         lightest = totals.index(min(totals))
-        parts[lightest].append(f)
-        totals[lightest] += weight[f]
-    return [sorted(part) for part in parts]
+        parts[f] = lightest + 1
+        totals[lightest] += seconds[f]
+    return parts
 
 
-def _file(item: pytest.Item) -> str:
-    return item.nodeid.split("::", 1)[0]
+def part_of(file: str, dealt: Mapping[str, int], count: int) -> int:
+    """A file's part: dealt by its stored time or, for a file without one (a new file), picked
+    by a hash of its path, which every part computes the same."""
+    return dealt.get(file) or zlib.crc32(file.encode()) % count + 1
 
 
-@pytest.hookimpl(trylast=True)  # after -m and -k, so only the tests that will run are dealt
+def _theirs(config: pytest.Config, file: str) -> bool:
+    if _SPLIT not in config.stash:
+        return False
+    index, count, dealt = config.stash[_SPLIT]
+    return part_of(file, dealt, count) != index
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skips another part's test files before they are imported: a part then pays only for
+    collecting its own."""
+    if collection_path.suffix != ".py" or collection_path.name in {"__init__.py", "conftest.py"}:
+        return None
+    try:
+        file = collection_path.relative_to(config.rootpath).as_posix()
+    except ValueError:
+        return None
+    return True if _theirs(config, file) else None  # None: no opinion, collect as usual
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    part = config.getoption("part")
-    if part is None:
-        return
-    index, count = part
-    mine = set(deal({_file(i) for i in items}, read_durations(config.rootpath), count)[index - 1])
-    others = [i for i in items if _file(i) not in mine]
+    """Drops another part's tests that got collected anyway: a file named on the command line
+    is collected without asking pytest_ignore_collect."""
+    mine: list[pytest.Item] = []
+    others: list[pytest.Item] = []
+    for item in items:
+        (others if _theirs(config, item.nodeid.split("::", 1)[0]) else mine).append(item)
     if others:
         config.hook.pytest_deselected(items=others)
-        items[:] = [i for i in items if _file(i) in mine]
+        items[:] = mine
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    if (part := config.getoption("part")) is not None:
+        index, count = part
+        root = config.rootpath  # a deleted file's stored time must not weigh on its old part
+        stored = {f: s for f, s in read_durations(root).items() if (root / f).is_file()}
+        config.stash[_SPLIT] = (index, count, deal(stored, count))
     # Under xdist only the controller records: it receives every worker's reports.
     if config.getoption("store_durations") and not hasattr(config, "workerinput"):
         config.pluginmanager.register(_DurationRecorder(config.rootpath), "debox-durations")
