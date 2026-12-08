@@ -166,9 +166,24 @@ def document(entries: Sequence[Entry], *, exported_at: str) -> bytes:
     return json.dumps(doc, sort_keys=True).encode("utf-8")
 
 
+def check_size(size: int) -> None:
+    """EXPORT_INVALID for more than `MAX_IMPORT_BYTES`: a file that big is no export, and it
+    is refused before it is read."""
+    if size > MAX_IMPORT_BYTES:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "EXPORT_INVALID",
+            f"cannot import: it is {size} bytes, larger than an export can be "
+            f"({MAX_IMPORT_BYTES} bytes)",
+            "Check that this is a file from debox vault export: an export holds profiles "
+            "only, and is far smaller.",
+        )
+
+
 def read(blob: bytes, passphrase: str | None) -> Document:
     """The profiles of an export: a sealed one (with its passphrase), or main's old plain JSON
     (no passphrase needed; one given is not used)."""
+    check_size(len(blob))
     if blob.startswith(MAGIC):
         if passphrase is None:
             raise DeboxError(

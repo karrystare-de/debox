@@ -119,7 +119,16 @@ def test_platform_and_profile_names_complete_with_last(secrets, monkeypatch, cap
     for op in ("show", "test"):
         assert complete("--tenant", "acme", "vault", op, "") == ["erp", "warehouse", "@last"]
     ops = complete("vault", "")
-    assert ops == ["add", "archive", "edit", "export", "list", "show", "test"]  # answers hidden
+    assert ops == [
+        "add",
+        "archive",
+        "edit",
+        "export",
+        "import",
+        "list",
+        "show",
+        "test",
+    ]  # answers hidden
     code, out, err = run(capsys, "vault", "show", "@last", "--json")
     assert code == 0, err
     assert json.loads(out)["report"]["name"] == "warehouse"
@@ -155,3 +164,43 @@ def test_export_asks_for_its_passphrase_hidden(secrets, monkeypatch, capsys, tmp
     code, out, err = run(capsys, "vault", "export", "--path", str(tmp_path / "x"), "--json")
     error = json.loads(out)["errors"][0]  # --json asks nothing: a required value is missing
     assert code == 2 and error["code"] == "INVALID_PARAMS" and "passphrase" in error["message"]
+
+
+def test_import_asks_for_a_passphrase_an_old_export_does_without(
+    secrets, monkeypatch, capsys, tmp_path, fast_kdf
+):
+    tty(monkeypatch)
+    monkeypatch.setattr(getpass, "getpass", lambda p="": SECRET)
+    assert run(capsys, "vault", "add", "erp", "--platform", "echo")[0] == 0
+    monkeypatch.setattr(getpass, "getpass", lambda p="": "pass-word-9")
+    out_file = tmp_path / "v.dbxvault"
+    assert run(capsys, "vault", "export", "--path", str(out_file))[0] == 0
+    assert run(capsys, "vault", "archive", "erp")[0] == 0
+    hidden = []
+    monkeypatch.setattr(getpass, "getpass", lambda p="": hidden.append(p) or "pass-word-9")
+    monkeypatch.setattr(builtins, "input", lambda p="": pytest.fail(f"asked in the clear: {p}"))
+    code, out, err = run(capsys, "vault", "import", "--path", str(out_file))
+    assert code == 0, out + err
+    (label,) = hidden
+    assert label.startswith("passphrase (") and label.endswith("[Enter for none]: ")
+    assert "erp" in out and "pass-word-9" not in out + err and SECRET not in out + err
+    code, out, err = run(capsys, "vault", "import", "--path", str(out_file), "--dry-run")
+    assert code == 5 and "PROFILE_EXISTS" in out + err and "--on-conflict" in out + err
+    code, out, err = run(capsys, "vault", "import", "--path", str(out_file), "--json")
+    error = json.loads(out)["errors"][0]  # --json asks nothing
+    assert code == 2 and error["code"] == "PASSPHRASE_REQUIRED"
+    old = tmp_path / "old.json"
+    old.write_text(
+        json.dumps(
+            {
+                "format": "debox.vault.profiles",
+                "schema_version": 1,
+                "profiles": [{"name": "dev", "platform": "echo", "params": {"host": "db1"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(getpass, "getpass", lambda p="": "")  # Enter: none
+    code, out, err = run(capsys, "vault", "import", "--path", str(old))
+    assert code == 0 and "NEEDS_SECRET" in out + err, out + err
+    assert "debox vault edit dev --secret -" in out + err

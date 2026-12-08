@@ -193,64 +193,41 @@ class VaultHandler(Handler):
             )
         return value
 
-
-_EMPTY_SECRET_ADD = (
-    "Give the secret (--secret - types it hidden), or leave --secret out for a profile without one."
-)
-_EMPTY_SECRET_EDIT = (
-    "Give the new secret (--secret - types it hidden), or leave --secret out to keep the one "
-    "it has."
-)
-
-
-def _check_secret(secret: str | None, hint: str) -> None:
-    if secret == "":
-        raise DeboxError(
-            ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "a secret cannot be empty", hint
-        )
-
-
-class Add(VaultHandler):
-    """Add a connection profile: its platform, settings, connector values and secret."""
-
-    name = "vault.add"
-    params_cls = AddParams
-    safety_tier = "S1"
-    history_keys = ("name", "platform", "environment", "artifact_id")
-
-    def run(self, cat, p):
-        profiles.check_profile_name(p.name)
-        tag = profiles.check_tag(p.tag)
-        settings = profiles.check_settings(p.settings)
-        _check_secret(p.secret, _EMPTY_SECRET_ADD)
-        if cat.active(p.name) is not None:
-            raise _exists(p.name)
-        self.check_connector(p.name, p.platform, p.connector)
+    def new_row(
+        self,
+        *,
+        name: str,
+        platform: str,
+        tag: str | None,
+        settings: Mapping[str, Any],
+        connector: Mapping[str, Any],
+        classification: Classification | None,
+        has_secret: bool,
+    ) -> ProfileRow:
+        """A new profile's row, checked by the caller; its classification defaults by tag."""
         now = profiles.timestamp()
-        row = ProfileRow(
+        return ProfileRow(
             id=new_id(),
-            name=p.name,
-            platform=p.platform,
+            name=name,
+            platform=platform,
             environment=tag,
-            settings=settings,
-            connector=dict(p.connector),
-            classification=p.classification
+            settings=dict(settings),
+            connector=dict(connector),
+            classification=classification
             or profiles.default_classification(tag, self.config.classification_by_environment),
-            has_secret=p.secret is not None,
+            has_secret=has_secret,
             created_at=now,
             updated_at=now,
         )
+
+    def insert(self, cat: VaultCatalog, row: ProfileRow, secret: str | None) -> str:
+        """Add a new profile (`vault.add`, `vault.import`): its row, its secret and its
+        artifact, all or nothing. Returns the artifact's id."""
         try:
             cat.add(row)
         except sqlite3.IntegrityError:  # the name was taken meanwhile, by another process
-            raise _exists(p.name) from None
-        artifact_id = self.keep(cat, row, p.secret)
-        report = profiles.summary(profiles.find(cat, p.name))
-        if p.secret is None:
-            report["note"] = (
-                f"no secret: give one with debox vault edit {p.name} --secret - if it needs one"
-            )
-        return Outcome(report=report, artifacts=(artifact_id,))
+            raise _exists(row.name) from None
+        return self.keep(cat, row, secret)
 
     def keep(self, cat: VaultCatalog, row: ProfileRow, secret: str | None) -> str:
         """The new profile's secret, its artifact, then the artifact's id on the row; when
@@ -284,7 +261,7 @@ class Add(VaultHandler):
         try:
             self.store.delete(self.service, row.id)
         except DeboxError:
-            _add_hint(
+            add_hint(
                 exc,
                 f"The new secret may be left in the OS keyring under {self.service}, key "
                 f"{row.id}; remove it with your keyring's tool.",
@@ -294,14 +271,82 @@ class Add(VaultHandler):
         """Undo a registered artifact; when that fails too, the error says which is left."""
         got = self.context.dispatch("artifacts.remove", check=False, id=artifact_id)
         if not got.ok:
-            _add_hint(
+            add_hint(
                 exc,
                 f"Its artifact {artifact_id} may be left; archive it: debox artifacts "
                 f"set_status {artifact_id} archived",
             )
 
+    def archive_artifact(self, row: ProfileRow) -> tuple[Issue, ...]:
+        """Archive an archived profile's artifact; ARTIFACT_NOT_ARCHIVED when that fails."""
+        if row.artifact_id is None:
+            return ()
+        got = self.context.dispatch(
+            "artifacts.set_status", check=False, id=row.artifact_id, status="archived"
+        )
+        if got.ok:
+            return ()
+        why = got.errors[0]
+        return (
+            Issue(
+                "ARTIFACT_NOT_ARCHIVED",
+                f"profile {row.name} is archived, but its artifact is not: {why.message}",
+                f"Archive it: debox artifacts set_status {row.artifact_id} archived",
+            ),
+        )
 
-def _add_hint(exc: BaseException, more: str) -> None:
+
+_EMPTY_SECRET_ADD = (
+    "Give the secret (--secret - types it hidden), or leave --secret out for a profile without one."
+)
+_EMPTY_SECRET_EDIT = (
+    "Give the new secret (--secret - types it hidden), or leave --secret out to keep the one "
+    "it has."
+)
+
+
+def check_secret(secret: str | None, hint: str) -> None:
+    if secret == "":
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "a secret cannot be empty", hint
+        )
+
+
+class Add(VaultHandler):
+    """Add a connection profile: its platform, settings, connector values and secret."""
+
+    name = "vault.add"
+    params_cls = AddParams
+    safety_tier = "S1"
+    history_keys = ("name", "platform", "environment", "artifact_id")
+
+    def run(self, cat, p):
+        profiles.check_profile_name(p.name)
+        tag = profiles.check_tag(p.tag)
+        settings = profiles.check_settings(p.settings)
+        check_secret(p.secret, _EMPTY_SECRET_ADD)
+        if cat.active(p.name) is not None:
+            raise _exists(p.name)
+        self.check_connector(p.name, p.platform, p.connector)
+        row = self.new_row(
+            name=p.name,
+            platform=p.platform,
+            tag=tag,
+            settings=settings,
+            connector=p.connector,
+            classification=p.classification,
+            has_secret=p.secret is not None,
+        )
+        artifact_id = self.insert(cat, row, p.secret)
+        report = profiles.summary(profiles.find(cat, p.name))
+        if p.secret is None:
+            report["note"] = (
+                f"no secret: give one with debox vault edit {p.name} --secret - if it needs one"
+            )
+        return Outcome(report=report, artifacts=(artifact_id,))
+
+
+def add_hint(exc: BaseException, more: str) -> None:
     """Tell what an undo left behind, in the hint of the error that is raised."""
     if isinstance(exc, DeboxError):
         exc.hint = f"{exc.hint or ''} {more}".strip()
@@ -340,7 +385,7 @@ class Edit(VaultHandler):
             by = self.config.classification_by_environment
             new = profiles.default_classification(changes["environment"], by)
             changes["classification"] = profiles.stricter(row.classification, new)
-        _check_secret(p.secret, _EMPTY_SECRET_EDIT)
+        check_secret(p.secret, _EMPTY_SECRET_EDIT)
         if not changes and p.secret is None:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
@@ -429,20 +474,7 @@ class Archive(VaultHandler):
         row = profiles.find(cat, p.name)
         when = profiles.timestamp()
         cat.update(row.id, archived_at=when, updated_at=when)
-        warnings: tuple[Issue, ...] = ()
-        if row.artifact_id is not None:
-            got = self.context.dispatch(
-                "artifacts.set_status", check=False, id=row.artifact_id, status="archived"
-            )
-            if not got.ok:
-                why = got.errors[0]
-                warnings = (
-                    Issue(
-                        "ARTIFACT_NOT_ARCHIVED",
-                        f"profile {row.name} is archived, but its artifact is not: {why.message}",
-                        f"Archive it: debox artifacts set_status {row.artifact_id} archived",
-                    ),
-                )
+        warnings = self.archive_artifact(row)
         report = {"name": row.name, "id": row.id, "archived_at": when}
         return Outcome(report=report, warnings=warnings)
 

@@ -1,5 +1,5 @@
-"""`vault export` and `vault import` through the Dispatcher: the encrypted file, the child's bytes,
-import planning, conflicts, the dry run, and main's old export."""
+"""`vault export` through the Dispatcher: the encrypted file, its refusals and the child's bytes
+(import is test_imports.py)."""
 
 from __future__ import annotations
 
@@ -7,42 +7,23 @@ from pathlib import Path
 
 import pytest
 from tests.unit.vault.vault_helpers import (
+    PASSPHRASE,
     SECRET,
     RefusingSecrets,
     ask,
     failed,
+    no_leak,
     ok,
     run_rows,
     session,
+    three_profiles,
 )
 
 from debox.contracts import Status
 from debox.testing import MemorySecrets, add_profile
 from debox.vault import portable
 
-PASSPHRASE = "pass-PHRASE-marker-3a7"
 pytestmark = pytest.mark.usefixtures("fast_kdf")
-
-
-def _no_leak(res, s) -> None:
-    text = res.to_json() + repr(res) + run_rows(s)
-    assert SECRET not in text and PASSPHRASE not in text
-
-
-def _three(s) -> None:
-    """erp (a secret), plain (none) and old (archived)."""
-    add_profile(
-        s,
-        "erp",
-        "echo",
-        secret=SECRET,
-        settings={"host": "db1", "port": 1521},
-        connector={"retries": 2},
-        tag="dev",
-    )
-    add_profile(s, "plain", "echo")
-    add_profile(s, "old", "echo", secret="old-secret")
-    ok(s.dispatch("vault.archive", name="old"))
 
 
 # -- export ------------------------------------------------------------------------------------
@@ -51,11 +32,11 @@ def _three(s) -> None:
 def test_export_writes_a_new_encrypted_file_of_the_active_profiles(tmp_path):
     out = tmp_path / "vault.dbxvault"
     with session() as s:
-        _three(s)
+        three_profiles(s)
         res = s.dispatch("vault.export", passphrase=PASSPHRASE, path=str(out))
         report = ok(res)
         assert report == {"path": str(out.resolve()), "profiles": 2, "needs_secret": []}
-        _no_leak(res, s)
+        no_leak(res, s)
         (run,) = [r for r in s.runs.list() if r["operation"] == "vault.export"]
         shown = s.runs.show(run_id=run["run_id"])
         assert shown["params"]["passphrase"] == "<redacted>"
@@ -82,7 +63,7 @@ def test_export_refuses_an_existing_file_and_writes_nothing(tmp_path):
         res = s.dispatch("vault.export", passphrase=PASSPHRASE, path=str(out))
         e = failed(res, "FILE_EXISTS")
         assert "taken.dbxvault" in e.message and "--path" in e.hint
-        _no_leak(res, s)
+        no_leak(res, s)
     assert out.read_bytes() == b"keep me"
 
 
@@ -115,7 +96,7 @@ def test_export_at_the_top_level_needs_a_path():
         res = s.dispatch("vault.export", passphrase=PASSPHRASE)
         e = failed(res, "EXPORT_PATH_REQUIRED")
         assert "debox vault export --path FILE" in e.hint
-        _no_leak(res, s)
+        no_leak(res, s)
 
 
 def test_an_empty_passphrase_is_refused(tmp_path):
@@ -131,7 +112,7 @@ def test_a_child_export_returns_the_bytes_and_no_run_keeps_them():
     """Backup (Task 35) is export's child: it gets the encrypted bytes as the call's value,
     which the dispatcher never records."""
     with session() as s:
-        _three(s)
+        three_profiles(s)
         res = ask(s, "vault.export", passphrase=PASSPHRASE)
         assert ok(res) == {"path": None, "profiles": 2, "needs_secret": []}
         blob = res.value
@@ -140,7 +121,7 @@ def test_a_child_export_returns_the_bytes_and_no_run_keeps_them():
         rows = run_rows(s)
         assert '"vault.export"' in rows
         assert blob.hex()[:32] not in rows and repr(blob)[:40] not in rows
-        _no_leak(res, s)
+        no_leak(res, s)
 
 
 def test_a_profile_whose_secret_is_gone_is_exported_as_needs_secret(tmp_path):
@@ -163,7 +144,7 @@ def test_a_store_that_cannot_read_fails_the_export_and_writes_nothing(tmp_path):
         secrets.refuse.add("get")
         res = s.dispatch("vault.export", passphrase=PASSPHRASE, path=str(tmp_path / "v"))
         failed(res, "KEYRING_UNAVAILABLE")
-        _no_leak(res, s)
+        no_leak(res, s)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["debox_home"]
 
 

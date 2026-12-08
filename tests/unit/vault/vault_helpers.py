@@ -14,9 +14,10 @@ from debox.core.params import Params
 from debox.runs.catalog import RunCatalog
 from debox.runtime import Handler, ModuleSpec, Outcome, Request
 from debox.session import Session
-from debox.testing import MemorySecrets, inline_session
+from debox.testing import MemorySecrets, add_profile, inline_session
 
 SECRET = "S3CRET-VAULT-MARKER-91c4"
+PASSPHRASE = "pass-PHRASE-marker-3a7"  # an export's
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -74,6 +75,30 @@ def run_rows(s: Session) -> str:
     """Every run of the session's tenant, as JSON text (to look for a value in)."""
     with RunCatalog.for_tenant(s.context) as cat:
         return json.dumps(cat.rows("SELECT * FROM runs"), default=str)
+
+
+def three_profiles(s: Session) -> None:
+    """erp (a secret, settings, connector values, tag dev), plain (no secret) and old
+    (archived)."""
+    add_profile(
+        s,
+        "erp",
+        "echo",
+        secret=SECRET,
+        settings={"host": "db1", "port": 1521},
+        connector={"retries": 2},
+        tag="dev",
+    )
+    add_profile(s, "plain", "echo")
+    add_profile(s, "old", "echo", secret="old-secret")
+    ok(s.dispatch("vault.archive", name="old"))
+
+
+def no_leak(res: DispatchResult, s: Session) -> None:
+    """Neither the secret nor the passphrase is in the result (report, errors, hints, repr)
+    or in any run of the session's tenant."""
+    text = res.to_json() + repr(res) + run_rows(s)
+    assert SECRET not in text and PASSPHRASE not in text
 
 
 class RefusingSecrets(MemorySecrets):

@@ -16,17 +16,19 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Literal, cast
 
-from debox.contracts import Issue
+from debox.contracts import Issue, Status
+from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
 from debox.runtime import Outcome, Request
 from debox.vault import portable, profiles
 from debox.vault.catalog import ProfileRow, VaultCatalog
-from debox.vault.handlers import VaultHandler
+from debox.vault.handlers import VaultHandler, add_hint, check_secret
 
 _PASSPHRASE_HELP = "The passphrase it is encrypted with (- types it hidden); never kept."
 
@@ -184,4 +186,324 @@ def _exists(path: Path) -> DeboxError:
     )
 
 
-HANDLERS = (Export,)
+# -- import ------------------------------------------------------------------------------------
+
+OnConflict = Literal["skip", "rename", "replace"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ImportParams(Params):
+    path: str | None = field(
+        default=None,
+        metadata={"help": "The export file: from debox vault export, or an old debox's export."},
+    )
+    passphrase: str | None = field(
+        default=None,
+        metadata={
+            "help": "The passphrase it was exported with (- types it hidden); an old debox's "
+            "export needs none.",
+            "secret": True,
+            "ask": True,
+        },
+    )
+    on_conflict: OnConflict | None = field(
+        default=None,
+        metadata={
+            "help": "For a profile whose name is taken: skip it, rename it (NAME-2) or replace "
+            "the one here (archived). Default: import nothing and list them."
+        },
+    )
+    dry_run: bool = field(
+        default=False,
+        metadata={"help": "Show what would be added, renamed, replaced, skipped and refused."},
+    )
+    data: bytes | None = field(
+        default=None,
+        metadata={
+            "help": "An export's bytes, as vault.export gives a module (backup).",
+            "internal": True,
+            "secret": True,
+        },
+    )
+
+
+@dataclass(frozen=True)
+class _Step:
+    """What the import does with one profile of the file: `add`, `rename` (to `name`),
+    `replace`, `skip`, or `conflict` (a dry run without `on_conflict`)."""
+
+    entry: portable.Entry
+    action: str
+    name: str
+
+
+class Import(VaultHandler):
+    """Import profiles, with their secrets, from a file vault export wrote."""
+
+    name = "vault.import"
+    params_cls = ImportParams
+    safety_tier = "S1"
+    history_keys = ("path", "dry_run")
+
+    def on_handle(self, request: Request) -> Outcome:
+        p = request.params
+        path, blob = _source(p.path, p.data)
+        if p.passphrase is not None:
+            _check_passphrase(p.passphrase)
+        doc = portable.read(blob, p.passphrase)
+        refused: dict[str, DeboxError] = {}
+        ready: list[portable.Entry] = []
+        for entry in doc.entries:  # every profile is checked before any is written
+            try:
+                ready.append(self.check(entry))
+            except DeboxError as exc:
+                refused[entry.name] = exc
+        with VaultCatalog.for_tenant(self.context.tenant) as cat:
+            taken = set(cat.names())
+            conflicts = [e.name for e in ready if e.name in taken]
+            if conflicts and p.on_conflict is None and not p.dry_run:
+                raise _conflict(conflicts, "nothing was imported")
+            steps = _plan(ready, taken, p.on_conflict, refused)
+            done, artifacts = (steps, []) if p.dry_run else self.apply(cat, steps, refused)
+        return _outcome(doc, path, p.dry_run, done, conflicts, refused, artifacts)
+
+    def check(self, entry: portable.Entry) -> portable.Entry:
+        """`entry` as the vault would add it (its tag and settings checked), or the error that
+        refuses it: the rules of `vault.add`, and its platform's plugin for its connector
+        values."""
+        if entry.archived:
+            raise DeboxError(
+                ErrorCategory.NOT_FOUND,
+                "PROFILE_ARCHIVED",
+                f"profile {entry.name!r} was archived when it was exported",
+                "An archived profile is not imported; to use it, add it again: debox vault "
+                f"add {entry.name} --platform {entry.platform}",
+            )
+        profiles.check_profile_name(entry.name)
+        tag = profiles.check_tag(entry.tag)
+        settings = profiles.check_settings(entry.settings)
+        check_secret(
+            entry.secret,
+            "Export it again with its secret, or set it here after: "
+            f"debox vault edit {entry.name} --secret -",
+        )
+        _check_level(entry)
+        self.check_platform(entry)
+        self.check_connector(entry.name, entry.platform, entry.connector)
+        return replace(entry, tag=tag, settings=settings)
+
+    def check_platform(self, entry: portable.Entry) -> None:
+        """PLATFORM_REMOVED for the old `local` platform, when no plugin provides it again
+        (`check_connector` refuses every other unowned platform)."""
+        modules = self.context.dispatcher.modules()
+        if entry.platform != "local" or any("local" in m.connector_configs for m in modules):
+            return
+        raise DeboxError(
+            ErrorCategory.UNSUPPORTED,
+            "PLATFORM_REMOVED",
+            f"profile {entry.name!r} has platform 'local', which debox no longer has",
+            "Local files need no profile now: copy them into a storage scope, e.g. debox "
+            "storage copy-in PATH --scope SCOPE, and read them from there.",
+        )
+
+    def apply(
+        self, cat: VaultCatalog, steps: list[_Step], refused: dict[str, DeboxError]
+    ) -> tuple[list[_Step], list[str]]:
+        """Write each step's profile through `vault.add`'s path. A profile that fails is
+        undone and refused; the others stay. Returns the steps done and the new artifacts."""
+        done: list[_Step] = []
+        artifacts: list[str] = []
+        for step in steps:
+            if step.action == "skip":
+                done.append(step)
+                continue
+            try:
+                artifacts.append(self.write(cat, step))
+            except DeboxError as exc:
+                refused[step.entry.name] = exc
+                continue
+            done.append(step)
+        return done, artifacts
+
+    def write(self, cat: VaultCatalog, step: _Step) -> str:
+        """Add one profile; for `replace`, archive the one here first (its secret stays, as
+        `vault.archive` keeps it) and bring it back if the new one fails."""
+        e = step.entry
+        row = self.new_row(
+            name=step.name,
+            platform=e.platform,
+            tag=e.tag,
+            settings=e.settings,
+            connector=e.connector,
+            classification=cast(Classification | None, e.classification),  # _check_level
+            has_secret=e.secret is not None,
+        )
+        old = cat.active(step.name) if step.action == "replace" else None
+        if old is None:
+            return self.insert(cat, row, e.secret)
+        when = profiles.timestamp()
+        cat.update(old.id, archived_at=when, updated_at=when)
+        archived = False
+        try:
+            if old.artifact_id is not None:  # first: the new artifact takes its name
+                self.context.dispatch("artifacts.set_status", id=old.artifact_id, status="archived")
+                archived = True
+            return self.insert(cat, row, e.secret)
+        except BaseException as exc:  # Ctrl-C too: the old profile is active again
+            cat.update(old.id, archived_at=None, updated_at=old.updated_at)
+            if archived:
+                self.reactivate(old, exc)
+            raise
+
+    def reactivate(self, row: ProfileRow, exc: BaseException) -> None:
+        """Make an artifact active again after a failed replace; when that fails too, the
+        error says how."""
+        got = self.context.dispatch(
+            "artifacts.set_status", check=False, id=row.artifact_id, status="active"
+        )
+        if not got.ok:
+            add_hint(
+                exc,
+                f"Profile {row.name}'s artifact {row.artifact_id} is still archived; make it "
+                f"active: debox artifacts set_status {row.artifact_id} active",
+            )
+
+
+def _source(path: str | None, data: bytes | None) -> tuple[Path | None, bytes]:
+    """The export to read: a file (refused unread when larger than an export can be) or a
+    module's bytes. Exactly one."""
+    if data is not None:
+        if path is not None:
+            raise _one_source("give path or data, not both")
+        return None, data
+    if path is None:
+        raise _one_source("give the export to import")
+    file = Path(path).expanduser().resolve()
+    if not file.is_file():
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "FILE_NOT_FOUND",
+            f"no file {file.name} in {file.parent}",
+            "Check the path: debox vault import --path FILE, a file debox vault export wrote.",
+        )
+    portable.check_size(file.stat().st_size)
+    with file.open("rb") as fh:
+        blob = fh.read(portable.MAX_IMPORT_BYTES + 1)  # it may have grown since
+    return file, blob
+
+
+def _one_source(message: str) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "INVALID_PARAMS",
+        message,
+        "Name the file: debox vault import --path FILE (in Python: path=...).",
+    )
+
+
+def _check_level(entry: portable.Entry) -> None:
+    if entry.classification is not None and entry.classification not in profiles.LEVELS:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"profile {entry.name!r} has classification {entry.classification!r}, which is "
+            "no level",
+            "A classification is public, internal, confidential or restricted: fix it in the "
+            "file, or add the profile by hand: debox vault add NAME --platform PLATFORM.",
+        )
+
+
+def _plan(
+    ready: list[portable.Entry],
+    taken: set[str],
+    on_conflict: OnConflict | None,
+    refused: dict[str, DeboxError],
+) -> list[_Step]:
+    """What to do with each checked profile. A rename takes the first free `<name>-N`, free
+    of the profiles here, of the file's and of the other renames."""
+    used = taken | {e.name for e in ready}
+    steps: list[_Step] = []
+    for e in ready:
+        if e.name not in taken:
+            steps.append(_Step(e, "add", e.name))
+        elif on_conflict == "rename":
+            new = _free_name(e.name, used)
+            try:
+                profiles.check_profile_name(new)
+            except DeboxError as exc:  # NAME-2 is longer than a name may be
+                refused[e.name] = exc
+                continue
+            used.add(new)
+            steps.append(_Step(e, "rename", new))
+        else:
+            steps.append(_Step(e, on_conflict or "conflict", e.name))
+    return steps
+
+
+def _free_name(name: str, used: set[str]) -> str:
+    n = 2
+    while f"{name}-{n}" in used:
+        n += 1
+    return f"{name}-{n}"
+
+
+def _conflict(names: Sequence[str], what: str) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.CONFLICT,
+        "PROFILE_EXISTS",
+        f"{len(names)} profile(s) in the file exist here already: {', '.join(names)}; {what}",
+        "Choose what to do with them: --on-conflict skip|rename|replace (skip keeps the one "
+        "here, rename imports it as NAME-2, replace archives the one here). --dry-run shows "
+        "the plan first.",
+    )
+
+
+def _outcome(
+    doc: portable.Document,
+    path: Path | None,
+    dry_run: bool,
+    steps: list[_Step],
+    conflicts: list[str],
+    refused: dict[str, DeboxError],
+    artifacts: list[str],
+) -> Outcome:
+    """The import's report: what each profile became, in the file's order."""
+    by = {a: [s for s in steps if s.action == a] for a in ("add", "rename", "replace", "skip")}
+    unresolved = [s.name for s in steps if s.action == "conflict"]
+    written = [s for s in steps if s.action in ("add", "rename", "replace")]
+    needs = [s.name for s in written if s.entry.needs_secret]
+    order = [e.name for e in doc.entries]
+    refusals = sorted(refused.items(), key=lambda kv: order.index(kv[0]))
+    report = {
+        "path": None if path is None else str(path),
+        "dry_run": dry_run,
+        "schema_version": doc.schema_version,
+        "encrypted": doc.encrypted,
+        "added": [s.name for s in by["add"]],
+        "renamed": [{"from": s.entry.name, "to": s.name} for s in by["rename"]],
+        "replaced": [s.name for s in by["replace"]],
+        "skipped": [s.name for s in by["skip"]],
+        "refused": [{"name": n, "code": exc.code} for n, exc in refusals],
+        "needs_secret": needs,
+        "conflicts": conflicts,
+    }
+    verb = "would not be imported" if dry_run else "was not imported"
+    issues = [
+        *(Issue(exc.code, f"profile {n!r} {verb}: {exc.message}", exc.hint) for n, exc in refusals),
+        *needs_secret(needs, "would be imported" if dry_run else "were imported"),
+    ]
+    if unresolved:
+        e = _conflict(unresolved, "without --on-conflict, an import writes none of the file")
+        issues.append(Issue(e.code, e.message, e.hint))
+    partial = bool(refusals or unresolved)
+    metrics = {k: len(v) for k, v in by.items()} | {"refused": len(refusals)}
+    return Outcome(
+        Status.PARTIAL if partial else Status.SUCCESS,
+        report=report,
+        warnings=tuple(issues),
+        metrics=metrics,
+        artifacts=tuple(artifacts),
+    )
+
+
+HANDLERS = (Export, Import)
