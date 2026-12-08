@@ -52,6 +52,7 @@ def test_secret_prompt_in_tty(secrets, monkeypatch, capsys):
     assert code == 0, err
     (label,) = hidden
     assert label.startswith("secret (") and label.endswith("[Enter for none]: ")
+    assert label.count("Enter") == 1  # the marker says it; the help doesn't repeat it
     assert "has_secret: yes" in out and "note" not in out
     assert SECRET not in out + err
     assert list(secrets.entries.values()) == [SECRET]

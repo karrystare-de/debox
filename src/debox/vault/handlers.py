@@ -73,7 +73,7 @@ class AddParams(Params):
     secret: str | None = field(
         default=None,
         metadata={
-            "help": _SECRET_HELP + " A terminal asks for it (Enter: none).",
+            "help": _SECRET_HELP,
             "secret": True,
             "ask": True,
         },
@@ -191,14 +191,19 @@ class _Vault(Handler):
         return value
 
 
-def _check_secret(secret: str | None) -> None:
+_EMPTY_SECRET_ADD = (
+    "Give the secret (--secret - types it hidden), or leave --secret out for a profile without one."
+)
+_EMPTY_SECRET_EDIT = (
+    "Give the new secret (--secret - types it hidden), or leave --secret out to keep the one "
+    "it has."
+)
+
+
+def _check_secret(secret: str | None, hint: str) -> None:
     if secret == "":
         raise DeboxError(
-            ErrorCategory.INVALID_INPUT,
-            "INVALID_PARAMS",
-            "a secret cannot be empty",
-            "Give the secret (--secret - types it hidden), or leave --secret out for a profile "
-            "without one.",
+            ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "a secret cannot be empty", hint
         )
 
 
@@ -214,7 +219,7 @@ class Add(_Vault):
         profiles.check_profile_name(p.name)
         tag = profiles.check_tag(p.tag)
         settings = profiles.check_settings(p.settings)
-        _check_secret(p.secret)
+        _check_secret(p.secret, _EMPTY_SECRET_ADD)
         if cat.active(p.name) is not None:
             raise _exists(p.name)
         self.check_connector(p.name, p.platform, p.connector)
@@ -312,7 +317,7 @@ class Edit(_Vault):
             by = self.config.classification_by_environment
             new = profiles.default_classification(changes["environment"], by)
             changes["classification"] = profiles.stricter(row.classification, new)
-        _check_secret(p.secret)
+        _check_secret(p.secret, _EMPTY_SECRET_EDIT)
         if not changes and p.secret is None:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,

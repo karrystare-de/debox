@@ -162,6 +162,8 @@ def test_edit_merges_settings_and_changes_the_secret():
         assert secrets.entries == {("debox/t", old["id"]): SECRET}
         e = failed(s.dispatch("vault.edit", name="erp"), "INVALID_PARAMS")
         assert "--settings host=db2" in e.hint
+        e = failed(s.dispatch("vault.edit", name="erp", secret=""), "INVALID_PARAMS")
+        assert "keep" in e.hint and "without one" not in e.hint  # edit can't remove one
         assert SECRET not in run_rows(s)
 
 
