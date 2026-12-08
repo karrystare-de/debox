@@ -2316,7 +2316,11 @@ checks,io,sources}.py` (each registers into `OPS`); Modify
     `dataset.fetch_*(sql=...)` is, with inputs visible as views named by step id: the run's
     DuckDB is opened with `sandbox_statements(allowed=[the run folder], temp=<the run
     folder>)`, the query passes `single_select`, and every DuckDB error goes through
-    `sql_error`. None of the three is copied into the pipeline.
+    `sql_error`. None of the three is copied into the pipeline. The last of those SETs is
+    `lock_configuration`, after which DuckDB refuses every `SET`: the pipeline runs every
+    setting it needs (threads, memory limit, anything else) before `sandbox_statements`,
+    never after, and passes every folder its steps read or write in `allowed` when it opens
+    DuckDB (the run folder), because no folder can be added once the connection is locked.
 - **sources:**
   - `source(profile, query | saved_query, binds)`: plans the profile and
     `child db.fetch_all`;
