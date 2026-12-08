@@ -319,6 +319,32 @@ def _put_back(done: list[tuple[Path, Path | None]], backup: Path, dest: Path) ->
         )
 
 
+def _check_target(dest: Path, rel: Path, seen: set[Path] | None = None) -> None:
+    """Refuse to merge the file `rel` into the folder `dest` when a folder or a link is where
+    it goes, or a file or a link where one of its folders goes (`seen`: folders already
+    checked)."""
+    target = dest / rel
+    if target.is_dir() or target.is_symlink():
+        raise _in_the_way(rel, dest, "a folder or link", "a file")
+    seen = set() if seen is None else seen
+    for up in (p for p in reversed(rel.parents) if p != Path(".")):
+        if up in seen:
+            continue
+        seen.add(up)
+        there = dest / up
+        if there.is_symlink() or (there.exists() and not there.is_dir()):
+            raise _in_the_way(up, dest, "a file or link", "a folder")
+
+
+def _in_the_way(rel: Path, dest: Path, what: str, has: str) -> DeboxError:
+    return _err(
+        ErrorCategory.CONFLICT,
+        "FILE_EXISTS",
+        f"{rel.as_posix()} is {what} in {dest.name}, where the source has {has}",
+        "Move it away, or copy to another --path.",
+    )
+
+
 def _merge_or_rename(
     files: Path, staged: Path, dest: Path, rels: list[Path], backup: Path, exists: bool
 ) -> None:
@@ -331,14 +357,8 @@ def _merge_or_rename(
     made: list[list[Path]] = []
     try:
         for rel in rels:
+            _check_target(dest, rel)  # checked before the copy began, and again: it may change
             target = dest / rel
-            if target.is_dir() or target.is_symlink():
-                raise _err(
-                    ErrorCategory.CONFLICT,
-                    "FILE_EXISTS",
-                    f"{rel.as_posix()} is a folder or link in {dest.name}",
-                    "Move it away, or copy to another --path.",
-                )
             made.append(_mkdirs(files, target.parent))
             saved = None
             if target.exists():
@@ -844,6 +864,10 @@ def copy_in(
     kept: list[str] = []  # files in the scope that `skip` left as they were
     if exists and if_exists == "skip":
         pairs, kept = _without_existing(pairs, src, dest, base)
+    if exists and src.is_dir():  # a merge: refused here, before anyone is asked
+        seen: set[Path] = set()
+        for _, r in pairs:
+            _check_target(dest, r, seen)
     report: dict[str, Any] = {
         "from": source,
         "to": str(dest),

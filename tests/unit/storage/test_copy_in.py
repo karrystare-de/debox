@@ -1115,6 +1115,34 @@ def test_skip_when_the_file_appears_while_asked(make_d, tmp_path, monkeypatch):
     assert (files() / "proj/m.csv").read_bytes() == b"someone else's" and _no_temp_files()
 
 
+def test_merge_refusal_comes_before_the_prompt(make_d, tmp_path, monkeypatch):
+    """A merge that would be refused (a folder where the source has a file, or a file where
+    it has a folder) is refused before anyone is asked and before anything is staged."""
+    from debox.storage import reading
+
+    d = make_d(storage=StorageConfig(copy_warn_bytes=1))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    folder = tmp_path / "drop" / "f"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    (folder / "sub/y").write_bytes(b"2")
+    staged = []
+    monkeypatch.setattr(reading, "_copy_folder", lambda *a, **k: staged.append(a))
+    _terminal(monkeypatch, None)  # being asked fails the test
+    args = {"scope": "proj", "source": str(folder), "if_exists": "overwrite"}
+    there = files() / "proj/f"
+    (there / "x").mkdir(parents=True)  # a folder where the source has a file
+    e = err(d.dispatch("storage.copy_in", **args), "FILE_EXISTS")
+    assert "x" in e.message and "--path" in e.hint
+    err(d.dispatch("storage.copy_in", **args, dry_run=True), "FILE_EXISTS")
+    (there / "x").rmdir()
+    (there / "sub").write_bytes(b"a file")  # a file where the source has a folder
+    e = err(d.dispatch("storage.copy_in", **args), "FILE_EXISTS")
+    assert "sub" in e.message
+    err(d.dispatch("storage.copy_in", **args, dry_run=True), "FILE_EXISTS")
+    assert staged == [] and _tree(there) == {"sub": b"a file"}
+
+
 def test_dry_run_never_prompts(make_d, tmp_path, monkeypatch):
     d = make_d(storage=StorageConfig(copy_warn_bytes=4))
     _terminal(monkeypatch, None)
