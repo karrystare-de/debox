@@ -122,6 +122,23 @@ def _lose_the_artifact(s, name: str) -> None:
         cat.update(profile["id"], artifact_id="01NOSUCHARTIFACT000000000")
 
 
+def test_an_archive_whose_secret_cannot_be_deleted_warns_and_still_archives():
+    secrets = RefusingSecrets("delete")
+    with session(secrets=secrets) as s:
+        erp = add_profile(s, "erp", "echo", secret=SECRET)
+        add_profile(s, "plain", "echo")
+        res = s.dispatch("vault.archive", name="erp")
+        assert res.status is Status.SUCCESS, res.errors
+        (warn,) = res.warnings
+        assert warn.code == "SECRET_NOT_DELETED" and "erp is archived" in warn.message
+        assert f"service debox/t, user {erp['id']}" in warn.hint
+        assert SECRET not in res.to_json()
+        failed(s.dispatch("vault.show", name="erp"), "PROFILE_ARCHIVED")  # archived anyway
+        assert list(secrets.entries) == [("debox/t", erp["id"])]  # it could not be deleted
+        res = s.dispatch("vault.archive", name="plain")  # no secret: the store is not asked
+        assert res.status is Status.SUCCESS and res.warnings == ()
+
+
 def test_a_lost_artifact_keeps_the_edit_and_the_archive_with_a_warning():
     with session() as s:
         add_profile(s, "erp", "echo")

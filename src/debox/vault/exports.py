@@ -283,8 +283,10 @@ class Import(VaultHandler):
             if conflicts and p.on_conflict is None and not p.dry_run:
                 raise _conflict(conflicts, "nothing was imported")
             steps = _plan(ready, taken, p.on_conflict, refused)
-            done, artifacts = (steps, []) if p.dry_run else self.apply(cat, steps, refused)
-        return _outcome(doc, path, p.dry_run, done, conflicts, refused, artifacts)
+            done, artifacts, notes = (
+                (steps, [], []) if p.dry_run else self.apply(cat, steps, refused)
+            )
+        return _outcome(doc, path, p.dry_run, done, conflicts, refused, artifacts, notes)
 
     def check(self, entry: portable.Entry) -> portable.Entry:
         """`entry` as the vault would add it (its tag and settings checked), or the error that
@@ -328,26 +330,31 @@ class Import(VaultHandler):
 
     def apply(
         self, cat: VaultCatalog, steps: list[_Step], refused: dict[str, DeboxError]
-    ) -> tuple[list[_Step], list[str]]:
+    ) -> tuple[list[_Step], list[str], list[Issue]]:
         """Write each step's profile through `vault.add`'s path. A profile that fails is
-        undone and refused; the others stay. Returns the steps done and the new artifacts."""
+        undone and refused; the others stay. Returns the steps done, the new artifacts and
+        the warnings of the replaced profiles."""
         done: list[_Step] = []
         artifacts: list[str] = []
+        notes: list[Issue] = []
         for step in steps:
             if step.action == "skip":
                 done.append(step)
                 continue
             try:
-                artifacts.append(self.write(cat, step))
+                artifact_id, warnings = self.write(cat, step)
             except DeboxError as exc:
                 refused[step.entry.name] = exc
                 continue
+            artifacts.append(artifact_id)
+            notes += warnings
             done.append(step)
-        return done, artifacts
+        return done, artifacts, notes
 
-    def write(self, cat: VaultCatalog, step: _Step) -> str:
-        """Add one profile; for `replace`, archive the one here first (its secret stays, as
-        `vault.archive` keeps it) and bring it back if the new one fails."""
+    def write(self, cat: VaultCatalog, step: _Step) -> tuple[str, tuple[Issue, ...]]:
+        """Add one profile; for `replace`, archive the one here first, bring it back if the
+        new one fails, and delete its secret once the new one is in (as `vault.archive`
+        does). Returns the new artifact and any warning."""
         e = step.entry
         row = self.new_row(
             name=step.name,
@@ -362,7 +369,7 @@ class Import(VaultHandler):
         )
         old = cat.active(step.name) if step.action == "replace" else None
         if old is None:
-            return self.insert(cat, row, e.secret)
+            return self.insert(cat, row, e.secret), ()
         when = profiles.timestamp()
         cat.update(old.id, archived_at=when, updated_at=when)
         archived = False
@@ -370,12 +377,13 @@ class Import(VaultHandler):
             if old.artifact_id is not None:  # first: the new artifact takes its name
                 self.context.dispatch("artifacts.set_status", id=old.artifact_id, status="archived")
                 archived = True
-            return self.insert(cat, row, e.secret)
+            artifact_id = self.insert(cat, row, e.secret)
         except BaseException as exc:  # Ctrl-C too: the old profile is active again
             cat.update(old.id, archived_at=None, updated_at=old.updated_at)
             if archived:
                 self.reactivate(old, exc)
             raise
+        return artifact_id, self.delete_secret(old)
 
     def reactivate(self, row: ProfileRow, exc: BaseException) -> None:
         """Make an artifact active again after a failed replace; when that fails too, the
@@ -486,8 +494,10 @@ def _outcome(
     conflicts: list[str],
     refused: dict[str, DeboxError],
     artifacts: list[str],
+    notes: list[Issue],
 ) -> Outcome:
-    """The import's report: what each profile became, in the file's order."""
+    """The import's report: what each profile became, in the file's order. `notes`: the
+    warnings of the profiles it replaced."""
     by = {a: [s for s in steps if s.action == a] for a in ("add", "rename", "replace", "skip")}
     unresolved = [s.name for s in steps if s.action == "conflict"]
     written = [s for s in steps if s.action in ("add", "rename", "replace")]
@@ -511,6 +521,7 @@ def _outcome(
     issues = [
         *(Issue(exc.code, f"profile {n!r} {verb}: {exc.message}", exc.hint) for n, exc in refusals),
         *needs_secret(needs, "would be imported" if dry_run else "were imported"),
+        *notes,
     ]
     if unresolved:
         e = _conflict(unresolved, "without --on-conflict, an import writes none of the file")

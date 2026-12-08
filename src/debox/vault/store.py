@@ -1,10 +1,11 @@
 """Where profile secrets are kept: the `SecretStore` protocol, and how the vault names an entry.
 
 The vault's catalog never holds a secret. A profile with a secret has one entry in the store:
-service `debox/<tenant>`, key the profile's id, which stays the same when the profile is
-archived and its name is added again, so an old entry never answers for a new profile. Archive
-keeps the entry. The default store is the OS keyring (`types/keyring/store.py`, main's extra),
-imported only when a handler starts; a runtime never imports it.
+service `debox/<tenant>`, key the profile's id: a name added again after an archive is a new
+profile with a new id, so an old entry never answers for it. Archive deletes the entry (nothing
+reads an archived profile's secret). The default store is the OS keyring
+(`types/keyring/store.py`, main's extra), imported only when a handler starts; a runtime never
+imports it.
 """
 
 from __future__ import annotations

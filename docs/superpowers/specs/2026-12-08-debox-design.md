@@ -2298,8 +2298,14 @@ and the end-to-end secret path are Task 17b.
   `SETTING_NAME_CLASH`.
 - **The secret store.** `SecretStore` (`get`, `set`, `delete`) in `debox.vault.store`; the OS
   keyring in `vault/types/keyring/store.py` imports `keyring` lazily. An entry is service
-  `debox/<tenant>`, user the profile's id (stable across edits; an archived profile keeps its
-  entry, and a re-added name gets a new id, so an old entry never answers for it). A keyring
+  `debox/<tenant>`, user the profile's id (stable across edits; a re-added name gets a new
+  id, so an old entry never answers for it). *(Ruled in the final review, reversing ruling
+  A7's "archive keeps the entry":)* `vault.archive` deletes the profile's entry, since
+  nothing reads an archived profile's secret (there is no unarchive, and backup's restore
+  puts secrets back from its export); a delete the keyring refuses is the warning
+  `SECRET_NOT_DELETED` (naming the service and user to remove by hand), never a lost
+  archive, and a profile without a secret never asks the store. `vault.import`'s `replace`
+  deletes the old profile's entry the same way, after the new profile is in. A keyring
   failure is `KEYRING_UNAVAILABLE`, naming the failure's type only. *(Ruled in the final
   review:)* that is any exception a backend call raises, not only keyring's own
   `KeyringError` (Windows' backend lets win32's error through): the store is a reporting

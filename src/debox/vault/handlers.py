@@ -319,6 +319,26 @@ class VaultHandler(Handler):
             ),
         )
 
+    def delete_secret(self, row: ProfileRow) -> tuple[Issue, ...]:
+        """Delete an archived profile's keyring entry: nothing reads an archived profile's
+        secret again (there is no unarchive, and backup's restore puts secrets back from its
+        export). SECRET_NOT_DELETED when the store refuses: a warning, never a lost archive."""
+        if not row.has_secret:  # no entry to delete: a store without a keyring is not asked
+            return ()
+        try:
+            self.store.delete(self.service, row.id)
+        except DeboxError as exc:
+            return (
+                Issue(
+                    "SECRET_NOT_DELETED",
+                    f"profile {row.name} is archived, but its secret is still in the OS "
+                    f"keyring: {exc.message}",
+                    "Remove it with your keyring's tool (Credential Manager, Keychain Access, "
+                    f"secret-tool): service {self.service}, user {row.id}.",
+                ),
+            )
+        return ()
+
 
 _EMPTY_SECRET_ADD = (
     "Give the secret (--secret - types it hidden), or leave --secret out for a profile without one."
@@ -532,7 +552,8 @@ class ListProfiles(VaultHandler):
 
 
 class Archive(VaultHandler):
-    """Archive a profile: no call can use it, and its name is free again (its secret stays)."""
+    """Archive a profile: no call can use it, its name is free again, and its secret leaves
+    the OS keyring."""
 
     name = "vault.archive"
     safety_tier = "S1"
@@ -541,7 +562,7 @@ class Archive(VaultHandler):
         row = profiles.find(cat, p.name)
         when = profiles.timestamp()
         cat.update(row.id, archived_at=when, updated_at=when)
-        warnings = self.archive_artifact(row)
+        warnings = (*self.archive_artifact(row), *self.delete_secret(row))
         report = {"name": row.name, "id": row.id, "archived_at": when}
         return Outcome(report=report, warnings=warnings)
 

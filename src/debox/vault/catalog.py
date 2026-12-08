@@ -1,7 +1,8 @@
 """The vault catalog (`catalogs/vault.sqlite`): one row per connection profile, never a secret.
 
-A name is unique among active profiles only: an archived profile keeps its row (and its secret
-entry, keyed by its id), and the name can be added again as a new profile with a new id.
+A name is unique among active profiles only: an archived profile keeps its row (its secret
+entry, keyed by its id, is deleted), and the name can be added again as a new profile with a
+new id.
 """
 
 from __future__ import annotations

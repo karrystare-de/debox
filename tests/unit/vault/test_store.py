@@ -46,7 +46,8 @@ def test_keyring_namespace_per_tenant(os_keyring):
     }
     with session("acme", secrets=store) as s:
         ok(s.dispatch("vault.archive", name="erp"))
-    assert ("debox/acme", a["id"]) in os_keyring.entries  # archive keeps the entry
+    assert ("debox/acme", a["id"]) not in os_keyring.entries  # archive deletes the entry
+    assert ("debox/bravo", b["id"]) in os_keyring.entries
 
 
 def test_keyring_store_round_trip_and_delete(os_keyring):

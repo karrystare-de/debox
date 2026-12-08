@@ -37,7 +37,7 @@ Python keyword).
 | `edit NAME` | S1 | Change settings, connector values (merged; `KEY=null` removes one), the secret, the tag (`''`: untagged) or the classification. |
 | `show NAME` | S0 | The profile, with `has_secret` and never the secret. |
 | `list [--tag T]` | S0 | The active profiles. |
-| `archive NAME` | S1 | Archive it, and its artifact. Its secret stays in the keyring. |
+| `archive NAME` | S1 | Archive it, and its artifact, and delete its secret from the keyring. |
 | `test NAME` | S0 | Run the platform plugin's `probe` on it, in a runtime (see below). |
 | `export --path FILE` | S1 | Write the active profiles, with their secrets, to a new file encrypted with a passphrase. |
 | `import --path FILE` | S1 | Read an export back, in this tenant or another. |
@@ -70,7 +70,10 @@ running against prod is a deliberate choice. A new profile's classification foll
 
 Each secret is one keyring entry: service `debox/<tenant>`, user the profile's id. The id
 stays the same when a profile is edited; a name added again after an archive is a new
-profile with a new id, so an old entry never answers for it.
+profile with a new id, so an old entry never answers for it. Archive deletes the entry:
+nothing reads an archived profile's secret again (a backup's restore puts secrets back from
+its export). If the keyring refuses, the profile is archived anyway and the warning
+`SECRET_NOT_DELETED` names the entry to remove with your keyring's tool.
 
 - The keyring comes with main's extra (`uv sync --extra main`).
 - macOS: Keychain grants access to the Python binary that stored the item. Recreating
@@ -133,8 +136,8 @@ file`) is read once.
 - A name that exists here is a conflict. Without `--on-conflict` nothing is written and the
   call fails with `PROFILE_EXISTS`, listing the names. `skip` keeps the profile here;
   `rename` imports it as `NAME-2` (`-3`, ... when that is taken); `replace` archives the one
-  here and adds the imported one (its old secret stays in the keyring, as an archive keeps
-  it).
+  here and adds the imported one, then deletes the old one's secret from the keyring, as an
+  archive does.
 - Each profile goes in as `vault add` adds one (row, secret, artifact); if any step fails,
   that profile is undone, refused, and the others stay. A failed replace brings the old
   profile back.

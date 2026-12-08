@@ -394,9 +394,24 @@ def test_on_conflict_replace_archives_the_old_profile(tmp_path):
         new = ok(s.dispatch("vault.show", name="erp"))
         assert new["id"] != old["id"] and new["settings"] == {"host": "new"}
         assert secrets.entries[("debox/t", new["id"])] == f"{SECRET}-erp"
-        assert secrets.entries[("debox/t", old["id"])] == "the-old-secret"  # archive keeps it
+        assert ("debox/t", old["id"]) not in secrets.entries  # as an archive deletes it
         artifacts = state(s, secrets)[1]
         assert artifacts.count(("erp", "archived")) == 1 and ("erp", "active") in artifacts
+
+
+def test_a_replace_whose_old_secret_cannot_be_deleted_warns(tmp_path):
+    secrets = RefusingSecrets()
+    with session(secrets=secrets) as s:
+        old = add_profile(s, "erp", "echo", secret="the-old-secret")
+        secrets.refuse.add("delete")
+        res = import_(s, export(tmp_path, entry("erp")), on_conflict="replace")
+        assert res.status is Status.SUCCESS and res.report["replaced"] == ["erp"]
+        (warn,) = res.warnings
+        assert warn.code == "SECRET_NOT_DELETED"
+        assert f"service debox/t, user {old['id']}" in warn.hint
+        new = ok(s.dispatch("vault.show", name="erp"))
+        assert secrets.entries[("debox/t", new["id"])] == f"{SECRET}-erp"
+        no_leak(res, s)
 
 
 def test_a_dry_run_writes_nothing(tmp_path):

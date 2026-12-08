@@ -80,8 +80,9 @@ def test_a_name_is_free_again_after_archive_with_a_new_id():
         ok(s.dispatch("vault.archive", name="erp"))
         new = add_profile(s, "erp", "echo", secret="new-one")
     assert new["id"] != old["id"] and new["artifact_id"] != old["artifact_id"]
-    # archive keeps the old entry; each is keyed by its own profile's id
-    assert secrets.entries == {("debox/t", old["id"]): "old-one", ("debox/t", new["id"]): "new-one"}
+    # archive deleted the old entry (nothing reads an archived profile's secret); each entry
+    # is keyed by its own profile's id
+    assert secrets.entries == {("debox/t", new["id"]): "new-one"}
 
 
 def test_unknown_profile_has_a_close_name(s):
