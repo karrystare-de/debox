@@ -16,6 +16,7 @@ from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
+from debox.core.tenant import debox_home, tenant_statuses
 from debox.runs.catalog import RunCatalog
 from debox.runtime import (
     Grants,
@@ -746,6 +747,7 @@ def test_inline_session_registers_a_module_it_already_has_once():
 def test_inline_session_refuses_another_module_with_a_registered_name():
     other = ModuleSpec("storage", ModuleConfig, ())
     with pytest.raises(DeboxError) as e:
-        inline_session(modules=(other,))
+        inline_session("refused", modules=(other,))
     assert e.value.code == "MODULE_EXISTS" and "'storage'" in e.value.message
     assert "debox.modules" in e.value.hint and "storage=" in e.value.hint
+    assert "refused" not in tenant_statuses(debox_home())  # refused before it made a tenant
