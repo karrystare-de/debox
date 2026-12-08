@@ -1007,12 +1007,12 @@ def test_move_unreadable_folder_for_real(d, tmp_path):
 
     if os.geteuid() == 0:
         pytest.skip("root reads every folder")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
     folder = tmp_path / "drop" / "f"
     (folder / "sub").mkdir(parents=True)
     (folder / "sub/y").write_bytes(b"2")
     os.chmod(folder / "sub", 0)
-    ok(d.dispatch("storage.create", scope="proj", kind="project"))
-    try:
+    try:  # given back, so pytest can remove the folder
         e = err(
             d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"),
             "MOVE_NOT_PERMITTED",
