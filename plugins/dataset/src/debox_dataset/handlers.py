@@ -104,6 +104,7 @@ class Write(DatasetHandler):
 
     @classmethod
     def plan(cls, params: WriteParams, planner: Planner) -> None:
+        _no_real_write_in_a_dry_run(params, planner)
         ref = _target(params)
         # a dry run or explain gets a read path: nothing may be written (C9)
         found = refs.locate(planner.ask, ref, write=not (planner.dry_run or params.dry_run))
@@ -334,6 +335,23 @@ def _check_level(params: WriteParams, found: refs.Located) -> dict[str, str] | N
             raise
         why = f"The rows are {level} because of {params.level_from}. "
         raise DeboxError(exc.category, exc.code, exc.message, why + exc.hint) from None
+
+
+def _no_real_write_in_a_dry_run(params: WriteParams, planner: Planner) -> None:
+    """DRY_RUN_CHILD_WRITES: a child write that is not a dry run, of a call that is one. A
+    top-level call's planner is a dry run exactly when the call is (`call_dry_run`), and a
+    child's planner keeps its parent's, so a top-level write is never refused. Explaining
+    the parent refuses as running it would; a dry run is granted no write path, so without
+    this the write would fail in the runtime, after the parent had started."""
+    if planner.call_dry_run and not params.dry_run:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "DRY_RUN_CHILD_WRITES",
+            f"dataset.write of {params.table} would write, and the call it runs in is a dry run",
+            "A dry run writes nothing, its children included: pass dry_run=True to "
+            "dataset.write when the calling operation is a dry run (pass its own dry_run "
+            "on), or run that operation without dry_run.",
+        )
 
 
 def _target(params: WriteParams) -> refs.TableRef:

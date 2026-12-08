@@ -567,6 +567,13 @@ def test_two_writers_serialised_by_the_table_lock(t, monkeypatch):
 class PourParams(Params):
     table: str = field(metadata={"help": "The lake table to write."})
     dry_run: bool = field(default=False, metadata={"help": "Write nothing."})
+    real_child: bool = field(
+        default=False, metadata={"help": "A dry run whose child write is not one (a bug)."}
+    )
+
+
+def _child_dry_run(p: PourParams) -> bool:
+    return p.dry_run and not p.real_child
 
 
 PULLED: list[int] = []  # the batches the producer gave, across the runtime's call
@@ -583,7 +590,7 @@ class Pour(Handler):
 
     @classmethod
     def plan(cls, params, planner):
-        planner.child("dataset.write", table=params.table, dry_run=params.dry_run)
+        planner.child("dataset.write", table=params.table, dry_run=_child_dry_run(params))
 
     def on_handle(self, request: Request) -> Outcome:
         def batches() -> Iterator[pa.RecordBatch]:
@@ -593,7 +600,8 @@ class Pour(Handler):
 
         reader = pa.RecordBatchReader.from_batches(orders(0).schema, batches())
         p = request.params
-        res = self.context.dispatch("dataset.write", value=reader, table=p.table, dry_run=p.dry_run)
+        dry_run = _child_dry_run(p)
+        res = self.context.dispatch("dataset.write", value=reader, table=p.table, dry_run=dry_run)
         return Outcome(report=dict(res.report), metrics=dict(res.metrics))
 
 
@@ -632,3 +640,44 @@ def test_fetch_all_to_refused_by_contract_names_rules(t):
     assert "child run" in e.hint
     assert shown(t)["version"] == 0
     ok(t.dispatch("dataset.fetch_all", table="sales.raw", to="sales.copy"))  # no contract
+
+
+# -- a dry run's child write (C7) ------------------------------------------------------------
+
+
+def test_dry_run_parent_child_write_refused_at_plan_time():
+    with inline_session(modules=(debox_dataset.MODULE, POURER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.orders", orders(2)))
+        PULLED.clear()
+        for table in ("sales.orders", "sales.new"):
+            res = s.dispatch("pourer.pour", table=table, dry_run=True, real_child=True)
+            e = error(res)
+            assert (e.code, e.category) == ("DRY_RUN_CHILD_WRITES", ErrorCategory.INVALID_INPUT)
+            assert table in e.message and "pass dry_run=True to dataset.write" in e.hint
+        assert PULLED == []  # refused while planning: the runtime never ran the parent
+        assert shown(s)["version"] == 0 and not (lake_folder(s) / "new").exists()
+        # explaining the call says what running it would: the same refusal
+        got = s.dispatch(
+            "runtimes.explain",
+            operation="pourer.pour",
+            params={"table": "sales.orders", "dry_run": True, "real_child": True},
+        )
+        assert error(got).code == "DRY_RUN_CHILD_WRITES"
+        # the parent's dry run passed on to its child write: allowed, nothing written
+        dry = ok(s.dispatch("pourer.pour", table="sales.orders", dry_run=True)).report
+        assert (dry["dry_run"], dry["version"]) == (True, 1) and shown(s)["version"] == 0
+
+
+def test_top_level_write_and_explain_unaffected(s):
+    for dry_run in (False, True):  # a top-level call's planner is a dry run only if it is
+        got = explain(s, "dataset.write", table="sales.orders", dry_run=dry_run)
+        assert got["writes"] == ([] if dry_run else ["artifacts.register"])
+    dry = ok(write(s, "sales.orders", orders(2), dry_run=True)).report
+    assert (dry["dry_run"], dry["version"]) == (True, 0)
+    assert not (lake_folder(s) / "orders").exists()
+    res = ok(write(s, "sales.orders", orders(2)))
+    assert (res.report["version"], res.report["created"]) == (0, True)
+    assert explain(s, "dataset.write", table="sales.orders")["writes"] == []  # registered
+    ok(write(s, "sales.orders", orders(2), dry_run=True))
+    assert shown(s)["version"] == 0
