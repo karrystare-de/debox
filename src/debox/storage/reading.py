@@ -807,15 +807,21 @@ def _asks(count: int, warn_bytes: int, confirm: bool) -> bool:
     return not confirm and count > warn_bytes and projects.interactive()
 
 
-def _ask_first(what: str) -> None:
-    """Ask before a large copy, once every check has passed and before its first byte."""
+def _ask_first(what: str, child: bool) -> None:
+    """Ask before a large copy, once every check has passed and before its first byte. A
+    child call (a run staging its input) has no --confirm of its own to name."""
     if projects.ask(f"{what}? [y/N] ").strip().lower() not in ("y", "yes"):
         raise _err(
             ErrorCategory.PERMISSION,
             "COPY_NOT_CONFIRMED",
             "the copy was not confirmed",
-            "Nothing was copied. Re-run with --confirm (confirm=True), or --dry-run to see "
-            "the size first.",
+            "Nothing was copied. "
+            + (
+                "Copy it in first with debox storage copy-in SCOPE PATH --confirm, then read "
+                "it from the scope."
+                if child
+                else "Re-run with --confirm (confirm=True), or --dry-run to see the size first."
+            ),
         )
 
 
@@ -924,7 +930,8 @@ def copy_in(
         raise _too_large(source, total, max_bytes)
     if _asks(total, warn_bytes, confirm):
         verb = "Move" if move else "Copy"
-        _ask_first(f"{verb} {human_size(total)} from {source} into {scope}:{report['path']}")
+        what = f"{verb} {human_size(total)} from {source} into {scope}:{report['path']}"
+        _ask_first(what, child=caller is not None)
     progress = Progress(total) if total > warn_bytes / 8 else None
     copier = _Copier(source, max_bytes, hashing=move, progress=progress)
     stamps = {s: _stamp(s) for s, _ in pairs} if move else {}

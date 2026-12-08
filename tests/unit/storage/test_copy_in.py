@@ -1112,6 +1112,27 @@ def test_large_copy_prompts_in_tty(make_d, tmp_path, monkeypatch):
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(small)))
 
 
+def test_not_confirmed_in_a_child_call(make_d, tmp_path, monkeypatch):
+    """A child call (staging a file for a run) has no --confirm to pass: its hint says to
+    copy the file in first instead."""
+    from tests.unit.storage.storage_helpers import as_, fake_module
+
+    d = make_d(storage=StorageConfig(copy_warn_bytes=4))
+    d.register(fake_module("runtimes"))
+    made = ok(as_(d, "runtimes", "storage.temp_create", purpose="x", session=d.session_id))
+    src = _drop(tmp_path)
+    asked = _terminal(monkeypatch, "n")
+    e = err(
+        as_(d, "runtimes", "storage.copy_in", scope=made["scope"], source=str(src)),
+        "COPY_NOT_CONFIRMED",
+    )
+    assert asked and e.hint.startswith(  # the child's hint, then which child run it was
+        "Nothing was copied. Copy it in first with debox storage copy-in SCOPE PATH "
+        "--confirm, then read it from the scope."
+    )
+    assert list(Path(made["path"]).iterdir()) == []
+
+
 def test_large_copy_not_asked_without_tty(make_d, tmp_path, monkeypatch):
     from debox.storage import projects
 
