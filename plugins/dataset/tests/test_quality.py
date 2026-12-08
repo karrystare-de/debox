@@ -505,3 +505,64 @@ def test_tables_and_scopes_complete(t):
     ok(t.dispatch("storage.create", scope="work/rules"))
     assert "work/rules" in complete("dataset", "check", "sales.people", "--rules-scope", "")
     assert "read-rules" not in complete("dataset", "")
+
+
+# -- the CLI -------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cli(t, monkeypatch, capsys):
+    """`debox ...` against the session's tenant, run through an inline executor."""
+    import importlib
+
+    monkeypatch.setattr(
+        importlib.import_module("debox.cli.main"),
+        "session",
+        lambda tenant=None, environment=None: inline_session(
+            tenant or "t", modules=(debox_dataset.MODULE,)
+        ),
+    )
+
+    def run(*argv: str):
+        from debox.cli import main
+
+        code = main(["--tenant", "t", *argv])
+        out, err = capsys.readouterr()
+        return code, out, err
+
+    return run
+
+
+def test_cli_check_prints_verdicts_and_exits_1(cli):
+    rules = '[{"type": "unique", "columns": ["id"]}, {"type": "row_count", "min": 1}]'
+    code, out, err = cli("dataset", "check", "sales.people", "--rules", rules)
+    assert code == 1  # a failed rule: the CLI's generic failure code
+    assert "duplicates" in out or "violations" in out  # the verdict table is on stdout
+    assert "unique" in out and "row_count" in out
+    assert "RULE_FAILED" in err and "hint:" in err and "RULE_FAILED" not in out
+    code, out, err = cli("dataset", "check", "sales.people", "--rules", rules, "--json")
+    assert code == 1 and err == ""
+    data = json.loads(out)
+    assert data["status"] == "failed" and data["report"]["verdicts"][0]["violations"] == 1
+    assert data["errors"][0]["code"] == "RULE_FAILED"
+
+
+def test_cli_check_passing_exits_0_and_a_rules_file_works(cli, t, rules_scope):
+    put_rules(t, rules_scope, "people.toml", RULES_TOML)
+    code, out, err = cli(
+        "dataset", "check", "sales.people", "--rules-scope", rules_scope, "--rules-file",
+        "people.toml",
+    )  # fmt: skip
+    assert code == 0, err
+    assert "not_null" in out and "row_count" in out
+
+
+def test_cli_check_without_rules_says_how(cli):
+    code, out, err = cli("dataset", "check", "sales.people")
+    assert code == 2 and out == "" and "RULES_REQUIRED" in err and "--rules-file" in err
+
+
+def test_cli_profile_prints_the_columns(cli):
+    code, out, err = cli("dataset", "profile", "sales.people")
+    assert code == 0, err
+    assert "column_name" in out and "null_percentage" in out

@@ -117,7 +117,7 @@ def render(
         return exit_code(result)
     if value is not None:
         print(table_text(value))
-    elif result.ok and result.report:
+    elif result.report:  # a failed call's report too: dataset.check's verdicts live in it
         print(plain(result.report, result.executor_keys))
     return issues(result, fields)
 
