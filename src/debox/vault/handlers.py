@@ -1,9 +1,10 @@
 """The vault's operations (the design, "Vault and connectors"): connection profiles per tenant,
 their secrets in a `SecretStore`, and the answers the planner and storage rely on.
 
-- `add`, `edit`, `show`, `list`, `archive` are for people. A profile is an artifact of type
-  `profile` (`@last`, completion). Connector values are checked by the module that owns the
-  platform (`<module>.connector_schema`, child dispatch), never by importing it.
+- `add`, `edit`, `show`, `list`, `archive` and `test` are for people. A profile is an artifact
+  of type `profile` (`@last`, completion). Connector values are checked by the module that owns
+  the platform (`<module>.connector_schema`, child dispatch), never by importing it, and `test`
+  child-dispatches that module's `probe`, which runs in a runtime.
 - `resolve`, `secret` and `secret_env` are child-only: the planner asks `resolve` and `secret`
   for a runtime call's profile (`planner.profile`), storage asks `secret_env` for a project's
   task. Each applies the environment rule, so a profile of another environment fails when the
@@ -444,6 +445,39 @@ class Archive(_Vault):
         return Outcome(report=report, warnings=warnings)
 
 
+class Test(_Vault):
+    """Test a profile: the plugin that provides its platform connects with it, in a runtime."""
+
+    name = "vault.test"
+    history_keys = ("name", "platform", "ok")
+
+    def run(self, cat, p):
+        row = profiles.find(cat, p.name)
+        # a runtime call like any other: planning it resolves the profile, applies the
+        # environment rule and puts the secret in the ticket; a failure is the probe's own
+        got = self.context.dispatch(self.probe_of(row), profile=row.name).report
+        report = {"name": row.name, "platform": row.platform, "ok": got.get("ok", True)}
+        return {**report, **{k: v for k, v in got.items() if k not in report}}
+
+    def probe_of(self, row: ProfileRow) -> str:
+        """`<module>.probe` of the first module that owns the profile's platform and has one;
+        PROBE_MISSING when none has."""
+        dispatcher = self.context.dispatcher
+        ops = {o.name for o in dispatcher.operations()}
+        owners = platform_owners(dispatcher.modules(), row.platform, row.name)
+        probes = [f"{spec.name}.probe" for spec in owners if f"{spec.name}.probe" in ops]
+        if probes:
+            return probes[0]
+        names = ", ".join(spec.name for spec in owners)
+        raise DeboxError(
+            ErrorCategory.UNSUPPORTED,
+            "PROBE_MISSING",
+            f"platform {row.platform!r} comes from {names}, which has no probe operation",
+            f"The {names} plugin does not support `vault test` yet: check profile {row.name} "
+            "by using it in a call.",
+        )
+
+
 class _Answer(_Vault):
     """What the planner and storage ask: child-only, hidden, read-only."""
 
@@ -499,4 +533,4 @@ class SecretEnv(_Answer):
         return Outcome(report={"names": sorted(env)}, value=env)
 
 
-HANDLERS = (Add, Edit, Show, ListProfiles, Archive, Resolve, Secret, SecretEnv)
+HANDLERS = (Add, Edit, Show, ListProfiles, Archive, Test, Resolve, Secret, SecretEnv)

@@ -116,9 +116,21 @@ def test_platform_and_profile_names_complete_with_last(secrets, monkeypatch, cap
         return out.split()
 
     assert complete("vault", "add", "x", "--platform", "") == ["echo"]  # no @last: not one
-    assert complete("--tenant", "acme", "vault", "show", "") == ["erp", "warehouse", "@last"]
+    for op in ("show", "test"):
+        assert complete("--tenant", "acme", "vault", op, "") == ["erp", "warehouse", "@last"]
     ops = complete("vault", "")
-    assert ops == ["add", "archive", "edit", "list", "show"]  # the answers are hidden
+    assert ops == ["add", "archive", "edit", "list", "show", "test"]  # the answers are hidden
     code, out, err = run(capsys, "vault", "show", "@last", "--json")
     assert code == 0, err
     assert json.loads(out)["report"]["name"] == "warehouse"
+
+
+def test_vault_test_on_the_command_line(secrets, monkeypatch, capsys):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    assert run(capsys, "vault", "add", "erp", "--platform", "echo")[0] == 0
+    code, out, err = run(capsys, "vault", "test", "erp", "--json")
+    assert code == 0, err
+    report = json.loads(out)["report"]
+    assert (report["name"], report["platform"], report["ok"]) == ("erp", "echo", True)
+    code, out, err = run(capsys, "vault", "test", "erp")
+    assert code == 0 and "ok: yes" in out, out + err
