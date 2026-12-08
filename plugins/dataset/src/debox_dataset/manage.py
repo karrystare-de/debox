@@ -257,10 +257,11 @@ def _dropped(
     in_lake = item["scope"] in {lake["name"] for lake in lakes} and item.get("path")
     if item["kind"] == "table" or (item["kind"] == "stranded" and in_lake):
         return item
+    what = "stranded item" if item["kind"] == "stranded" else item["kind"]
     raise DeboxError(
         ErrorCategory.INVALID_INPUT,
         "NOT_A_LAKE_TABLE",
-        f"trash item {tid} is a {item['kind']} from {item['scope']}, not a dropped lake table",
+        f"trash item {tid} is a {what} from {item['scope']}, not a dropped lake table",
         f"Restore it with: debox storage restore {tid}",
     )
 

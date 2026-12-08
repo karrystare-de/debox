@@ -295,3 +295,37 @@ def test_a_restore_that_cannot_untag_the_artifact_warns_and_keeps_it(s, monkeypa
     assert w.code == "ARTIFACT_TAG_LEFT" and "CATALOG_BUSY" in w.message
     assert f"debox artifacts untag {artifact} trash-{tid}" in w.hint
     assert artifact_ids(s) == {"sales.orders": artifact}
+
+
+def strand(tid: str) -> None:
+    """Forget the trash item's row, as after TRASH_STRANDED: only its slot is left."""
+    from debox.core.tenant import debox_home, resolve_tenant
+    from debox.storage.catalog import StorageCatalog
+
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "t")) as cat:
+        cat.execute("DELETE FROM trash WHERE id = ?", (tid,))
+
+
+def test_restore_takes_a_stranded_table_from_a_lake_and_refuses_one_from_elsewhere(s):
+    """A slot moved to the trash but never recorded is `stranded`: one from a lake can only be
+    a dropped table (nobody else trashes inside a lake), so restore takes it back."""
+    ok(write(s, "sales.orders", orders()))
+    artifact = artifact_ids(s)["sales.orders"]
+    tid = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
+    strand(tid)
+    (item,) = s.dispatch("storage.trash_list").report["trash"]
+    assert (item["trash_id"], item["kind"], item["scope"]) == (tid, "stranded", "work/sales")
+    back = ok(s.dispatch("dataset.restore", trash_id=tid))
+    assert (back.report["table"], back.report["artifact_id"]) == ("sales.orders", artifact)
+    assert back.report["artifact"] == "reactivated"
+    assert ok(read(s, "sales.orders")).value.num_rows == 2
+    assert s.dispatch("storage.trash_list").report["trash"] == []
+
+    ok(s.dispatch("storage.create", scope="work/docs"))
+    ok(s.dispatch("storage.write_file", b"x", scope="work/docs", path="a.txt"))
+    plain = ok(s.dispatch("storage.trash", scope="work/docs", path="a.txt")).report["trash_id"]
+    strand(plain)
+    e = error(s.dispatch("dataset.restore", trash_id=plain))
+    assert (e.code, e.category) == ("NOT_A_LAKE_TABLE", ErrorCategory.INVALID_INPUT)
+    assert "a stranded item from work/docs" in e.message
+    assert f"debox storage restore {plain}" in e.hint
