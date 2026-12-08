@@ -160,6 +160,29 @@ class VaultHandler(Handler):
     def run(self, cat: VaultCatalog, p: Any) -> dict[str, Any] | Outcome:
         raise NotImplementedError
 
+    def check_new(
+        self,
+        *,
+        name: str,
+        platform: str,
+        tag: str | None,
+        settings: Mapping[str, Any],
+        secret: str | None,
+        classification: str | None,
+        connector: Mapping[str, Any],
+        empty_secret_hint: str,
+    ) -> tuple[str | None, dict[str, Any]]:
+        """The checks every new profile passes, from `vault.add` or `vault.import`: its name,
+        tag, settings, secret and classification, and its connector values by the plugin
+        that provides its platform. Returns the tag and settings as the vault keeps them."""
+        profiles.check_profile_name(name)
+        checked_tag = profiles.check_tag(tag)
+        checked_settings = profiles.check_settings(settings)
+        check_secret(secret, empty_secret_hint)
+        check_level(name, classification)
+        self.check_connector(name, platform, connector)
+        return checked_tag, checked_settings
+
     def check_connector(self, name: str, platform: str, values: Mapping[str, Any]) -> None:
         """Connector values, checked by each module that owns `platform` (its
         `connector_schema`, child dispatch): its INVALID_CONFIG names a field, with a close
@@ -313,6 +336,18 @@ def check_secret(secret: str | None, hint: str) -> None:
         )
 
 
+def check_level(name: str, classification: str | None) -> None:
+    """A classification is one of the levels (an import's file may say anything)."""
+    if classification is not None and classification not in profiles.LEVELS:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"profile {name!r} has classification {classification!r}, which is no level",
+            "A classification is public, internal, confidential or restricted: fix it in the "
+            "file, or add the profile by hand: debox vault add NAME --platform PLATFORM.",
+        )
+
+
 class Add(VaultHandler):
     """Add a connection profile: its platform, settings, connector values and secret."""
 
@@ -322,13 +357,18 @@ class Add(VaultHandler):
     history_keys = ("name", "platform", "environment", "artifact_id")
 
     def run(self, cat, p):
-        profiles.check_profile_name(p.name)
-        tag = profiles.check_tag(p.tag)
-        settings = profiles.check_settings(p.settings)
-        check_secret(p.secret, _EMPTY_SECRET_ADD)
-        if cat.active(p.name) is not None:
+        if cat.active(p.name) is not None:  # first: the rest can't help a taken name
             raise _exists(p.name)
-        self.check_connector(p.name, p.platform, p.connector)
+        tag, settings = self.check_new(
+            name=p.name,
+            platform=p.platform,
+            tag=p.tag,
+            settings=p.settings,
+            secret=p.secret,
+            classification=p.classification,
+            connector=p.connector,
+            empty_secret_hint=_EMPTY_SECRET_ADD,
+        )
         row = self.new_row(
             name=p.name,
             platform=p.platform,

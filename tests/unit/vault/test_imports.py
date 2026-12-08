@@ -257,6 +257,7 @@ def test_a_profile_the_vault_would_refuse_is_refused_on_its_own(tmp_path):
         entry("bad-level", classification="secret-ish"),
         entry("bad-tag", tag="Prod!"),
         entry("bad-setting", settings={"service-name": "x"}),
+        entry("empty-secret", secret=""),
     )
     with session() as s:
         res = import_(s, path)
@@ -268,8 +269,11 @@ def test_a_profile_the_vault_would_refuse_is_refused_on_its_own(tmp_path):
             "bad-level": "INVALID_PARAMS",
             "bad-tag": "INVALID_NAME",
             "bad-setting": "INVALID_PARAMS",
+            "empty-secret": "INVALID_PARAMS",
         }
         assert all(w.hint for w in res.warnings)
+        (empty,) = [w for w in res.warnings if "'empty-secret'" in w.message]
+        assert "debox vault edit empty-secret --secret -" in empty.hint
         assert [p["name"] for p in ok(s.dispatch("vault.list"))["profiles"]] == ["good"]
         no_leak(res, s)
 

@@ -28,7 +28,7 @@ from debox.core.params import Params
 from debox.runtime import Outcome, Request
 from debox.vault import portable, profiles
 from debox.vault.catalog import ProfileRow, VaultCatalog
-from debox.vault.handlers import VaultHandler, add_hint, check_secret
+from debox.vault.handlers import VaultHandler, add_hint
 
 _PASSPHRASE_HELP = "The passphrase it is encrypted with (- types it hidden); never kept."
 
@@ -288,8 +288,8 @@ class Import(VaultHandler):
 
     def check(self, entry: portable.Entry) -> portable.Entry:
         """`entry` as the vault would add it (its tag and settings checked), or the error that
-        refuses it: the rules of `vault.add`, and its platform's plugin for its connector
-        values."""
+        refuses it: `vault.add`'s checks (`check_new`), after an import's own two (an old
+        export's archived profile, and its `local` platform)."""
         if entry.archived:
             raise DeboxError(
                 ErrorCategory.NOT_FOUND,
@@ -298,22 +298,23 @@ class Import(VaultHandler):
                 "An archived profile is not imported; to use it, add it again: debox vault "
                 f"add {entry.name} --platform {entry.platform}",
             )
-        profiles.check_profile_name(entry.name)
-        tag = profiles.check_tag(entry.tag)
-        settings = profiles.check_settings(entry.settings)
-        check_secret(
-            entry.secret,
-            "Export it again with its secret, or set it here after: "
+        self.check_platform(entry)
+        tag, settings = self.check_new(
+            name=entry.name,
+            platform=entry.platform,
+            tag=entry.tag,
+            settings=entry.settings,
+            secret=entry.secret,
+            classification=entry.classification,
+            connector=entry.connector,
+            empty_secret_hint="Export it again with its secret, or set it here after: "
             f"debox vault edit {entry.name} --secret -",
         )
-        _check_level(entry)
-        self.check_platform(entry)
-        self.check_connector(entry.name, entry.platform, entry.connector)
         return replace(entry, tag=tag, settings=settings)
 
     def check_platform(self, entry: portable.Entry) -> None:
         """PLATFORM_REMOVED for the old `local` platform, when no plugin provides it again
-        (`check_connector` refuses every other unowned platform)."""
+        (`check_connector` refuses every other unowned platform, as PROFILE_PLATFORM_UNOWNED)."""
         modules = self.context.dispatcher.modules()
         if entry.platform != "local" or any("local" in m.connector_configs for m in modules):
             return
@@ -354,7 +355,7 @@ class Import(VaultHandler):
             tag=e.tag,
             settings=e.settings,
             connector=e.connector,
-            classification=cast(Classification | None, e.classification),  # _check_level
+            classification=cast(Classification | None, e.classification),  # check_level
             has_secret=e.secret is not None,
         )
         old = cat.active(step.name) if step.action == "replace" else None
@@ -428,18 +429,6 @@ def _one_source(message: str) -> DeboxError:
         message,
         "Name the file: debox vault import --path FILE (in Python: path=...).",
     )
-
-
-def _check_level(entry: portable.Entry) -> None:
-    if entry.classification is not None and entry.classification not in profiles.LEVELS:
-        raise DeboxError(
-            ErrorCategory.INVALID_INPUT,
-            "INVALID_PARAMS",
-            f"profile {entry.name!r} has classification {entry.classification!r}, which is "
-            "no level",
-            "A classification is public, internal, confidential or restricted: fix it in the "
-            "file, or add the profile by hand: debox vault add NAME --platform PLATFORM.",
-        )
 
 
 def _plan(
