@@ -1291,7 +1291,7 @@ Each new plugin from here on is:
   `Add SQL fetches over lake tables, with the SQL check in core`.
 - [x] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `sql`), and
   commit `List the SQL check among the core packages`.
-- [ ] Step 7: Open **PR 6a**.
+- [x] Step 7: Open **PR 6a**.
 
 ### Task 20: Rules, profile, check, reconcile, and the core DSL and rule engine
 
