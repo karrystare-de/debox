@@ -32,7 +32,8 @@ class Params:
     internal (child dispatch only), positional, params_of (the field holds the params of the
     operation another field names: the CLI parses the words after it with that operation's
     own parser), ask (the CLI asks for the optional field in a terminal when it is not
-    given, hidden when it is secret; Enter leaves it out)."""
+    given, hidden when it is secret; Enter leaves it out), confirm (a terminal asks for the
+    value twice and compares, as for a passphrase whose typo can't be undone)."""
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class FieldInfo:
     positional: bool = False
     params_of: str | None = None
     ask: bool = False  # asked for in a terminal even though it is optional
+    confirm: bool = False  # typed twice in a terminal, and the two must match
 
 
 def _required(f: dataclasses.Field) -> bool:
@@ -78,6 +80,7 @@ def describe(cls: type[Params]) -> list[FieldInfo]:
                 positional=bool(f.metadata.get("positional")),
                 params_of=f.metadata.get("params_of"),
                 ask=bool(f.metadata.get("ask")),
+                confirm=bool(f.metadata.get("confirm")),
             )
         )
     return out

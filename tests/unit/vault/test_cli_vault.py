@@ -147,8 +147,9 @@ def test_export_asks_for_its_passphrase_hidden(secrets, monkeypatch, capsys, tmp
     out_file = tmp_path / "v.dbxvault"
     code, out, err = run(capsys, "vault", "export", "--path", str(out_file))
     assert code == 0, out + err
-    (label,) = hidden
+    label, again = hidden  # typed twice: a typo would seal it with a passphrase nobody knows
     assert label.startswith("passphrase (") and "[Enter for none]" not in label  # required
+    assert again == "passphrase (again): "
     assert "profiles: 1" in out and "pass-word-9" not in out + err and SECRET not in out + err
     assert out_file.read_bytes().startswith(b"DBXVAULT")
     code, out, err = run(capsys, "vault", "export", "--path", str(out_file))  # asked again

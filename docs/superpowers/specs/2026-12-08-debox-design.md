@@ -2327,7 +2327,11 @@ and the end-to-end secret path are Task 17b.
   details (dsn, host, service, user) go in the profile's settings. `Dispatcher.register`
   refuses a `ConnectorConfig` field without a default (`CONNECTOR_FIELD_WITHOUT_DEFAULT`,
   naming the module, platform and fields).
-- **Generic CLI.** A field marked `ask` (`metadata={"ask": True}`) is asked for in a
+- **Generic CLI.** *(Added in the final review:)* a field marked `confirm`
+  (`metadata={"confirm": True}`) is typed twice in a terminal, at the prompt and for
+  `--NAME -` read from a terminal (a pipe gives one line, read once); a mismatch asks again,
+  three times at most, then fails `CONFIRM_MISMATCH` (nothing was done). Fields are asked in
+  their declaration order. A field marked `ask` (`metadata={"ask": True}`) is asked for in a
   terminal when it is optional and left out; Enter leaves it out, and a secret field is typed
   hidden. `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no
   secret, and the report's `note` says how to give one (`debox vault edit NAME --secret -`). A
@@ -2375,7 +2379,11 @@ person using it.
   a passphrase: `params` become settings, `environment` the tag, an archived profile is
   refused (`PROFILE_ARCHIVED`), and each profile needs its secret set again.
 - **`vault.export(passphrase, path=None)`**, S1: the passphrase is a required secret param
-  (asked hidden in a terminal; empty is `INVALID_PARAMS`). With `path` it writes a new file:
+  (asked hidden in a terminal; empty is `INVALID_PARAMS`). *(Ruled in the final review:)*
+  it is marked `confirm`, so a terminal asks for it twice (a typo would seal the export with
+  a passphrase nobody knows), and `path` is declared before it and marked `ask`, so a
+  terminal asks for the file first; the handler's path checks still run after both prompts.
+  With `path` it writes a new file:
   staged beside it (`0o600`), then `os.replace`; an existing file is `FILE_EXISTS`, a path in
   a git worktree (a folder with `.git` above it) `PATH_IN_SOURCE_TREE`, a missing folder
   `FOLDER_NOT_FOUND`, each before any secret is read; a folder that refuses the stage or the
@@ -2389,8 +2397,9 @@ person using it.
   `data` (bytes; internal and secret, so only a module passes it and no run keeps it).
   Exactly one of `path` and `data` (`INVALID_PARAMS` with the hint `--path FILE`); a missing
   file is `FILE_NOT_FOUND`, one that can't be read `IMPORT_NOT_READ` (RESOURCE, naming the
-  file and the error's type). `passphrase` is optional, secret and `ask`: a terminal asks for it
-  (Enter for none), and an encrypted file without one is `PASSPHRASE_REQUIRED`. Every entry is
+  file and the error's type). `path` is `ask` and asked first. `passphrase` is optional,
+  secret and `ask`: a terminal asks for it (Enter for none), and an encrypted file without
+  one is `PASSPHRASE_REQUIRED`. Every entry is
   checked before any is written, with `vault.add`'s rules (name, tag, settings, classification,
   the platform's owners and `connector_schema`); `local` is `PLATFORM_REMOVED` (hint `debox
   storage copy-in`). A refused entry is a warning with its code and fix, listed in `refused`,

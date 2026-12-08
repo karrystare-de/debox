@@ -80,7 +80,7 @@ uv run debox vault add erp --platform oracle --settings host=db1 --tag prod --se
 uv run debox vault list                       # never a secret: only has_secret
 uv run debox vault edit erp --settings host=db2
 uv run debox --environment prod vault test erp   # its plugin connects, in a runtime
-uv run debox vault export --path ~/acme.dbxvault          # asks for a passphrase, hidden
+uv run debox vault export --path ~/acme.dbxvault          # asks for a passphrase twice
 uv run debox --tenant other vault import --path ~/acme.dbxvault --on-conflict rename
 uv run debox vault doctor                     # keyring, lost secrets, plugins, artifacts
 ```

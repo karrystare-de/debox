@@ -103,7 +103,7 @@ probe gives `PROBE_MISSING`: check the profile by using it in a call.
 ## Export and import
 
 ```sh
-uv run debox vault export --path ~/acme.dbxvault       # asks for a passphrase, hidden
+uv run debox vault export --path ~/acme.dbxvault       # asks for a passphrase twice, hidden
 uv run debox --tenant other vault import --path ~/acme.dbxvault --dry-run
 uv run debox --tenant other vault import --path ~/acme.dbxvault --on-conflict rename
 ```
@@ -113,10 +113,16 @@ a file (`FILE_EXISTS`) and refuses a path inside a git worktree (`PATH_IN_SOURCE
 export holds secrets, and git holds source only. The file is written beside its place, then
 moved there, readable by its owner only on Linux and macOS. A folder that refuses the write (a
 protected or synced folder, a file another program holds open) is `EXPORT_NOT_WRITTEN`, and
-nothing is left there. A profile whose keyring entry is
-gone is exported without its secret and listed in `needs_secret`. A module (backup) can call
-`vault.export` without `path` and gets the encrypted bytes as the call's value, which no run
-keeps; a person names a file (`EXPORT_PATH_REQUIRED`).
+nothing is left there. A profile whose keyring entry is gone is exported without its secret
+and listed in `needs_secret`. A module (backup) can call `vault.export` without `path` and
+gets the encrypted bytes as the call's value, which no run keeps; a person names a file
+(`EXPORT_PATH_REQUIRED`).
+
+In a terminal, `vault export` and `vault import` ask for the file when `--path` is left out,
+then for the passphrase. Export asks for it twice, as `--passphrase -` typed in a terminal
+does: a typo would seal the file with a passphrase nobody knows. After three pairs that differ
+it stops with `CONFIRM_MISMATCH` and writes nothing. A passphrase piped in (`--passphrase - <
+file`) is read once.
 
 **Import** plans every profile before it writes any:
 

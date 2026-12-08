@@ -778,3 +778,139 @@ def test_an_ask_field_given_or_outside_a_terminal_is_not_asked(asks_plugin, no_t
     code, out, err = run(capsys, "asks", "add", "x", "--note", "n")
     assert code == 0, err
     assert "length: -" in out and "note: n" in out
+
+
+# -- the `confirm` marker: a value typed twice in a terminal -----------------------------------
+
+
+@pytest.fixture
+def confirms_plugin(acme, monkeypatch):
+    """A module whose operation takes a file first (`ask`), then a secret marked `confirm`."""
+    from dataclasses import dataclass, field
+
+    from debox import modules
+    from debox.core.config import ModuleConfig
+    from debox.runtime import Handler, ModuleSpec, Outcome
+
+    @dataclass(frozen=True, kw_only=True)
+    class SealP(Params):
+        path: str | None = field(default=None, metadata={"help": "A file.", "ask": True})
+        passphrase: str = field(
+            metadata={"help": "Its passphrase.", "secret": True, "confirm": True}
+        )
+
+    class Seal(Handler):
+        """Report what was given, never the passphrase."""
+
+        name = "confirms.seal"
+        module = "confirms"
+        params_cls = SealP
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            p = request.params
+            return Outcome(report={"path": p.path, "length": len(p.passphrase)})
+
+    spec = ModuleSpec("confirms", ModuleConfig, (Seal,))
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, spec))
+
+
+def typed(monkeypatch, *answers: str) -> list[tuple[str, str]]:
+    """Answer each prompt from `answers`, in order; return what was asked, and how (`input`
+    or `getpass`, hidden)."""
+    import getpass
+
+    asked: list[tuple[str, str]] = []
+    left = iter(answers)
+
+    def answer(how: str):
+        return lambda prompt="": asked.append((how, prompt)) or next(left)
+
+    monkeypatch.setattr(builtins, "input", answer("input"))
+    monkeypatch.setattr(getpass, "getpass", answer("getpass"))
+    return asked
+
+
+def test_a_confirm_field_is_asked_twice_after_the_file(confirms_plugin, monkeypatch, capsys):
+    tty(monkeypatch)
+    asked = typed(monkeypatch, "out.bin", "pass-word-1", "pass-word-1")
+    code, out, err = run(capsys, "confirms", "seal")
+    assert code == 0, out + err
+    assert [how for how, _ in asked] == ["input", "getpass", "getpass"]  # the file first
+    assert asked[0][1].startswith("path (")
+    assert asked[1][1].startswith("passphrase (") and asked[2][1] == "passphrase (again): "
+    assert "length: 11" in out and "path: out.bin" in out and "pass-word-1" not in out + err
+
+
+def test_a_confirm_mismatch_asks_again(confirms_plugin, monkeypatch, capsys):
+    tty(monkeypatch)
+    asked = typed(monkeypatch, "out.bin", "typo-1", "type-1", "right-22", "right-22")
+    code, out, err = run(capsys, "confirms", "seal")
+    assert code == 0, out + err
+    assert len(asked) == 5 and "length: 8" in out
+    assert "did not match" in out + err
+    assert all(word not in out + err for word in ("typo-1", "type-1", "right-22"))
+
+
+def test_three_confirm_mismatches_fail_with_a_fix(confirms_plugin, monkeypatch, capsys):
+    tty(monkeypatch)
+    pairs = ("a-1", "a-2", "b-1", "b-2", "c-1", "c-2")
+    asked = typed(monkeypatch, "out.bin", *pairs)
+    code, out, err = run(capsys, "confirms", "seal", "--json")  # --json asks nothing
+    assert code == 2 and json.loads(out)["errors"][0]["code"] == "INVALID_PARAMS"
+    assert asked == []
+    code, out, err = run(capsys, "confirms", "seal")
+    assert code == 2, out + err
+    assert len(asked) == 7  # the file, then three pairs: never a fourth
+    assert "CONFIRM_MISMATCH" in out + err and "hint:" in out + err
+    assert "length" not in out  # the operation never ran
+    assert all(word not in out + err for word in pairs)
+
+
+def test_a_confirm_field_given_as_dash_in_a_terminal_is_typed_twice(
+    confirms_plugin, monkeypatch, capsys
+):
+    tty(monkeypatch)
+    asked = typed(monkeypatch, "pass-1", "pass-2", "pass-3", "pass-3")
+    code, out, err = run(capsys, "confirms", "seal", "--path", "f", "--passphrase", "-")
+    assert code == 0, out + err
+    assert [how for how, _ in asked] == ["getpass"] * 4 and "length: 6" in out
+    assert asked[1][1] == "passphrase (again): "
+
+
+def test_a_confirm_field_read_from_a_pipe_is_read_once(
+    confirms_plugin, no_tty, monkeypatch, capsys
+):
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("piped-pass\n"))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    asked = typed(monkeypatch)  # any prompt fails: nothing is left to answer
+    code, out, err = run(capsys, "confirms", "seal", "--path", "f", "--passphrase", "-")
+    assert code == 0, out + err
+    assert asked == [] and "length: 10" in out
+
+
+def test_vault_export_and_import_ask_for_the_file_first(acme, monkeypatch, capsys, tmp_path):
+    """The file before the passphrase: a terminal asks for what the handler checks first."""
+    from debox.vault import portable
+
+    monkeypatch.setattr(portable, "LOG2_N", min(portable.LOG2_N_ACCEPTED))
+    tty(monkeypatch)
+    out_file = tmp_path / "v.dbxvault"
+    asked = typed(monkeypatch, str(out_file), "pass-word-9", "pass-word-9")
+    code, out, err = run(capsys, "vault", "export")
+    assert code == 0, out + err
+    assert [(how, p.split(" ")[0]) for how, p in asked] == [
+        ("input", "path"),
+        ("getpass", "passphrase"),
+        ("getpass", "passphrase"),
+    ]
+    assert out_file.read_bytes().startswith(b"DBXVAULT")
+    asked = typed(monkeypatch, str(out_file), "pass-word-9")
+    code, out, err = run(capsys, "vault", "import")
+    assert code == 0, out + err
+    assert [(how, p.split(" ")[0]) for how, p in asked] == [
+        ("input", "path"),
+        ("getpass", "passphrase"),  # once: an import's passphrase is not confirmed
+    ]

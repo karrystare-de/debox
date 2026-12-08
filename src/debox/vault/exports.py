@@ -35,11 +35,16 @@ _PASSPHRASE_HELP = "The passphrase it is encrypted with (- types it hidden); nev
 
 @dataclass(frozen=True, kw_only=True)
 class ExportParams(Params):
-    passphrase: str = field(metadata={"help": _PASSPHRASE_HELP, "secret": True})
+    # path first: a terminal asks for the file, then the passphrase (twice: a typo would seal
+    # the export with a passphrase nobody knows)
     path: str | None = field(
         default=None,
-        metadata={"help": "A new file to write, outside any git worktree, e.g. ~/vault.dbxvault."},
+        metadata={
+            "help": "A new file to write, outside any git worktree, e.g. ~/vault.dbxvault.",
+            "ask": True,
+        },
     )
+    passphrase: str = field(metadata={"help": _PASSPHRASE_HELP, "secret": True, "confirm": True})
 
 
 class Export(VaultHandler):
@@ -205,7 +210,10 @@ OnConflict = Literal["skip", "rename", "replace"]
 class ImportParams(Params):
     path: str | None = field(
         default=None,
-        metadata={"help": "The export file: from debox vault export, or an old debox's export."},
+        metadata={
+            "help": "The export file: from debox vault export, or an old debox's export.",
+            "ask": True,
+        },
     )
     passphrase: str | None = field(
         default=None,
