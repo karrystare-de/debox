@@ -186,7 +186,7 @@ class Doctor(InMain):
             here = lake is not None and lake.holds(row.key.folder)
             if row.trash_id is not None:
                 if row.trash_id not in trash:
-                    found.append(self._trash_gone(row, lake, here))
+                    found.append(self._trash_gone(row, lake))
             elif not here:
                 found.append(self._orphan(row, lake))
             elif row.entry.rules and lake is not None:
@@ -216,41 +216,37 @@ class Doctor(InMain):
             lambda: self._remove(row),
         )
 
-    def _trash_gone(self, row: Stored, lake: _Lake | None, here: bool) -> _Finding:
-        """ENTRY_TRASH_GONE: a dropped table's row whose trash item is gone. Its table back
-        in its place is a restore that did not finish: the row becomes its own again; else
-        the trash was emptied, and the row goes."""
+    def _trash_gone(self, row: Stored, lake: _Lake | None) -> _Finding:
+        """ENTRY_TRASH_GONE: a dropped table's row whose trash item is gone, so the table
+        cannot come back. The row goes, even when a table of the name is there: after the
+        trash is emptied that is a new table, which must not get the old note and contract
+        (a restore whose catalog change failed sets them again by hand)."""
         tid = str(row.trash_id)
         what = (
             f"{row.key.folder} (scope id {row.key.lake_id})"
             if lake is None
             else f"{lake.alias}.{row.key.folder}"
         )
-        if here:
-            hint = (
-                "Its folder is back (a restore that did not finish): "
-                f"{REPAIR} makes them the table's again."
+        hint = f"{REPAIR} removes them."
+        if lake is not None:
+            hint += (
+                f" If the table was restored, set them again: debox dataset annotate {what} "
+                f"NOTE, and debox dataset contract {what} --rules-scope SCOPE --rules-file FILE."
             )
-            fix = lambda: self._unmark(tid)  # noqa: E731
-        else:
-            hint = f"The trash was emptied, so the table cannot come back: {REPAIR} removes them."
-            fix = lambda: self._remove(row)  # noqa: E731
         message = (
             f"{what} keeps the note or contract of a dropped table whose trash item {tid} is gone"
         )
         return _Finding(
-            Issue("ENTRY_TRASH_GONE", message, hint), frozenset({row.key.lake_id}), what, fix
+            Issue("ENTRY_TRASH_GONE", message, hint),
+            frozenset({row.key.lake_id}),
+            what,
+            lambda: self._remove(row),
         )
 
     def _remove(self, row: Stored) -> str:
         with DatasetCatalog.for_tenant(self.context.tenant) as cat:
             gone = cat.remove(row.key, row.trash_id)
         return "removed" if gone else "already changed: left as it is"
-
-    def _unmark(self, tid: str) -> str:
-        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
-            cat.unmark(tid)
-        return "unmarked"
 
     # -- artifacts ---------------------------------------------------------------------
 

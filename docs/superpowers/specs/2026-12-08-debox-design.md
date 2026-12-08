@@ -3099,10 +3099,12 @@ The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap 
   archives the orphan.
 - **Repair.** `repair=False` lists; each finding's hint says what the repair would do.
   `repair=True` (`TENANT_ARCHIVED` on an archived tenant) removes orphaned and trash-gone
-  entries (`DatasetCatalog.remove`, only if the row is still as it was read), unmarks an
-  entry whose folder is back (a restore whose catalog commit failed), removes trash-gone
-  artifacts and renames or archives alias orphans, through the artifacts operations as their
-  owner. The report's `repaired` lists `{code, what, done}`; a repair that fails is a
+  entries (`DatasetCatalog.remove`, only if the row is still as it was read), removes
+  trash-gone artifacts and renames or archives alias orphans, through the artifacts
+  operations as their owner. A trash-gone entry is removed even when a table of its name is
+  there *(fix round 1 ruling, reversing the scope's unmark)*: after a purge that is a new
+  table, which must not get the old note and contract; a restore whose catalog commit failed
+  sets them again by hand, as the hint says. The report's `repaired` lists `{code, what, done}`; a repair that fails is a
   `REPAIR_FAILED` warning with its code only. Folders and contracts are never repaired.
 - **Report and history.** `{lakes: [{lake, scope, tables, opened, issues}], repaired,
   not_opened, note?}`; findings are warnings; metrics `lakes`, `tables`, `issues` (and

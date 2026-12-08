@@ -287,29 +287,38 @@ def test_contract_orphan(s, monkeypatch):
     assert doctor(s).warnings == ()
 
 
-def test_entry_trash_gone_unmarks_when_the_folder_is_back(s, monkeypatch):
-    """A restore that brought the folder back but whose catalog change did not commit leaves
-    the entry marked with a trash item that is gone: --repair makes it the table's again."""
+def test_entry_trash_gone_repair_leaves_a_new_table_no_old_note_or_contract(s):
+    """A dropped table's note and contract stay marked with its trash item. Once the trash
+    is emptied, a new table of the name is ordinary: --repair removes the old ones, never
+    gives them to the new table, and its hint says how to set them again."""
+    rule = {"type": "unique", "columns": ["id"]}
     ok(write(s, "sales.orders", orders()))
     ok(s.dispatch("dataset.annotate", table="sales.orders", note="kept"))
+    ok(s.dispatch("dataset.contract", table="sales.orders", rules=[rule]))
     tid = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
-    with monkeypatch.context() as m:
-        m.setattr(DatasetCatalog, "unmark", lambda self, trash_id: None)  # as if rolled back
-        ok(s.dispatch("dataset.restore", trash_id=tid))
+    ok(s.dispatch("storage.gc", older_than="0m"))
+    ok(write(s, "sales.orders", orders()))  # a new table of the name: its folder is there
     assert note_of(s) is None and stored(s) == [(lake_id(s), "orders", tid)]
     res = doctor(s)
-    (w,) = res.warnings
-    assert w.code == "ENTRY_TRASH_GONE"
+    assert codes(res) == ["ARTIFACT_TRASH_GONE", "ENTRY_TRASH_GONE"]
+    (w,) = found(res, "ENTRY_TRASH_GONE")
     assert w.message == (
         f"sales.orders keeps the note or contract of a dropped table whose trash item {tid} is gone"
     )
-    assert "folder is back" in w.hint and f"{REPAIR} makes them the table's again" in w.hint
+    assert w.hint == (
+        f"{REPAIR} removes them. If the table was restored, set them again: debox dataset "
+        "annotate sales.orders NOTE, and debox dataset contract sales.orders --rules-scope "
+        "SCOPE --rules-file FILE."
+    )
     fixed = doctor(s, repair=True)
     assert fixed.warnings == ()
-    assert [(r["code"], r["what"], r["done"]) for r in fixed.report["repaired"]] == [
-        ("ENTRY_TRASH_GONE", "sales.orders", "unmarked")
+    assert sorted((r["code"], r["done"]) for r in fixed.report["repaired"]) == [
+        ("ARTIFACT_TRASH_GONE", "removed"),
+        ("ENTRY_TRASH_GONE", "removed"),
     ]
-    assert note_of(s) == "kept" and stored(s) == [(lake_id(s), "orders", None)]
+    assert stored(s) == [] and note_of(s) is None
+    ok(write(s, "sales.orders", orders()))  # duplicate ids: no old contract refuses them
+    assert doctor(s).warnings == ()
 
 
 def test_contract_target_gone_after_alias_change(s):
@@ -350,7 +359,7 @@ def test_entry_and_artifact_whose_trash_is_gone(s):
     res = doctor(s)
     assert codes(res) == ["ARTIFACT_TRASH_GONE", "ENTRY_TRASH_GONE"]
     (entry,) = found(res, "ENTRY_TRASH_GONE")
-    assert "trash was emptied" in entry.hint and "removes them" in entry.hint
+    assert entry.hint.startswith(f"{REPAIR} removes them.")
     (art,) = found(res, "ARTIFACT_TRASH_GONE")
     assert art.message == (
         f"artifact {artifact} (sales.orders) of a dropped table is archived, but its trash "

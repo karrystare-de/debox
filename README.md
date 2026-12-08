@@ -791,8 +791,9 @@ changes a folder or a contract: their findings say what to do by hand.
 - **Notes and contracts.** `CONTRACT_ORPHAN`: a note or contract whose table, or whole lake,
   is gone (`--repair` removes it; restore a trashed lake first if you want them back).
   `ENTRY_TRASH_GONE`: a dropped table's note or contract whose trash item is gone
-  (`--repair` removes it, or gives it back to the table when the table's folder is back
-  after a restore that did not finish). `CONTRACT_TARGET_GONE`: a relationship rule names a
+  (`--repair` removes it; a new table of the name never gets it, and a table that was
+  restored gets its note and contract set again with `dataset annotate` and `dataset
+  contract`). `CONTRACT_TARGET_GONE`: a relationship rule names a
   table that is not there, so every write to the table is refused (update the contract with
   `dataset contract`).
 - **`lake_table` artifacts.** `ARTIFACT_TRASH_GONE`: a dropped table's archived artifact
