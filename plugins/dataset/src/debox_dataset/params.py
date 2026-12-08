@@ -37,9 +37,10 @@ class RowsParams(Params):
     sql: str | None = field(
         default=None,
         metadata={
-            "help": 'One SELECT over every lake\'s tables, each a view "alias"."table" (e.g. '
-            "SELECT * FROM sales.orders); it reads no file or database, and timestamps come "
-            "back in UTC. The result is as strict as the strictest lake. Not with table."
+            "help": 'One SELECT over every active lake\'s tables, each a view "alias"."table" '
+            "(e.g. SELECT * FROM sales.orders); it reads no file or database, and timestamps "
+            "come back in UTC. The result is as strict as the strictest active lake. Not with "
+            "table."
         },
     )
 

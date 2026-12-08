@@ -98,6 +98,7 @@ def test_sql_help_names_the_views_and_utc(s):
     params = s.dispatcher.handler_for("dataset.fetch_all").params_cls
     (field,) = [f for f in describe(params) if f.name == "sql"]
     assert '"alias"."table"' in field.help and "UTC" in field.help and "SELECT" in field.help
+    assert "every active lake's tables" in field.help  # an archived lake is not visible
     (table,) = [f for f in describe(params) if f.name == "table"]
     assert table.positional and not table.required
 

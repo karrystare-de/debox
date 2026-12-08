@@ -616,8 +616,8 @@ uv run debox dataset drop sales.orders        # to the trash; prints the restore
 uv run debox dataset restore TRASH_ID         # back, every version, artifact active again
 ```
 
-**SQL over the lakes.** `fetch_*(sql=...)` runs one `SELECT` over every lake's tables at
-once. Each table is a view `"<alias>"."<table>"` (`sales.orders` for short), so one query can
+**SQL over the lakes.** `fetch_*(sql=...)` runs one `SELECT` over every active lake's tables
+at once. Each table is a view `"<alias>"."<table>"` (`sales.orders` for short), so one query can
 join tables of different lakes; each is read at its latest version, and the report's
 `versions` says which. A name with a `-`, or one that starts with a digit, needs its double
 quotes: the lake `2026_q3`'s table `daily-totals` is `"2026_q3"."daily-totals"`. The
@@ -664,10 +664,12 @@ with debox.session() as s:
     s.storage.run(scope="jobs/fx", task="run")
 ```
 
-Two built-in scopes are created the first time debox needs them: `duckdb` (the DuckDB scratch
-file) and `workspace` (notebooks). They can't be deleted, renamed or changed to another kind;
-their contents are managed with the normal storage commands. If you already have a scope
-with one of these names, debox asks you to rename yours rather than taking it over.
+A module that keeps files of its own gets a `module` scope the first time it needs one:
+`notebooks` (the notebook module's) and `runtimes` (each runtime's environment). Only its
+module changes that scope or anything in it (`SCOPE_OWNED` for anyone else), and no other
+scope may take its name (`SCOPE_RESERVED`). If you already have a scope with that name,
+debox asks you to rename yours (`SCOPE_EXISTS`) rather than taking it over. There is no
+DuckDB scratch file: an SQL fetch's DuckDB lives in memory for one call.
 
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
 as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
@@ -693,18 +695,20 @@ stop` stops them. The server runs in debox's own environment with `DEBOX_HOME`,
 like `DEBOX_TENANT`) and the tenant's temp folder, so `debox.session()` in a notebook opens
 the same tenant.
 
-*Rewrite in progress: the rest of this section describes the old code.*
+In a notebook, the lakes are `s.dataset` (or `debox.Datasets()`):
 
 ```python
-from debox import Datasets
+import debox
 
-ds = Datasets()
-ds.tables()  # every lake table, as a table in Jupyter
-t = ds.sql("SELECT * FROM sales.orders o JOIN crm.customer c USING (id)")  # pyarrow.Table
-ds.write("sales.orders_clean", t, mode="overwrite")
-ds.history("sales.orders_clean")
-ds.read("sales.orders", version=3)
+with debox.session() as s:
+    s.dataset.tables()  # every lake table
+    t = s.dataset.fetch_all(sql="SELECT * FROM sales.orders o JOIN crm.customer c USING (id)")
+    s.dataset.write(table="sales.orders_clean", value=t, mode="overwrite")
+    s.dataset.history(table="sales.orders_clean")
+    s.dataset["sales.orders@3"]  # version 3
 ```
+
+*Rewrite in progress: the rest of this section describes the old code.*
 
 Notebooks are saved without outputs while the `notebooks` scope is classified `internal` or
 above (its default); execution counts are always cleared.
