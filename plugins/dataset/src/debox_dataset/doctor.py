@@ -297,17 +297,16 @@ class Doctor(InMain):
         """ALIAS_ORPHAN: an active artifact named alias.table whose alias no lake has (after
         `storage mark --alias`). Its lake is the one its `lake-<id>` tag names; an older
         artifact has none, and its lake is the one that holds a table of its folder name:
-        when two do, ALIAS_ORPHAN_AMBIGUOUS, never repaired."""
+        when two do, ALIAS_ORPHAN_AMBIGUOUS, never repaired. It is renamed only to a table
+        that is there; with none, it is archived."""
         name = str(row["name"])
         alias, _, folder = name.partition(".")
         if not folder or any(lake.alias == alias for lake in lakes):
             return []
         aid, what = str(row["id"]), f"{row['id']} ({name})"
         tagged = set(_tagged(row, refs.LAKE_TAG))
-        if tagged:
-            homes = [lake for lake in lakes if lake.lake_id in tagged]
-        else:
-            homes = [lake for lake in lakes if lake.holds(folder)]
+        own = [lake for lake in lakes if lake.lake_id in tagged] if tagged else lakes
+        homes = [lake for lake in own if lake.holds(folder)]
         ids = frozenset(tagged) | {lake.lake_id for lake in homes}
         head = f"artifact {aid} is named {name}, but no lake has the alias {alias}"
         if len(homes) > 1:
@@ -323,8 +322,20 @@ class Doctor(InMain):
             self._artifact_op, "artifacts.set_status", "archived", id=aid, status="archived"
         )
         if not homes:
-            message = f"{head} or holds its table"
-            hint = f"{REPAIR} archives it."
+            if tagged and own:  # its lake is there, its table is not
+                message = f"{head}, and its lake {own[0].alias} holds no table {folder}"
+                hint = f"{REPAIR} archives it."
+            else:
+                gone = ", ".join(sorted(tagged))
+                message = (
+                    f"{head}, and its lake (scope id {gone}) is gone"
+                    if tagged
+                    else f"{head}, and no lake holds a table {folder}"
+                )
+                hint = (
+                    "If its lake is in the trash and you will restore it (debox storage "
+                    f"trash_list), restore it first; otherwise {REPAIR} archives it."
+                )
             return [_Finding(Issue("ALIAS_ORPHAN", message, hint), ids, what, archive)]
         new = f"{homes[0].alias}.{folder}"
         message = f"{head}: its table is {new}"

@@ -5,6 +5,7 @@ when the doctor is asked to (`deep=True`). Ported from the old lake doctor's tes
 from __future__ import annotations
 
 import importlib
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -329,6 +330,16 @@ def test_contract_orphan(s, monkeypatch):
         f"table staff of a lake that is gone (scope id {hr}) has a note or contract"
     )
     assert "debox storage trash_list" in orphans[1].hint and REPAIR in orphans[1].hint
+    (alias,) = found(res, "ALIAS_ORPHAN")  # its lake is in the trash: restore it first
+    staff = artifact_ids(s)["hr.staff"]
+    assert alias.message == (
+        f"artifact {staff} is named hr.staff, but no lake has the alias hr, and its lake "
+        f"(scope id {hr}) is gone"
+    )
+    assert alias.hint == (
+        "If its lake is in the trash and you will restore it (debox storage trash_list), "
+        f"restore it first; otherwise {REPAIR} archives it."
+    )
     assert sorted(stored(s)) == sorted(
         [(hr, "staff", None), (sales, "lines", None), (sales, "orders", None)]
     )  # listing changes nothing
@@ -484,6 +495,28 @@ def test_alias_change_renames_artifact_on_repair(s):
     assert [t["registered"] for t in tables(s)] == [True, True]
     assert ok(write(s, "shop.orders", orders())).report["created"] is False
     assert doctor(s).warnings == ()
+
+
+def test_tagged_alias_orphan_whose_table_is_gone_is_archived(s):
+    """An artifact tagged with its lake, whose table was removed by hand: renaming it would
+    name a table that is not there, so the repair archives it, and the message says the
+    table is gone."""
+    ok(write(s, "sales.orders", orders()))
+    artifact = artifact_ids(s)["sales.orders"]
+    ok(s.dispatch("storage.mark", scope="work/sales", alias="shop"))
+    shutil.rmtree(lake_folder(s) / "orders")
+    (w,) = doctor(s).warnings
+    assert w.code == "ALIAS_ORPHAN"
+    assert w.message == (
+        f"artifact {artifact} is named sales.orders, but no lake has the alias sales, and its "
+        "lake shop holds no table orders"
+    )
+    assert w.hint == f"{REPAIR} archives it."
+    fixed = doctor(s, repair=True)
+    assert [(r["code"], r["done"]) for r in fixed.report["repaired"]] == [
+        ("ALIAS_ORPHAN", "archived")
+    ]
+    assert artifact_ids(s) == {} and artifact_ids(s, "archived") == {"sales.orders": artifact}
 
 
 def test_alias_change_archives_when_name_taken(s):
