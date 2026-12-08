@@ -1,5 +1,5 @@
 """Temp scopes: one folder per runtime call, `temp/scopes/<id>/`, made and removed by
-storage's child-only operations for the executor (the runtimes spec, "Temp scopes").
+storage's child-only operations for the executor (the design, "Temp scopes").
 
 Each temp scope belongs to the session that made it. A session holds an OS lock on
 `temp/sessions/<session>.lock` from its first temp operation until storage shuts down with

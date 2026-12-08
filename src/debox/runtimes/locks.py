@@ -1,4 +1,4 @@
-"""Runtime locks (the runtimes spec, "Choosing a runtime": a runtime is never changed while a
+"""Runtime locks (the design, "Choosing a runtime": a runtime is never changed while a
 call runs in it). Calls and open cursors share a runtime; a change has it alone.
 
 They are built from exclusive OS locks (`debox.core.locks`), which the OS drops when a

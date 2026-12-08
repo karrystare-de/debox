@@ -1,5 +1,5 @@
-"""The source checkout main runs from, and how a runtime's features are named (the runtimes
-spec, "Where debox comes from"). Storage builds runtimes from the checkout, and the runtimes
+"""The source checkout main runs from, and how a runtime's features are named (the
+design, "Where debox comes from"). Storage builds runtimes from the checkout, and the runtimes
 module reads its plugin catalog from it; both use these, since a module may not import
 another one."""
 

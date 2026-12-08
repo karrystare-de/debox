@@ -2,13 +2,13 @@
 
 > **Rewrite in progress.** debox is being rebuilt phase by phase on `main`: phases 1–3 have
 > landed, and each later phase gets its own branch cut from `main` and merges back through a PR.
-> The design is in [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
+> The design is in [`docs/superpowers/specs/2026-12-08-debox-design.md`](docs/superpowers/specs/2026-12-08-debox-design.md).
 > Most of the text below still describes the old code (readable with
 > `git show dc3289409f21:<path>`, the last commit before the rewrite merged) and is rewritten in
 > the final phase.
 
 A portable data engineering toolbox: small, independently useful CLI tools and Python
-libraries that share versioned, machine-readable contracts. Design: [`docs/superpowers/specs/2026-12-06-foundation-design.md`](docs/superpowers/specs/2026-12-06-foundation-design.md).
+libraries that share versioned, machine-readable contracts. Design: [`docs/superpowers/specs/2026-12-08-debox-design.md`](docs/superpowers/specs/2026-12-08-debox-design.md).
 
 ## CLI and Python session (rewrite)
 

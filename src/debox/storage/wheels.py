@@ -1,6 +1,6 @@
 """The package store (`runtimes/store/`): `Fetch`, the one place that downloads packages for
 runtimes, its requirement files with hashes, and `store.toml`, which records every wheel and
-the runtimes that use it (the runtimes spec, "Environment operations").
+the runtimes that use it (the design, "Environment operations").
 
 A fetch takes the exact versions from the checkout's `uv.lock` (`uv export --frozen`),
 resolves them and any plain package for this system (`uv pip compile --generate-hashes`), adds

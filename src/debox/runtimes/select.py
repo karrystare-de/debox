@@ -1,4 +1,4 @@
-"""Choosing a runtime for a call (the runtimes spec, "Choosing a runtime"). Pure: it reads
+"""Choosing a runtime for a call (the design, "Choosing a runtime"). Pure: it reads
 the catalog's rows and changes nothing; `ensure.ensure_runtime` acts on the choice.
 
 A feature is a plugin with its extras (`db[oracle]`). A runtime has a feature when it has the

@@ -119,4 +119,4 @@ class DispatchResult:
         )
 
 
-ExecutionResult = DispatchResult  # the name the spec uses
+ExecutionResult = DispatchResult  # the name the design uses

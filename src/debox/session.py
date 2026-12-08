@@ -319,7 +319,7 @@ class Session:
 
     def _sweep(self, closing: bool) -> None:
         """Discard the temp scopes of sessions that are gone, and this session's own when
-        it closes (the runtimes spec, "Temp scopes"). Its first sweep takes the session's
+        it closes (the design, "Temp scopes"). Its first sweep takes the session's
         lock, which storage holds until it shuts down with this session."""
         if not self._sweeps or self.context is None or "storage.temp_sweep" not in self._ops:
             return

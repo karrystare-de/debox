@@ -402,7 +402,7 @@ def home_holds(marker: str) -> list[str]:
 
 
 def test_explain_in_the_cli_takes_the_operations_own_flags(cli):
-    # the spec's form: OPERATION, then its own flags, parsed by its own parser (typed values,
+    # the design's form: OPERATION, then its own flags, parsed by its own parser (typed values,
     # a list as a repeated flag); --json after them is still the global flag
     argv = ["fakeload.load", "--tables", "a", "--tables", "b", "--limit", "5"]
     code, out, err = cli("runtimes", "explain", *argv, "--token", MARKER, "--json")

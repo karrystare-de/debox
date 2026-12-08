@@ -1,4 +1,4 @@
-"""The runtimes module's config (the runtimes spec, "The `runtimes` module")."""
+"""The runtimes module's config (the design, "The `runtimes` module (main)")."""
 
 from __future__ import annotations
 
