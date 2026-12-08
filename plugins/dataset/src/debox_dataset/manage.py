@@ -10,6 +10,7 @@ while it is dropped, back when it is restored."""
 from __future__ import annotations
 
 import difflib
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -109,12 +110,32 @@ class Drop(_Main):
             return Outcome(report=report)
         tid = trashed["trash_id"]
         report.update(trash_id=tid, restore=f"debox dataset restore {tid}")
-        # marked after the move: a mark that fails leaves the entry live, so a later table
-        # of the name is checked against it, never a restored one without it
-        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
-            cat.mark(key_of(found), tid)
-        warnings = () if artifact is None else self._archive(ref, artifact, tid)
+        warnings = self._mark(found, tid)
+        if artifact is not None:
+            warnings += self._archive(ref, artifact, tid)
         return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
+
+    def _mark(self, found: refs.Located, tid: str) -> tuple[Issue, ...]:
+        """Hide the table's note and contract with its trash id. Marked after the move: the
+        table is in the trash already, which is the drop, so a mark that fails is
+        ENTRY_NOT_MARKED, a warning. The entry stays live (fail-closed): a new table of the
+        name is checked against it, and a restore finds it where it was."""
+        try:
+            with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+                cat.mark(key_of(found), tid)
+        except (DeboxError, sqlite3.Error) as exc:
+            why = exc.code if isinstance(exc, DeboxError) else type(exc).__name__
+            return (
+                Issue(
+                    "ENTRY_NOT_MARKED",
+                    f"{found.ref.name} is in the trash, but its note and contract stayed live "
+                    f"({why}): a new table of the name is checked against them",
+                    f"debox dataset restore {tid} brings the table back to them; to clear "
+                    "them while it is dropped, run debox dataset doctor --repair, which finds "
+                    f"the entry trash item {tid} left live.",
+                ),
+            )
+        return ()
 
     def _archive(self, ref: refs.TableRef, artifact: str, tid: str) -> tuple[Issue, ...]:
         """Tag the dropped table's artifact with its trash id, so restore finds this one and

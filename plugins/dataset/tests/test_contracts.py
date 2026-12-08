@@ -3,6 +3,7 @@ and restore, check with no rules, and the contract every write keeps."""
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -245,6 +246,36 @@ def test_drop_hides_and_restore_brings_back_note_and_contract(t):
     back = shown(t)
     assert back["note"] == "The web shop's orders." and back["contract"]["count"] == 1
     assert back["rows"] == 2 and len(contract_rules(t)) == 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        sqlite3.OperationalError("disk I/O error"),
+        DeboxError(ErrorCategory.RESOURCE, "CATALOG_BUSY", "the catalog is busy", "Retry."),
+    ],
+)
+def test_a_drop_whose_entry_cannot_be_marked_warns_and_keeps_its_report(t, monkeypatch, failure):
+    """The table is in the trash, which is the drop: a mark that fails is a warning, and the
+    entry stays live (fail-closed: a new table of the name is checked against it)."""
+    ok(annotate(t, note="The web shop's orders."))
+    ok(contract(t, rules=UNIQUE))
+
+    def broken(self, key, trash_id):
+        raise failure
+
+    monkeypatch.setattr(DatasetCatalog, "mark", broken)
+    res = ok(t.dispatch("dataset.drop", table="sales.orders"))
+    tid = res.report["trash_id"]
+    assert res.report["restore"] == f"debox dataset restore {tid}"
+    (w,) = res.warnings
+    assert w.code == "ENTRY_NOT_MARKED" and "sales.orders" in w.message
+    assert "note and contract" in w.message and "checked against them" in w.message
+    assert tid in w.hint and "debox dataset doctor --repair" in w.hint
+    assert str(failure) not in w.message + w.hint  # the error's type or code only
+    assert len(contract_rules(t)) == 1  # still live
+    assert "sales.orders" not in artifact_ids(t)  # the artifact was archived all the same
+    assert "sales.orders" in artifact_ids(t, "archived")
 
 
 def test_a_new_table_of_a_dropped_ones_name_warns_when_it_replaces_its_entry(t):

@@ -2638,15 +2638,16 @@ copied. Each rule gives one `Verdict`.
   whose `to` is the table itself reads the table as the write would leave it.
 - **One write at a time.** A write to a table with a contract holds the table's
   `_debox_write.lock` (an OS lock, `debox.core.locks`) from the schema check, after its rows
-  are staged, to after the commit, so two writers cannot both pass a `unique` rule with the same rows. The second
-  waits up to a minute, then gets `TABLE_BUSY`. A dry run takes no lock.
+  are staged, to after the commit, so two writers cannot both pass a `unique` rule with the
+  same rows. The second waits up to a minute, then gets `TABLE_BUSY`. A dry run takes no
+  lock.
 - **The rows are read once.** A `RecordBatchReader` value is spooled to Parquet in the call's
   temp folder; the contract's view and the write both read that file as an Arrow dataset
   (DuckDB reads no file: only Arrow data is registered).
 - **Codes.** `CONTRACT_FAILED` (`CONFLICT`), `CONTRACT_WARNING`, `TABLE_BUSY` (`CONFLICT`),
-  `TABLE_LOCK_FAILED` (`RESOURCE`), `DROPPED_ENTRY_REPLACED` (warning), and
-  `DRY_RUN_CHILD_WRITES` (`INVALID_INPUT`) for a child write that is not a dry run under a
-  call that is one.
+  `TABLE_LOCK_FAILED` (`RESOURCE`), `DROPPED_ENTRY_REPLACED` and `ENTRY_NOT_MARKED`
+  (warnings), and `DRY_RUN_CHILD_WRITES` (`INVALID_INPUT`) for a child write that is not a
+  dry run under a call that is one.
 - `dataset.doctor` reports `CONTRACT_ORPHAN` for an entry whose table is gone, and removes an
   entry `drop` marked whose trash entry is gone (as it does the archived artifact).
 
@@ -3023,8 +3024,11 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` is st
   table's folder name. An alias change or a scope rename keeps a table's entry.
 - **A note** is stripped; an empty one clears it; more than 4000 characters, or a lone
   surrogate, is `INVALID_PARAMS`. An entry with neither a note nor rules is deleted.
-- **Drop and restore** (ruling C4). `drop` marks the entry after the trash (if marking failed,
-  the entry would stay live: fail-closed). `restore` unmarks it in a catalog transaction
+- **Drop and restore** (ruling C4). `drop` marks the entry after the trash. The table is in
+  the trash by then, which is the drop, so a mark that fails is an `ENTRY_NOT_MARKED` warning,
+  not an error, and the drop's report (its `trash_id`, `restore`) stays; the entry stays live
+  (fail-closed: a new table of the name is checked against it), and the doctor finds it.
+  `restore` unmarks it in a catalog transaction
   around `storage.restore`, so a refused restore (`RESTORE_CONFLICT`) leaves it hidden.
 - **The order of a checked write.** The rows staged once (staging reads only the producer,
   so a slow source holds no lock), the table's lock (not for a dry run), the schema check
