@@ -137,7 +137,9 @@ file`) is read once.
   call fails with `PROFILE_EXISTS`, listing the names. `skip` keeps the profile here;
   `rename` imports it as `NAME-2` (`-3`, ... when that is taken); `replace` archives the one
   here and adds the imported one, then deletes the old one's secret from the keyring, as an
-  archive does.
+  archive does. When the imported one needs a secret the file does not hold, it keeps the
+  working secret of the one it replaces; one exported without a secret on purpose replaces
+  it with none.
 - Each profile goes in as `vault add` adds one (row, secret, artifact); if any step fails,
   that profile is undone, refused, and the others stay. A failed replace brings the old
   profile back.

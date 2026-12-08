@@ -2422,7 +2422,11 @@ person using it.
   first `<name>-N` (N from 2) that no profile here, no entry of the file and no other rename
   has; `replace` archives the one here and its artifact first (the new artifact takes its
   name), then adds the new one; if that fails, the old profile and its artifact are active
-  again. Each entry goes in through `vault.add`'s own path (`VaultHandler.insert`: row,
+  again. *(Ruled in the final review:)* when the incoming entry needs a secret it lacks
+  (`needs_secret`) and the profile it replaces has one, that secret is carried over to the
+  new profile's id (read before anything changes; a dry run counts on it, and only an entry
+  that turns out gone leaves it in `needs_secret`); an entry without a secret on purpose
+  replaces it with none. Then the old profile's entry is deleted. Each entry goes in through `vault.add`'s own path (`VaultHandler.insert`: row,
   secret, artifact, undone together), so a failed entry is refused and leaves nothing.
   *(Ruled in the final review:)* an entry that needs a secret (`needs_secret`, no `secret`)
   is added with `has_secret` and no keyring entry, so `vault.secret` gives

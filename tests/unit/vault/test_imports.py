@@ -399,6 +399,46 @@ def test_on_conflict_replace_archives_the_old_profile(tmp_path):
         assert artifacts.count(("erp", "archived")) == 1 and ("erp", "active") in artifacts
 
 
+def test_a_replace_that_needs_a_secret_keeps_the_working_one(tmp_path):
+    """The incoming entry needs a secret it does not have: the profile it replaces gives its
+    own, under the new profile's id. An entry without a secret on purpose replaces it with
+    none."""
+    secrets = MemorySecrets()
+    with session(secrets=secrets) as s:
+        add_profile(s, "erp", "echo", secret="the-old-secret")
+        add_profile(s, "crm", "echo", secret="crm-old-secret")
+        old = {n: ok(s.dispatch("vault.show", name=n))["id"] for n in ("erp", "crm")}
+        path = export(
+            tmp_path,
+            entry("erp", secret=None, needs_secret=True),
+            entry("crm", secret=None),  # no secret, on purpose
+        )
+        dry = ok(import_(s, path, on_conflict="replace", dry_run=True))
+        assert (dry["replaced"], dry["needs_secret"]) == (["erp", "crm"], [])
+        res = import_(s, path, on_conflict="replace")
+        report = ok(res)
+        assert (report["replaced"], report["needs_secret"]) == (["erp", "crm"], [])
+        new = {n: ok(s.dispatch("vault.show", name=n)) for n in ("erp", "crm")}
+        assert (new["erp"]["has_secret"], new["crm"]["has_secret"]) == (True, False)
+        assert secrets.entries == {("debox/t", new["erp"]["id"]): "the-old-secret"}
+        assert ok(ask(s, "vault.secret", name="erp")) == {"secret": "the-old-secret"}
+        assert all(("debox/t", i) not in secrets.entries for i in old.values())
+        assert "the-old-secret" not in res.to_json() + run_rows(s)
+
+
+def test_a_replace_that_needs_a_secret_the_old_one_lost_still_needs_it(tmp_path):
+    secrets = MemorySecrets()
+    with session(secrets=secrets) as s:
+        old = add_profile(s, "erp", "echo", secret="the-old-secret")
+        del secrets.entries[("debox/t", old["id"])]
+        path = export(tmp_path, entry("erp", secret=None, needs_secret=True))
+        res = import_(s, path, on_conflict="replace")
+        assert ok(res)["needs_secret"] == ["erp"]
+        assert ok(s.dispatch("vault.show", name="erp"))["has_secret"] is True
+        assert secrets.entries == {}
+        failed(ask(s, "vault.secret", name="erp"), "SECRET_UNAVAILABLE")
+
+
 def test_a_replace_whose_old_secret_cannot_be_deleted_warns(tmp_path):
     secrets = RefusingSecrets()
     with session(secrets=secrets) as s:
