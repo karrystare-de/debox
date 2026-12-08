@@ -2659,7 +2659,9 @@ docs.
     asks a read path, writes nothing and defers nothing.
   - deltalake's messages can hold row values, so a failed write names the exception's type
     only: `VALUE_STREAM_FAILED` when the value's producer failed (a producer's own `DeboxError`
-    passes through), `TABLE_NOT_WRITTEN` otherwise (a value that does not cast, for one).
+    passes through), `TABLE_NOT_WRITTEN` for deltalake's own failures (a `DeltaError`, an
+    Arrow error, or the bare `Exception` deltalake 1.7 raises for a value that does not cast).
+    Anything else is a bug: the Dispatcher's `UNEXPECTED_ERROR`, which names its type.
 - **Reads.** `dataset.fetch_*(table)` are the built fetch verbs; their report is the `table`
   and the `version` read, and `source_classification` gives them the lake's level.
   `dataset.show(table)` reports `table`, `lake`, `scope`, `version`, `rows`, `files`, `bytes`,
