@@ -3077,24 +3077,45 @@ The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap 
   `debox.core.paths` holds `LAKE_TOML` and `OS_LITTER`, which storage and dataset share.
 - **Offline by default.** The doctor makes every check that needs no driver in main. Only
   `deep=True` child-dispatches `inspect_tables` per lake that has tables; without it the report's
-  `not_opened` counts them and a `note` names `debox dataset doctor --deep`. The first
-  inspect that fails (a runtime that cannot start) ends the deep pass: the lakes left are one
-  `INSPECT_SKIPPED` warning with that call's code and hint, and the other checks still run.
-- **The checks.** A lake's folder: `STRAY_ENTRY`, `BAD_TABLE_NAME` (`refs.is_table_name`);
+  `not_opened` counts them and a `note` names `debox dataset doctor --deep`. Only an inspect
+  that never ran its worker ends the deep pass *(fix round 1)*: its result names no runtime
+  (planning, creating or installing it failed: the runtimes executor adds `runtime` to a
+  result only once the runtime is ready) or it failed with `SPAWN_FAILED`,
+  `RUNTIME_NOT_BUILT` or `PATH_TOO_LONG` (no worker could start in it). The lakes left are
+  then one `INSPECT_SKIPPED` warning with that call's code and hint. Any other failure (a
+  worker that crashed, a lake folder `inspect_tables` cannot list) is that lake's
+  `INSPECT_FAILED`, by code or type only, and the next lake is still opened.
+- **The checks.** A lake's folder: `STRAY_ENTRY`, `BAD_TABLE_NAME` (`refs.is_table_name`),
+  each naming the path quoted (`!r`: a name is whatever its maker typed);
   `lake.toml`, `OS_LITTER` and a folder that holds only `_debox_write.lock` (and litter) are
-  known. The catalog (`DatasetCatalog.entries`, one SELECT): `CONTRACT_ORPHAN` (a live entry
+  known. A folder with a Delta log is a table and is never listed; another folder is listed
+  only up to its first name that is neither the lock nor litter. `LAKE_FOLDER_MISSING`: the
+  lake's folder is gone (never repaired; the hint says put it back or trash the lake), and
+  while it is, the lake's `CONTRACT_ORPHAN`, `ENTRY_TRASH_GONE` and `ALIAS_ORPHAN` are listed
+  without a repair: a folder moved away may come back with its tables. The catalog
+  (`DatasetCatalog.entries`, one SELECT; a row whose rules are not JSON is listed with no
+  entry): `CONTRACT_ORPHAN` (a live entry
   whose lake or folder is gone), `ENTRY_TRASH_GONE` (a marked entry whose trash id
   `storage.trash_list` no longer lists), `CONTRACT_TARGET_GONE` (`relationship_targets`, the
   write's own lookup, raises a `NOT_FOUND`: its message and hint, so a gone table counts as
-  well as a gone alias). The artifacts (`artifacts.find` per status, `manage.FIND_LIMIT`,
+  well as a gone alias), `CONTRACT_UNREADABLE` (rules that are not JSON, or that
+  `core.rules.load_rules` refuses, or any other refusal of the target lookup: by code or
+  type only, never repaired, and the other checks still run; `set_rules` replaces damaged
+  rules, so setting the contract again or clearing it puts it right, while `entry()` still
+  raises, so a write stays fail-closed). The artifacts (`artifacts.find` per status, `manage.FIND_LIMIT`,
   newest change first; `DOCTOR_LIST_CUT` at the limit): `ARTIFACT_TRASH_GONE` (archived,
   tagged `trash-<id>`, none of its trash items left), `ALIAS_ORPHAN` and
   `ALIAS_ORPHAN_AMBIGUOUS`.
 - **An artifact's lake.** `artifacts.register` takes `tags`, and a write's or a restore's
-  register tags the artifact `lake-<scope id>` in the same call. An `ALIAS_ORPHAN`'s lake is
+  register tags the artifact `lake-<scope id>` in the same call. A `lake-` or `trash-` tag is
+  debox's only when an id follows the dash (`debox.core.ids.is_id`: trash ids and scope ids
+  are `new_id()` values), so a user's `trash-later` is never taken for a drop's. An
+  `ALIAS_ORPHAN`'s lake is
   its tag's; an older artifact with none falls back to the lakes that hold a table of its
-  folder name, and two such lakes is `ALIAS_ORPHAN_AMBIGUOUS`, never repaired. When the
-  lake is gone too, the repair archives it. Of two orphans that would take one new name, the
+  folder name, and two such lakes is `ALIAS_ORPHAN_AMBIGUOUS`, never repaired. It is renamed
+  only to a table that is there: when its lake no longer holds the table, or the lake is
+  gone too, the repair archives it (a gone lake's hint says to restore it from the trash
+  first). Of two orphans that would take one new name, the
   newest takes it and the other is archived; a name that has an active artifact already
   archives the orphan.
 - **Repair.** `repair=False` lists; each finding's hint says what the repair would do.

@@ -68,12 +68,14 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
   once, into Parquet in the call's temp folder. `check` with no rules checks the contract:
   `debox dataset contract sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'`.
 - **The doctor.** `doctor` (`doctor.py`) runs in main and opens no table, so `debox doctor`
-  stays offline: a lake's folder (`STRAY_ENTRY`, `BAD_TABLE_NAME`), the catalog
-  (`CONTRACT_ORPHAN`, `ENTRY_TRASH_GONE`, `CONTRACT_TARGET_GONE`) and the `lake_table`
-  artifacts (`ARTIFACT_TRASH_GONE`, `ALIAS_ORPHAN`, `ALIAS_ORPHAN_AMBIGUOUS`). A table's
+  stays offline: a lake's folder (`STRAY_ENTRY`, `BAD_TABLE_NAME`, `LAKE_FOLDER_MISSING`),
+  the catalog (`CONTRACT_ORPHAN`, `ENTRY_TRASH_GONE`, `CONTRACT_TARGET_GONE`,
+  `CONTRACT_UNREADABLE`) and the `lake_table` artifacts (`ARTIFACT_TRASH_GONE`,
+  `ALIAS_ORPHAN`, `ALIAS_ORPHAN_AMBIGUOUS`). A table's
   artifact is tagged `lake-<scope id>` when it is registered, so an alias change still
   says which lake it is of. `--repair` fixes the catalog and the artifacts, never a folder
   or a contract. `--deep` child-dispatches the hidden `inspect_tables` per lake, which opens
   each table with deltalake in a runtime (`BAD_TABLE`, the error's type only); a runtime
-  that cannot start is `INSPECT_SKIPPED`. `debox dataset doctor --lake sales --deep`.
+  that cannot start is `INSPECT_SKIPPED` for the lakes left, any other failure that lake's
+  `INSPECT_FAILED`. `debox dataset doctor --lake sales --deep`.
 <!-- notes: end -->

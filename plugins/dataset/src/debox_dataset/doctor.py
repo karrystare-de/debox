@@ -4,18 +4,21 @@ lake's tables in a runtime when the doctor is asked to (`deep=True`).
 The doctor makes every check that needs no driver in main, so `debox doctor`, which runs it
 with no params, stays offline and starts nothing:
 - a lake's folder: an entry that is not a Delta table (STRAY_ENTRY), a Delta table whose name
-  is no table name (BAD_TABLE_NAME). `lake.toml` (storage's, which checks it), what file
-  browsers leave, and a table's write lock are known. Folders are never repaired.
+  is no table name (BAD_TABLE_NAME), a lake whose folder is missing (LAKE_FOLDER_MISSING:
+  until it is back, nothing of that lake is repaired). `lake.toml` (storage's, which checks
+  it), what file browsers leave, and a table's write lock are known. Folders are never
+  repaired.
 - the dataset catalog: a note or contract whose table is gone (CONTRACT_ORPHAN), a dropped
   table's note or contract whose trash item is gone (ENTRY_TRASH_GONE), a contract whose
-  relationship rule names a table that is not there (CONTRACT_TARGET_GONE, never repaired:
-  the user updates the contract).
+  relationship rule names a table that is not there (CONTRACT_TARGET_GONE), a contract that
+  cannot be read (CONTRACT_UNREADABLE). Contracts are never repaired: the user sets them.
 - lake_table artifacts: an archived one whose trash item is gone (ARTIFACT_TRASH_GONE), an
   active one named after an alias no lake has (ALIAS_ORPHAN, or ALIAS_ORPHAN_AMBIGUOUS when
   two lakes could be its own: never repaired).
 `deep=True` opens each table with deltalake in a runtime (BAD_TABLE); a runtime that cannot
-start is INSPECT_SKIPPED, a warning. Every finding is a warning; the plain run lists what
-`repair=True` would do, and the repair says what it did.
+start is INSPECT_SKIPPED for the lakes left, any other failure that lake's INSPECT_FAILED.
+Every finding is a warning; the plain run lists what `repair=True` would do, and the repair
+says what it did.
 """
 
 from __future__ import annotations

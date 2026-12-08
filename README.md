@@ -786,8 +786,10 @@ changes a folder or a contract: their findings say what to do by hand.
 
 - **A lake's folder.** `STRAY_ENTRY`: something that is not a Delta table (move it out of the
   folder). `BAD_TABLE_NAME`: a table whose folder name is no table name (rename the folder).
-  `lake.toml`, what file browsers leave (`.DS_Store`, `Thumbs.db`, `desktop.ini`) and a
-  table's `_debox_write.lock` are known; `lake.toml` itself is `storage.doctor`'s.
+  Both quote the name as it is. `lake.toml`, what file browsers leave (`.DS_Store`,
+  `Thumbs.db`, `desktop.ini`) and a table's `_debox_write.lock` are known; `lake.toml` itself
+  is `storage.doctor`'s. `LAKE_FOLDER_MISSING`: the lake's folder is gone (put it back, or
+  `storage trash` the lake); until it is back, `--repair` changes nothing of that lake.
 - **Notes and contracts.** `CONTRACT_ORPHAN`: a note or contract whose table, or whole lake,
   is gone (`--repair` removes it; restore a trashed lake first if you want them back).
   `ENTRY_TRASH_GONE`: a dropped table's note or contract whose trash item is gone
@@ -795,19 +797,25 @@ changes a folder or a contract: their findings say what to do by hand.
   restored gets its note and contract set again with `dataset annotate` and `dataset
   contract`). `CONTRACT_TARGET_GONE`: a relationship rule names a
   table that is not there, so every write to the table is refused (update the contract with
-  `dataset contract`).
+  `dataset contract`). `CONTRACT_UNREADABLE`: a contract the catalog cannot read, damaged
+  (set it again with `dataset contract`, or `--clear` it); the other checks still run.
 - **`lake_table` artifacts.** `ARTIFACT_TRASH_GONE`: a dropped table's archived artifact
   whose trash item is gone (`--repair` removes it). `ALIAS_ORPHAN`: an artifact still named
   after a lake's old alias (`--repair` renames it `NEWALIAS.table`, or archives it when that
-  name has an artifact already or no lake holds its table). `ALIAS_ORPHAN_AMBIGUOUS`: an
+  name has an artifact already or no lake holds its table; if its lake is in the trash,
+  restore the lake first). `ALIAS_ORPHAN_AMBIGUOUS`: an
   older artifact with no lake tag, whose table two lakes hold: never repaired; archive it
   (`debox artifacts set_status ID archived`) and the table's next write registers it.
-  `DOCTOR_LIST_CUT`: only the newest 10000 artifacts of a status were checked.
+  `DOCTOR_LIST_CUT`: only the newest 10000 artifacts of a status were checked. Debox tags a
+  table's artifacts `lake-<id>` and `trash-<id>`; a tag of yours such as `trash-later`, with
+  no id after the dash, is never taken for one.
 - **`--deep`** also opens each table with deltalake, in a runtime (the `dataset` feature):
   `BAD_TABLE` names a table it cannot open and the error's type only (put the folder back
-  from a backup, or `dataset drop` it). A runtime that cannot start is `INSPECT_SKIPPED`, a
-  warning, and the other checks still run. Without `--deep` the report's `not_opened`
-  counts the tables it did not open.
+  from a backup, or `dataset drop` it). A runtime that cannot start is `INSPECT_SKIPPED` for
+  every lake left, a warning, and the other checks still run. A lake whose tables could not
+  be opened for another reason (its folder cannot be read, the worker crashed) is
+  `INSPECT_FAILED`, and the next lake is still opened. Without `--deep` the report's
+  `not_opened` counts the tables it did not open.
 
 ```sh
 uv run debox dataset doctor                     # every lake: what is wrong, what --repair would do
