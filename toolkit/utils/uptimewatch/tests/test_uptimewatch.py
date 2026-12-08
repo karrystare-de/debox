@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from ports import closed_port
 from tool_harness import load_util, run_util
 
 uw = load_util("uptimewatch")
@@ -57,12 +58,6 @@ def alerts(monkeypatch):
     return sent
 
 
-def closed_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def test_once_all_up(capsys, site, alerts):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -75,8 +70,9 @@ def test_once_all_up(capsys, site, alerts):
 
 
 def test_once_down_alerts_and_exits_1(capsys, site, alerts):
-    targets = [f"{site}/broken", f"{site}/~missing words", f"127.0.0.1:{closed_port()}"]
-    code, data, out = run_util(uw, [*targets, "--once"], ENV, capsys)
+    with closed_port() as port:
+        targets = [f"{site}/broken", f"{site}/~missing words", f"127.0.0.1:{port}"]
+        code, data, out = run_util(uw, [*targets, "--once"], ENV, capsys)
     assert code == 1 and data["error"]["code"] == "DOWN"
     assert len(data["result"]["down"]) == 3 and len(alerts) == 3
     assert alerts[0]["level"] == "fail" and alerts[0]["text"] == "HTTP 500"

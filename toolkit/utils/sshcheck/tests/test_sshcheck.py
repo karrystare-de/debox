@@ -7,6 +7,7 @@ import threading
 import paramiko
 import pytest
 
+from ports import closed_port
 from tool_harness import load_util, run_util
 
 sc = load_util("sshcheck")
@@ -166,11 +167,8 @@ def test_not_ssh_exits_1(capsys):
 
 
 def test_closed_port_exits_1(capsys):
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    code, data, _ = run_util(sc, [f"127.0.0.1:{port}"], {}, capsys)
+    with closed_port() as port:
+        code, data, _ = run_util(sc, [f"127.0.0.1:{port}"], {}, capsys)
     assert code == 1
     assert data["error"]["code"] == "CONNECT_FAILED"
 

@@ -6,6 +6,7 @@ import socket
 import pytest
 
 from certs_helper import TlsServer, make_cert, pem
+from ports import closed_port
 from tool_harness import load_util
 
 ti = load_util("tlsinspect")
@@ -96,10 +97,8 @@ def test_plain_port_is_not_tls(capsys, monkeypatch, tmp_path):
 
 
 def test_unreachable(capsys, monkeypatch, tmp_path):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    code, data = _run([f"127.0.0.1:{port}"], capsys, monkeypatch, tmp_path)
+    with closed_port() as port:
+        code, data = _run([f"127.0.0.1:{port}"], capsys, monkeypatch, tmp_path)
     assert code == 1 and data["error"]["code"] == "UNREACHABLE"
 
 

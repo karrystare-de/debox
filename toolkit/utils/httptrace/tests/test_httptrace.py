@@ -10,6 +10,7 @@ import pytest
 
 from certs_helper import key_pem, make_cert, pem
 from loopback import localhost_http_server
+from ports import closed_port
 from tool_harness import load_util, run_util
 
 ht = load_util("httptrace")
@@ -147,11 +148,8 @@ def test_proxy_refusing_connect(capsys):
 def test_network_errors(capsys):
     code, data, _ = run_util(ht, ["http://nothing.invalid/"], capsys=capsys)
     assert code == 1 and data["error"]["code"] == "DNS_FAILED"
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    code, data, _ = run_util(ht, [f"http://127.0.0.1:{port}/"], capsys=capsys)
+    with closed_port() as port:
+        code, data, _ = run_util(ht, [f"http://127.0.0.1:{port}/"], capsys=capsys)
     assert code == 1 and data["error"]["code"] == "CONNECT_FAILED"
 
 

@@ -5,6 +5,7 @@ import socket
 
 import pytest
 
+from ports import closed_port
 from tool_harness import load_util, run_util
 
 kc = load_util("kerberoscheck")
@@ -161,11 +162,9 @@ def test_kinit_errors_are_explained(output, code, exit_code):
 
 def test_unreachable_kdcs_exit_1(setup, capsys):
     environ, _, _ = setup
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    dead = f"127.0.0.1:{probe.getsockname()[1]}"
-    probe.close()
-    code, data, _ = run_util(kc, ["--no-kinit"], environ | {"KERBEROSCHECK_KDC": dead}, capsys)
+    with closed_port() as port:
+        dead = {"KERBEROSCHECK_KDC": f"127.0.0.1:{port}"}
+        code, data, _ = run_util(kc, ["--no-kinit"], environ | dead, capsys)
     assert code == 1 and data["error"]["code"] == "KDC_UNREACHABLE"
 
 
