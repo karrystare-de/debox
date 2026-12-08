@@ -16,27 +16,21 @@ from typing import Any
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.dispatch import Handler, HandlerContext, Outcome, Request
+from debox.dispatch import HandlerContext, Outcome, Request
 from debox_dataset import refs
 from debox_dataset.catalog import Change, DatasetCatalog, Entry, Key, key_of
 from debox_dataset.handlers import asker, find_table
-from debox_dataset.manage import rules_in_file
+from debox_dataset.manage import InMain, rules_in_file, touched
 from debox_dataset.params import AnnotateParams, ContractParams, EntryParams
-from debox_dataset.quality import given_rules
+from debox_dataset.quality import CONTRACT_FILE_FORM, given_rules
 
 MAX_NOTE_CHARS = 4000  # a note says what a table is; longer documents belong in a file
-_FILE_FORM = "debox dataset contract sales.orders --rules-scope work/rules --rules-file orders.toml"
 _INLINE_FORM = (
     'debox dataset contract sales.orders --rules \'[{"type": "unique", "columns": ["id"]}]\''
 )
 
 
-class _InMain(Handler):
-    module = "dataset"
-    runs_in = "main"
-
-
-class Annotate(_InMain):
+class Annotate(InMain):
     """Keep a note with a lake table, shown by dataset show; an empty note clears it.
 
     The note belongs to the table, every version of it, and stays when the lake's alias
@@ -57,11 +51,11 @@ class Annotate(_InMain):
         return Outcome(
             report={"table": found.ref.name, "note": note, "updated_at": now},
             warnings=_replaced(found, change),
-            artifacts=_ids(artifact),
+            artifacts=touched(artifact),
         )
 
 
-class Contract(_InMain):
+class Contract(InMain):
     """Set a lake table's contract: quality rules every write to the table must keep.
 
     The rules (inline, or a TOML file of [[rules]] tables in a scope, as for dataset check)
@@ -97,7 +91,9 @@ class Contract(_InMain):
             "replaced": had and rules is not None,
             "cleared": p.clear,
         }
-        return Outcome(report=report, warnings=_replaced(found, change), artifacts=_ids(artifact))
+        return Outcome(
+            report=report, warnings=_replaced(found, change), artifacts=touched(artifact)
+        )
 
     def _rules(self, p: ContractParams) -> list[dict[str, Any]]:
         """The rules given, read and validated here; RULES_REQUIRED when there are none."""
@@ -105,19 +101,21 @@ class Contract(_InMain):
         def read(scope: str, path: str) -> list[dict[str, Any]]:
             return rules_in_file(self.context, scope, path)
 
-        rules = given_rules(p.rules, p.rules_scope, p.rules_file, read=read, file_form=_FILE_FORM)
+        rules = given_rules(
+            p.rules, p.rules_scope, p.rules_file, read=read, file_form=CONTRACT_FILE_FORM
+        )
         if rules is None:
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
                 "RULES_REQUIRED",
                 "dataset.contract needs the rules to keep, or clear=True to remove them",
                 f"Pass rules inline: {_INLINE_FORM}; or from a TOML file in a scope: "
-                f"{_FILE_FORM}; or remove the contract with --clear.",
+                f"{CONTRACT_FILE_FORM}; or remove the contract with --clear.",
             )
         return rules
 
 
-class ContractRules(_InMain):
+class ContractRules(InMain):
     """Read a lake table's contract rules, for a write or a check to plan (none if unset)."""
 
     name = "dataset.contract_rules"
@@ -132,7 +130,7 @@ class ContractRules(_InMain):
         return Outcome(report={"rules": rules}, metrics={"rules": len(rules)})
 
 
-class TableEntry(_InMain):
+class TableEntry(InMain):
     """Read a lake table's note and contract, for dataset show to plan."""
 
     name = "dataset.entry"
@@ -210,10 +208,6 @@ def _note(text: str) -> str | None:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
-
-
-def _ids(artifact: str | None) -> tuple[str, ...]:
-    return () if artifact is None else (artifact,)
 
 
 HANDLERS = (Annotate, Contract, ContractRules, TableEntry)

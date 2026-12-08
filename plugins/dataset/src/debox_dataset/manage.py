@@ -34,12 +34,14 @@ def _ask(context: HandlerContext) -> refs.Ask:
     return lambda operation, **params: context.dispatch(operation, **params).report
 
 
-class _Main(Handler):
+class InMain(Handler):
+    """A dataset operation that runs in main: it never opens a table."""
+
     module = "dataset"
     runs_in = "main"
 
 
-class Tables(_Main):
+class Tables(InMain):
     """List the lakes' tables: each folder that holds a Delta log, its level and artifact.
 
     `registered` is false for a table folder with no active lake_table artifact (made by
@@ -76,7 +78,7 @@ class Tables(_Main):
         return Outcome(report={"tables": rows}, metrics={"tables": len(rows)})
 
 
-class Drop(_Main):
+class Drop(InMain):
     """Drop a lake table: move its folder, every version, to the trash and archive its artifact.
 
     `debox dataset restore TRASH_ID` brings both back, until the trash is emptied
@@ -113,7 +115,7 @@ class Drop(_Main):
         warnings = self._mark(found, tid)
         if artifact is not None:
             warnings += self._archive(ref, artifact, tid)
-        return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
+        return Outcome(report=report, warnings=warnings, artifacts=touched(artifact))
 
     def _mark(self, found: refs.Located, tid: str) -> tuple[Issue, ...]:
         """Hide the table's note and contract with its trash id. Marked after the move: the
@@ -165,7 +167,7 @@ class Drop(_Main):
         return ()
 
 
-class Restore(_Main):
+class Restore(InMain):
     """Put a dropped lake table back from the trash, every version, and its artifact with it.
 
     The archived lake_table artifact is made active again; a table that has none left is
@@ -207,7 +209,7 @@ class Restore(_Main):
         }
         if "classification_override" in back:
             report["classification_override"] = back["classification_override"]
-        return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
+        return Outcome(report=report, warnings=warnings, artifacts=touched(artifact))
 
     def _artifact(
         self, ask: refs.Ask, ref: refs.TableRef, tid: str
@@ -260,7 +262,7 @@ class Restore(_Main):
         return artifact, how, (left,)
 
 
-class ReadRules(_Main):
+class ReadRules(InMain):
     """Read and check a TOML rules file in a scope, for `dataset.check` to plan.
 
     Main reads the file, so the runtime never does: its ticket carries the parsed rules."""
@@ -377,7 +379,8 @@ def _active_artifacts(ask: refs.Ask) -> Callable[[refs.TableRef], str | None]:
     return artifact
 
 
-def _ids(artifact: str | None) -> tuple[str, ...]:
+def touched(artifact: str | None) -> tuple[str, ...]:
+    """The artifacts a call touched (`@last`): the table's, when it has one."""
     return () if artifact is None else (artifact,)
 
 

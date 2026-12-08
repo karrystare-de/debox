@@ -26,9 +26,12 @@ from debox_dataset.handlers import (
     DatasetHandler,
     asker,
     duckdb_engine,
+    failed_rules,
     find_table,
     relationship_targets,
     rule_labels,
+    verdict_counts,
+    warned_rules,
 )
 from debox_dataset.params import CheckParams, ProfileParams, ReconcileParams
 
@@ -38,7 +41,10 @@ if TYPE_CHECKING:
 _INLINE_FORM = 'debox dataset check sales.orders --rules \'[{"type": "not_null", "column": "id"}]\''
 _FILE_FORM = "debox dataset check sales.orders --rules-scope work/rules --rules-file orders.toml"
 _RULES_FORMS = f"Pass rules inline: {_INLINE_FORM}; or from a TOML file in a scope: {_FILE_FORM}"
-_CONTRACT = "debox dataset contract sales.orders --rules-scope work/rules --rules-file orders.toml"
+# a contract from a rules file: check's hint shows it, and so does contract's own
+CONTRACT_FILE_FORM = (
+    "debox dataset contract sales.orders --rules-scope work/rules --rules-file orders.toml"
+)
 
 
 class Profile(DatasetHandler):
@@ -263,7 +269,8 @@ def _rules_of(
             ErrorCategory.INVALID_INPUT,
             "RULES_REQUIRED",
             f"dataset.check needs rules to check, and {table} has no contract",
-            f"{_RULES_FORMS}. Or give the table a contract, which check then uses: {_CONTRACT}",
+            f"{_RULES_FORMS}. Or give the table a contract, which check then uses: "
+            f"{CONTRACT_FILE_FORM}",
         )
     return rules, contract_of
 
@@ -309,15 +316,13 @@ def _outcome(
 ) -> Outcome:
     """The verdicts as an outcome: FAILED (returned, so the report stays) when an error-level
     rule failed, a warning for each failed warn-level rule."""
-    failed = [v for v in verdicts if not v.passed]
-    errors = [v for v in failed if v.level == "error"]
-    warned = [v for v in failed if v.level != "error"]
+    errors = failed_rules(verdicts)
     return Outcome(
         status=Status.FAILED if errors else Status.SUCCESS,
         report={"table": table, "version": version, "verdicts": [v.to_dict() for v in verdicts]},
-        warnings=tuple(_warning(v) for v in warned),
+        warnings=tuple(_warning(v) for v in warned_rules(verdicts)),
         errors=(_failure(errors),) if errors else (),
-        metrics={"rules": len(verdicts), "failed": len(errors), "warned": len(warned)},
+        metrics=verdict_counts(verdicts),
         classification=level,
     )
 

@@ -177,7 +177,7 @@ class Write(DatasetHandler):
                 now=datetime.now(UTC),
                 sample=self.context.config.sample_rows,
             )
-            if any(v.level == "error" and not v.passed for v in verdicts):
+            if failed_rules(verdicts):
                 return _contract_failed(p, found.ref, current, verdicts, level)
             if p.dry_run:
                 done = delta.Written(version, *delta.count(rows.rows(), batch_rows))
@@ -189,8 +189,8 @@ class Write(DatasetHandler):
         return dataclasses.replace(
             written,
             report={**written.report, "verdicts": [v.to_dict() for v in verdicts]},
-            warnings=tuple(_contract_warning(found.ref, v) for v in _warned(verdicts)),
-            metrics={**written.metrics, **_verdict_counts(verdicts)},
+            warnings=tuple(_contract_warning(found.ref, v) for v in warned_rules(verdicts)),
+            metrics={**written.metrics, **verdict_counts(verdicts)},
             classification=level,
         )
 
@@ -253,7 +253,7 @@ def _contract_failed(
 ) -> Outcome:
     """CONTRACT_FAILED, returned so the verdicts stay in the report: the message names the
     failed rules and counts, never a value; nothing was written (`version` is the table's)."""
-    failed = [v for v in verdicts if v.level == "error" and not v.passed]
+    failed = failed_rules(verdicts)
     name, n = ref.name, len(failed)
     return Outcome(
         status=Status.FAILED,
@@ -264,7 +264,7 @@ def _contract_failed(
             "dry_run": p.dry_run,
             "mode": p.mode,
         },
-        warnings=tuple(_contract_warning(ref, v) for v in _warned(verdicts)),
+        warnings=tuple(_contract_warning(ref, v) for v in warned_rules(verdicts)),
         errors=(
             Issue(
                 "CONTRACT_FAILED",
@@ -278,7 +278,7 @@ def _contract_failed(
                 ErrorCategory.CONFLICT,
             ),
         ),
-        metrics=_verdict_counts(verdicts),
+        metrics=verdict_counts(verdicts),
         classification=level,
     )
 
@@ -291,13 +291,20 @@ def _contract_warning(ref: refs.TableRef, verdict: core_rules.Verdict) -> Issue:
     )
 
 
-def _warned(verdicts: Sequence[core_rules.Verdict]) -> list[core_rules.Verdict]:
+def failed_rules(verdicts: Sequence[core_rules.Verdict]) -> list[core_rules.Verdict]:
+    """The error-level rules that failed: a check or a write fails on them."""
+    return [v for v in verdicts if v.level == "error" and not v.passed]
+
+
+def warned_rules(verdicts: Sequence[core_rules.Verdict]) -> list[core_rules.Verdict]:
+    """The warn-level rules that failed: a warning each."""
     return [v for v in verdicts if v.level != "error" and not v.passed]
 
 
-def _verdict_counts(verdicts: Sequence[core_rules.Verdict]) -> dict[str, int]:
-    failed = sum(1 for v in verdicts if v.level == "error" and not v.passed)
-    return {"rules": len(verdicts), "failed": failed, "warned": len(_warned(verdicts))}
+def verdict_counts(verdicts: Sequence[core_rules.Verdict]) -> dict[str, int]:
+    """The metrics of a check or a checked write: rules run, failed and warned."""
+    failed, warned = failed_rules(verdicts), warned_rules(verdicts)
+    return {"rules": len(verdicts), "failed": len(failed), "warned": len(warned)}
 
 
 def relationship_targets(
