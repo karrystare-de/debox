@@ -430,6 +430,28 @@ def _ask_missing(raw: dict, fields: list[FieldInfo]) -> None:
             raw[f.name] = answer
 
 
+# refusals a value typed in a terminal fixes, by code: the field to ask for (a pattern's
+# files say no format, and only the person knows it)
+ASK_AFTER = {"FORMAT_REQUIRED": "format"}
+
+
+def _asked_after(
+    active: Session, operation: str, raw: dict, fields: list[FieldInfo], result: DispatchResult
+) -> DispatchResult:
+    """A call refused for a field the person left out but can answer (ASK_AFTER): ask for
+    it once and run the call again with it; with no answer, the refusal stands."""
+    code = result.errors[0].code if len(result.errors) == 1 else None
+    name = ASK_AFTER.get(code or "")
+    field = next((f for f in fields if f.name == name), None)
+    if result.ok or field is None or name in raw:
+        return result
+    print(f"{result.errors[0].message}:", file=sys.stderr)
+    answer = _prompt(field)
+    if answer is None:
+        return result
+    return active.dispatch(operation, from_cli=True, **raw, **{field.name: answer})
+
+
 def _typed(nested: _Nested, ask: bool) -> dict[str, Any]:
     """The nested params, typed as the operation's own call types them: its INVALID_PARAMS
     when they don't fit. Missing ones are asked for in a terminal; `-` reads a secret."""
@@ -587,6 +609,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             own = describe(nested.info.params_cls) if nested else fields  # its flags in the fix
             return render(_failed(info.name, exc), as_json=args.json, fields=own)
         result = active.dispatch(info.name, from_cli=True, **raw)
+        if ask:
+            result = _asked_after(active, info.name, raw, fields, result)
         if args.tenant and not info.needs_tenant:
             result = dataclasses.replace(result, warnings=(TENANT_IGNORED, *result.warnings))
         if info.returns_value:

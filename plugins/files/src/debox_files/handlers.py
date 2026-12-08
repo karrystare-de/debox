@@ -47,10 +47,12 @@ def reader(fmt: str) -> Callable[..., reading.Tagged]:
 
 
 class Read(FetchHandler):
-    """Rows of a file in a storage scope: CSV, JSON, JSON Lines or Parquet, by its extension
-    or `format`. The rows are as strict as the file's place: its scope's level, or a child
-    scope's stricter one under the folder read. A lake's files are refused: read its tables
-    with dataset."""
+    """Rows of a file in a storage scope, of every file a pattern matches in one folder
+    (orders_*.csv, read in name order as one table), or of one file outside debox (outside=,
+    copied into the call's temp scope first). CSV, JSON, JSON Lines or Parquet, by the
+    extension or `format`. The rows are as strict as the files' place (a child scope's level
+    under the folder read counts), or internal for an outside file. A lake's files are
+    refused: read its tables with dataset."""
 
     module = "files"
     source_cls = SourceParams
@@ -65,13 +67,20 @@ class Read(FetchHandler):
     @classmethod
     def plan(cls, params: SourceParams, planner: Planner) -> None:
         sources.check(params)
-        sources.in_scope(params, planner.ask)
+        if params.outside is not None:
+            sources.readable(params.source_format())  # before anything is copied
+            planner.stage(params.outside)
+        else:
+            sources.in_scope(params, planner.ask)
         super().plan(params, planner)
 
     def batches(self, params: SourceParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
         self._found, self._warnings = None, []
-        found = sources.in_scope(params, asker(context))
-        self._found, self._options = found, params.options()
+        if params.outside is not None:
+            found = sources.staged(params, context.tenant.temp)
+        else:
+            found = sources.in_scope(params, asker(context))
+        self._found, self._options = found, params.options(found.format)
         self._warnings.extend(found.warnings)
         size = context.config.fetch_size
         tagged = reader(found.format)(found.inputs, self._options, size, self._warnings.append)

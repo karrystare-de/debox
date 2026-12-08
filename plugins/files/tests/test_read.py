@@ -16,6 +16,8 @@ from plugins.files.tests.files_helpers import (
 )
 
 from debox.core.errors import ErrorCategory
+from debox_files.handlers import Read
+from debox_files.params import SourceParams
 
 ORDERS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "note": ["a", "b", "c"]})
 
@@ -148,3 +150,25 @@ def test_fetch_all_writes_to_a_lake_table_at_the_file_s_level(s):
     assert res.classification == "confidential"
     back = ok(s.dispatch("dataset.fetch_all", table="sales.pay"))
     assert back.value.sort_by("id").select(["id", "note"]).equals(ORDERS)
+
+
+def test_a_stricter_level_the_calling_operation_passes_is_kept():
+    """A6: a file in a temp scope is internal, unless the operation reading it (a shortcut
+    reading its own download) passes its source's stricter level; so is an outside file."""
+    temp = {"path": "x", "scope": "01TEMP", "kind": "temp", "level": "internal"}
+
+    def ask(operation, **params):
+        assert (operation, params["scope"]) == ("storage.path", "01TEMP")
+        return temp
+
+    for given, expected in (
+        (None, "internal"),
+        ("public", "internal"),
+        ("restricted", "restricted"),
+    ):
+        params = SourceParams(scope="01TEMP", name="a.csv", classification=given)
+        assert Read.planned_classification(params, ask) == expected
+        assert Read.classification_origin(params, ask) == "scope:01TEMP"
+    outside = SourceParams(outside="/drop/a.csv", classification="confidential")
+    assert Read.planned_classification(outside, ask) == "confidential"
+    assert Read.classification_origin(outside, ask) == "outside"

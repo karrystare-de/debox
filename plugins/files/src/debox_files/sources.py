@@ -2,22 +2,26 @@
 
 Main plans a read with these functions, and the runtime finds the files again with the same
 ones: the questions they ask (`storage.path`) are answered from the ticket there, so the plan
-and the run see the same scope, level and files. Messages name files and columns, never what
+and the run see the same scope, level and files. A pattern (`orders_*.csv`) is one folder's
+regular files whose names match, in name order. Messages name files and columns, never what
 is in them.
 """
 
 from __future__ import annotations
 
 import difflib
+import fnmatch
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from debox.contracts import Issue
 from debox.core.classification import strictest
 from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.dispatch.files import FileFormat, format_of, staged_name
 from debox_files.params import SourceParams
 
 # a read-only question to main: `planner.ask` while planning, the ticket's answer in a runtime
@@ -101,16 +105,27 @@ def readable(fmt: str) -> str:
     )
 
 
+def is_pattern(params: SourceParams) -> bool:
+    """Whether `name` is a pattern (`*`, `?` or `[`) over the files of one folder."""
+    return params.name is not None and any(c in params.name for c in "*?[")
+
+
+def _join(folder: str, name: str) -> str:
+    folder = folder.strip("/")
+    return f"{folder}/{name}" if folder else name
+
+
 def _relative(params: SourceParams) -> str:
-    """The path asked of storage: the file, joined to its folder with `/`."""
-    folder = params.dir.strip("/")
-    return f"{folder}/{params.name}" if folder else str(params.name)
+    """The file (or pattern) joined to its folder with `/`, as messages name it."""
+    return _join(params.dir, str(params.name))
 
 
 def read_path(params: SourceParams, ask: Ask) -> Mapping[str, Any]:
-    """The one question a read in a scope asks: `storage.path` of the file. Its answer has the
-    deepest scope holding it, that scope's kind and the level of what is read there."""
-    return ask("storage.path", scope=params.scope, relative=_relative(params))
+    """The one question a read in a scope asks: `storage.path` of the file, or of a
+    pattern's folder. Its answer has the deepest scope holding it, that scope's kind and the
+    level of what is read there (a folder's counts every child scope under it)."""
+    relative = params.dir.strip("/") if is_pattern(params) else _relative(params)
+    return ask("storage.path", scope=params.scope, relative=relative)
 
 
 def level(params: SourceParams, ask: Ask) -> Classification:
@@ -129,9 +144,9 @@ def origin(params: SourceParams, ask: Ask) -> str:
 
 
 def in_scope(params: SourceParams, ask: Ask) -> Found:
-    """The file a read in a scope takes. A lake's files are refused (LAKE_FILES_REFUSED: a
-    table's rows are read through the dataset plugin); a missing file is FILE_NOT_FOUND with
-    the close names in its folder."""
+    """The files a read in a scope takes: one, or a pattern's. A lake's files are refused
+    (LAKE_FILES_REFUSED: a table's rows are read through the dataset plugin); a missing file,
+    or a pattern that matches none, is FILE_NOT_FOUND with the close names in its folder."""
     answer = read_path(params, ask)
     if answer["kind"] == "lake":
         raise _err(
@@ -142,12 +157,101 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
             "Read the table instead: debox dataset fetch-all ALIAS.TABLE (debox dataset tables "
             "lists them).",
         )
+    if is_pattern(params):
+        return _pattern(params, answer)
     path, label = Path(answer["path"]), _relative(params)
     if not path.is_file():
         raise _missing(params, path, label)
     fmt = readable(params.source_format())
     level_ = strictest(answer["level"], params.classification)
     return Found((Input.of(path, label),), fmt, level_)
+
+
+def _pattern(params: SourceParams, answer: Mapping[str, Any]) -> Found:
+    folder, wanted = Path(answer["path"]), _relative(params)
+    if not folder.is_dir():
+        raise not_found(params, wanted, [])
+    names, links = _matching(folder, str(params.name))
+    if not names:
+        raise not_found(params, wanted, file_names(folder))
+    fmt = _pattern_format(params, names)
+    inputs = tuple(Input.of(folder / n, _join(params.dir, n)) for n in names)
+    level_ = strictest(answer["level"], params.classification)
+    if not links:
+        return Found(inputs, fmt, level_)
+    skipped = Issue(
+        "LINKS_SKIPPED",
+        f"skipped {links} link{'s' if links > 1 else ''} matching {wanted}",
+        "A pattern reads regular files only; copy the file a link points at into the folder "
+        "to read it.",
+    )
+    return Found(inputs, fmt, level_, (skipped,))
+
+
+def _matching(folder: Path, pattern: str) -> tuple[list[str], int]:
+    """The regular files in `folder` whose names match `pattern` (`fnmatch`: without case on
+    Windows, as its file system), sorted by name; and how many links matched. Dotfiles and
+    `*.part` (a download not finished) are left out, as are folders."""
+    names, links = [], 0
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".") or name.endswith(".part"):
+                continue
+            if not fnmatch.fnmatch(name, pattern):
+                continue
+            if entry.is_symlink() or entry.is_junction():
+                links += 1
+            elif entry.is_file(follow_symlinks=False):
+                names.append(name)
+    return sorted(names), links
+
+
+def _pattern_format(params: SourceParams, names: list[str]) -> str:
+    """A pattern's format: `format`, the pattern's extension, or its files' if they agree."""
+    named = params.format or format_of(str(params.name))
+    if named is not None:
+        return readable(named)
+    found = {format_of(n) for n in names}
+    if len(found) > 1:
+        raise _invalid(
+            f"the files {_relative(params)} matches have different formats",
+            "Narrow the pattern to one kind of file (e.g. orders_*.csv), or pass format=.",
+            "FORMAT_MIXED",
+        )
+    (fmt,) = found
+    if fmt is None:
+        raise _invalid(
+            f"cannot tell the format of the files {_relative(params)} matches",
+            f"Pass format= one of: {', '.join(get_args(FileFormat))} (e.g. format='csv').",
+            "FORMAT_REQUIRED",
+        )
+    return readable(fmt)
+
+
+def staged(params: SourceParams, temp: Path) -> Found:
+    """The runtime's copy of an outside file, which main put in the call's temp folder while
+    planning (`planner.stage`). Its rows are internal, or the stricter level the calling
+    operation passed; a READ_FROM_OUTSIDE warning says how to read it more than once."""
+    name = staged_name(str(params.outside))
+    path = temp / name
+    if not path.is_file():
+        raise _err(
+            ErrorCategory.INTERNAL,
+            "STAGED_FILE_MISSING",
+            f"the copy of {name} is not in the call's temp folder",
+            "Main copies an outside file in before the runtime reads it; run the call again, "
+            "and report it with the run id if this repeats.",
+        )
+    level_ = strictest("internal", params.classification)
+    copied = Issue(
+        "READ_FROM_OUTSIDE",
+        f"read a copy of {params.outside}, classified {level_}",
+        "To read it more than once, copy it in once: debox storage copy-in SCOPE PATH",
+    )
+    return Found(
+        (Input.of(path, name, outside=True),), readable(params.source_format()), level_, (copied,)
+    )
 
 
 def _missing(params: SourceParams, path: Path, label: str) -> DeboxError:

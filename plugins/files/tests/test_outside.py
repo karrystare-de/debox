@@ -1,0 +1,94 @@
+"""Reading a file outside debox (outside=): copied into the call's temp scope by main, read
+there by the runtime, classified internal; and the paths outside= may not name."""
+
+from __future__ import annotations
+
+import gc
+from pathlib import Path
+
+from plugins.files.tests.files_helpers import error, explain, ok
+
+from debox.core.tenant import debox_home
+
+
+def temp_files(name: str) -> list[Path]:
+    """Every file called `name` in the tenant's temp folders (staged copies)."""
+    return list((debox_home() / "tenants" / "t" / "temp").rglob(name))
+
+
+def test_outside_staged_into_temp_and_classified_internal(s, tmp_path):
+    source = tmp_path / "drop" / "orders.csv"
+    source.parent.mkdir()
+    source.write_bytes(b"id,amount\n001,1.50\n002,2\n")
+    res = ok(s.dispatch("files.fetch_all", outside=str(source)))
+    assert res.value.column("id").to_pylist() == ["001", "002"]
+    assert res.classification == "internal"
+    assert res.report["inputs"] == [{"outside": "orders.csv", "bytes": source.stat().st_size}]
+    (warning,) = res.warnings
+    assert warning.code == "READ_FROM_OUTSIDE"
+    assert "classified internal" in warning.message
+    assert "debox storage copy-in" in warning.hint
+    assert source.read_bytes() == b"id,amount\n001,1.50\n002,2\n"  # the original is untouched
+    del res  # the table's file keeps the call's temp scope; then the copy goes with it
+    gc.collect()
+    assert temp_files("orders.csv") == []
+
+
+def test_outside_not_copied_on_explain(s, tmp_path):
+    source = tmp_path / "orders.csv"
+    source.write_text("id\n1\n", encoding="utf-8")
+    planned = ok(explain(s, outside=str(source)))
+    assert planned.report["operation"] == "files.fetch_all"
+    assert temp_files("orders.csv") == []
+    copies = s.dispatch("runs.list", operation="storage.copy_in", all=True).report["runs"]
+    assert copies == []
+
+
+def test_other_tenant_path_refused(s):
+    other = debox_home() / "tenants" / "other" / "files" / "raw" / "a.csv"
+    other.parent.mkdir(parents=True)
+    other.write_text("id\n1\n", encoding="utf-8")
+    assert error(s.dispatch("files.fetch_all", outside=str(other))).code == "OTHER_TENANT_PATH"
+    assert error(explain(s, outside=str(other))).code == "OTHER_TENANT_PATH"
+
+
+def test_outside_may_not_name_this_tenant_s_scopes_or_state(s):
+    own = debox_home() / "tenants" / "t"
+    inside = own / "files" / "raw" / "a.csv"
+    inside.write_text("id\n1\n", encoding="utf-8")
+    e = error(s.dispatch("files.fetch_all", outside=str(inside)))
+    assert e.code == "INVALID_PARAMS" and "scope" in e.hint
+    state = str(next((own / "catalogs").glob("*.sqlite")))
+    for res in (
+        s.dispatch("files.fetch_all", outside=state, format="csv"),
+        explain(s, outside=state, format="csv"),
+    ):
+        assert error(res).code == "DEBOX_STATE_PATH"
+
+
+def test_outside_folder_is_refused(s, tmp_path):
+    (tmp_path / "drop").mkdir()
+    for res in (
+        s.dispatch("files.fetch_all", outside=str(tmp_path / "drop"), format="csv"),
+        explain(s, outside=str(tmp_path / "drop"), format="csv"),
+    ):
+        e = error(res)
+        assert e.code == "OUTSIDE_NOT_A_FILE" and "copy-in" in e.hint
+
+
+def test_outside_format_is_checked_before_copying(s, tmp_path):
+    source = tmp_path / "book.xlsx"
+    source.write_bytes(b"PK\x03\x04")
+    assert error(s.dispatch("files.fetch_all", outside=str(source))).code == (
+        "FORMAT_NOT_SUPPORTED"
+    )
+    source = tmp_path / "notes.txt"
+    source.write_text("x", encoding="utf-8")
+    assert error(s.dispatch("files.fetch_all", outside=str(source))).code == "INVALID_PARAMS"
+    copies = s.dispatch("runs.list", operation="storage.copy_in", all=True).report["runs"]
+    assert copies == []
+
+
+def test_missing_outside_file_is_not_found(s, tmp_path):
+    e = error(s.dispatch("files.fetch_all", outside=str(tmp_path / "gone.csv")))
+    assert e.code == "FILE_NOT_FOUND"

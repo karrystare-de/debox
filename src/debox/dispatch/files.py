@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -30,9 +31,11 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
+from debox.core.paths import locate
 from debox.dispatch.wire import folder_grantable
 
 if TYPE_CHECKING:
+    from debox.core.tenant import TenantContext
     from debox.dispatch.handler import Outcome, Planned, Request
     from debox.dispatch.planner import Planner
 
@@ -269,6 +272,11 @@ _BLOCK_CLASSES: dict[str, type[Config]] = {
 # -- FileSource and FileTarget -----------------------------------------------------------
 
 
+def format_of(name: str) -> str | None:
+    """The format a file name's extension says (`a.CSV`, `orders_*.ndjson`), or None."""
+    return _EXTENSIONS.get(PurePosixPath(name.replace("\\", "/")).suffix.lower())
+
+
 @dataclass(frozen=True, kw_only=True)
 class FileSource(Params):
     """Where a file is read from and how it is parsed. `check()` validates the combination."""
@@ -328,10 +336,11 @@ class FileSource(Params):
             )
         return found
 
-    def options(self) -> Config | None:
-        """The option block for this file's format (defaults if none was given), or None for
-        a format without options."""
-        block = _BLOCK_OF.get(self.source_format())
+    def options(self, fmt: str | None = None) -> Config | None:
+        """The option block for format `fmt` (default: this file's format), defaults if none
+        was given; None for a format without options. A pattern's format can come from the
+        files it matches, so the reader passes it."""
+        block = _BLOCK_OF.get(fmt or self.source_format())
         return None if block is None else self._block(block)
 
     def check(self) -> None:
@@ -394,9 +403,7 @@ class FileSource(Params):
         if self.format is not None:
             return self.format
         named = self.name if self.name is not None else self.outside
-        if not named:
-            return None
-        return _EXTENSIONS.get(PurePosixPath(named.replace("\\", "/")).suffix.lower())
+        return format_of(named) if named else None
 
     def _block_given(self, block: str) -> bool:
         value = getattr(self, block)
@@ -653,10 +660,20 @@ def plan_download_targets(
     return to_dir
 
 
+def staged_name(path: str) -> str:
+    """The name an outside file has in the call's temp scope: its own name once the path is
+    made absolute (`data/in.csv/.` is `in.csv`), as `storage.copy_in` names it. The runtime
+    reads `context.tenant.temp / staged_name(path)`."""
+    return Path(os.path.abspath(Path(path).expanduser())).name
+
+
 def plan_stage(planner: Planner, path: str) -> str:
     """Copy an outside file into the call's temp scope, as the executor's module (which made
-    that scope). Returns its path inside the scope. Explain and dry run copy nothing."""
-    inside = Path(path).name
+    that scope). Returns its path inside the scope. A path in debox's own folders or a folder
+    is refused first, on explain and dry run too (where the path is, not whether it exists);
+    explain and dry run copy nothing."""
+    _check_outside(planner.context.tenant, path)
+    inside = staged_name(path)
     if planner.dry_run:
         return inside
     if not planner.temp_scope:
@@ -683,6 +700,40 @@ def plan_stage(planner: Planner, path: str) -> str:
         .report
     )
     return str(report["path"])
+
+
+def _check_outside(tenant: TenantContext, path: str) -> None:
+    """Refuse what `outside=` may not name: another tenant's folder, this tenant's scopes
+    (they are read by scope and name, at their level) or state, DEBOX_HOME, and a folder."""
+    full = Path(os.path.abspath(Path(path).expanduser()))
+    place = locate(tenant.root.parent.parent, tenant.name, full)
+    if place.area == "tenant":
+        raise DeboxError(
+            ErrorCategory.PERMISSION,
+            "OTHER_TENANT_PATH",
+            f"{path} is in another tenant's folder",
+            f"Open a session for that tenant; this one is {tenant.name!r}.",
+        )
+    if place.area == "files":
+        raise _invalid(
+            f"{path} is in this tenant's scopes",
+            "Name a scope's file by its scope and name (scope=, dir=, name=), so it is read "
+            "at its scope's level; outside= is for files outside debox.",
+        )
+    if place.area != "outside":
+        raise DeboxError(
+            ErrorCategory.PERMISSION,
+            "DEBOX_STATE_PATH",
+            f"{path} is (or holds) debox's own state: catalogs, temp, trash or tenants",
+            "Name a scope's file by its scope and name, or a file outside DEBOX_HOME.",
+        )
+    if full.is_dir():
+        raise _invalid(
+            f"{path} is a folder",
+            "Copy the folder in first: debox storage copy-in SCOPE FOLDER, then read its "
+            "files with a pattern (name='*.csv').",
+            "OUTSIDE_NOT_A_FILE",
+        )
 
 
 # -- the download report -----------------------------------------------------------------
@@ -740,8 +791,10 @@ __all__ = [
     "download_report",
     "fill_dir_template",
     "fill_name_template",
+    "format_of",
     "planned_dir",
     "planned_name",
     "planned_path",
     "safe_name",
+    "staged_name",
 ]

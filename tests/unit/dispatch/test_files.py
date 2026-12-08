@@ -14,7 +14,7 @@ from debox.contracts import Status
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params, describe
-from debox.core.tenant import TenantContext
+from debox.core.tenant import TenantContext, debox_home
 from debox.dispatch import (
     Dispatcher,
     Handler,
@@ -36,10 +36,12 @@ from debox.dispatch.files import (
     download_report,
     fill_dir_template,
     fill_name_template,
+    format_of,
     planned_dir,
     planned_name,
     planned_path,
     safe_name,
+    staged_name,
 )
 from debox.dispatch.planner import Plan, Planner, call_of
 from debox.dispatch.wire import fields_from_json, fields_to_json
@@ -375,8 +377,8 @@ def _reset():
     SEEN.clear()
 
 
-def planner(*specs: ModuleSpec, **kw) -> Planner:
-    t = TenantContext("acme", Path("/nowhere/acme"), "dev", False)
+def planner(*specs: ModuleSpec, root: Path = Path("/nowhere/tenants/acme"), **kw) -> Planner:
+    t = TenantContext("acme", root, "dev", False)
     d = Dispatcher(t, {}, NullRunStore())
     for spec in (STORAGE, FAKE, EXEC, *specs):
         d.register(spec)
@@ -487,6 +489,56 @@ def test_stage_copies_into_temp_scope_as_the_executor():
     assert p.finish().staged == ("in.csv",)
 
 
+def test_staged_name_is_the_name_copy_in_gives():
+    assert staged_name("C:/data/in.csv") == "in.csv"
+    assert staged_name("/data/in.csv") == "in.csv"
+    assert staged_name("data/sub/../in.csv") == "in.csv"
+    assert staged_name("data/in.csv/.") == "in.csv"  # as made absolute, not as typed
+    p = planner(temp_scope="tmp1", explain=True)
+    assert p.stage("data/in.csv/.") == "in.csv"
+
+
+def test_stage_refuses_debox_state_other_tenants_and_folders_even_on_explain(tmp_path):
+    """What copy_in would refuse is refused while planning, before anything is copied, and
+    explain refuses it too (it checks where the path is, never whether it exists)."""
+    home = debox_home()
+    own = home / "tenants" / "acme"
+    for made in (
+        home / "tenants" / "other" / "files" / "a.csv",
+        own / "files" / "raw" / "a.csv",
+        own / "catalogs" / "storage.sqlite",
+    ):
+        made.parent.mkdir(parents=True, exist_ok=True)
+        made.write_bytes(b"x")
+    (tmp_path / "drop").mkdir()
+    cases = [
+        (home / "tenants" / "other" / "files" / "a.csv", "OTHER_TENANT_PATH"),
+        (home / "tenants" / "other" / "files" / "missing.csv", "OTHER_TENANT_PATH"),
+        (own / "files" / "raw" / "a.csv", "INVALID_PARAMS"),
+        (own / "catalogs" / "storage.sqlite", "DEBOX_STATE_PATH"),
+        (home / "notes.csv", "DEBOX_STATE_PATH"),
+        (tmp_path / "drop", "OUTSIDE_NOT_A_FILE"),
+    ]
+    for kw in ({}, {"explain": True}, {"dry_run": True}):
+        for path, code in cases:
+            p = planner(root=own, temp_scope="tmp1", **kw)
+            with pytest.raises(DeboxError) as e:
+                p.stage(str(path))
+            assert e.value.code == code, (path, kw)
+            assert e.value.hint
+    assert SEEN == []  # nothing was copied
+    # a file outside DEBOX_HOME, missing or not, passes on explain
+    assert planner(root=own, temp_scope="tmp1", explain=True).stage(str(tmp_path / "a.csv"))
+
+
+def test_format_of_and_options_for_a_format():
+    assert format_of("orders_*.CSV") == "csv" and format_of("a.ndjson") == "jsonl"
+    assert format_of("orders_*") is None and format_of("a.txt") is None
+    src = FileSource(scope="s", name="orders_*")
+    assert src.options("csv") == CsvOptions() and src.options("parquet") is None
+    assert FileSource(scope="s", name="a.csv").options() == CsvOptions()
+
+
 def test_stage_without_temp_scope_refused_with_hint():
     with pytest.raises(DeboxError) as e:
         planner().stage("/data/in.csv")
@@ -495,7 +547,7 @@ def test_stage_without_temp_scope_refused_with_hint():
 
 
 def test_stage_without_an_executor_refused():
-    t = TenantContext("acme", Path("/nowhere/acme"), "dev", False)
+    t = TenantContext("acme", Path("/nowhere/tenants/acme"), "dev", False)
     d = Dispatcher(t, {}, NullRunStore())
     for spec in (STORAGE, FAKE):
         d.register(spec)
