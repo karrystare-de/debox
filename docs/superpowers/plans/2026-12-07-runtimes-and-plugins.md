@@ -2141,6 +2141,8 @@ op, generated from `OPS`); Test: `plugins/pipeline/tests/test_builder.py`.
   - `test_direct_function_on_arrow`: `pipeline.filter(t, "a > 1")` returns an Arrow table
     with 1 row.
   - `test_handles_allow_fan_in`: a union of two handles.
+  - `test_run_on_draft_refused_with_save_hint`: `p.run()` on a draft that was never saved is
+    refused, and the hint is `p.save()`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/pipeline -q`, then commit
   `Add the pipeline builder and direct functions`.
 
