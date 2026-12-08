@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from debox.contracts import Issue
 from debox.core.ages import parse_age
@@ -25,6 +25,7 @@ from debox.core.locks import try_lock
 from debox.core.paths import locate
 from debox.core.sizes import Progress, human_size
 from debox.core.tenant import TenantContext, case_insensitive
+from debox.dispatch.files import IfExists
 from debox.storage import projects
 from debox.storage.fsutil import remove_tree
 from debox.storage.scopes import (
@@ -433,7 +434,7 @@ def _stage(
         raise _staging_lost(staged)
 
 
-def _check_existing(dest: Path, src: Path, said: str, if_exists: str) -> None:
+def _check_existing(dest: Path, src: Path, said: str, if_exists: IfExists) -> None:
     """Refuse an existing `dest` unless `if_exists` says what to do with it (`overwrite`
     replaces a file and merges a folder, `skip` keeps what is there); a link, or a file where
     a folder goes (or the other way), is always refused."""
@@ -552,7 +553,9 @@ def _delete_original(path: Path) -> None:
     os.unlink(path)
 
 
-def _check_move(row: dict[str, Any], src: Path, source: str, area: str, if_exists: str) -> None:
+def _check_move(
+    row: dict[str, Any], src: Path, source: str, area: str, if_exists: IfExists
+) -> None:
     """A move takes only an outside source (a scope's files leave through the trash), never
     into a temp scope (discarded with its call), and a folder only to a free name."""
     if area != "outside":
@@ -856,8 +859,8 @@ def copy_in(
     caller: str | None,
     max_bytes: int,
     warn_bytes: int,
-    if_exists: str = "fail",
-    mode: str = "copy",
+    if_exists: IfExists = "fail",
+    mode: Literal["copy", "move"] = "copy",
     confirm: bool = False,
     dry_run: bool = False,
 ) -> Copied:
