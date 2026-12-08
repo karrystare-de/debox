@@ -205,6 +205,19 @@ def test_a_secret_windows_cannot_hold_is_refused_before_it_is_kept(win_keyring):
     assert sorted(win_keyring.entries.values()) == ["x" * 1280, "\U0001f511" * 640]
 
 
+def test_a_lone_surrogate_is_counted_not_a_crash(win_keyring):
+    """A secret read with surrogateescape (bytes that aren't UTF-8 on Linux) or a broken
+    paste can hold a lone surrogate: it counts as one code unit, and the encode error, which
+    quotes the character, never escapes."""
+    odd = "pw\udcff"
+    with session(secrets=KeyringStore()) as s:
+        add_profile(s, "odd", "echo", secret=odd)
+        res = s.dispatch("vault.add", name="long", platform="echo", secret=odd + "x" * 1278)
+        failed(res, "SECRET_TOO_LONG")
+        assert "\udcff" not in res.to_json() and "x" * 50 not in res.to_json()
+    assert list(win_keyring.entries.values()) == [odd]
+
+
 def test_other_keyrings_keep_a_long_secret(os_keyring):
     with session(secrets=KeyringStore()) as s:
         add_profile(s, "pem", "echo", secret="k" * 5000)

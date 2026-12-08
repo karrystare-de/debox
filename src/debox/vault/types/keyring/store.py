@@ -110,7 +110,7 @@ def _check_fits(backend: Any, value: str) -> None:
     kept: one entry per profile, never split across several."""
     if type(backend).__name__ != WINDOWS_BACKEND:
         return
-    size = len(value.encode("utf-16-le"))
+    size = len(value.encode("utf-16-le", "surrogatepass"))  # a lone surrogate is one unit
     if size > WINDOWS_MAX_BYTES:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
