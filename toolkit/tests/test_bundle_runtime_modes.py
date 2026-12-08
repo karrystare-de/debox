@@ -118,6 +118,17 @@ def test_package_contains_python_and_wheels_and_offline_toml(oracle_tool, tmp_pa
     assert z.read("oracle/.env") == (oracle_tool.path / ".env").read_bytes()
 
 
+def test_package_stores_wheels_without_compressing_them_again(oracle_tool, tmp_path, fake_runtimes):
+    """A wheel is a zip already: deflating it again cost a third of each bundle's build time and
+    saved about 1% of its size. Everything else is still deflated."""
+    r = build(oracle_tool, mode="package", target="linux", out_dir=tmp_path, runtimes=fake_runtimes)
+    z = zipfile.ZipFile(r.path)
+    kinds = {i.filename: i.compress_type for i in z.infolist() if not i.is_dir()}
+    wheel = "oracle/wheels/oracledb-3.4.0-cp312-cp312-fake.whl"
+    assert kinds.pop(wheel) == zipfile.ZIP_STORED and z.read(wheel) == b"whl"
+    assert set(kinds.values()) == {zipfile.ZIP_DEFLATED}
+
+
 def test_source_pyproject_untouched(oracle_tool, tmp_path, fake_runtimes):
     before = (oracle_tool.path / "pyproject.toml").read_bytes()
     build(oracle_tool, mode="package", target="linux", out_dir=tmp_path, runtimes=fake_runtimes)

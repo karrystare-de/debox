@@ -46,6 +46,8 @@ EXEC_MODE = 0o755
 LINK_MODE = 0o120777
 # uv bookkeeping in a managed-Python folder that must not travel.
 RUNTIME_SKIP = frozenset({".lock", ".temp", ".gitignore"})
+# Files that are zips themselves; the bundle stores them as they are.
+ALREADY_COMPRESSED = (".whl", ".zip")
 PACKAGE_UV_SETTINGS = (
     ("offline", "true"),
     ("no-index", "true"),
@@ -133,7 +135,9 @@ class _ZipWriter:
 
     def add_bytes(self, rel: str, data: bytes, *, executable: bool = False) -> None:
         info = zipfile.ZipInfo(f"{self.root}/{rel}", date_time=(1980, 1, 1, 0, 0, 0))
-        info.compress_type = zipfile.ZIP_DEFLATED
+        # A wheel is a zip already: deflating it again costs time and saves about 1%.
+        stored = rel.endswith(ALREADY_COMPRESSED)
+        info.compress_type = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
         info.create_system = 3  # Unix, so unzip honours the mode bits
         info.external_attr = ((EXEC_MODE if executable else FILE_MODE) | 0o100000) << 16
         self.archive.writestr(info, data)
