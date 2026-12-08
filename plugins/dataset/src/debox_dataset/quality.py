@@ -25,6 +25,7 @@ from debox_dataset import refs
 from debox_dataset.handlers import (
     DatasetHandler,
     asker,
+    contract_rule_failed,
     duckdb_engine,
     failed_rules,
     find_table,
@@ -99,15 +100,20 @@ class Check(DatasetHandler):
 
     def on_handle(self, request: Request) -> Outcome:
         p: CheckParams = request.params
-        found, rules, targets = _setup(asker(self.context), p)
-        version, verdicts = duckdb_engine().check(
-            found,
-            rules,
-            targets,
-            temp=self.context.tenant.temp,
-            now=datetime.now(UTC),
-            sample=self.context.config.sample_rows,
-        )
+        found, rules, targets, contract_of = _setup(asker(self.context), p)
+        try:
+            version, verdicts = duckdb_engine().check(
+                found,
+                rules,
+                targets,
+                temp=self.context.tenant.temp,
+                now=datetime.now(UTC),
+                sample=self.context.config.sample_rows,
+            )
+        except DeboxError as exc:  # rules given are the caller's; the contract's say so
+            if contract_of is None:
+                raise
+            raise contract_rule_failed(exc, contract_of, rules) from None
         level = strictest(found.level, *(t.level for t in targets.values()))
         return _outcome(found.ref.name, version, verdicts, level)
 
@@ -240,12 +246,14 @@ def _differ(s: Mapping[str, Any]) -> Issue:
 
 def _setup(
     ask: refs.Ask, params: CheckParams
-) -> tuple[refs.Located, list[dict[str, Any]], dict[str, refs.Located]]:
+) -> tuple[refs.Located, list[dict[str, Any]], dict[str, refs.Located], str | None]:
     """What a check needs, in the order its refusals come: the table, the rules, then each
-    relationship target. `plan()` and the runtime both call it, so they ask the same things."""
+    relationship target; and the table whose contract the rules are (None: rules given).
+    `plan()` and the runtime both call it, so they ask the same things."""
     found = find_table(ask, refs.parse_table(params.table))
     rules, contract_of = _rules_of(ask, params, found.ref.name)
-    return found, rules, relationship_targets(ask, rules, contract_of=contract_of)
+    targets = relationship_targets(ask, rules, contract_of=contract_of)
+    return found, rules, targets, contract_of
 
 
 def _rules_of(

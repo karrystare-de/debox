@@ -661,6 +661,28 @@ def test_a_rule_that_fails_to_run_writes_nothing_and_releases_the_lock(t):
     assert e.code == "SCHEMA_MISMATCH" and not lock_file(t).exists()
 
 
+def test_a_contract_rule_that_cannot_run_says_it_is_the_tables_contract(t):
+    """A rule of the contract that cannot run on the table (a column it does not have) is
+    the contract's to fix: a write and a check of the contract say so, and keep the
+    engine's close names. Rules given to check directly are the caller's: not wrapped."""
+    bad = {"type": "not_null", "column": "nte", "name": "note_set"}
+    ok(contract(t, rules=[*UNIQUE, bad]))
+    for res in (
+        write(t, "sales.orders", with_ids(5)),
+        t.dispatch("dataset.check", table="sales.orders"),
+    ):
+        e = error(res)
+        assert (e.code, e.category) == ("INVALID_RULES", ErrorCategory.INVALID_INPUT)
+        assert e.message.startswith("rule note_set of sales.orders's contract: Binder Error")
+        assert "debox dataset contract sales.orders --rules-scope SCOPE" in e.hint
+        assert "debox dataset check sales.orders --rules" in e.hint
+        assert "Did you mean note" in e.hint  # the engine's own hint is kept
+    e = error(t.dispatch("dataset.check", table="sales.orders", rules=[bad]))
+    assert e.code == "INVALID_RULES" and e.message.startswith("note_set: Binder Error")
+    assert "contract" not in e.message + e.hint
+    assert shown(t)["version"] == 0
+
+
 def test_two_writers_serialised_by_the_table_lock(t, monkeypatch):
     """A table with a contract takes one write at a time: from the check to the commit, the
     writer holds an OS lock on `<table>/_debox_write.lock`. Another writer waits for it, up to

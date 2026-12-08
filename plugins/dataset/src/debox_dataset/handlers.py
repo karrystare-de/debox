@@ -170,16 +170,19 @@ class Write(DatasetHandler):
             if not p.dry_run:
                 held.enter_context(delta.write_lock(found))
             version = delta.check_schema(found, rows.schema, p.mode, temp)
-            current, verdicts = duckdb_engine().contract(
-                found,
-                rows.source,
-                contract.rules,
-                contract.targets,
-                mode=p.mode,
-                temp=temp,
-                now=datetime.now(UTC),
-                sample=self.context.config.sample_rows,
-            )
+            try:
+                current, verdicts = duckdb_engine().contract(
+                    found,
+                    rows.source,
+                    contract.rules,
+                    contract.targets,
+                    mode=p.mode,
+                    temp=temp,
+                    now=datetime.now(UTC),
+                    sample=self.context.config.sample_rows,
+                )
+            except DeboxError as exc:
+                raise contract_rule_failed(exc, found.ref.name, contract.rules) from None
             if failed_rules(verdicts):
                 return _contract_failed(p, found.ref, current, verdicts, level)
             if p.dry_run:
@@ -342,9 +345,38 @@ def relationship_targets(
         except DeboxError as exc:
             if contract_of is None or exc.category is not ErrorCategory.NOT_FOUND:
                 raise
-            label = rule.get("name") or f"{n}:relationship"
-            raise _stale_target(exc, contract_of, label, to) from None
+            raise _stale_target(exc, contract_of, _label(n, rule), to) from None
     return targets
+
+
+def _label(n: int, rule: Mapping[str, Any]) -> str:
+    """A rule's label, as the engine names it in a verdict or an error: its name, else
+    `<n>:<type>` (n counts from 1)."""
+    return str(rule.get("name") or f"{n}:{rule['type']}")
+
+
+def contract_rule_failed(
+    exc: DeboxError, table: str, rules: Sequence[Mapping[str, Any]]
+) -> DeboxError:
+    """A rule of `table`'s contract that cannot run on it (INVALID_RULES: a column the table
+    does not have, a `sql` rule the engine refuses): the contract is what to fix, so the
+    error says whose rule it is, as `_stale_target` does, and keeps the engine's hint (its
+    close names). The engine puts the rule's label first; any other error is returned as
+    it is."""
+    if exc.code != core_rules.INVALID_RULES:
+        return exc
+    labels = [_label(n, rule) for n, rule in enumerate(rules, 1)]
+    label = max((x for x in labels if exc.message.startswith(f"{x}: ")), key=len, default=None)
+    why = exc.message if label is None else exc.message[len(label) + 2 :]
+    whose = f"{table}'s contract" if label is None else f"rule {label} of {table}'s contract"
+    return DeboxError(
+        exc.category,
+        exc.code,
+        f"{whose}: {why}",
+        f"Fix the rule in the contract: debox dataset contract {table} --rules-scope SCOPE "
+        f"--rules-file FILE (or --rules '[...]'); try rules first with debox dataset check "
+        f"{table} --rules '[...]'. {exc.hint or ''}".rstrip(),
+    )
 
 
 def _stale_target(exc: DeboxError, table: str, label: str, to: str) -> DeboxError:
