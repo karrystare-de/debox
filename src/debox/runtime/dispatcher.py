@@ -240,6 +240,15 @@ def _child_only(cls: type[Handler]) -> DeboxError:
     )
 
 
+def _value_required(cls: type[Handler]) -> DeboxError:
+    return _err(
+        ErrorCategory.INVALID_INPUT,
+        "VALUE_REQUIRED",
+        f"{cls.name} takes its data as the call's value, and none was given",
+        cls.value_required or "Pass the data as `value=` from Python.",
+    )
+
+
 def _no_executor(cls: type[Handler] | None) -> DeboxError:
     what = f"{cls.name} runs" if cls else "this operation runs"
     return _err(
@@ -463,6 +472,8 @@ class Dispatcher:
             if cls.child_only and caller is None:
                 raise _child_only(cls)
             params = parse(cls.params_cls, raw, from_cli=from_cli, caller=caller)
+            if cls.value_required and value is None and caller is None and self._grants is None:
+                raise _value_required(cls)
             if self._grants is not None and not ticket_call:
                 self._granted(cls, caller, operation, params)
         except DeboxError as exc:

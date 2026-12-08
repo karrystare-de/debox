@@ -156,6 +156,10 @@ class Handler(ABC):
     # True: only a child dispatch (or the session itself) runs it; top level gets CHILD_ONLY
     child_only: ClassVar[bool] = False
     takes_value: ClassVar[bool] = False  # facades add `value=None` (in-process data)
+    # set when the value is required: the hint a top-level call without one gets. Main
+    # refuses it before planning (VALUE_REQUIRED): the CLI never has a value to give. A
+    # child call is not refused (its caller hands the value over when it runs).
+    value_required: ClassVar[str | None] = None
     # True: `Session.run` returns the in-process value (an Arrow table, a Cursor), not Rows/Item
     returns_value: ClassVar[bool] = False
     # True: a call leaves a cursor open (a module's fetch_many); its run ends when it closes

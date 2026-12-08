@@ -322,8 +322,8 @@ def test_unknown_names(s, plan_only):
     ok(write(s, "sales.orders", orders()))
     e = error(write(s, "sales.t", [1, 2]))  # the top level sends Arrow only
     assert e.code == "VALUE_NOT_ARROW"
-    e = error(write(s, "sales.t", None))
-    assert e.code == "VALUE_NOT_ARROW" and "value=" in e.hint
+    e = error(write(s, "sales.t", None))  # refused before planning: see below
+    assert e.code == "VALUE_REQUIRED" and "value=" in e.hint
     plan_only()  # every refusal below comes from plan(): no runtime starts for it
     for res in (read(s, "sale.orders"), write(s, "sale.orders", orders())):
         e = error(res)
@@ -922,7 +922,8 @@ def test_restore_refuses_a_trash_id_that_is_not_a_dropped_table(s):
     assert (e.code, e.category) == ("NOT_A_LAKE_TABLE", ErrorCategory.INVALID_INPUT)
     assert f"debox storage restore {plain}" in e.hint
     dropped = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
-    e = error(s.dispatch("dataset.restore", trash_id=dropped[:-1] + "Z"))
+    typo = dropped[:-1] + ("Y" if dropped.endswith("Z") else "Z")
+    e = error(s.dispatch("dataset.restore", trash_id=typo))
     assert e.code == "TRASH_NOT_FOUND" and f"Did you mean `{dropped}`?" in e.hint
     assert "debox storage trash_list" in e.hint
 
@@ -1074,3 +1075,17 @@ def test_non_owner_cannot_write_lake_folder():
         assert not (lake_folder(s) / "orders").exists()
         # its read path is anyone's to ask for: reading a lake is allowed
         assert s.dispatch("storage.path", scope="work/sales", relative="orders").ok
+
+
+def test_a_write_without_rows_is_refused_before_it_is_planned(s, monkeypatch):
+    """The CLI never has rows to give dataset.write: main refuses the call before it plans
+    it (no runtime is picked or installed for it), and says how to write instead."""
+
+    def planned(cls, params, planner):
+        raise AssertionError("the write was planned")
+
+    monkeypatch.setattr(handlers.Write, "plan", classmethod(planned))
+    e = error(write(s, "sales.orders", None))
+    assert (e.code, e.category) == ("VALUE_REQUIRED", ErrorCategory.INVALID_INPUT)
+    assert "s.dataset.write(table='sales.orders', value=table)" in e.hint
+    assert "debox dataset fetch-all sales.raw --to sales.orders" in e.hint

@@ -58,6 +58,17 @@ def test_cli_generated_from_params(dummy, acme, capsys):
     assert "--text" not in out and "--token" in out
 
 
+def test_dataset_write_from_the_cli_is_refused_before_it_is_planned(acme, capsys):
+    """The CLI cannot pass rows: `debox dataset write` stops in main, before a runtime is
+    picked (with no lake, planning would say LAKE_NOT_FOUND), and points to what works."""
+    code, out, err = run(capsys, "dataset", "write", "nolake.orders", "--tenant", "acme")
+    assert code != 0 and out == ""
+    assert "VALUE_REQUIRED" in err and "LAKE_NOT_FOUND" not in err
+    assert "s.dataset.write(" in err and "--to" in err
+    code, out, _ = run(capsys, "runs", "recent", "--tenant", "acme", "--json")
+    assert "dataset.write" not in out  # never run, so never recorded
+
+
 def test_global_flags_after_the_command(dummy, acme, capsys):
     code, out, _ = run(capsys, "echo", "say", "hi", "--color", "red", "--tenant", "acme", "--json")
     assert code == 0 and json.loads(out)["report"]["tenant"] == "acme"

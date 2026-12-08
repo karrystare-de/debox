@@ -69,6 +69,12 @@ class Write(_Dataset):
     params_cls = WriteParams
     safety_tier = "S1"
     takes_value = True
+    value_required = (
+        "Write from Python with the rows as the value: "
+        "s.dataset.write(table='sales.orders', value=table). From the CLI, write a fetch's "
+        "rows: debox dataset fetch-all sales.raw --to sales.orders (every module's "
+        "fetch-all takes --to)."
+    )
     history_keys = ("table", "version", "rows", "mode", "created", "dry_run")
 
     @classmethod
