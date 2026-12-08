@@ -17,6 +17,9 @@ from typing import Any, Protocol, Self
 from debox.core.errors import DeboxError, ErrorCategory
 
 BUSY_TIMEOUT_MS = 5000
+# How hard each commit is flushed to disk (PRAGMA synchronous). FULL survives a power cut. The
+# root conftest.py sets OFF: tests never need that, and the flushes were most of their time.
+SYNCHRONOUS = "FULL"
 
 
 class _HasCatalogPath(Protocol):
@@ -69,6 +72,7 @@ class Catalog:
             con.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
             con.execute("PRAGMA foreign_keys = ON")
             self._enable_wal(con)
+            con.execute(f"PRAGMA synchronous = {SYNCHRONOUS}")
             while self._migrate_one(con):
                 pass
         except sqlite3.DatabaseError as exc:

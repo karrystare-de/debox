@@ -4,11 +4,13 @@ import multiprocessing
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from debox.core import catalog as catalog_module
 from debox.core.catalog import Catalog
 from debox.core.errors import DeboxError
 
@@ -162,3 +164,26 @@ def test_other_operational_error_unavailable(tmp_path: Path, monkeypatch) -> Non
     assert ei.value.code == "CATALOG_UNAVAILABLE"
     assert ei.value.category.value == "RESOURCE"
     assert "c.sqlite" in ei.value.message
+
+
+def test_open_applies_the_synchronous_setting(tmp_path: Path, monkeypatch) -> None:
+    for setting, pragma in (("FULL", 2), ("OFF", 0)):
+        monkeypatch.setattr(catalog_module, "SYNCHRONOUS", setting)
+        with Catalog(tmp_path / f"{setting}.sqlite", MIGRATIONS) as cat:
+            assert cat.one("PRAGMA synchronous")["synchronous"] == pragma
+
+
+def test_outside_the_tests_a_catalog_flushes_every_commit(tmp_path: Path) -> None:
+    """The root conftest.py turns fsync off for the tests; debox itself keeps FULL."""
+    script = (
+        "import sys; from pathlib import Path; from debox.core.catalog import Catalog\n"
+        "with Catalog(Path(sys.argv[1]), ()) as cat:\n"
+        "    print(cat.one('PRAGMA synchronous')['synchronous'])\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path / "c.sqlite")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "2"  # FULL
