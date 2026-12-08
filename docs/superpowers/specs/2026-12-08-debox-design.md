@@ -2637,8 +2637,8 @@ copied. Each rule gives one `Verdict`.
   acceptable)*. A `relationship` rule checks against the other table's current version; one
   whose `to` is the table itself reads the table as the write would leave it.
 - **One write at a time.** A write to a table with a contract holds the table's
-  `_debox_write.lock` (an OS lock, `debox.core.locks`) from before the contract to after the
-  commit, so two writers cannot both pass a `unique` rule with the same rows. The second
+  `_debox_write.lock` (an OS lock, `debox.core.locks`) from the schema check, after its rows
+  are staged, to after the commit, so two writers cannot both pass a `unique` rule with the same rows. The second
   waits up to a minute, then gets `TABLE_BUSY`. A dry run takes no lock.
 - **The rows are read once.** A `RecordBatchReader` value is spooled to Parquet in the call's
   temp folder; the contract's view and the write both read that file as an Arrow dataset
@@ -3026,9 +3026,9 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` is st
 - **Drop and restore** (ruling C4). `drop` marks the entry after the trash (if marking failed,
   the entry would stay live: fail-closed). `restore` unmarks it in a catalog transaction
   around `storage.restore`, so a refused restore (`RESTORE_CONFLICT`) leaves it hidden.
-- **The order of a checked write.** The table's lock (not for a dry run), the rows staged
-  once, the schema check (`SCHEMA_MISMATCH` comes before the contract), the contract, then
-  the write. Every handle (the DuckDB connection, each Parquet reader) is closed and the
+- **The order of a checked write.** The rows staged once (staging reads only the producer,
+  so a slow source holds no lock), the table's lock (not for a dry run), the schema check
+  (`SCHEMA_MISMATCH` comes before the contract), the contract, then the write. Every handle (the DuckDB connection, each Parquet reader) is closed and the
   staged file removed before the call's temp folder goes.
 - **The view by mode.** Append: the current version's Arrow dataset `UNION ALL BY NAME` the
   new rows; overwrite, or a new table: the new rows. Relationship targets are views `__to_N`

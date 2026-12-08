@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 RUN_ID_KEY = "debox.run_id"  # the commit's custom metadata: which debox run wrote it
 # A table with a contract takes one write at a time: the writer holds an OS lock on this file
-# in the table's folder from the contract check to the commit. Delta never reads it (a
+# in the table's folder from the schema check to the commit. Delta never reads it (a
 # reader reads only the files the log names), and vacuum, deltalake's and Spark's, skips
 # every name that starts with `_` as it skips `_delta_log`, so it is never taken for data or
 # removed while held. The writer removes it when it is done.

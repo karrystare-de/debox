@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -570,6 +571,7 @@ class PourParams(Params):
     real_child: bool = field(
         default=False, metadata={"help": "A dry run whose child write is not one (a bug)."}
     )
+    fail: bool = field(default=False, metadata={"help": "Break the stream after a batch."})
 
 
 def _child_dry_run(p: PourParams) -> bool:
@@ -577,6 +579,8 @@ def _child_dry_run(p: PourParams) -> bool:
 
 
 PULLED: list[int] = []  # the batches the producer gave, across the runtime's call
+WATCHED: list[Path] = []  # lock files the producer looks at as it gives each batch
+LOCKED: list[bool] = []  # whether any of them existed then
 
 
 class Pour(Handler):
@@ -596,7 +600,10 @@ class Pour(Handler):
         def batches() -> Iterator[pa.RecordBatch]:
             for start in (10, 13):
                 PULLED.append(start)
+                LOCKED.append(any(path.exists() for path in WATCHED))
                 yield with_ids(start, start + 1, start + 2).to_batches()[0]
+                if request.params.fail:
+                    raise ValueError(f"the source broke at {SENTINEL}")
 
         reader = pa.RecordBatchReader.from_batches(orders(0).schema, batches())
         p = request.params
@@ -627,6 +634,45 @@ def test_reader_value_is_staged_once_and_written():
         again = s.dispatch("pourer.pour", table="sales.orders")  # duplicates now
         assert error(again).code == "CONTRACT_FAILED"
         assert ok(s.dispatch("dataset.show", table="sales.orders")).report["version"] == 1
+
+
+def test_a_reader_is_staged_before_the_table_lock_is_taken():
+    """Staging reads only the producer, so it comes first: a slow source does not hold the
+    table's lock while it is read. The lock covers the schema check, the contract and the
+    write."""
+    with inline_session(modules=(debox_dataset.MODULE, POURER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.orders", orders(2)))
+        ok(contract(s, rules=UNIQUE))
+        WATCHED[:] = [lock_file(s)]
+        LOCKED.clear()
+        try:
+            res = ok(s.dispatch("pourer.pour", table="sales.orders"))
+        finally:
+            WATCHED.clear()
+        assert LOCKED == [False, False] and res.report["version"] == 1
+        assert not lock_file(s).exists()
+
+
+def test_a_producer_failing_while_staged_writes_nothing_and_leaves_nothing():
+    with inline_session(modules=(debox_dataset.MODULE, POURER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.orders", orders(2)))
+        ok(contract(s, rules=UNIQUE))
+        WATCHED[:] = [lock_file(s)]
+        LOCKED.clear()
+        try:
+            e = error(s.dispatch("pourer.pour", table="sales.orders", fail=True))
+        finally:
+            WATCHED.clear()
+        assert (e.code, e.category) == ("VALUE_STREAM_FAILED", ErrorCategory.INVALID_INPUT)
+        assert SENTINEL not in e.message + e.hint and "ValueError" in e.message
+        assert LOCKED == [False] and not lock_file(s).exists()  # never taken
+        assert shown(s)["version"] == 0
+        temp = s.dispatcher._context_for("dataset").tenant.temp  # every call's temp is in it
+        assert not list(temp.rglob("stage-*"))
+        stored = s.dispatch("runs.list", all=True)
+        assert SENTINEL not in stored.to_json()
 
 
 def test_fetch_all_to_refused_by_contract_names_rules(t):

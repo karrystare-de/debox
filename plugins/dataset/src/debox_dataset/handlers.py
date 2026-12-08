@@ -148,8 +148,8 @@ class Write(DatasetHandler):
         artifact: str | None,
         override: dict[str, str] | None,
     ) -> Outcome:
-        """A write to a table with a contract, in this order: the table's write lock (held
-        until the commit; a dry run takes none), the new rows staged once, the schema check,
+        """A write to a table with a contract, in this order: the new rows staged once, the
+        table's write lock (held until the commit; a dry run takes none), the schema check,
         the contract over the table as the write would leave it, then the write."""
         p: WriteParams = request.params
         delta = _delta()
@@ -162,9 +162,10 @@ class Write(DatasetHandler):
             *(target.level for target in contract.targets.values()),
         )
         with contextlib.ExitStack() as held:
+            # staging reads only the producer, so a slow source holds no lock while it runs
+            rows = held.enter_context(delta.staged(data, temp, batch_rows))
             if not p.dry_run:
                 held.enter_context(delta.write_lock(found))
-            rows = held.enter_context(delta.staged(data, temp, batch_rows))
             version = delta.check_schema(found, rows.schema, p.mode, temp)
             current, verdicts = duckdb_engine().contract(
                 found,
