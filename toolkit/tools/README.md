@@ -119,7 +119,7 @@ learn one tool and know them all.
 From `toolkit/`:
 
 ```sh
-uv run pytest -m "not integration"                  # all toolkit tests
+uv run pytest -m "not integration" -n logical --dist worksteal   # all toolkit tests, in parallel
 uv run pytest tests/test_<tool>.py                  # just yours
 uv run python template/sync_common.py --check       # common block up to date
 uv run python template/gen_readmes.py --check       # READMEs up to date

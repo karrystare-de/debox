@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from loopback import localhost_http_server
 from tool_harness import load_util, run_util
 
 lc = load_util("linkcheck")
@@ -66,7 +67,7 @@ def _isolated(monkeypatch, tmp_path):
 
 @pytest.fixture
 def site():
-    other = ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    other = localhost_http_server(Site)  # reached as localhost, so its links are external
     other.external = ""
     server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     server.external = f"http://localhost:{other.server_port}"
