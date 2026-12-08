@@ -85,6 +85,10 @@ def _check_file(f: Path, rel: Path, mod: str, *, plugin: bool, shown: str = "") 
                 tp = ["debox", x] if whole else parts
                 if mod in ROOTS and not plugin:
                     out += _root_violations(where, tp, [x] if whole else names)
+                elif mod == "core" and not plugin and tp[1] != "core":
+                    out.append(
+                        f"{shown}: imports {'.'.join(tp)} (fix: core imports only debox.core.*)"
+                    )
                 elif tp[1] != mod and tp[1] not in CORE:
                     out.append(f"{where} (fix: reach other modules with context.dispatch(...))")
         elif parts[0].startswith(PLUGIN_PREFIX):

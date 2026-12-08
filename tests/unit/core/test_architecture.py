@@ -215,3 +215,25 @@ def test_architecture_flags_main_module_importing_plugin(tmp_path):
     _write(tmp_path, "main/storage/s.py", "import debox_a\n")
     (v,) = _check_plugins(tmp_path)
     assert "storage/s.py" in v and "debox_a" in v
+
+
+def test_architecture_core_imports_only_core(tmp_path):
+    _write(tmp_path, "core/x.py", "import debox.core.ids\nfrom debox.core import errors\n")
+    _write(tmp_path, "core/y.py", "from debox.contracts import Thing\n")
+    _write(tmp_path, "core/z.py", "import debox.dispatch\nfrom debox import contracts\n")
+    _write(tmp_path, "core/types/w.py", "from debox.a.b import c\n")
+    vs = arch.check(tmp_path)
+    assert any("core/y.py" in v and "debox.contracts" in v for v in vs)
+    assert any("core/z.py" in v and "debox.dispatch" in v for v in vs)
+    assert any("core/z.py" in v and "contracts" in v for v in vs)
+    assert any("core/types/w.py" in v and "debox.a.b" in v for v in vs)
+    assert not any("core/x.py" in v for v in vs)
+
+
+def test_architecture_contracts_may_import_core(tmp_path):
+    _write(tmp_path, "contracts/x.py", "from debox.core.errors import DeboxError\n")
+    assert arch.check(tmp_path) == []
+
+
+def test_architecture_real_tree_is_clean():
+    assert arch.check(ROOT / "src" / "debox", ROOT / "plugins") == []
