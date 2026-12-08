@@ -99,8 +99,20 @@ def _list_form(annotation: Any, field: str) -> str | None:
             and issubclass(origin, Sequence | Set)
         ):
             args = typing.get_args(candidate)
-            example = {int: "[1]", float: "[1.0]"}.get(args[0] if args else str, '["id"]')
+            if (example := _list_example(args[0] if args else str)) is None:
+                return f"Set `{field}` to a list of values."
             return f"Set `{field}` to a list, e.g. `{field}={example}`."
+    return None
+
+
+def _list_example(element: Any) -> str | None:
+    """A list literal for a list of `element`s; None where no example would be right."""
+    scalar = {str: '["id"]', int: "[1]", float: "[1.0]"}.get(element)
+    if scalar is not None:
+        return scalar
+    origin = typing.get_origin(element) or element
+    if isinstance(origin, type) and issubclass(origin, Mapping):
+        return '[{"key": "value"}]'
     return None
 
 

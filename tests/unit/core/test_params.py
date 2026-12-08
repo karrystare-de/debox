@@ -290,3 +290,18 @@ def test_a_wrong_type_for_a_list_field_shows_the_list_form():
     with pytest.raises(DeboxError) as e:
         parse(Q, {"keys": ["id"], "ids": "7"})
     assert "Set `ids` to a list, e.g. `ids=[1]`" in e.value.hint
+
+
+def test_a_list_field_of_mappings_or_other_things_does_not_show_a_string_example():
+    @dataclass(frozen=True, kw_only=True)
+    class Q(Params):
+        rules: list[dict[str, typing.Any]]
+        tags: list[typing.Any] = ()
+
+    with pytest.raises(DeboxError) as e:
+        parse(Q, {"rules": "id"})
+    assert 'Set `rules` to a list, e.g. `rules=[{"key": "value"}]`' in e.value.hint
+    assert '["id"]' not in e.value.hint
+    with pytest.raises(DeboxError) as e:
+        parse(Q, {"rules": [{"a": 1}], "tags": "x"})
+    assert e.value.hint.startswith("Set `tags` to a list of values.")

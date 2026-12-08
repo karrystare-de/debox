@@ -112,6 +112,21 @@ def test_predicate_operators(op, sql):
     assert predicate_to_sql(f"AMT {op} 0", COLUMNS) == f'("AMT" {sql} 0)'
 
 
+@pytest.mark.parametrize(
+    ("expr", "sql"),
+    [
+        ("CODE == None", '("CODE" IS NULL)'),
+        ("CODE != None", '("CODE" IS NOT NULL)'),
+        ("None == CODE", '("CODE" IS NULL)'),
+        ("upper(CODE) != None", '(upper("CODE") IS NOT NULL)'),
+        ("not CODE == None", '(NOT ("CODE" IS NULL))'),
+    ],
+)
+def test_predicate_compares_with_none_as_is_null(expr, sql):
+    # `= NULL` is never true, so `!= None` would otherwise flag every row
+    assert predicate_to_sql(expr, COLUMNS) == sql
+
+
 def test_predicate_nesting():
     got = predicate_to_sql("AMT > 0 and (CODE == 'X' or not CODE == 'Y')", COLUMNS)
     assert got == '(("AMT" > 0) AND (("CODE" = \'X\') OR (NOT ("CODE" = \'Y\'))))'

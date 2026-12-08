@@ -7,7 +7,7 @@ import json
 
 import pyarrow as pa
 import pytest
-from plugins.dataset.tests.dataset_helpers import error, ok, orders, write
+from plugins.dataset.tests.dataset_helpers import error, lake_folder, ok, orders, write
 
 import debox_dataset
 from debox.contracts import Status
@@ -115,8 +115,28 @@ def test_read_rules_missing_file(s, rules_scope):
     close = error(read_rules(s, scope=rules_scope, path="peple.toml"))
     assert "Did you mean `people.toml`?" in close.hint
     assert_no_host_path(close.message, close.hint)
-    folder = error(read_rules(s, scope=rules_scope, path=""))  # a folder is not a file
+    put_rules(s, rules_scope, "sub/inner.toml")
+    folder = error(read_rules(s, scope=rules_scope, path="sub"))  # a folder is not a file
     assert folder.code == "RULES_UNREADABLE"
+
+
+@pytest.mark.parametrize("path", ["", " ", ".", "./"])
+def test_read_rules_refuses_an_empty_path_before_it_looks_beside_it(s, rules_scope, path):
+    put_rules(s, rules_scope, "people.toml")
+    e = error(read_rules(s, scope=rules_scope, path=path))
+    assert (e.code, e.category) == ("INVALID_PARAMS", ErrorCategory.INVALID_INPUT)
+    assert "Did you mean" not in e.hint and "--rules-file" in e.hint
+    assert_no_host_path(e.message, e.hint)
+
+
+def test_check_refuses_an_empty_rules_file_while_planning(t, rules_scope):
+    e = error(check(t, rules_scope=rules_scope, rules_file=""))
+    assert e.code == "INVALID_PARAMS" and "empty" in e.message
+
+
+def test_read_rules_reads_a_file_with_a_byte_order_mark(s, rules_scope):
+    put_rules(s, rules_scope, "bom.toml", b"\xef\xbb\xbf" + RULES_TOML.encode("utf-8"))
+    assert len(read_rules(s, scope=rules_scope, path="bom.toml").report["rules"]) == 2
 
 
 def test_read_rules_not_utf8_is_unreadable(s, rules_scope):
@@ -207,6 +227,15 @@ def test_profile_reports_every_column_json_safe(s):
     assert res.metrics["columns"] == 4
 
 
+def test_profile_maps_a_driver_error_while_reading_the_data(s):
+    ok(write(s, "sales.orders", orders()))
+    for data in (lake_folder(s) / "orders").glob("*.parquet"):
+        data.unlink()  # the log still names the files: reading them fails inside the driver
+    e = error(s.dispatch("dataset.profile", table="sales.orders"))
+    assert e.code != "UNEXPECTED_ERROR" and "bug in debox" not in (e.hint or "")
+    assert not leaks(e.message + (e.hint or ""), host_paths())
+
+
 def test_profile_and_check_read_version_n(s):
     ok(write(s, "sales.orders", orders(2)))
     ok(write(s, "sales.orders", orders(3)))  # version 1: 5 rows
@@ -281,6 +310,22 @@ def test_a_sql_rule_may_end_in_a_line_comment(t):
     bad = check(t, rules=[rule])
     (v,) = verdicts(bad)
     assert bad.status is Status.FAILED and v["violations"] == 2 and len(v["sample"]) == 2
+
+
+def test_expect_compares_with_none_as_null_not_as_equality(t):
+    ok(check(t, rules=[{"type": "expect", "expr": "id != None"}]))  # no id is null
+    bad = check(t, rules=[{"type": "expect", "expr": "note != None"}])
+    (v,) = verdicts(bad)
+    assert bad.status is Status.FAILED and v["violations"] == 1  # only the null note
+    assert v["sample"] == [{"id": 2, "note": None}]
+    ok(check(t, rules=[{"type": "expect", "expr": "note == None or id > 0"}]))
+
+
+def test_a_failed_row_count_message_shows_the_rows_against_the_bound(t):
+    res = check(t, rules=[{"type": "row_count", "min": 5}])
+    (e,) = res.errors
+    assert "1:row_count (3 rows, min 5)" in e.message and "0 violations" not in e.message
+    assert verdicts(res)[0]["violations"] == 1
 
 
 def test_row_count_columns_and_freshness(t):

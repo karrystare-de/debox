@@ -141,13 +141,21 @@ def _register(con: Any, found: Located, name: str) -> int:
 
 def profile(found: Located, *, temp: Path) -> tuple[int, list[dict[str, Any]]]:
     """DuckDB's SUMMARIZE over every row of the table, one dict per column, in JSON-safe
-    values: the table's version and its columns. The connection is closed on every path."""
+    values: the table's version and its columns. The connection is closed on every path. A
+    failure while the data is read (a file gone, a value that cannot be read) comes through
+    `sql_error`: its type only, as DuckDB's message can hold a value."""
+    import pyarrow as pa
+
+    db = duckdb()
     con = sandboxed(temp)
     try:
         version = _register(con, found, DATA)
-        cursor = con.execute(f"SUMMARIZE SELECT * FROM {ident(DATA)}")
-        names = [d[0] for d in cursor.description]
-        columns = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+        try:
+            cursor = con.execute(f"SUMMARIZE SELECT * FROM {ident(DATA)}")
+            names = [d[0] for d in cursor.description]
+            columns = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+        except (db.Error, pa.ArrowException, OSError) as exc:
+            raise sql_error(exc) from None
         return version, core_rules.json_safe(columns)
     finally:
         con.close()

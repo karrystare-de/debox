@@ -139,6 +139,13 @@ def test_old_max_age_in_seconds_still_loads():
     assert query.binds == ("2026-12-08T11:58:30+00:00",)
 
 
+def test_the_age_hint_names_the_digit_cap():
+    with pytest.raises(DeboxError) as e:
+        load_rules([{"type": "freshness", "column": "a", "max_age": "604800s"}])
+    assert e.value.code == "INVALID_RULES" and "at most 5 digits" in e.value.hint
+    assert "7d" in e.value.hint
+
+
 def test_bad_max_age_is_invalid_rules_naming_the_rule():
     with pytest.raises(DeboxError) as exc:
         load_rules([{"type": "freshness", "column": "a", "max_age": "1w", "name": "fresh"}])
@@ -436,9 +443,18 @@ def test_row_count_pass_and_fail():
     (ok,), _ = _run([{"type": "row_count", "min": 1, "max": 3}], FakeConnection(total=3))
     assert ok.passed and ok.sample == []
     (low,), _ = _run([{"type": "row_count", "min": 5}], FakeConnection(total=3))
-    assert not low.passed and low.violations == 0 and low.sample == [{"rows": 3}]
+    assert not low.passed and low.violations == 1 and low.sample == [{"rows": 3}]
     (high,), _ = _run([{"type": "row_count", "max": 2}], FakeConnection(total=3), sample=0)
-    assert not high.passed and high.sample == []
+    assert not high.passed and high.violations == 1 and high.sample == []
+
+
+def test_a_failed_row_count_says_how_far_off_it_is_in_numbers_only():
+    (low,), _ = _run([{"type": "row_count", "min": 5}], FakeConnection(total=3))
+    assert low.detail == "3 rows, min 5" and low.to_dict()["detail"] == "3 rows, min 5"
+    (high,), _ = _run([{"type": "row_count", "min": 1, "max": 2}], FakeConnection(total=3))
+    assert high.detail == "3 rows, max 2"
+    (fine,), _ = _run([{"type": "row_count", "min": 1}], FakeConnection(total=3))
+    assert fine.detail is None and "detail" not in fine.to_dict()
 
 
 def test_columns_missing_and_wrong_family():

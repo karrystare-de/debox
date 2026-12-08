@@ -317,7 +317,7 @@ def _warning(verdict: core_rules.Verdict) -> Issue:
 
 def _named(verdicts: Sequence[core_rules.Verdict]) -> str:
     """The rules' labels and violation counts: never a value from a row."""
-    shown = [f"{v.rule} ({v.violations} violations)" for v in verdicts[:_SHOWN]]
+    shown = [f"{v.rule} ({v.detail or f'{v.violations} violations'})" for v in verdicts[:_SHOWN]]
     more = len(verdicts) - _SHOWN
     return "; ".join(shown) + (f"; and {more} more" if more > 0 else "")
 

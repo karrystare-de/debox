@@ -87,8 +87,14 @@ def predicate_to_sql(expr: str, columns: Collection[str]) -> str:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return f"(NOT {walk(node.operand)})"
         if isinstance(node, ast.Compare):
-            left, right = operand(node.left), operand(node.comparators[0])
-            return f"({left} {_OPS[type(node.ops[0])]} {right})"
+            op, other = node.ops[0], node.comparators[0]
+            if isinstance(op, ast.Eq | ast.NotEq) and (_is_none(node.left) or _is_none(other)):
+                # `= NULL` is never true in SQL: `x != None` would flag every row
+                value = node.left if _is_none(other) else other
+                test = "IS NULL" if isinstance(op, ast.Eq) else "IS NOT NULL"
+                return f"({operand(value)} {test})"
+            left, right = operand(node.left), operand(other)
+            return f"({left} {_OPS[type(op)]} {right})"
         return operand(node)
 
     return walk(parse_predicate(expr))
@@ -194,6 +200,10 @@ def _check_call(node: ast.Call) -> None:
         )
     for arg in node.args:
         _check(arg)
+
+
+def _is_none(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
 
 
 def _is_str(node: ast.AST) -> bool:

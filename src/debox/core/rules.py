@@ -89,7 +89,7 @@ _RULE_HINTS = {
     "expect": "An expect rule is a condition each row must meet, such as amount >= 0.",
 }
 _NOT_FOUND = re.compile(r'column "([^"]+)"', re.IGNORECASE)
-_UNIT_HINT = "Ages look like 7d, 12h, 30m or 90s."
+_UNIT_HINT = "Ages look like 7d, 12h, 30m or 90s (at most 5 digits: write 604800s as 7d)."
 
 
 def family(type_name: Any) -> str:
@@ -409,9 +409,13 @@ class Verdict:
     passed: bool
     violations: int
     sample: list[dict[str, Any]]
+    detail: str | None = None  # numbers only, for a rule a violation count cannot describe
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if data["detail"] is None:  # the shape of every other verdict stays as it was
+            del data["detail"]
+        return data
 
 
 def evaluate(
@@ -431,7 +435,7 @@ def evaluate(
     for n, rule in enumerate(rules, 1):
         label = rule.get("name") or f"{n}:{rule['type']}"
         try:
-            failed, count, rows = _run(con, view, rule, now, sample, columns, views)
+            failed, count, rows, detail = _run(con, view, rule, now, sample, columns, views)
         except DeboxError as exc:
             raise _labelled(exc, label) from None
         except (AttributeError, TypeError):  # the caller's bug, not the rule's: let it show
@@ -447,6 +451,7 @@ def evaluate(
                 passed=not failed,
                 violations=count,
                 sample=rows,
+                detail=detail,
             )
         )
     return verdicts
@@ -475,8 +480,8 @@ def _run(
     sample: int,
     columns: Mapping[str, str],
     views: Mapping[str, str],
-) -> tuple[bool, int, list[dict[str, Any]]]:
-    """(failed, violation count, sample rows) for one rule."""
+) -> tuple[bool, int, list[dict[str, Any]], str | None]:
+    """(failed, violation count, sample rows, detail) for one rule."""
     if rule["type"] == "sql":
         try:
             single_select(con, rule["sql"], code=INVALID_RULES)
@@ -489,22 +494,27 @@ def _run(
     query = compile_rule(rule, now, view=view, columns=columns, views=views)
     if query.kind == "schema":
         problems = _column_problems(rule["expect"], columns)
-        return bool(problems), len(problems), problems[:sample]
+        return bool(problems), len(problems), problems[:sample], None
     if query.kind == "count":
         total = con.execute(query.sql).fetchall()[0][0]
-        bad = (rule.get("min") is not None and total < rule["min"]) or (
-            rule.get("max") is not None and total > rule["max"]
-        )
-        return bad, 0, ([{"rows": total}] if bad and sample > 0 else [])
+        if rule.get("min") is not None and total < rule["min"]:
+            bound = f"min {rule['min']}"
+        elif rule.get("max") is not None and total > rule["max"]:
+            bound = f"max {rule['max']}"
+        else:
+            return False, 0, [], None
+        # the table is one violation; the detail says how far off it is
+        return True, 1, ([{"rows": total}] if sample > 0 else []), f"{total} rows, {bound}"
     # newlines around the SQL: a trailing `-- comment` must not swallow the closing bracket
     inner = f"(\n{query.sql}\n)"
     counted = con.execute(f"SELECT count(*) FROM {inner}", list(query.binds))
     count = counted.fetchall()[0][0]
     if sample <= 0 or not count:
-        return bool(count), count, []
+        return bool(count), count, [], None
     cursor = con.execute(f"SELECT * FROM {inner} LIMIT {int(sample)}", list(query.binds))
     names = [d[0] for d in cursor.description]
-    return True, count, [json_safe(dict(zip(names, r, strict=True))) for r in cursor.fetchall()]
+    rows = [json_safe(dict(zip(names, r, strict=True))) for r in cursor.fetchall()]
+    return True, count, rows, None
 
 
 def _column_problems(expect: Any, columns: Mapping[str, str]) -> list[dict[str, Any]]:

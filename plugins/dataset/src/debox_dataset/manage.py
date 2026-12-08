@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from debox.contracts import Issue
@@ -241,6 +241,14 @@ class ReadRules(_Main):
 
     def on_handle(self, request: Request) -> Outcome:
         p: ReadRulesParams = request.params
+        if not PurePosixPath(p.path.strip().replace("\\", "/")).parts:  # "", "." and the like
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                "the rules file path is empty: it must name a file inside the scope",
+                "Pass the file's path inside the scope, as in: debox dataset check "
+                "sales.orders --rules-scope work --rules-file rules/orders.toml",
+            )
         shown = f"{p.scope}:{p.path}"  # what messages say: never the host path
         # storage refuses `..`, links and a scope that is not there
         path = Path(
@@ -264,7 +272,7 @@ def _rules_text(path: Path, shown: str) -> str:
             raw = handle.read(MAX_RULES_BYTES + 1)
         if len(raw) > MAX_RULES_BYTES:
             raise _too_large(shown)
-        return raw.decode("utf-8")
+        return raw.decode("utf-8-sig")  # a BOM (Windows editors add one) is not TOML
     except DeboxError:
         raise
     except UnicodeDecodeError:
