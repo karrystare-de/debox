@@ -51,9 +51,11 @@ def test_jsonl_widening_drift_and_bad_lines(s):
         ("JSON_TYPE_WIDENED", "a"),
         ("JSON_TYPE_WIDENED", "b"),
     ]
-    put(s, "d.jsonl", '{"a": 1}\n{"a": 2, "late": true}\n')
-    e = error(fetch(s, "d.jsonl", json={"sample_rows": 1}))
+    put(s, "d.jsonl", '{"a": 1}\n{"a": 2, "late": "hunter3"}\n')
+    res = fetch(s, "d.jsonl", json={"sample_rows": 1})
+    e = error(res)
     assert e.code == "SCHEMA_DRIFT" and "`late`" in e.message and "sample_rows" in e.hint
+    never_shown(s, res, "hunter3")
     put(s, "bad.ndjson", '{"a": 1}\n{"a": secret-value}\n')
     res = fetch(s, "bad.ndjson")
     e = error(res)
@@ -67,15 +69,19 @@ def test_types_option_and_duplicate_keys(s):
     assert res.value.to_pylist() == [{"id": "001", "amt": Decimal("6.00")}]
     assert [w.code for w in res.warnings] == ["JSON_DUPLICATE_KEY"]
     # types set the type of a column the records have; a name they lack is a typo
-    put(s, "x.jsonl", '{"id": "1", "other": 1}\n')
-    e = error(fetch(s, "x.jsonl", json={"types": {"idd": "string"}}))
+    put(s, "x.jsonl", '{"id": "hunter2", "other": 1}\n')
+    res = fetch(s, "x.jsonl", json={"types": {"idd": "string"}})
+    e = error(res)
     assert e.code == "COLUMN_NOT_FOUND" and "`id`" in e.hint
+    never_shown(s, res, "hunter2")
 
 
 def test_record_path_errors(s):
-    put(s, "p.json", '{"data": {"rows": []}}')
-    e = error(fetch(s, "p.json", json={"records": "data.items"}))
+    put(s, "p.json", '{"data": {"rows": [], "token": "hunter2"}}')
+    res = fetch(s, "p.json", json={"records": "data.items"})
+    e = error(res)
     assert e.code == "RECORD_PATH_NOT_FOUND" and "`rows`" in e.hint
+    never_shown(s, res, "hunter2")
     res = ok(fetch(s, "p.json", json={"records": "data.rows"}))
     assert res.value.num_rows == 0
 
@@ -169,8 +175,10 @@ def test_decimals_of_29_to_38_digits_read_exactly(s):
     assert res.value.column("n").to_pylist() == [Decimal("12345678901234567890123456789"), 1]
     # a later value wider than the sample's type is drift, never a crash
     put(s, "late.jsonl", '{"n": 1.5}\n{"n": 123456789012345678901234567890123456.5}\n')
-    e = error(fetch(s, "late.jsonl", json={"sample_rows": 1}))
+    res = fetch(s, "late.jsonl", json={"sample_rows": 1})
+    e = error(res)
     assert e.code == "SCHEMA_DRIFT" and "line 2" in e.message
+    never_shown(s, res, "123456789012345678901234567890123456")
 
 
 def test_columns_of_lists_and_objects_are_json_text_without_a_warning(s):
@@ -182,31 +190,41 @@ def test_columns_of_lists_and_objects_are_json_text_without_a_warning(s):
 
 
 def test_a_dotted_key_that_collides_with_a_nested_one_is_refused(s):
-    for text in ('[{"a.b": 1, "a": {"b": 2}}]', '[{"x": 0}, {"a": {"b": 2}, "a.b": 1}]'):
+    for text in (
+        '[{"a.b": "hunter2", "a": {"b": 2}}]',
+        '[{"x": 0}, {"a": {"b": "hunter2"}, "a.b": 1}]',
+    ):
         put(s, "c.json", text)
         res = fetch(s, "c.json")
         e = error(res)
         assert (e.code, e.category) == ("JSON_KEY_COLLISION", ErrorCategory.INVALID_INPUT)
         assert "`a.b`" in e.message and "record" in e.message
         assert "json={'flatten': 'struct'}" in e.hint
+        never_shown(s, res, "hunter2")
     assert ok(fetch(s, "c.json", json={"flatten": "struct"})).value.num_rows == 2
 
 
 def test_the_files_of_a_pattern_share_the_first_file_s_keys(s):
     put(s, "d/a.json", '[{"id": 1, "x": 2}]')
-    put(s, "d/b.json", '[{"id": 2, "y": 3}]')
-    e = error(fetch(s, "d/*.json"))
+    put(s, "d/b.json", '[{"id": 2, "y": "hunter2"}]')
+    res = fetch(s, "d/*.json")
+    e = error(res)
     assert e.code == "SCHEMA_MISMATCH" and "d/b.json" in e.message and "`y`" in e.message
+    never_shown(s, res, "hunter2")
     # a key the sample never saw, in a later file, is a mismatch too, not drift
     put(s, "l/a.jsonl", '{"id": 1}\n{"id": 2}\n')
-    put(s, "l/b.jsonl", '{"id": 3, "late": 1}\n')
-    e = error(fetch(s, "l/*.jsonl", json={"sample_rows": 1}))
+    put(s, "l/b.jsonl", '{"id": 3, "late": "hunter3"}\n')
+    res = fetch(s, "l/*.jsonl", json={"sample_rows": 1})
+    e = error(res)
     assert e.code == "SCHEMA_MISMATCH" and "l/b.jsonl" in e.message and "`late`" in e.message
+    never_shown(s, res, "hunter3")
     # a later file without a key at all
     put(s, "m/a.jsonl", '{"id": 1, "x": 1}\n')
-    put(s, "m/b.jsonl", '{"id": 2}\n{"id": 3}\n')
-    e = error(fetch(s, "m/*.jsonl"))
+    put(s, "m/b.jsonl", '{"id": 2}\n{"id": "hunter4"}\n')
+    res = fetch(s, "m/*.jsonl")
+    e = error(res)
     assert e.code == "SCHEMA_MISMATCH" and "m/b.jsonl has no column `x`" in e.message
+    never_shown(s, res, "hunter4")
     # a key some records leave out is no mismatch; a file of no records has nothing to compare
     put(s, "n/a.jsonl", '{"id": 1}\n{"id": 2, "x": 1}\n')
     put(s, "n/b.jsonl", '{"x": null, "id": 3}\n')

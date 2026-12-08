@@ -126,9 +126,11 @@ def test_file_column_names_each_row_s_file(s):
 
 
 def test_file_column_that_clashes_with_the_data_is_refused(s):
-    put_parquet(s, "orders.parquet", pa.table({"id": [1], "_file": ["x"]}))
-    e = error(fetch(s, "orders.parquet", add_file_column="_file"))
+    put_parquet(s, "orders.parquet", pa.table({"id": [1], "_file": ["hunter2"]}))
+    res = fetch(s, "orders.parquet", add_file_column="_file")
+    e = error(res)
     assert e.code == "FILE_COLUMN_CLASH"
+    never_shown(s, res, "hunter2")
     # picking the other columns leaves no clash
     res = ok(fetch(s, "orders.parquet", columns=("id",), add_file_column="_file"))
     assert res.value.column_names == ["id", "_file"]

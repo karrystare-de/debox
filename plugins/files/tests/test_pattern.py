@@ -63,9 +63,11 @@ def test_pattern_schema_mismatch_names_file(s):
     assert "m_2.csv" in e.message and "`secret`" in e.message
     never_shown(s, res, "hunter2")
     put_parquet(s, "t_1.parquet", pa.table({"id": pa.array([1], pa.int64())}))
-    put_parquet(s, "t_2.parquet", pa.table({"id": pa.array(["x"], pa.string())}))
-    e = error(fetch(s, "t_*.parquet"))
+    put_parquet(s, "t_2.parquet", pa.table({"id": pa.array(["hunter3"], pa.string())}))
+    res = fetch(s, "t_*.parquet")
+    e = error(res)
     assert e.code == "SCHEMA_MISMATCH" and "t_2.parquet" in e.message and "int64" in e.message
+    never_shown(s, res, "hunter3")
 
 
 def test_no_match_suggests_close_names(s):

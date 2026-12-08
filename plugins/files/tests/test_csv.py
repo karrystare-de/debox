@@ -113,24 +113,37 @@ def test_csv_cast_failure_names_column_not_value(s):
 
 
 def test_csv_cast_failure_counts_skipped_rows_and_the_header(s):
-    put(s, "pay.csv", "exported by a tool\n\nid,amount\n1,5\n2,6\n3,x7\n")
-    e = error(fetch(s, "pay.csv", csv={"skip_rows": 2, "types": {"amount": "int64"}}))
-    assert "row 6" in e.message
+    put(s, "pay.csv", "exported by a tool\n\nid,amount\n1,5\n2,6\n3,hunter2\n")
+    res = fetch(s, "pay.csv", csv={"skip_rows": 2, "types": {"amount": "int64"}})
+    assert "row 6" in error(res).message
+    never_shown(s, res, "hunter2")
 
 
 def test_csv_type_that_text_cannot_become_is_refused(s):
-    put(s, "a.csv", "a\n5\n")
-    e = error(fetch(s, "a.csv", csv={"types": {"a": "duration[s]"}}))
+    put(s, "a.csv", "a\n98765\n")
+    res = fetch(s, "a.csv", csv={"types": {"a": "duration[s]"}})
+    e = error(res)
     assert e.code == "CSV_CAST_FAILED"
     assert "`a`" in e.message and "duration[s]" in e.message
     assert "csv={'types': {'a': 'string'}}" in e.hint
+    never_shown(s, res, "98765")
 
 
 def test_csv_types_naming_a_missing_column_suggests_one(s):
-    put(s, "a.csv", "amount,id\n5,1\n")
-    e = error(fetch(s, "a.csv", csv={"types": {"amout": "int64"}}))
+    put(s, "a.csv", "amount,id\n70707,1\n")
+    res = fetch(s, "a.csv", csv={"types": {"amout": "int64"}})
+    e = error(res)
     assert e.code == "COLUMN_NOT_FOUND"
     assert "`amount`" in e.hint
+    never_shown(s, res, "70707")
+
+
+def test_csv_parser_failure_gives_the_error_s_type_only(s):
+    put(s, "huge.csv", "id,v\n1,a\n2," + "hunter2" * 300_000 + "\n")  # a row past a block
+    res = fetch(s, "huge.csv")
+    e = error(res)
+    assert (e.code, e.message) == ("CSV_UNREADABLE", "huge.csv could not be read (ArrowInvalid)")
+    never_shown(s, res, "hunter2")
 
 
 def test_csv_wrong_encoding_is_reported(s):
