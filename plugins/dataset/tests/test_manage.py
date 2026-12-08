@@ -226,3 +226,72 @@ def test_restore_when_the_table_was_made_again(s):
     e = error(s.dispatch("dataset.restore", trash_id=tid))
     assert (e.code, e.category) == ("RESTORE_CONFLICT", ErrorCategory.CONFLICT)
     assert "debox dataset drop sales.orders" in e.hint and "--as" not in e.hint
+
+
+def tags_of(s, artifact: str) -> list[str]:
+    return list(ok(s.dispatch("artifacts.get", id=artifact)).report["tags"])
+
+
+def test_restore_brings_back_the_artifact_its_own_drop_archived(s):
+    """Drop T1 (artifact A), write the name again (B), drop T2: restoring T1 reactivates A,
+    the artifact its drop tagged with the trash id, not B, the newest archived of that name."""
+    ok(write(s, "sales.orders", orders()))
+    first = artifact_ids(s)["sales.orders"]
+    tid1 = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
+    assert f"trash-{tid1}" in tags_of(s, first)
+    ok(write(s, "sales.orders", orders(3)))
+    second = artifact_ids(s)["sales.orders"]
+    assert second != first
+    tid2 = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
+
+    back = ok(s.dispatch("dataset.restore", trash_id=tid1))
+    assert (back.report["artifact_id"], back.report["artifact"]) == (first, "reactivated")
+    assert artifact_ids(s) == {"sales.orders": first}
+    assert artifact_ids(s, "archived") == {"sales.orders": second}
+    assert f"trash-{tid1}" not in tags_of(s, first)  # the link is used up
+    assert f"trash-{tid2}" in tags_of(s, second)
+    assert ok(read(s, "sales.orders")).value.num_rows == 2  # T1's rows, with T1's artifact
+
+    ok(s.dispatch("dataset.drop", table="sales.orders"))
+    again = ok(s.dispatch("dataset.restore", trash_id=tid2))
+    assert (again.report["artifact_id"], again.report["artifact"]) == (second, "reactivated")
+    assert ok(read(s, "sales.orders")).value.num_rows == 3
+
+
+def busy_catalog(self, cat, p, r):
+    from debox.core.errors import DeboxError
+
+    raise DeboxError(ErrorCategory.RESOURCE, "CATALOG_BUSY", "the catalog is busy", "Retry.")
+
+
+def test_a_drop_that_cannot_tag_the_artifact_leaves_it_active_and_says_what_is_left(s, monkeypatch):
+    from debox.artifacts import handlers as artifact_handlers
+
+    ok(write(s, "sales.orders", orders()))
+    artifact = artifact_ids(s)["sales.orders"]
+    with monkeypatch.context() as m:
+        m.setattr(artifact_handlers.Tag, "run", busy_catalog)
+        dropped = ok(s.dispatch("dataset.drop", table="sales.orders"))
+    tid = dropped.report["trash_id"]
+    (w,) = dropped.warnings
+    assert w.code == "ARTIFACT_MISSING" and "CATALOG_BUSY" in w.message
+    assert f"debox artifacts tag {artifact} trash-{tid}" in w.hint
+    assert f"debox artifacts set_status {artifact} archived" in w.hint
+    assert artifact_ids(s) == {"sales.orders": artifact}  # never archived: no tag to find it
+    back = ok(s.dispatch("dataset.restore", trash_id=tid))
+    assert (back.report["artifact_id"], back.report["artifact"]) == (artifact, "active")
+
+
+def test_a_restore_that_cannot_untag_the_artifact_warns_and_keeps_it(s, monkeypatch):
+    from debox.artifacts import handlers as artifact_handlers
+
+    ok(write(s, "sales.orders", orders()))
+    artifact = artifact_ids(s)["sales.orders"]
+    tid = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
+    monkeypatch.setattr(artifact_handlers.Untag, "run", busy_catalog)
+    back = ok(s.dispatch("dataset.restore", trash_id=tid))
+    assert (back.report["artifact_id"], back.report["artifact"]) == (artifact, "reactivated")
+    (w,) = back.warnings
+    assert w.code == "ARTIFACT_TAG_LEFT" and "CATALOG_BUSY" in w.message
+    assert f"debox artifacts untag {artifact} trash-{tid}" in w.hint
+    assert artifact_ids(s) == {"sales.orders": artifact}

@@ -2,7 +2,8 @@
 restore it. They move folders and change artifacts, and never open a table, so they need no
 driver and no runtime. Storage does the moving: a lake's tables go to the trash and back
 only as the dataset module's (`storage.trash(lake_table=True)`, `storage.restore`); the
-`lake_table` artifact is archived with its table and made active again with it."""
+`lake_table` artifact is archived with its table, tagged with the trash id
+(`trash-<trash_id>`), and that tag finds it again when the table is restored."""
 
 from __future__ import annotations
 
@@ -98,25 +99,35 @@ class Drop(_Main):
             return Outcome(report=report)
         tid = trashed["trash_id"]
         report.update(trash_id=tid, restore=f"debox dataset restore {tid}")
-        warnings = () if artifact is None else self._archive(ref, artifact)
+        warnings = () if artifact is None else self._archive(ref, artifact, tid)
         return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
 
-    def _archive(self, ref: refs.TableRef, artifact: str) -> tuple[Issue, ...]:
-        """Archive the dropped table's artifact; ARTIFACT_MISSING if that fails (the table is
-        in the trash already, which is the drop)."""
-        res = self.context.dispatch(
-            "artifacts.set_status", check=False, id=artifact, status="archived"
-        )
-        if res.ok:
-            return ()
-        return (
-            Issue(
-                "ARTIFACT_MISSING",
-                f"{ref.name} is in the trash, but its artifact was not archived "
-                f"({res.errors[0].code})",
-                f"Archive it: debox artifacts set_status {artifact} archived",
+    def _archive(self, ref: refs.TableRef, artifact: str, tid: str) -> tuple[Issue, ...]:
+        """Tag the dropped table's artifact with its trash id, so restore finds this one and
+        not a later table's of the same name, then archive it. ARTIFACT_MISSING if either
+        fails (the table is in the trash already, which is the drop), naming what is left."""
+        tag = trash_tag(tid)
+        steps = (
+            ("artifacts.tag", {"tags": [tag]}, f"debox artifacts tag {artifact} {tag}"),
+            (
+                "artifacts.set_status",
+                {"status": "archived"},
+                f"debox artifacts set_status {artifact} archived",
             ),
         )
+        for done, (operation, params, _) in enumerate(steps):
+            res = self.context.dispatch(operation, check=False, id=artifact, **params)
+            if not res.ok:
+                left = "; ".join(fix for _, _, fix in steps[done:])
+                return (
+                    Issue(
+                        "ARTIFACT_MISSING",
+                        f"{ref.name} is in the trash, but its artifact was not archived "
+                        f"({res.errors[0].code})",
+                        f"Archive it: {left}",
+                    ),
+                )
+        return ()
 
 
 class Restore(_Main):
@@ -147,7 +158,7 @@ class Restore(_Main):
             raise _refused(res.errors[0], p.trash_id, table)
         back = res.report
         ref = refs.TableRef(aliases[back["scope"]], str(back["path"]))
-        artifact, how, warnings = self._artifact(ask, ref)
+        artifact, how, warnings = self._artifact(ask, ref, p.trash_id)
         report: dict[str, Any] = {
             "trash_id": p.trash_id,
             "table": ref.name,
@@ -160,38 +171,66 @@ class Restore(_Main):
         return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
 
     def _artifact(
-        self, ask: refs.Ask, ref: refs.TableRef
+        self, ask: refs.Ask, ref: refs.TableRef, tid: str
     ) -> tuple[str | None, str, tuple[Issue, ...]]:
-        """The restored table's artifact, how it came back (active already, reactivated or
-        registered), and ARTIFACT_MISSING if that failed (the table is back either way)."""
+        """The restored table's artifact, how it came back, and ARTIFACT_MISSING if that
+        failed (the table is back either way). The one its drop tagged with this trash id
+        comes back (`reactivated`; `active` if it was never archived) and loses the tag.
+        Without one (the drop's archive failed, or the table had none): an active artifact
+        of the name (`active`), else a new one (`registered`)."""
+        tag = trash_tag(tid)
+        found = ask("artifacts.find", type=refs.ARTIFACT_TYPE, tags=[tag], status="all", limit=1)
+        tagged = found["artifacts"]
+        if tagged:
+            return self._reactivate(ref, str(tagged[0]["id"]), tagged[0]["status"], tag)
         active = refs.artifact_id(ask, ref)
         if active is not None:
             return active, "active", ()
-        archived = ask(
-            "artifacts.find", type=refs.ARTIFACT_TYPE, name=ref.name, exact=True, status="archived"
-        )["artifacts"]
-        if archived:  # the newest change first: the one its drop archived
-            artifact = str(archived[0]["id"])
+        res = self.context.dispatch(
+            "artifacts.register", check=False, type=refs.ARTIFACT_TYPE, name=ref.name
+        )
+        if res.ok:
+            return str(res.report["id"]), "registered", ()
+        fix = "The table's next write registers it (dataset.write, or fetch_all with to=)."
+        return None, "missing", (_missing(ref, "registered", res.errors[0].code, fix),)
+
+    def _reactivate(
+        self, ref: refs.TableRef, artifact: str, status: str, tag: str
+    ) -> tuple[str | None, str, tuple[Issue, ...]]:
+        """Make the tagged artifact active again, then take its tag off."""
+        how = "active"
+        if status != "active":
             res = self.context.dispatch(
                 "artifacts.set_status", check=False, id=artifact, status="active"
             )
-            fix = f"Make it active: debox artifacts set_status {artifact} active"
+            if not res.ok:
+                fix = (
+                    f"Make it active: debox artifacts set_status {artifact} active; then "
+                    f"debox artifacts untag {artifact} {tag}"
+                )
+                return None, "missing", (_missing(ref, "reactivated", res.errors[0].code, fix),)
             how = "reactivated"
-        else:
-            res = self.context.dispatch(
-                "artifacts.register", check=False, type=refs.ARTIFACT_TYPE, name=ref.name
-            )
-            artifact = str(res.report["id"]) if res.ok else None
-            fix = "The table's next write registers it (dataset.write, or fetch_all with to=)."
-            how = "registered"
+        res = self.context.dispatch("artifacts.untag", check=False, id=artifact, tags=[tag])
         if res.ok:
             return artifact, how, ()
-        problem = Issue(
-            "ARTIFACT_MISSING",
-            f"{ref.name} is back, but its artifact was not {how} ({res.errors[0].code})",
-            fix,
+        left = Issue(
+            "ARTIFACT_TAG_LEFT",
+            f"{ref.name}'s artifact is back, but keeps the tag {tag} ({res.errors[0].code})",
+            f"Remove it: debox artifacts untag {artifact} {tag}",
         )
-        return None, "missing", (problem,)
+        return artifact, how, (left,)
+
+
+def trash_tag(tid: str) -> str:
+    """The tag that ties a dropped table's archived artifact to its trash item: one word,
+    well within the 50 characters a tag may have."""
+    return f"trash-{tid}"
+
+
+def _missing(ref: refs.TableRef, how: str, code: str, fix: str) -> Issue:
+    return Issue(
+        "ARTIFACT_MISSING", f"{ref.name} is back, but its artifact was not {how} ({code})", fix
+    )
 
 
 def _ids(artifact: str | None) -> tuple[str, ...]:

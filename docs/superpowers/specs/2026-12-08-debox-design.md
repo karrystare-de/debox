@@ -2519,12 +2519,14 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
   rule schema is plain Python. `annotate` and `contract` refuse a missing table with
   `TABLE_NOT_FOUND`.
 - `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for.
-- `drop(table, dry_run=False)`: `storage.trash(lake_table=True)` as owner, then archives the
-  `lake_table` artifact (Task 18b: not `artifacts.remove`, so `restore` brings it back), and
+- `drop(table, dry_run=False)`: `storage.trash(lake_table=True)` as owner, then tags the
+  `lake_table` artifact `trash-<trash_id>` and archives it (Task 18b: not `artifacts.remove`,
+  so `restore` brings that one back), and
   the catalog rows (its note and contract, Task 21). Delta handles live in short-lived
   workers, so `RESOURCE_BUSY` on Windows becomes rare. It stays mapped.
 - `restore(trash_id, allow_classification=None)`: `storage.restore` as owner, then the
-  archived `lake_table` artifact is made active again, or registered anew if it is gone.
+  `lake_table` artifact tagged with that trash id is made active again and untagged, or one is
+  registered anew if there is none.
 - `doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN` for a note or contract
   whose table is gone. It child-dispatches the hidden runtime operation
   `dataset.inspect_tables(lake)` for the Delta checks. It is the lake-health check: "check"
@@ -2700,10 +2702,13 @@ explain in `inline_session`.
   (`LAKE_NOT_FOUND` with the closest one). A lake that is gone lists nothing.
 - **`dataset.drop(table, dry_run=False)`** (main, S1): finds the table as a read does
   (`TABLE_NOT_FOUND`, `LAKE_NOT_FOUND`; `@N` is `TABLE_VERSION_INVALID`), then
-  `storage.trash(scope, path=table, lake_table=True)` as the owner, then
-  `artifacts.set_status(archived)`. The folder moves first: a busy table (`RESOURCE_BUSY`,
-  Windows error 32) leaves the artifact as it was, and a failed archive after a good move is an
-  `ARTIFACT_MISSING` warning with the `artifacts set_status` fix. The report is `table`,
+  `storage.trash(scope, path=table, lake_table=True)` as the owner, then `artifacts.tag`
+  with `trash-<trash_id>` (one word, 32 characters: within the 50 a tag may have) and
+  `artifacts.set_status(archived)`. The tag ties the artifact to that drop: a later table of
+  the same name, dropped too, has its own. The folder moves first: a busy table
+  (`RESOURCE_BUSY`, Windows error 32) leaves the artifact as it was, and a failed tag or
+  archive after a good move is an `ARTIFACT_MISSING` warning whose hint names the
+  `artifacts tag` and `set_status` commands still to run. The report is `table`,
   `scope`, `bytes`, `artifact_id`, `dry_run`, and, for a real drop, `trash_id` and `restore`
   (`debox dataset restore <trash_id>`). `dry_run=True` reports what would go and changes
   nothing. The archived artifact is the run's artifact.
@@ -2712,9 +2717,13 @@ explain in `inline_session`.
   closest dropped table's id, or `NOT_A_LAKE_TABLE` with the `storage restore` hint. Then
   `storage.restore` as the owner; its `LAKE_NOT_FOUND` and `RESTORE_CONFLICT` get hints a
   dataset user can follow (restore the lake first; drop the new table of that name first),
-  since a lake table takes no `--as` or `--to`. The artifact: active already, else the newest
-  archived one of exactly that name made active (`reactivated`), else `artifacts.register`
-  (`registered`); a failure is `ARTIFACT_MISSING` (`artifact: missing`). The report is
+  since a lake table takes no `--as` or `--to`. The artifact: the one tagged
+  `trash-<trash_id>` (`artifacts.find(type=lake_table, tags=[...], status=all)`), made active
+  (`reactivated`) and untagged (a failed untag is `ARTIFACT_TAG_LEFT`); without one (the
+  drop's tag failed, or the table had no artifact), an active one of that exact name
+  (`active`), else `artifacts.register` (`registered`); a failure is `ARTIFACT_MISSING`
+  (`artifact: missing`). Never the newest archived artifact of the name: after drop, write
+  again and drop, that one is the later table's. The report is
   `trash_id`, `table`, `scope`, `artifact_id`, `artifact`, plus `classification_override`.
 - **The archived artifact outlives an emptied trash.** `storage.gc` removes storage's own
   artifacts only, and `artifacts.remove` is the owner's: a dropped table's archived
