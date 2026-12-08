@@ -674,7 +674,8 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
 - The dataset module writes inside the lake itself, after `storage.path` resolves the folder for
   it as owner.
 - Storage writes `lake.toml` (alias, classification, purpose) into the lake folder, so the
-  folder makes sense without debox.
+  folder makes sense without debox. `storage.doctor` finds one that is missing or out of step
+  with the scope (`LAKE_TOML_DRIFT`, Task 21b).
 
 ### Owner writes, classification and cross-catalog steps *(calls, from the builder check)*
 
@@ -2551,10 +2552,12 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
   `lake_table` artifact tagged with that trash id is made active again and untagged, or one is
   registered anew if there is none. The catalog entry marked with that trash id is unmarked,
   in one transaction with `storage.restore`, so a refused restore keeps it hidden.
-- `doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN` for a note or contract
-  whose table is gone (its lake's scope id or its folder), or whose trash entry is gone. It child-dispatches the hidden runtime operation
-  `dataset.inspect_tables(lake)` for the Delta checks. It is the lake-health check: "check"
-  means quality rules everywhere.
+- `doctor(lake=None, deep=False, repair=False)`: a lake folder's entries, catalog and artifact
+  drift, and `CONTRACT_ORPHAN` for a note or contract whose table is gone (its lake's scope id
+  or its folder), all in main with no driver. Only `deep=True` child-dispatches the hidden
+  runtime operation `dataset.inspect_tables(lake)`, which opens each table. It is the
+  lake-health check: "check" means quality rules everywhere. See "Settled when it was built
+  (Task 21b)".
 
 ### In a runtime
 
@@ -2568,7 +2571,7 @@ All plan read paths with `ask storage.path(lake, name)` as dataset.
 | `history(table)`, `profile(table)` | | |
 | `check(table, rules=None, rules_scope=None, rules_file=None)` | the rules (inline, or `ask dataset.read_rules`), and each relationship target's read path; `table="alias.table@N"` reads version N | |
 | `reconcile(left, right, keys, group_by=(), measures=(), exclude=(), float_tolerance=1e-9)` | both tables' read paths | |
-| `inspect_tables(lake)` | hidden; read paths | |
+| `inspect_tables(lake)` | hidden, for `doctor(deep=True)`; the lake's read path | |
 
 - **`write`** takes a Table or batches, with `mode` `append`, `overwrite` or `merge` (a Delta
   upsert by `keys`).
@@ -2652,8 +2655,9 @@ copied. Each rule gives one `Verdict`.
   `TABLE_LOCK_FAILED` (`RESOURCE`), `DROPPED_ENTRY_REPLACED` and `ENTRY_NOT_MARKED`
   (warnings), and `DRY_RUN_CHILD_WRITES` (`INVALID_INPUT`) for a child write that is not a
   dry run under a call that is one.
-- `dataset.doctor` reports `CONTRACT_ORPHAN` for an entry whose table is gone, and removes an
-  entry `drop` marked whose trash entry is gone (as it does the archived artifact).
+- `dataset.doctor` reports `CONTRACT_ORPHAN` for an entry whose table is gone, and
+  `ENTRY_TRASH_GONE` for an entry `drop` marked whose trash entry is gone (as it does the
+  archived artifact); `repair=True` removes them (Task 21b).
 
 ### SQL
 
@@ -2731,7 +2735,8 @@ docs.
     (`storage mark --alias`) orphans its tables' artifacts, which are named `alias.table`:
     `dataset.tables` then shows the tables `registered: false`, the next write to one says
     `created: true` although the table already had versions, and the old names stay active
-    (and offered by completion) until `dataset.doctor` (Task 21) renames or archives them. Its
+    (and offered by completion) until `dataset.doctor --repair` (Task 21b) renames or archives
+    them. Its
     metrics are `rows` and `batches`. `version` is the one this write committed, also past
     another writer's commit: deltalake moves the `DeltaTable` it writes through to its own
     commit. A table's first write has none to pass and reads the version again.
@@ -2800,8 +2805,8 @@ explain in `inline_session`.
   `trash_id`, `table`, `scope`, `artifact_id`, `artifact`, plus `classification_override`.
 - **The archived artifact outlives an emptied trash.** `storage.gc` removes storage's own
   artifacts only, and `artifacts.remove` is the owner's: a dropped table's archived
-  `lake_table` artifact stays until `dataset.doctor` (Task 21) removes the ones whose trash
-  entry is gone.
+  `lake_table` artifact stays until `dataset.doctor --repair` (Task 21b) removes the ones
+  whose trash entry is gone.
 - **`fetch_all(to=)` writes.** The plan refuses `max_rows` with `to` (`INVALID_PARAMS`: `to`
   writes every row; the module's `max_rows` caps returned tables only), plans the source, then
   `fetch_targets`. In the runtime the source becomes a `pyarrow.RecordBatchReader` (its first
@@ -3016,8 +3021,8 @@ The expression language and the rule engine in `debox.core`.
 
 ### Settled when it was built (Task 21a)
 
-Notes and contracts, and the contract every write checks. `dataset.doctor` is still to come
-(Task 21).
+Notes and contracts, and the contract every write checks. `dataset.doctor` came next (Task
+21b).
 
 - **Where it lives.** `catalog.py` holds `DatasetCatalog` (one table, `entries(lake_id,
   folder, note, rules_json, updated_at, trash_id)`, primary key `(lake_id, folder)`);
@@ -3062,6 +3067,51 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` is st
   `Write.plan` refuses `planner.call_dry_run and not params.dry_run` with
   `DRY_RUN_CHILD_WRITES` before a runtime starts; a top-level write and its explain are never
   refused, and explaining such a parent refuses as running it would.
+
+### Settled when it was built (Task 21b)
+
+The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap and offline).
+
+- **Where it lives.** `doctor.py` holds `dataset.doctor` (main, S0) and
+  `dataset.inspect_tables` (hidden, runtime, S0); `types/delta/tables.unopened` opens a table.
+  `debox.core.paths` holds `LAKE_TOML` and `OS_LITTER`, which storage and dataset share.
+- **Offline by default.** The doctor makes every check that needs no driver in main. Only
+  `deep=True` child-dispatches `inspect_tables` per lake that has tables; without it the report's
+  `not_opened` counts them and a `note` names `debox dataset doctor --deep`. The first
+  inspect that fails (a runtime that cannot start) ends the deep pass: the lakes left are one
+  `INSPECT_SKIPPED` warning with that call's code and hint, and the other checks still run.
+- **The checks.** A lake's folder: `STRAY_ENTRY`, `BAD_TABLE_NAME` (`refs.is_table_name`);
+  `lake.toml`, `OS_LITTER` and a folder that holds only `_debox_write.lock` (and litter) are
+  known. The catalog (`DatasetCatalog.entries`, one SELECT): `CONTRACT_ORPHAN` (a live entry
+  whose lake or folder is gone), `ENTRY_TRASH_GONE` (a marked entry whose trash id
+  `storage.trash_list` no longer lists), `CONTRACT_TARGET_GONE` (`relationship_targets`, the
+  write's own lookup, raises a `NOT_FOUND`: its message and hint, so a gone table counts as
+  well as a gone alias). The artifacts (`artifacts.find` per status, `manage.FIND_LIMIT`,
+  newest change first; `DOCTOR_LIST_CUT` at the limit): `ARTIFACT_TRASH_GONE` (archived,
+  tagged `trash-<id>`, none of its trash items left), `ALIAS_ORPHAN` and
+  `ALIAS_ORPHAN_AMBIGUOUS`.
+- **An artifact's lake.** `artifacts.register` takes `tags`, and a write's or a restore's
+  register tags the artifact `lake-<scope id>` in the same call. An `ALIAS_ORPHAN`'s lake is
+  its tag's; an older artifact with none falls back to the lakes that hold a table of its
+  folder name, and two such lakes is `ALIAS_ORPHAN_AMBIGUOUS`, never repaired. When the
+  lake is gone too, the repair archives it. Of two orphans that would take one new name, the
+  newest takes it and the other is archived; a name that has an active artifact already
+  archives the orphan.
+- **Repair.** `repair=False` lists; each finding's hint says what the repair would do.
+  `repair=True` (`TENANT_ARCHIVED` on an archived tenant) removes orphaned and trash-gone
+  entries (`DatasetCatalog.remove`, only if the row is still as it was read), unmarks an
+  entry whose folder is back (a restore whose catalog commit failed), removes trash-gone
+  artifacts and renames or archives alias orphans, through the artifacts operations as their
+  owner. The report's `repaired` lists `{code, what, done}`; a repair that fails is a
+  `REPAIR_FAILED` warning with its code only. Folders and contracts are never repaired.
+- **Report and history.** `{lakes: [{lake, scope, tables, opened, issues}], repaired,
+  not_opened, note?}`; findings are warnings; metrics `lakes`, `tables`, `issues` (and
+  `repaired`). The doctor keeps no history keys (its report names tables);
+  `inspect_tables` keeps `lake`, `tables`, `opened`. `BAD_TABLE` names the table and the
+  exception's type, never deltalake's message (it can hold paths and values).
+- **A narrowed run.** `lake=ALIAS` (`LAKE_NOT_FOUND` with did-you-mean otherwise) checks that
+  lake's folder and keeps the catalog and artifact findings of its scope id; a finding of a
+  lake that is gone shows only in a run of every lake.
 
 ## Files and fetchers
 
@@ -3706,14 +3756,18 @@ terminal, `--json` everywhere, shell completion, `@last` / `@last-run`, notebook
 `debox doctor` runs the doctors and lists each finding with the command that fixes it. It
 exits 5 when it finds anything.
 - **`storage.doctor`:** temp scopes that could not be removed, each with the fix for its
-  problem (see "Temp scopes").
+  problem (see "Temp scopes"), and lakes whose `lake.toml` is missing or out of step with the
+  scope (`LAKE_TOML_DRIFT`; `storage mark SCOPE --alias ALIAS` rewrites it).
 - **`runtimes.doctor`:** each runtime's first problem (half-removed, expired, unused, broken,
   stale, unpinned packages) and the store's size (see "Settled when it was built (Task 16b)").
 - **Projects** whose template is missing parts, with the `project_update` command.
 
 Modules that keep records also have their own doctor operation: `artifacts.doctor` (broken
-links, and missing registrations, which it re-registers), `dataset.doctor` (catalog and
-artifact drift, `CONTRACT_ORPHAN`, the Delta checks) and `toolkit.doctor`.
+links, and missing registrations, which it re-registers), `dataset.doctor` (a lake folder's
+entries, catalog and artifact drift, `CONTRACT_ORPHAN`) and `toolkit.doctor`. `debox doctor`
+runs each with no params, so every doctor it runs stays in main and offline: `dataset.doctor`
+opens a Delta table only with `deep=True`, in a runtime (see "Settled when it was built (Task
+21b)").
 
 ## Tests
 

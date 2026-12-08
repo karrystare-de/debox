@@ -1197,7 +1197,7 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
 
 ---
 
-## Phase 6: dataset plugin (PR 6a: Tasks 18–19, PR 6b: Tasks 20–21)
+## Phase 6: dataset plugin (PR 6a: Tasks 18–19, PR 6b1: Task 20, PR 6b2: Task 21)
 
 Each new plugin from here on is:
 - added to the root `main` extra (a workspace source, never the base `dependencies`) and to
@@ -1362,7 +1362,8 @@ Each new plugin from here on is:
 
 **Files:** `plugins/dataset/src/debox_dataset/{catalog,contracts,handlers}.py`; Test:
 `plugins/dataset/tests/test_contracts.py`, `test_doctor.py`. Notes and contracts were built
-in Task 21a (the design's "Settled when it was built (Task 21a)"); the doctor is left.
+in Task 21a (the design's "Settled when it was built (Task 21a)"), the doctor in Task 21b
+("Settled when it was built (Task 21b)").
 
 **Interfaces:**
 - **Run in main:**
@@ -1373,9 +1374,11 @@ in Task 21a (the design's "Settled when it was built (Task 21a)"); the doctor is
     change keeps them: ruling C5). Both refuse a missing table with `TABLE_NOT_FOUND`;
   - `dataset.contract_rules(table)` and `dataset.entry(table)` (what `show` plans): S0,
     hidden, child-only;
-  - `dataset.doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN`. It
-    child-dispatches `dataset.inspect_tables(lake)`, a hidden runtime operation that runs the
-    Delta checks (stray entries, bad tables, `lake.toml` drift).
+  - `dataset.doctor(lake=None, deep=False, repair=False)`: a lake folder's entries, catalog
+    and artifact drift, and `CONTRACT_ORPHAN`, all in main, so `debox doctor` stays offline
+    (ruling A8b). Only `deep=True` child-dispatches `dataset.inspect_tables(lake)`, a hidden
+    runtime operation that opens each table (`BAD_TABLE`). `lake.toml` drift is
+    `storage.doctor`'s (`LAKE_TOML_DRIFT`).
 - **`dataset.show(table)`** now also plans the note and the contract (`ask
   dataset.entry`), and shows them.
 - **`dataset.drop` marks the entry with the trash id, and `dataset.restore` unmarks it**
@@ -1424,9 +1427,13 @@ The tests:
   `check` without rules; commits `Key a lake table by its lake's scope id`, `Add notes and
   contracts in the dataset catalog`, `Check a table's contract on every write`, `Refuse a
   dry-run parent's real child write` and `Document notes and contracts`.
-- [ ] Steps 1–5 for the doctor: its tests, then fail, implement, pass, and commit `Add
-  dataset doctor`.
-- [ ] Step 6: Open **PR 6b**.
+- [x] Steps 1–5 for the doctor (Task 21b): the doctor's tests above, in `test_doctor.py`,
+  plus the folder checks, `--deep`, the repairs and `debox doctor` offline; commits `Move the
+  lake folder's known names into core`, `Check lake.toml drift in storage's doctor`, `Tag a
+  lake table's artifact with its lake id`, `Add the dataset doctor and inspect_tables` and
+  `Document the dataset doctor`.
+- [ ] Step 6: Open **PR 6b**, as two: PR 6b1 holds Task 20 (built as 20a, 20b and 20c), PR
+  6b2 Task 21 (21a and 21b).
 
 ---
 

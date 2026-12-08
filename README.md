@@ -585,19 +585,20 @@ that would write into one (`mkdir`, `move` in or out, deleting or restoring a pa
 fetch/api/load outputs, `file.unpack`, a SQLite `scope:` path) fail with `LAKE_READ_ONLY`.
 Deleting or renaming the whole lake still works. `debox dataset drop sales.orders` moves a
 table to the storage trash (`debox dataset restore TRASH_ID` brings it back, while its lake
-still exists). A lake health check, `dataset.doctor`, is planned (Task 21 of the plan): it
-will report anything that isn't a healthy table, such as stray files or folders, unreadable
-tables, bad names and a `lake.toml` out of step. Each lake has an alias, its schema name in
+still exists). `debox dataset doctor` checks the lakes' health (see "The lake doctor"
+below), and `debox doctor` (`storage.doctor`) finds a `lake.toml` that is missing or out of
+step with its scope (`LAKE_TOML_DRIFT`; `storage mark SCOPE --alias ALIAS` rewrites it).
+Each lake has an alias, its schema name in
 DuckDB, which defaults to the last segment of the scope name (`work/2026.q3` becomes
 `2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share one. A
 lake's tables are registered under its alias (`sales.orders` is a `lake_table` artifact), so
-changing the alias leaves them unregistered under the new name until the planned
-`dataset.doctor` puts them right: change it before the lake has tables. Their notes and
+changing the alias leaves them unregistered under the new name until `debox dataset doctor
+--repair` renames them: change it before the lake has tables, or repair after. Their notes and
 contracts are kept by the lake's id, not its alias, so they stay with the tables (but a
 relationship rule names its other table by alias: see "Notes and contracts"). Like
 projects, lakes hold plain folders only. Deleting the scope deletes its tables; their notes
-and contracts stay in main's dataset catalog, under an id no other lake gets, until the
-planned `dataset.doctor` reports them.
+and contracts stay in main's dataset catalog, under an id no other lake gets, until `debox
+dataset doctor --repair` removes them (`CONTRACT_ORPHAN`).
 
 **Lakes and datasets.** The dataset plugin writes and reads a lake's tables. A table is
 named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writing and
@@ -777,6 +778,43 @@ rows without writing; an operation that is a dry run passes it on to its own wri
 artifact; `drop` archives it and `restore` makes it active again. Run history keeps names,
 versions and counts, never rows.
 
+**The lake doctor.** `dataset doctor` checks every lake (`--lake ALIAS` for one) in main,
+without a runtime, so `debox doctor`, which runs it with the other doctors, stays offline.
+Each finding is a warning with its fix. The plain run lists what `--repair` would do;
+`--repair` does it and lists what it did (`TENANT_ARCHIVED` on an archived tenant). It never
+changes a folder or a contract: their findings say what to do by hand.
+
+- **A lake's folder.** `STRAY_ENTRY`: something that is not a Delta table (move it out of the
+  folder). `BAD_TABLE_NAME`: a table whose folder name is no table name (rename the folder).
+  `lake.toml`, what file browsers leave (`.DS_Store`, `Thumbs.db`, `desktop.ini`) and a
+  table's `_debox_write.lock` are known; `lake.toml` itself is `storage.doctor`'s.
+- **Notes and contracts.** `CONTRACT_ORPHAN`: a note or contract whose table, or whole lake,
+  is gone (`--repair` removes it; restore a trashed lake first if you want them back).
+  `ENTRY_TRASH_GONE`: a dropped table's note or contract whose trash item is gone
+  (`--repair` removes it, or gives it back to the table when the table's folder is back
+  after a restore that did not finish). `CONTRACT_TARGET_GONE`: a relationship rule names a
+  table that is not there, so every write to the table is refused (update the contract with
+  `dataset contract`).
+- **`lake_table` artifacts.** `ARTIFACT_TRASH_GONE`: a dropped table's archived artifact
+  whose trash item is gone (`--repair` removes it). `ALIAS_ORPHAN`: an artifact still named
+  after a lake's old alias (`--repair` renames it `NEWALIAS.table`, or archives it when that
+  name has an artifact already or no lake holds its table). `ALIAS_ORPHAN_AMBIGUOUS`: an
+  older artifact with no lake tag, whose table two lakes hold: never repaired; archive it
+  (`debox artifacts set_status ID archived`) and the table's next write registers it.
+  `DOCTOR_LIST_CUT`: only the newest 10000 artifacts of a status were checked.
+- **`--deep`** also opens each table with deltalake, in a runtime (the `dataset` feature):
+  `BAD_TABLE` names a table it cannot open and the error's type only (put the folder back
+  from a backup, or `dataset drop` it). A runtime that cannot start is `INSPECT_SKIPPED`, a
+  warning, and the other checks still run. Without `--deep` the report's `not_opened`
+  counts the tables it did not open.
+
+```sh
+uv run debox dataset doctor                     # every lake: what is wrong, what --repair would do
+uv run debox dataset doctor --lake sales --deep # one lake, each table opened in a runtime
+uv run debox dataset doctor --repair            # does it, and lists what it did
+uv run debox doctor                             # every doctor, dataset's too; exit 5 if one finds
+```
+
 From Python the same operations take typed configs:
 
 ```python
@@ -800,10 +838,9 @@ debox asks you to rename yours (`SCOPE_EXISTS`) rather than taking it over. Ther
 DuckDB scratch file: an SQL fetch's DuckDB lives in memory for one call.
 
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
-as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
-SQL over every lake table at once, notes and contracts among them. Planned in the plan's
-Phase 6, and not built yet: `dataset.doctor` (Task 21). The design,
-`docs/superpowers/specs/2026-12-08-debox-design.md`, describes it.
+as Arrow with exact types; "Lakes and datasets" above shows the operations, SQL over every
+lake table at once, notes and contracts and the lake doctor among them. The design,
+`docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
 notebook for one tenant, with the folder you start it from as the debox home: run it from your
