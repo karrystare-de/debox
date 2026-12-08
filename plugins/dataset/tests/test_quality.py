@@ -273,6 +273,16 @@ def test_each_rule_type_fails_and_passes(t, failing, violations, passing):
     assert verdicts(good)[0]["passed"] is True and verdicts(good)[0]["sample"] == []
 
 
+def test_a_sql_rule_may_end_in_a_line_comment(t):
+    rule = {"type": "sql", "sql": "SELECT * FROM data WHERE id < 0 -- negatives"}
+    (v,) = verdicts(ok(check(t, rules=[rule])))
+    assert v["passed"] is True and v["violations"] == 0
+    rule = {"type": "sql", "sql": "SELECT * FROM data WHERE id > 1 -- all but the first"}
+    bad = check(t, rules=[rule])
+    (v,) = verdicts(bad)
+    assert bad.status is Status.FAILED and v["violations"] == 2 and len(v["sample"]) == 2
+
+
 def test_row_count_columns_and_freshness(t):
     assert check(t, rules=[{"type": "row_count", "min": 4}]).status is Status.FAILED
     assert check(t, rules=[{"type": "row_count", "max": 2}]).status is Status.FAILED

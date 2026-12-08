@@ -496,11 +496,13 @@ def _run(
             rule.get("max") is not None and total > rule["max"]
         )
         return bad, 0, ([{"rows": total}] if bad and sample > 0 else [])
-    counted = con.execute(f"SELECT count(*) FROM ({query.sql})", list(query.binds))
+    # newlines around the SQL: a trailing `-- comment` must not swallow the closing bracket
+    inner = f"(\n{query.sql}\n)"
+    counted = con.execute(f"SELECT count(*) FROM {inner}", list(query.binds))
     count = counted.fetchall()[0][0]
     if sample <= 0 or not count:
         return bool(count), count, []
-    cursor = con.execute(f"SELECT * FROM ({query.sql}) LIMIT {int(sample)}", list(query.binds))
+    cursor = con.execute(f"SELECT * FROM {inner} LIMIT {int(sample)}", list(query.binds))
     names = [d[0] for d in cursor.description]
     return True, count, [json_safe(dict(zip(names, r, strict=True))) for r in cursor.fetchall()]
 

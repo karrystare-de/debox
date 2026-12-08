@@ -418,9 +418,18 @@ def test_sample_zero_returns_no_rows_but_still_counts():
 
 def test_binds_reach_the_connection():
     _, con = _run([{"type": "accepted_values", "column": "country", "values": ["VN"]}])
-    assert ('SELECT count(*) FROM (SELECT * FROM "v" WHERE "country" NOT IN (?))', ("VN",)) in (
-        con.calls
-    )
+    sql = 'SELECT * FROM "v" WHERE "country" NOT IN (?)'
+    assert (f"SELECT count(*) FROM (\n{sql}\n)", ("VN",)) in con.calls
+
+
+def test_a_trailing_line_comment_cannot_swallow_the_closing_bracket():
+    rule = {"type": "sql", "sql": "SELECT * FROM data WHERE id < 0 -- negatives"}
+    (v,), con = _run([rule], FakeConnection(count=1, rows=[(1,)]))
+    counted = [q for q, _ in con.calls if q.startswith("SELECT count(*) FROM (")]
+    sampled = [q for q, _ in con.calls if q.startswith("SELECT * FROM (") and "LIMIT" in q]
+    assert counted and sampled
+    for q in (*counted, *sampled):  # the comment ends at its own line, then the bracket
+        assert "-- negatives\n)" in q
 
 
 def test_row_count_pass_and_fail():
