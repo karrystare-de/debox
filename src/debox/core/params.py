@@ -145,6 +145,53 @@ def list_type(annotation: Any) -> Any | None:
     return None
 
 
+def pairs_type(annotation: Any) -> Any | None:
+    """The mapping type a field takes as KEY=VALUE words (`Mapping[str, int]`), or None: a
+    mapping with text keys, in a field that is no option block (that one takes JSON)."""
+    if is_option_block(annotation):
+        return None
+    for a in _candidates(annotation):
+        origin, args = typing.get_origin(a) or a, typing.get_args(a)
+        mapping = isinstance(origin, type) and issubclass(origin, Mapping)
+        if mapping and (not args or args[0] in (str, Any)):
+            return a
+    return None
+
+
+def _json_word(text: str) -> Any:
+    """A KEY=VALUE word's VALUE: JSON when it is JSON (1521, true, "01", [1, 2]), else the
+    text itself. NaN and Infinity stay text: no setting is a number that isn't one."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    return text if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def _pairs(words: list[str]) -> dict[str, Any] | None:
+    """KEY=VALUE words as a mapping (the last of a repeated key wins), or None when a word
+    is not KEY=VALUE with a key."""
+    out: dict[str, Any] = {}
+    for word in words:
+        key, eq, text = word.partition("=")
+        if not eq or not key.strip():
+            return None
+        out[key.strip()] = _json_word(text)
+    return out
+
+
+def _mapping(value: str | list[str], annotation: Any) -> Any:
+    """CLI words -> a mapping: one JSON object (or `none`), else KEY=VALUE words; anything
+    else as it is, for the type check to report."""
+    words = [value] if isinstance(value, str) else list(value)
+    if len(words) == 1 and check_type(one := _coerce(words[0], annotation), annotation):
+        return one
+    pairs = _pairs(words)
+    if pairs is not None:
+        return pairs
+    return words[0] if len(words) == 1 else words
+
+
 def _item_type(many: Any) -> Any | None:
     """What each value of list type `many` is (`tuple[int, ...]` -> int); None: anything."""
     origin, args = typing.get_origin(many) or many, typing.get_args(many)
@@ -157,9 +204,12 @@ def cli_value(value: str | list[str], annotation: Any) -> Any:
     """CLI words -> the annotated type. A list field gets one word per value (a repeated
     flag, several positional words), each read as its item type. One word is first read as
     before (a JSON list, `none`, or the text a `str | list` field parses itself), and else
-    taken as the one item."""
+    taken as the one item. A mapping field (`pairs_type`) takes KEY=VALUE words, or one JSON
+    object."""
     many = list_type(annotation)
     if many is None:
+        if pairs_type(annotation) is not None:
+            return _mapping(value, annotation)
         return _coerce(value, annotation) if isinstance(value, str) else value
     words = [value] if isinstance(value, str) else list(value)
     if len(words) == 1 and check_type(one := _coerce(words[0], annotation), annotation):
@@ -184,6 +234,12 @@ def _cli_hint(key: str, annotation: Any) -> str:
         item = _item_type(many)
         each = f" (each {_name(item)})" if item is not None else ""
         return f"Give `{key}` once per value{each}: repeat the flag, or list the words."
+    if pairs_type(annotation) is not None:
+        flag = "--" + key.replace("_", "-")
+        return (
+            f"Give `{key}` once per key: {flag} KEY=VALUE (repeat the flag), e.g. {flag} "
+            f'host=db1; or as one JSON object, e.g. {flag} \'{{"host": "db1"}}\'.'
+        )
     if any(
         isinstance(typing.get_origin(a) or a, type)
         and issubclass(typing.get_origin(a) or a, Mapping)

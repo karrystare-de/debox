@@ -33,7 +33,7 @@ from debox.cli.render import EXIT, exit_code, flag, issue_lines, issues, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.params import FieldInfo, check_cli, describe, list_type, parse
+from debox.core.params import FieldInfo, check_cli, describe, list_type, pairs_type, parse
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import OperationInfo
 from debox.runtime.files import split_dir_name
@@ -147,16 +147,25 @@ def _field_help(f: FieldInfo) -> str:
         text += f" (default: {f.default})"
     if list_type(f.type) is not None:
         text += " (several: " + ("one word each)" if f.positional else "repeat the flag)")
+    elif _takes_pairs(f):
+        text += " (KEY=VALUE, repeat the flag; or one JSON object)"
     return text.strip()
+
+
+def _takes_pairs(f: FieldInfo) -> bool:
+    """A mapping field that takes KEY=VALUE flags (not explain's `params`: its operation's
+    own flags follow it, or one JSON value)."""
+    return pairs_type(f.type) is not None and not f.params_of and not f.positional
 
 
 def _add_field(p: argparse.ArgumentParser, f: FieldInfo, *, nested: bool = True) -> None:
     """One argument per field. A list field takes several values: positional words
     (`nargs="*"`) or a repeated flag (`append`); `params.cli_value` reads them, a single JSON
     list included. A `params_of` field (explain's `params`) is a flag that takes JSON, and
-    the words after its operation are kept for that operation's own parser (`_nested`)."""
+    the words after its operation are kept for that operation's own parser (`_nested`). A
+    mapping field is a repeated flag too: one KEY=VALUE each, or one JSON object."""
     dest, help_ = PREFIX + f.name, _field_help(f)
-    many = list_type(f.type) is not None
+    many = list_type(f.type) is not None or _takes_pairs(f)
     if f.positional:
         nargs = "*" if many else "?"
         p.add_argument(dest, nargs=nargs, default=argparse.SUPPRESS, metavar=flag(f), help=help_)
@@ -172,6 +181,7 @@ def _add_field(p: argparse.ArgumentParser, f: FieldInfo, *, nested: bool = True)
         meta = (
             "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.rstrip("_").upper()
         )
+        meta = "KEY=VALUE" if _takes_pairs(f) else meta
         action = "append" if many else "store"
         p.add_argument(
             flag(f), dest=dest, action=action, default=argparse.SUPPRESS, metavar=meta, help=help_

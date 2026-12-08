@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 
 import pytest
 
@@ -673,3 +674,48 @@ def test_list_params_in_help_and_usage(capsys):
     out = capsys.readouterr().out
     assert "[FEATURES ...]" in out and "--kit KIT" in out
     assert "(default: ())" not in out
+
+
+# -- mapping params: KEY=VALUE words, or one JSON object --------------------------------------
+
+
+@pytest.fixture
+def pairs_plugin(monkeypatch):
+    """A module whose operation takes a mapping of settings."""
+    from dataclasses import dataclass, field
+
+    from debox import modules
+    from debox.core.config import ModuleConfig
+    from debox.runtime import Handler, ModuleSpec, Outcome
+
+    @dataclass(frozen=True, kw_only=True)
+    class SetP(Params):
+        settings: Mapping[str, str | int | float | bool] = field(
+            default_factory=dict, metadata={"help": "Settings."}
+        )
+
+    class Set(Handler):
+        """Report the settings."""
+
+        name = "pairs.set"
+        module = "pairs"
+        params_cls = SetP
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            return Outcome(report={"settings": dict(request.params.settings)})
+
+    spec = ModuleSpec("pairs", ModuleConfig, (Set,))
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, spec))
+
+
+def test_a_mapping_param_takes_repeated_key_value_flags(pairs_plugin, capsys):
+    _, p = cli_params("pairs", "set", "--settings", "host=db1", "--settings", "port=1521")
+    assert p.settings == {"host": "db1", "port": 1521}
+    assert cli_params("pairs", "set", "--settings", '{"host": "db2"}')[1].settings == {
+        "host": "db2"
+    }
+    assert cli_params("pairs", "set")[1].settings == {}
+    with pytest.raises(SystemExit):
+        main(["pairs", "set", "--help"])
+    assert "KEY=VALUE" in capsys.readouterr().out

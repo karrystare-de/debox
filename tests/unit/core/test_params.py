@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -142,3 +142,37 @@ def test_optional_str_keeps_none_word():
         n: int | None = 1
 
     assert parse(Q, {"s": "none", "n": "null"}, from_cli=True) == Q(s="none", n=None)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Pairs(Params):
+    settings: Mapping[str, str | int | float | bool] = field(default_factory=dict)
+    anything: Mapping[str, Any] | None = None
+
+
+def test_cli_mapping_takes_key_value_words():
+    """A mapping with text keys takes KEY=VALUE words (a repeated flag), as cmd.exe and
+    PowerShell 5.1 can't pass JSON: each VALUE is read as JSON when it is JSON, else as
+    text. One JSON object still works."""
+    words = ["host=db1", "port=1521", "ssl=true", 'code="01"', "path=a=b", "empty="]
+    got = parse(Pairs, {"settings": words}, from_cli=True).settings
+    assert got == {
+        "host": "db1", "port": 1521, "ssl": True, "code": "01", "path": "a=b", "empty": ""
+    }  # fmt: skip
+    assert parse(Pairs, {"settings": ['{"host": "db2"}']}, from_cli=True).settings == {
+        "host": "db2"
+    }
+    assert parse(Pairs, {"settings": "port=1"}, from_cli=True).settings == {"port": 1}  # a prompt
+    assert parse(Pairs, {"anything": ["keys=[1, 2]"]}, from_cli=True).anything == {"keys": [1, 2]}
+    assert parse(Pairs, {"anything": ["none"]}, from_cli=True).anything is None
+    assert parse(Pairs, {"settings": ["x=NaN"]}, from_cli=True).settings == {"x": "NaN"}
+    assert parse(Pairs, {"settings": [" host =db3"]}, from_cli=True).settings == {"host": "db3"}
+
+
+@pytest.mark.parametrize("words", [["host"], ["=s3cret"], ["host=s3cret", "port"], ["ok=[1]"]])
+def test_cli_mapping_refuses_other_words_with_both_forms_in_the_hint(words):
+    with pytest.raises(DeboxError) as e:
+        parse(Pairs, {"settings": words}, from_cli=True)
+    assert e.value.code == "INVALID_PARAMS" and "`settings`" in e.value.message
+    assert "--settings KEY=VALUE" in e.value.hint and "--settings '{" in e.value.hint
+    assert "s3cret" not in e.value.message + e.value.hint  # values are never echoed
