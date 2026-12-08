@@ -2808,7 +2808,9 @@ explain in `inline_session`.
   top-level call with no value right after its params parse, before planning and without a run
   (`VALUE_REQUIRED`); a child call is not refused, so `fetch_all(to=)` still plans its write
   before any row exists. `dataset.write`'s hint names `s.dataset.write(...)` and `debox
-  dataset fetch-all ... --to alias.table`.
+  dataset fetch-all ... --to alias.table`. The CLI never has a value, so it refuses such an
+  operation itself (`OperationInfo.value_required`, the same error) before it prompts for a
+  missing param or opens a session.
 - **Explain in tests.** The explain handler and its report live in `debox.runtime.explain`;
   the runtimes module's `runtimes.explain` adds the runtime part, and `inline_session`'s
   stand-in executor module has an `explain` of its own without it.

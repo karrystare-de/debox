@@ -35,7 +35,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import FieldInfo, check_cli, describe, list_type, pairs_type, parse
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.runtime import OperationInfo
+from debox.runtime import OperationInfo, missing_value
 from debox.runtime.files import split_dir_name
 from debox.session import Session, operations, session
 
@@ -565,6 +565,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 return render(_failed(info.name, err), as_json=args.json, fields=fields)
             gets["args"] = json.dumps(tail)
+        if info.value_required is not None:  # the CLI has no value to give: refuse, not prompt
+            err = missing_value(info.name, info.value_required)
+            return render(_failed(info.name, err), as_json=args.json, fields=fields)
         try:
             raw = _read_secrets(_split_file_name(raw, fields), fields)
             # tenant commands need no tenant

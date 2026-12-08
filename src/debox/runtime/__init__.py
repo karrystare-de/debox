@@ -14,6 +14,7 @@ from debox.runtime.dispatcher import (
     close_dropped,
     debugging,
     in_call,
+    missing_value,
     operation_info,
 )
 from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
@@ -101,6 +102,7 @@ __all__ = [
     "fill_dir_template",
     "fill_name_template",
     "in_call",
+    "missing_value",
     "not_granted",
     "opens_cursor",
     "operation_info",

@@ -585,7 +585,7 @@ named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writ
 reading run in a runtime, which gets the `dataset` feature (deltalake, duckdb) on first use;
 listing, dropping and restoring run in main. Rows go in from Python (or with a fetch's
 `to`): the CLI cannot hand rows to `dataset write`, and `VALUE_REQUIRED` says so before
-anything is planned.
+anything is planned or prompted for.
 
 ```sh
 uv run debox storage create work/sales --kind lake    # a lake; its alias is `sales`

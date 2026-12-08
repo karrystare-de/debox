@@ -69,6 +69,22 @@ def test_dataset_write_from_the_cli_is_refused_before_it_is_planned(acme, capsys
     assert "dataset.write" not in out  # never run, so never recorded
 
 
+def test_dataset_write_in_a_terminal_is_refused_before_any_prompt(acme, monkeypatch, capsys):
+    """The CLI never has the rows, so a terminal is not asked for the table first: the
+    refusal comes before the prompts, whatever the params."""
+    tty(monkeypatch)
+    prompts = []
+    monkeypatch.setattr(builtins, "input", lambda p="": prompts.append(p) or "sales.orders")
+    code, out, err = run(capsys, "dataset", "write", "--tenant", "acme")
+    assert prompts == []
+    assert code != 0 and out == ""
+    assert err.splitlines()[0].startswith("error VALUE_REQUIRED: dataset.write takes its data")
+    assert "s.dataset.write(" in err and "--to" in err
+    code, out, _ = run(capsys, "--json", "dataset", "write", "--tenant", "acme")
+    assert json.loads(out)["errors"][0]["code"] == "VALUE_REQUIRED"  # not INVALID_PARAMS
+    assert prompts == []
+
+
 def test_global_flags_after_the_command(dummy, acme, capsys):
     code, out, _ = run(capsys, "echo", "say", "hi", "--color", "red", "--tenant", "acme", "--json")
     assert code == 0 and json.loads(out)["report"]["tenant"] == "acme"

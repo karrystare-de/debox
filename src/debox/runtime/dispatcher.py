@@ -204,6 +204,7 @@ class OperationInfo:
     runs_in: RunsIn = "main"
     returns_value: bool = False  # a fetch: the value (a table) is the result
     opens_cursor: bool = False  # fetch_many: the value is a cursor's first batch
+    value_required: str | None = None  # the handler's hint: it needs a value (never the CLI's)
 
 
 def operation_info(h: type[Handler]) -> OperationInfo:
@@ -219,6 +220,7 @@ def operation_info(h: type[Handler]) -> OperationInfo:
         h.runs_in,
         h.returns_value,
         h.opens_cursor,
+        h.value_required,
     )
 
 
@@ -246,12 +248,15 @@ def _child_only(cls: type[Handler]) -> DeboxError:
     )
 
 
-def _value_required(cls: type[Handler]) -> DeboxError:
+def missing_value(operation: str, hint: str | None) -> DeboxError:
+    """VALUE_REQUIRED: `operation` takes its data as the call's value and has none; `hint`
+    is its handler's `value_required`. The CLI refuses with it before prompting (it never
+    has a value to give)."""
     return _err(
         ErrorCategory.INVALID_INPUT,
         "VALUE_REQUIRED",
-        f"{cls.name} takes its data as the call's value, and none was given",
-        cls.value_required or "Pass the data as `value=` from Python.",
+        f"{operation} takes its data as the call's value, and none was given",
+        hint or "Pass the data as `value=` from Python.",
     )
 
 
@@ -479,7 +484,7 @@ class Dispatcher:
                 raise _child_only(cls)
             params = parse(cls.params_cls, raw, from_cli=from_cli, caller=caller)
             if cls.value_required and value is None and caller is None and self._grants is None:
-                raise _value_required(cls)
+                raise missing_value(cls.name, cls.value_required)
             if self._grants is not None and not ticket_call:
                 self._granted(cls, caller, operation, params)
         except DeboxError as exc:

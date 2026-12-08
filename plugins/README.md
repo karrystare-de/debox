@@ -325,8 +325,9 @@ submodule and `MODULE` only.
 
 An operation whose data can only come as the call's value (Arrow, from Python) sets
 `value_required` to the hint a call without one gets: main then refuses a top-level call with
-no value (`VALUE_REQUIRED`) before planning it, so `debox <module> <op>` on the CLI never
-starts a runtime for nothing. A child call is not refused: its caller hands the value over.
+no value (`VALUE_REQUIRED`) before planning it, and the CLI refuses it before prompting, so
+`debox <module> <op>` never asks for params or starts a runtime for nothing. A child call is
+not refused: its caller hands the value over.
 
 ## Tests
 
