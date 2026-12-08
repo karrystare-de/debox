@@ -19,7 +19,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import HandlerContext, Outcome, Request
 from debox_dataset import refs
-from debox_dataset.catalog import Change, DatasetCatalog, Entry, Key, key_of
+from debox_dataset.catalog import Change, DatasetCatalog, Key, key_of
 from debox_dataset.handlers import asker, find_table, relationship_targets
 from debox_dataset.manage import InMain, rules_in_file, touched
 from debox_dataset.params import AnnotateParams, ContractParams, EntryParams
@@ -129,7 +129,9 @@ class ContractRules(InMain):
     child_only = True
 
     def on_handle(self, request: Request) -> Outcome:
-        entry = _entry(self.context, request.params.table)
+        key, table = _key(self.context, request.params.table)
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            entry = cat.entry(key, table)  # a damaged contract refuses: no write goes unchecked
         rules = [] if entry is None or entry.rules is None else entry.rules
         return Outcome(report={"rules": rules}, metrics={"rules": len(rules)})
 
@@ -144,10 +146,18 @@ class TableEntry(InMain):
     child_only = True
 
     def on_handle(self, request: Request) -> Outcome:
-        entry = _entry(self.context, request.params.table)
+        key, _ = _key(self.context, request.params.table)
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            entry = cat.shown(key)  # a damaged contract is shown as one, with the note
         if entry is None:
-            return Outcome(report={"note": None, "rules": [], "updated_at": None})
-        report = {"note": entry.note, "rules": entry.rules or [], "updated_at": entry.updated_at}
+            report = {"note": None, "rules": [], "updated_at": None, "unreadable": False}
+            return Outcome(report=report)
+        report = {
+            "note": entry.note,
+            "rules": entry.rules or [],
+            "updated_at": entry.updated_at,
+            "unreadable": entry.unreadable is not None,
+        }
         return Outcome(report=report)
 
 
@@ -160,14 +170,14 @@ def _table(context: HandlerContext, text: str, why: str) -> tuple[refs.Located, 
     return find_table(ask, ref), refs.artifact_id(ask, ref)
 
 
-def _entry(context: HandlerContext, text: str) -> Entry | None:
-    """The table's live entry, by its lake's scope id (the alias is read now, so an alias
-    change keeps it). The table need not exist: a new table has none."""
+def _key(context: HandlerContext, text: str) -> tuple[Key, str]:
+    """The table's catalog key, by its lake's scope id (the alias is read now, so an alias
+    change keeps its entry), and its name. The table need not exist: a new table has no
+    entry."""
     ref = refs.parse_table(text)
     refs.no_version(ref, "a table's note and contract hold for every version")
     lake = refs.find_lake(asker(context)("storage.list", kind="lake")["scopes"], ref.alias)
-    with DatasetCatalog.for_tenant(context.tenant) as cat:
-        return cat.entry(Key(str(lake["id"]), ref.table))
+    return Key(str(lake["id"]), ref.table), ref.name
 
 
 def _replaced(found: refs.Located, change: Change) -> tuple[Issue, ...]:

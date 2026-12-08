@@ -41,7 +41,7 @@ from debox.core.paths import LAKE_TOML, OS_LITTER
 from debox.core.tenant import tenant_archived
 from debox.dispatch import HandlerContext, Outcome, Request
 from debox_dataset import manage, refs
-from debox_dataset.catalog import DatasetCatalog, Stored
+from debox_dataset.catalog import DatasetCatalog, Stored, unreadable_hint
 from debox_dataset.handlers import DatasetHandler, asker, delta_engine, relationship_targets
 from debox_dataset.manage import InMain
 from debox_dataset.params import DoctorParams, InspectParams
@@ -555,10 +555,7 @@ def _unreadable(lake: _Lake, row: Stored, why: str) -> _Finding:
     the table is refused until it is set again."""
     table = f"{lake.alias}.{row.key.folder}"
     issue = Issue(
-        "CONTRACT_UNREADABLE",
-        f"{table}'s contract cannot be read ({why})",
-        f"Set it again: debox dataset contract {table} --rules-scope SCOPE --rules-file FILE, "
-        f"or remove it: debox dataset contract {table} --clear.",
+        "CONTRACT_UNREADABLE", f"{table}'s contract cannot be read ({why})", unreadable_hint(table)
     )
     return _Finding(issue, frozenset({lake.lake_id}))
 

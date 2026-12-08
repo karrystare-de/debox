@@ -382,6 +382,50 @@ def test_annotate_and_contract_complete_tables_and_scopes(t):
     assert "contract-rules" not in listed and "entry" not in listed
 
 
+@pytest.mark.parametrize(
+    "damaged", [SENTINEL + "[{not json", f'[{{"type": "{SENTINEL}"}}]', "null"]
+)
+def test_a_damaged_contract_says_how_to_fix_it(t, damaged):
+    """A contract the catalog cannot read (not JSON, or rules no contract would store):
+    annotate leaves it as it is, show reports it unreadable, and every write and a check of
+    the contract are refused (fail-closed) with how to set it again or clear it. Nothing of
+    the stored text is shown."""
+    ok(annotate(t, note="before"))
+    ok(contract(t, rules=UNIQUE))
+    with DatasetCatalog.for_tenant(t.dispatcher.tenant) as cat:
+        cat.execute("UPDATE entries SET rules_json = ?", (damaged,))
+    ok(annotate(t, note="after"))
+    with DatasetCatalog.for_tenant(t.dispatcher.tenant) as cat:  # carried over, untouched
+        assert [r["rules_json"] for r in cat.rows("SELECT rules_json FROM entries")] == [damaged]
+    res = ok(t.dispatch("dataset.show", table="sales.orders"))
+    assert (res.report["note"], res.report["contract"]) == ("after", {"unreadable": True})
+    (w,) = res.warnings
+    hint = (
+        "Set it again: debox dataset contract sales.orders --rules-scope SCOPE --rules-file "
+        "FILE, or remove it: debox dataset contract sales.orders --clear."
+    )
+    assert (w.code, w.message, w.hint) == (
+        "CONTRACT_UNREADABLE",
+        "sales.orders's contract cannot be read",
+        hint,
+    )
+    for refused in (
+        write(t, "sales.orders", with_ids(5)),
+        write(t, "sales.orders", with_ids(5), dry_run=True),
+        t.dispatch("dataset.check", table="sales.orders"),  # the contract, checked
+    ):
+        e = error(refused)
+        assert (e.code, e.category) == ("CONTRACT_UNREADABLE", ErrorCategory.CONFLICT)
+        assert e.message == "sales.orders's contract cannot be read"
+        assert e.hint.startswith(hint)  # and the child run that read it
+    assert shown(t)["version"] == 0
+    ok(t.dispatch("dataset.check", table="sales.orders", rules=UNIQUE))  # rules given: no contract
+    assert SENTINEL not in t.dispatch("runs.list", all=True).to_json()
+    ok(contract(t, clear=True))  # put right
+    assert ok(write(t, "sales.orders", with_ids(5))).report["version"] == 1
+    assert shown(t)["note"] == "after"
+
+
 # -- check with no rules -------------------------------------------------------------------
 
 

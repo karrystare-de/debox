@@ -581,7 +581,7 @@ def test_contract_unreadable_is_a_finding_and_the_doctor_goes_on(s):
     is a finding on its table, never repaired; the other checks still run, and setting the
     contract again (or clearing it) puts it right."""
     rule = [{"type": "unique", "columns": ["id"]}]
-    for table in ("sales.orders", "sales.lines"):
+    for table in ("sales.orders", "sales.lines", "sales.items"):
         ok(write(s, table, orders()))
         ok(s.dispatch("dataset.contract", table=table, rules=rule))
     (lake_folder(s) / "notes.txt").write_text("x", encoding="utf-8")
@@ -589,14 +589,21 @@ def test_contract_unreadable_is_a_finding_and_the_doctor_goes_on(s):
         damage = "UPDATE entries SET rules_json = ? WHERE folder = ?"
         cat.execute(damage, (SENTINEL + "[{not json", "orders"))
         cat.execute(damage, (f'[{{"type": "{SENTINEL}"}}]', "lines"))
+        cat.execute(damage, ("null", "items"))  # JSON, but no contract: never "none"
     res = doctor(s)
-    assert codes(res) == ["CONTRACT_UNREADABLE", "CONTRACT_UNREADABLE", "STRAY_ENTRY"]
+    assert codes(res) == [
+        "CONTRACT_UNREADABLE",
+        "CONTRACT_UNREADABLE",
+        "CONTRACT_UNREADABLE",
+        "STRAY_ENTRY",
+    ]
     unreadable = sorted(found(res, "CONTRACT_UNREADABLE"), key=lambda w: w.message)
     assert [w.message for w in unreadable] == [
+        "sales.items's contract cannot be read (INVALID_RULES)",
         "sales.lines's contract cannot be read (INVALID_RULES)",
         "sales.orders's contract cannot be read (JSONDecodeError)",
     ]
-    assert unreadable[1].hint == (
+    assert unreadable[2].hint == (
         "Set it again: debox dataset contract sales.orders --rules-scope SCOPE --rules-file "
         "FILE, or remove it: debox dataset contract sales.orders --clear."
     )
@@ -605,6 +612,7 @@ def test_contract_unreadable_is_a_finding_and_the_doctor_goes_on(s):
     assert codes(fixed) == codes(res) and fixed.report["repaired"] == []
     ok(s.dispatch("dataset.contract", table="sales.orders", rules=rule))
     ok(s.dispatch("dataset.contract", table="sales.lines", clear=True))
+    ok(s.dispatch("dataset.contract", table="sales.items", clear=True))
     assert codes(doctor(s)) == ["STRAY_ENTRY"]
 
 

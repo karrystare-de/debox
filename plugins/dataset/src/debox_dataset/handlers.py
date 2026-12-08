@@ -22,6 +22,7 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox_dataset import refs
+from debox_dataset.catalog import contract_unreadable
 from debox_dataset.params import HistoryParams, RowsParams, TableParams, WriteParams
 
 if TYPE_CHECKING:
@@ -438,6 +439,11 @@ class Show(DatasetHandler):
         found, artifact, entry = _shown(asker(self.context), request.params)
         facts = delta_engine().describe(found)
         rules = list(entry["rules"])
+        contract: dict[str, Any] = {"count": len(rules), "rules": rules}
+        warnings: tuple[Issue, ...] = ()
+        if entry["unreadable"]:  # damaged: shown as such, with how to put it right
+            contract = {"unreadable": True}
+            warnings = (Issue.from_error(contract_unreadable(found.ref.name)),)
         return Outcome(
             report={
                 "table": found.ref.name,
@@ -447,8 +453,9 @@ class Show(DatasetHandler):
                 "level": found.level,
                 "artifact_id": artifact,
                 "note": entry["note"],
-                "contract": {"count": len(rules), "rules": rules},
-            }
+                "contract": contract,
+            },
+            warnings=warnings,
         )
 
 
