@@ -33,7 +33,9 @@ class Written:
 def deltalake() -> Any:
     try:
         import deltalake
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "deltalake":  # deltalake is there; something it imports is not
+            raise
         raise DeboxError(
             ErrorCategory.UNSUPPORTED,
             "NOT_INSTALLED",
@@ -163,7 +165,9 @@ def dry_run(
     try:
         for _ in pieces:
             pass
-    except Exception:  # only the producer can fail here
+    except Exception:
+        if pieces.failed is None:  # not the producer: a bug, reported by its type
+            raise
         raise _stream_failed(pieces.failed) from None
     return Written(version, pieces.rows, pieces.batches)
 

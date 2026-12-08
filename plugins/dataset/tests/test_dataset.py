@@ -413,6 +413,16 @@ def test_no_row_values_in_history(s, tmp_path):
     assert all(SENTINEL.encode() not in p.read_bytes() for p in catalogs)
 
 
+def test_a_damaged_delta_log_is_named_by_type_only(s):
+    ok(write(s, "sales.orders", orders()))
+    log = lake_folder(s) / "orders" / "_delta_log" / "00000000000000000000.json"
+    log.write_bytes(f"not json {SENTINEL}".encode())
+    for res in (s.dispatch("dataset.show", table="sales.orders"), read(s, "sales.orders")):
+        e = error(res)
+        assert (e.code, e.category) == ("TABLE_UNREADABLE", ErrorCategory.EXTERNAL)
+        assert SENTINEL not in res.to_json()
+
+
 def test_without_deltalake_the_call_says_how_to_install_it(s, monkeypatch):
     ok(write(s, "sales.orders", orders()))
     monkeypatch.setitem(sys.modules, "deltalake", None)  # importing it raises ImportError
