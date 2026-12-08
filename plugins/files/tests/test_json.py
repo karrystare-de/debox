@@ -10,6 +10,7 @@ import pyarrow as pa
 from plugins.files.tests.files_helpers import error, fetch, never_shown, ok, put
 
 import debox_files
+from debox.core.errors import ErrorCategory
 from debox.testing import inline_session
 from debox_files.configs import FilesConfig
 
@@ -170,3 +171,45 @@ def test_decimals_of_29_to_38_digits_read_exactly(s):
     put(s, "late.jsonl", '{"n": 1.5}\n{"n": 123456789012345678901234567890123456.5}\n')
     e = error(fetch(s, "late.jsonl", json={"sample_rows": 1}))
     assert e.code == "SCHEMA_DRIFT" and "line 2" in e.message
+
+
+def test_columns_of_lists_and_objects_are_json_text_without_a_warning(s):
+    put(s, "l.json", '[{"k": 1, "tags": ["p"], "meta": {}, "none": []}, {"k": 2, "tags": []}]')
+    res = ok(fetch(s, "l.json"))
+    assert res.value.column("tags").to_pylist() == ['["p"]', "[]"]
+    assert res.value.column("meta").to_pylist() == ["{}", None]
+    assert res.warnings == ()
+
+
+def test_a_dotted_key_that_collides_with_a_nested_one_is_refused(s):
+    for text in ('[{"a.b": 1, "a": {"b": 2}}]', '[{"x": 0}, {"a": {"b": 2}, "a.b": 1}]'):
+        put(s, "c.json", text)
+        res = fetch(s, "c.json")
+        e = error(res)
+        assert (e.code, e.category) == ("JSON_KEY_COLLISION", ErrorCategory.INVALID_INPUT)
+        assert "`a.b`" in e.message and "record" in e.message
+        assert "json={'flatten': 'struct'}" in e.hint
+    assert ok(fetch(s, "c.json", json={"flatten": "struct"})).value.num_rows == 2
+
+
+def test_the_files_of_a_pattern_share_the_first_file_s_keys(s):
+    put(s, "d/a.json", '[{"id": 1, "x": 2}]')
+    put(s, "d/b.json", '[{"id": 2, "y": 3}]')
+    e = error(fetch(s, "d/*.json"))
+    assert e.code == "SCHEMA_MISMATCH" and "d/b.json" in e.message and "`y`" in e.message
+    # a key the sample never saw, in a later file, is a mismatch too, not drift
+    put(s, "l/a.jsonl", '{"id": 1}\n{"id": 2}\n')
+    put(s, "l/b.jsonl", '{"id": 3, "late": 1}\n')
+    e = error(fetch(s, "l/*.jsonl", json={"sample_rows": 1}))
+    assert e.code == "SCHEMA_MISMATCH" and "l/b.jsonl" in e.message and "`late`" in e.message
+    # a later file without a key at all
+    put(s, "m/a.jsonl", '{"id": 1, "x": 1}\n')
+    put(s, "m/b.jsonl", '{"id": 2}\n{"id": 3}\n')
+    e = error(fetch(s, "m/*.jsonl"))
+    assert e.code == "SCHEMA_MISMATCH" and "m/b.jsonl has no column `x`" in e.message
+    # a key some records leave out is no mismatch; a file of no records has nothing to compare
+    put(s, "n/a.jsonl", '{"id": 1}\n{"id": 2, "x": 1}\n')
+    put(s, "n/b.jsonl", '{"x": null, "id": 3}\n')
+    put(s, "n/c.jsonl", "")
+    res = ok(fetch(s, "n/*.jsonl"))
+    assert res.value.column_names == ["id", "x"] and res.value.num_rows == 3

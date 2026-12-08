@@ -5,12 +5,15 @@ Values are parsed with `parse_float=Decimal` and Python's exact integers. The re
 document's top-level list, or the list at `records` (`data.items`); in JSON Lines each line is
 one, read a line at a time.
 
-`flatten`: `dotted` (nested objects become `a.b.c` columns, lists JSON text), `struct`
-(Arrow structs, their types inferred by Arrow) or `none` (one `json` text column).
+`flatten`: `dotted` (nested objects become `a.b.c` columns, lists and empty objects JSON
+text; a key `a.b` beside a nested `a: {b}` is JSON_KEY_COLLISION), `struct` (Arrow structs,
+their types inferred by Arrow) or `none` (one `json` text column).
 
-The types come from the first `sample_rows` records (of every file read, in order); `types`
-sets a column's instead. Widening warns JSON_TYPE_WIDENED naming the column: whole numbers
-and decimals mixed become decimal, a whole number past int64 decimal, other mixes text. A key
+The columns are the keys of the first file with records; every other file of a pattern has
+the same keys (SCHEMA_MISMATCH otherwise). The types come from the first `sample_rows`
+records (of every file read, in order); `types` sets a column's instead. Widening warns
+JSON_TYPE_WIDENED naming the column: whole numbers and decimals mixed become decimal, a whole
+number past int64 decimal, other mixes text. A key
 first seen after the sample fails with SCHEMA_DRIFT rather than being dropped, and so does a
 value the sample's type cannot hold exactly: text in a column the sample made numeric is never
 cast ("0012" is not 12; text is cast only into a column `types` sets); a key twice in
@@ -33,7 +36,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import JsonOptions
 from debox.dispatch.files import arrow_type
-from debox_files.reading import Tagged, Warn
+from debox_files.reading import Tagged, Warn, same_columns
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
@@ -67,19 +70,23 @@ def _read(
 ) -> Tagged:
     import pyarrow as pa
 
-    plan = _Plan(options, warn)
+    plan = _Plan(options, warn, inputs)
     found = itertools.chain.from_iterable(
         records(i, item, options, plan) for i, item in enumerate(inputs)
     )
     sample = list(itertools.islice(found, options.sample_rows))
-    schema = plan.infer(sample, inputs)
-    any_rows = False
+    schema = plan.infer(sample)
+    last: int | None = None  # the input read last
     for chunk in _chunks(itertools.chain(sample, found), size):
-        any_rows = True
         index = chunk[0].index
-        yield index, plan.batch(chunk, schema, inputs[index].label)
-    if not any_rows:
+        if last is not None and index != last:
+            plan.ended(last)
+        last = index
+        yield index, plan.batch(chunk, schema)
+    if last is None:
         yield 0, pa.RecordBatch.from_pylist([], schema=schema)
+    else:
+        plan.ended(last)
 
 
 def _chunks(records: Iterable[_Record], size: int) -> Iterator[list[_Record]]:
@@ -139,12 +146,18 @@ def _document(index: int, item: Input, options: JsonOptions, plan: _Plan) -> Ite
 
 
 class _Plan:
-    """How records become rows and rows a schema, for one read."""
+    """How records become rows and rows a schema, for one read. The columns are the keys of
+    the first file with records (A3): a later file of a pattern with a key that file lacks,
+    or without one of its keys in any record, is SCHEMA_MISMATCH; a file of no records has
+    nothing to compare. The types come from every file's records in the sample."""
 
-    def __init__(self, options: JsonOptions, warn: Warn) -> None:
-        self.options, self.warn = options, warn
+    def __init__(self, options: JsonOptions, warn: Warn, inputs: Sequence[Input]) -> None:
+        self.options, self.warn, self.inputs = options, warn, inputs
         self.flatten = options.flatten
         self._twice: set[str] = set()  # duplicate keys warned about, once each
+        self.first = 0  # the input the columns come from: the first with records
+        self.names: list[str] = []
+        self._keys: dict[int, dict[str, None]] = {}  # each input's keys, in order seen
 
     def loads(self, text: str) -> Any:
         # NaN and Infinity (not JSON, yet written by some tools) stay text, never a float
@@ -186,24 +199,37 @@ class _Plan:
             if isinstance(inner, dict) and inner:
                 for key, nested in inner.items():
                     walk(f"{prefix}.{key}" if prefix else key, nested)
+            elif prefix in out:  # {"a.b": 1, "a": {"b": 2}}: one column, two values
+                raise _bad(
+                    "JSON_KEY_COLLISION",
+                    f"{label}, {record.where}: `{prefix}` is both a key and a path of nested keys",
+                    "Read the nested objects as structs: json={'flatten': 'struct'}, or rename "
+                    "the key in the file.",
+                )
             else:
                 out[prefix] = inner
 
         walk("", value)
         return out
 
-    def infer(self, sample: list[_Record], inputs: Sequence[Input]) -> pa.Schema:
+    def infer(self, sample: list[_Record]) -> pa.Schema:
         import pyarrow as pa
 
         if not sample:  # no records: no columns
             return pa.schema([])
-        label = inputs[0].label
-        rows = [self.row(r, inputs[r.index].label) for r in sample]
+        self.first = sample[0].index
+        label = self.inputs[self.first].label
+        rows = [self.row(r, self.inputs[r.index].label) for r in sample]
+        pairs = list(zip(sample, rows, strict=True))
+        names = list(dict.fromkeys(k for r, row in pairs if r.index == self.first for k in row))
+        for record, row in pairs:
+            self._same_keys(record.index, row, names)
         if self.flatten == "none":
             schema = pa.schema([("json", pa.string())])
         elif self.flatten == "struct":
-            try:
-                schema = pa.Table.from_pylist(rows).schema
+            try:  # every record's keys (a table from a list takes the first record's only)
+                inferred = pa.array(rows).type
+                schema = pa.schema([inferred.field(n) for n in names])
             except (pa.ArrowInvalid, pa.ArrowTypeError):
                 raise _bad(
                     "JSON_TYPE_CONFLICT",
@@ -212,10 +238,26 @@ class _Plan:
                     "text), or set the types with json={'types': {...}}.",
                 ) from None
         else:
-            names = list(dict.fromkeys(k for r in rows for k in r))
             types = [self._column_type(n, [r.get(n) for r in rows]) for n in names]
             schema = pa.schema(list(zip(names, types, strict=True)))
+        self.names = schema.names
         return self._typed(schema, label)
+
+    def _same_keys(self, index: int, row: dict[str, Any], names: Sequence[str]) -> None:
+        """A later file's record may not have a key the first file lacks (SCHEMA_MISMATCH)."""
+        if index == self.first:
+            return
+        extra = [k for k in row if k not in names]
+        if extra:
+            first, item = self.inputs[self.first], self.inputs[index]
+            same_columns(first, item, names, [*names, *extra])
+
+    def ended(self, index: int) -> None:
+        """After a file's last record: a later file of a pattern has every key the first
+        file has, in some record (SCHEMA_MISMATCH otherwise)."""
+        if index != self.first:
+            got = list(self._keys.get(index, {}))
+            same_columns(self.inputs[self.first], self.inputs[index], self.names, got)
 
     def _typed(self, schema: pa.Schema, label: str) -> pa.Schema:
         """`schema` with the columns `types` names set to their types."""
@@ -261,7 +303,7 @@ class _Plan:
                     f"decimal128({precision}, {scale})",
                 )
             return pa.decimal128(precision, scale)
-        if kinds == {"str"}:
+        if kinds in ({"str"}, {"nested"}):  # lists and objects are read as JSON text
             return pa.string()
         self._widened(name, f"mixed {', '.join(sorted(kinds))}; read as text")
         return pa.string()
@@ -275,12 +317,18 @@ class _Plan:
             )
         )
 
-    def batch(self, records: list[_Record], schema: pa.Schema, label: str) -> pa.RecordBatch:
+    def batch(self, records: list[_Record], schema: pa.Schema) -> pa.RecordBatch:
+        """The records of one input as a batch of `schema`."""
         import pyarrow as pa
 
+        index = records[0].index
+        label = self.inputs[index].label
         rows = [self.row(r, label) for r in records]
         names = set(schema.names)
+        keys = self._keys.setdefault(index, {})
         for record, row in zip(records, rows, strict=True):
+            self._same_keys(index, row, schema.names)
+            keys.update(dict.fromkeys(row))
             extra = sorted(set(row) - names)
             if extra:
                 raise _bad(
