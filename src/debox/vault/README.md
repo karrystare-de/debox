@@ -87,9 +87,12 @@ its export). If the keyring refuses, the profile is archived anyway and the warn
   secret the store should keep, so a machine whose profiles hold no secret stays clean.
 - Windows: the keyring is Credential Manager, which keeps at most 2560 bytes per entry, and
   the secret is stored as UTF-16: 1280 characters, fewer when some take two code units
-  (emoji). A longer secret is refused with `SECRET_TOO_LONG` before anything is kept; debox
+  (emoji). A longer secret is refused with `SECRET_TOO_LONG` before anything is kept (also
+  when a second keyring backend is installed and keyring chains them); debox
   never splits a secret across entries. Key material that long (a private key) belongs in a
   file, not in the keyring.
+- A secret with half of a character in it (a broken paste) is refused with
+  `SECRET_NOT_TEXT` on every system: type or paste it again.
 - Any error the keyring raises (a locked keyring, or Credential Manager's own errors) is
   `KEYRING_UNAVAILABLE`, naming the error's type only, and `vault doctor` reports it as one
   finding.

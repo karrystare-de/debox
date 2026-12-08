@@ -205,17 +205,40 @@ def test_a_secret_windows_cannot_hold_is_refused_before_it_is_kept(win_keyring):
     assert sorted(win_keyring.entries.values()) == ["x" * 1280, "\U0001f511" * 640]
 
 
-def test_a_lone_surrogate_is_counted_not_a_crash(win_keyring):
+@pytest.mark.parametrize("op", ["add", "edit"])
+def test_a_secret_that_is_not_text_is_refused_before_it_is_kept(win_keyring, op):
     """A secret read with surrogateescape (bytes that aren't UTF-8 on Linux) or a broken
-    paste can hold a lone surrogate: it counts as one code unit, and the encode error, which
-    quotes the character, never escapes."""
+    paste can hold a lone surrogate. Credential Manager keeps it but can never give it back,
+    and keyring re-reads the tenant's entry on every later write, so one such secret would
+    block them all: it is refused before it is kept, and never quoted."""
     odd = "pw\udcff"
     with session(secrets=KeyringStore()) as s:
-        add_profile(s, "odd", "echo", secret=odd)
-        res = s.dispatch("vault.add", name="long", platform="echo", secret=odd + "x" * 1278)
+        add_profile(s, "erp", "echo", secret="good")
+        if op == "add":
+            res = s.dispatch("vault.add", name="odd", platform="echo", secret=odd)
+        else:
+            res = s.dispatch("vault.edit", name="erp", secret=odd)
+        e = failed(res, "SECRET_NOT_TEXT")
+        assert e.hint and "udcff" not in res.to_json().lower()
+        assert [p["name"] for p in ok(s.dispatch("vault.list"))["profiles"]] == ["erp"]
+    assert list(win_keyring.entries.values()) == ["good"]
+
+
+def test_a_chained_windows_keyring_gets_the_length_check_too(os_keyring):
+    """With a second backend installed, keyring answers with its ChainerBackend, which passes
+    each call on to Credential Manager: the Windows length rule still applies."""
+
+    class WinVaultKeyring(type(os_keyring)):
+        pass
+
+    class ChainerBackend(type(os_keyring)):
+        backends = (WinVaultKeyring(),)
+
+    keyring.set_keyring(ChainerBackend())  # os_keyring puts the old backend back
+    with session(secrets=KeyringStore()) as s:
+        res = s.dispatch("vault.add", name="erp", platform="echo", secret="x" * 1281)
         failed(res, "SECRET_TOO_LONG")
-        assert "\udcff" not in res.to_json() and "x" * 50 not in res.to_json()
-    assert list(win_keyring.entries.values()) == [odd]
+        assert ok(s.dispatch("vault.list"))["profiles"] == []
 
 
 def test_other_keyrings_keep_a_long_secret(os_keyring):

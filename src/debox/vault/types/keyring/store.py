@@ -108,7 +108,7 @@ def _backend() -> tuple[Any, ModuleType]:
 def _check_fits(backend: Any, value: str) -> None:
     """SECRET_TOO_LONG for a secret Windows' Credential Manager can't hold, before it is
     kept: one entry per profile, never split across several."""
-    if type(backend).__name__ != WINDOWS_BACKEND:
+    if not _on_windows(backend):
         return
     size = len(value.encode("utf-16-le", "surrogatepass"))  # a lone surrogate is one unit
     if size > WINDOWS_MAX_BYTES:
@@ -121,6 +121,13 @@ def _check_fits(backend: Any, value: str) -> None:
             "some take two UTF-16 code units, as emoji do): give a shorter one. Key material "
             "that long (a private key) belongs in a file, not in the keyring.",
         )
+
+
+def _on_windows(backend: Any) -> bool:
+    """Credential Manager itself, or behind keyring's ChainerBackend, which keyring picks
+    when a second backend is installed and which passes each call on."""
+    chained = getattr(backend, "backends", ())
+    return any(type(b).__name__ == WINDOWS_BACKEND for b in (backend, *chained))
 
 
 def _unavailable(what: str, exc: Exception) -> DeboxError:

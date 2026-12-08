@@ -354,6 +354,24 @@ def check_secret(secret: str | None, hint: str) -> None:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT, "INVALID_PARAMS", "a secret cannot be empty", hint
         )
+    if secret is not None and not _is_text(secret):
+        # a lone surrogate: Credential Manager keeps it but can never give it back, and
+        # keyring re-reads the tenant's entry on every later write, so it would block them all
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "SECRET_NOT_TEXT",
+            "the secret holds half of a character (a lone surrogate), which is not text",
+            "Type or paste the secret again: a broken paste, or bytes that are not UTF-8, can "
+            "leave half of a character in it.",
+        )
+
+
+def _is_text(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def check_level(name: str, classification: str | None) -> None:
