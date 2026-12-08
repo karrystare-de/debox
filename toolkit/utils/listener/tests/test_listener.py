@@ -8,15 +8,10 @@ import urllib.request
 
 import pytest
 
+from ports import serve_on_unused_port
 from tool_harness import load_util
 
 li = load_util("listener")
-
-
-def free_port(kind=socket.SOCK_STREAM) -> int:
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @pytest.fixture
@@ -24,17 +19,22 @@ def start(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(li, "DEFAULT_ENV", tmp_path / "none")
     holder = {}
 
-    def go(argv, environ=None, duration=1.5):
-        def target():
-            holder["code"] = li.main(
-                ["--json", "--host", "127.0.0.1", "--duration", str(duration), *argv],
-                dict(environ or {}),
-            )
+    def go(proto, *extra, environ=None, duration=1.5):
+        """Listen with --tcp or --udp (`proto`) on an unused port; returns the port."""
 
-        thread = threading.Thread(target=target)
-        thread.start()
-        holder["thread"] = thread
-        return holder
+        def launch(port):
+            argv = ["--json", "--host", "127.0.0.1", "--duration", str(duration),
+                    f"--{proto}", str(port), *extra]  # fmt: skip
+
+            def target():
+                holder["code"] = li.main(argv, dict(environ or {}))
+
+            holder["thread"] = threading.Thread(target=target)
+            holder["thread"].start()
+            return holder["thread"]
+
+        kind = socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM
+        return serve_on_unused_port(launch, capsys, kind)
 
     def finish():
         holder["thread"].join(10)
@@ -58,8 +58,7 @@ def connect(port, tries=200):
 
 
 def test_tcp_client_gets_banner_and_replies(start):
-    port = free_port()
-    start(["--tcp", str(port)])
+    port = start("tcp")
     with connect(port) as conn:
         banner = conn.recv(200).decode()
         assert f":{port} OK" in banner
@@ -73,9 +72,7 @@ def test_tcp_client_gets_banner_and_replies(start):
 
 
 def test_http_client_gets_json(start):
-    port = free_port()
-    start(["--tcp", str(port)])
-    connect(port).close()
+    port = start("tcp")
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/x", timeout=5) as response:
         body = json.loads(response.read())
     assert response.status == 200 and body["listener"] == "ok" and body["port"] == port
@@ -84,9 +81,7 @@ def test_http_client_gets_json(start):
 
 
 def test_udp_datagram_gets_banner(start):
-    port = free_port(socket.SOCK_DGRAM)
-    start(["--udp", str(port)])
-    time.sleep(0.3)
+    port = start("udp")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(3)
         s.sendto(b"ping", ("127.0.0.1", port))
@@ -97,8 +92,7 @@ def test_udp_datagram_gets_banner(start):
 
 
 def test_caller_outside_allow_list_is_denied(start):
-    port = free_port()
-    start(["--tcp", str(port)], {"LISTEN_ALLOW": "10.0.0.0/8"})
+    port = start("tcp", environ={"LISTEN_ALLOW": "10.0.0.0/8"})
     with connect(port) as conn:
         assert conn.recv(200) == b""
     code, events, summary = start.finish()
@@ -107,8 +101,7 @@ def test_caller_outside_allow_list_is_denied(start):
 
 
 def test_long_input_is_truncated_in_the_log(start):
-    port = free_port()
-    start(["--tcp", str(port)], {"LISTEN_MAX_BYTES": "5000"})
+    port = start("tcp", environ={"LISTEN_MAX_BYTES": "5000"})
     with connect(port) as conn:
         conn.recv(200)
         conn.sendall(b"A" * 3000 + b"\x00\x01")
@@ -121,8 +114,7 @@ def test_long_input_is_truncated_in_the_log(start):
 def test_tls_listener(start):
     import ssl
 
-    port = free_port()
-    start(["--tcp", str(port), "--tls"])
+    port = start("tcp", "--tls")
     raw = connect(port)
     context = ssl.create_default_context()
     context.check_hostname = False

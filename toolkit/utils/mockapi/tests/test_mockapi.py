@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 import socket
 import threading
-import time
 import urllib.error
 import urllib.request
 
 import pytest
 
+from ports import reported_port
 from tool_harness import load_util
 
 ma = load_util("mockapi")
@@ -39,7 +39,7 @@ def fixtures(tmp_path):
 
 
 @pytest.fixture
-def server(fixtures, monkeypatch):
+def server(fixtures, monkeypatch, capsys):
     stop = threading.Event()
     monkeypatch.setattr(
         ma, "serve", lambda report, duration, done=None: stop.wait(20) and "stopped"
@@ -47,22 +47,13 @@ def server(fixtures, monkeypatch):
     started = []
 
     def launch(*argv):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
         box = {}
         thread = threading.Thread(target=lambda: box.setdefault(
-            "code", ma.main(["--json", str(fixtures), "--port", str(port), *argv], {})),
+            "code", ma.main(["--json", str(fixtures), "--port", "0", *argv], {})),
             daemon=True)  # fmt: skip
         thread.start()
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", port), 0.1).close()
-                break
-            except OSError:
-                time.sleep(0.05)
         started.append(thread)
-        return f"http://127.0.0.1:{port}", box
+        return f"http://127.0.0.1:{reported_port(capsys, thread)}", box
 
     yield launch
     stop.set()

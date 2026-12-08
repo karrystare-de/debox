@@ -4,6 +4,7 @@ import socket
 
 import pytest
 
+from ports import closed_port
 from tool_harness import load_util, run_util
 
 np = load_util("netpath")
@@ -125,11 +126,9 @@ def test_icmp_blocked_but_tcp_answers_is_a_warning(monkeypatch, listening, capsy
 
 def test_nothing_answers_exits_1(monkeypatch, listening, capsys):
     fake_commands(monkeypatch, {"ping": ""})
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    closed = probe.getsockname()[1]
-    probe.close()
-    code, data, _ = run_util(np, ["127.0.0.1", "--port", str(closed), "--no-trace"], {}, capsys)
+    with closed_port() as closed:
+        argv = ["127.0.0.1", "--port", str(closed), "--no-trace"]
+        code, data, _ = run_util(np, argv, {}, capsys)
     assert code == 1
     assert data["error"]["code"] == "UNREACHABLE"
 

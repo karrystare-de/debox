@@ -7,15 +7,10 @@ import time
 
 import pytest
 
+from ports import closed_port, serve_on_unused_port
 from tool_harness import load_util
 
 tr = load_util("tcprelay")
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 @pytest.fixture
@@ -52,12 +47,20 @@ def start(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(tr, "DEFAULT_ENV", tmp_path / "none")
     holder = {}
 
-    def go(argv, environ=None, duration=1.5):
-        def target():
-            holder["code"] = tr.main(["--json", "--duration", str(duration), *argv], environ or {})
+    def go(target, environ=None, duration=1.5, host=""):
+        """Relay an unused port (on `host`, or all addresses) to `target`; returns the port."""
 
-        holder["thread"] = threading.Thread(target=target)
-        holder["thread"].start()
+        def launch(port):
+            argv = ["--json", "--duration", str(duration), f"{host}:{port}" if host else str(port)]
+
+            def run():
+                holder["code"] = tr.main([*argv, target], environ or {})
+
+            holder["thread"] = threading.Thread(target=run)
+            holder["thread"].start()
+            return holder["thread"]
+
+        return serve_on_unused_port(launch, capsys)
 
     def finish():
         holder["thread"].join(10)
@@ -81,8 +84,7 @@ def connect(port, tries=200):
 
 
 def test_bytes_flow_both_ways_and_are_logged(start, echo):
-    port = free_port()
-    start([f"127.0.0.1:{port}", f"127.0.0.1:{echo}"])
+    port = start(f"127.0.0.1:{echo}", host="127.0.0.1")
     with connect(port) as conn:
         conn.sendall(b"hello relay")
         assert conn.recv(100) == b"HELLO RELAY"
@@ -96,22 +98,21 @@ def test_bytes_flow_both_ways_and_are_logged(start, echo):
 
 
 def test_target_down_is_logged_and_relay_keeps_serving(start, echo):
-    port, dead = free_port(), free_port()
-    # Windows retries a refused connect for about 2 s, so leave room for two of them.
-    start([str(port), f"127.0.0.1:{dead}"], {"TCPRELAY_TIMEOUT": "3"}, duration=8)
-    for _ in range(2):
-        with connect(port) as conn:
-            conn.settimeout(3)
-            assert conn.recv(10) == b""  # closed by the relay
-    code, events, summary = start.finish()
+    with closed_port() as dead:
+        # Windows retries a refused connect for about 2 s, so leave room for two of them.
+        port = start(f"127.0.0.1:{dead}", {"TCPRELAY_TIMEOUT": "3"}, duration=8)
+        for _ in range(2):
+            with connect(port) as conn:
+                conn.settimeout(3)
+                assert conn.recv(10) == b""  # closed by the relay
+        code, events, summary = start.finish()
     assert code == 0
     assert [e["event"] for e in events].count("failed") == 2
     assert summary["result"]["failed"] == 2
 
 
 def test_allow_list_refuses_other_peers(start, echo):
-    port = free_port()
-    start([str(port), f"127.0.0.1:{echo}"], {"TCPRELAY_ALLOW": "10.0.0.0/8"})
+    port = start(f"127.0.0.1:{echo}", {"TCPRELAY_ALLOW": "10.0.0.0/8"})
     with connect(port) as conn:
         conn.settimeout(3)
         assert conn.recv(10) == b""
@@ -162,8 +163,7 @@ def test_no_event_after_the_summary_when_stopped_mid_connect(start, monkeypatch)
         return real(address, timeout, *args, **kwargs)
 
     monkeypatch.setattr(socket, "create_connection", slow_to_target)
-    port = free_port()
-    start([str(port), "127.0.0.1:9"], duration=0.6)
+    port = start("127.0.0.1:9", duration=0.6)
     with connect(port):
         code, events, summary = start.finish()
     assert code == 0

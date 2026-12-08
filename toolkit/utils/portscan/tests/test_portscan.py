@@ -4,6 +4,7 @@ import socket
 
 import pytest
 
+import ports
 from tool_harness import load_util, run_util
 
 ps = load_util("portscan")
@@ -25,11 +26,8 @@ def open_port():
 
 @pytest.fixture
 def closed_port():
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    return port
+    with ports.closed_port() as port:
+        yield port
 
 
 def test_open_port_is_ok(open_port, capsys):

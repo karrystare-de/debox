@@ -5,6 +5,7 @@ import socket
 
 import pytest
 
+from ports import closed_port
 from tool_harness import load_util, run_util
 
 pw = load_util("portwho")
@@ -39,11 +40,10 @@ def test_listening_mode_includes_the_port(listener, capsys):
 
 
 def test_free_port_is_reported(capsys):
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    code, data, _ = run_util(pw, [str(port)], capsys=capsys)
+    # Held but only bound: nothing listens on it or connects from it, so it is free to
+    # portwho, and no other test can take it meanwhile.
+    with closed_port() as port:
+        code, data, _ = run_util(pw, [str(port)], capsys=capsys)
     assert code == 0 and data["result"]["free"] == [port]
 
 

@@ -5,6 +5,7 @@ import socket
 
 import pytest
 
+from ports import closed_port
 from tool_harness import load_util, run_util
 
 fm = load_util("firewallmatrix")
@@ -20,11 +21,8 @@ def ports():
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(16)
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    closed = probe.getsockname()[1]
-    probe.close()
-    yield server.getsockname()[1], closed
+    with closed_port() as closed:
+        yield server.getsockname()[1], closed
     server.close()
 
 

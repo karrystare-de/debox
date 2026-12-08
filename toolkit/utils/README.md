@@ -46,7 +46,11 @@ Names are unique across `tools/` and `utils/`: `kit` refuses a name used in both
 7. **Write tests** in `<name>/tests/test_<name>.py` with real inputs (the `utils` dependency group
    installs the libraries utilities use): call `module.main(["--json", ...], environ)` and read
    the JSON. Cover the happy path, each error code, no input, and that no secret is printed.
-   `tests/test_util_scripts.py` checks the contract for every utility.
+   `tests/test_util_scripts.py` checks the contract for every utility. The tests run in
+   parallel processes, so never bind a port, read it and close it to use later: another test
+   can take it meanwhile. Use `toolkit/tests/ports.py` instead: `closed_port()` for a port that
+   must refuse connections, `--port 0` and `reported_port()` for a server that prints the port
+   it took, and `serve_on_unused_port()` for a server that cannot take port 0.
 
 ## What CI runs
 
