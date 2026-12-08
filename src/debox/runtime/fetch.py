@@ -30,7 +30,6 @@ from debox.contracts import Issue, Status
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime.files import NEEDS_DATASET_HINT
 from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
 
 if TYPE_CHECKING:
@@ -374,7 +373,9 @@ class FetchAll(_Verb):
                 ErrorCategory.UNSUPPORTED,
                 "NEEDS_DATASET",
                 f"{self.name} cannot write its rows to a lake table (`to`) yet",
-                NEEDS_DATASET_HINT,
+                "Call fetch_all without `to` (and `mode`, `keys`) to get the table, then write "
+                "it with dataset.write(table=..., value=table); or read it in batches with "
+                "fetch_many.",
             )
         cap = request.params.max_rows or self._config().max_rows
         reader = self._open(request.params)

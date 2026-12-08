@@ -119,12 +119,13 @@ def light_runtime():
 
 
 def test_a_runtime_imports_the_modules_and_the_vault_without_mains_extra(light_runtime):
-    """Every runtime loads `debox.modules` (the vault's handlers become stand-ins there), and
-    a runtime installs debox with no extra: no keyring, cryptography, requests, duckdb or
-    defusedxml."""
+    """Every runtime loads `debox.modules.MANAGING` (the vault's handlers become stand-ins
+    there), and a runtime installs debox with no extra: no keyring, cryptography, requests,
+    duckdb, defusedxml or first-party plugin."""
     from debox import modules
 
-    assert "vault" in {m.name for m in modules.MODULES}
+    assert "debox_dataset" in MAIN_EXTRA  # a first-party plugin: blocked here
+    assert "vault" in {m.name for m in modules.MANAGING}
     folder = ROOT / "src" / "debox" / "vault"
     names = [
         ".".join(["debox", "vault", *f.relative_to(folder).with_suffix("").parts])
@@ -138,6 +139,42 @@ def test_a_runtime_imports_the_modules_and_the_vault_without_mains_extra(light_r
         assert blocked not in sys.modules
         with pytest.raises(ModuleNotFoundError):
             importlib.import_module(blocked)
+
+
+def test_the_worker_loads_managing_modules_and_a_plugin_only_by_name(light_runtime, tmp_path):
+    """The worker finds a managing module in MANAGING without importing the plugins main
+    installs; a plugin it loads by its name, as for echo, so a runtime without debox-dataset
+    runs every other call, and a dataset call there says how to install it."""
+    from tests.unit.worker.worker_helpers import make_ticket
+
+    from debox.core.errors import DeboxError
+    from debox.worker.__main__ import _spec
+
+    ticket = make_ticket(tmp_path, operation="dataset.write", runtime="dev")
+    assert _spec("vault", ticket).name == "vault"
+    assert not [m for m in sys.modules if m.startswith("debox_")]
+    with pytest.raises(DeboxError) as e:
+        _spec("dataset", ticket)
+    assert e.value.code == "PLUGIN_NOT_INSTALLED"
+    assert "debox runtimes install dev dataset" in e.value.hint
+
+
+def test_main_lists_the_managing_modules_then_the_first_party_plugins():
+    from debox import modules
+
+    names = [m.name for m in modules.MODULES]
+    assert names == [*(m.name for m in modules.MANAGING), "dataset"]
+    assert "runtimes" in names and "echo" not in names  # echo is a test fixture
+
+
+def test_main_without_its_plugins_says_how_to_install_them(light_runtime):
+    from debox import modules
+    from debox.core.errors import DeboxError
+
+    assert modules.MANAGING  # what a runtime reads works without them
+    with pytest.raises(DeboxError) as e:
+        modules.MODULES  # noqa: B018 - reading it imports the plugins
+    assert e.value.code == "NOT_INSTALLED" and "uv sync --extra main" in e.value.hint
 
 
 def test_the_main_extra_is_read_from_pyproject_as_import_names():

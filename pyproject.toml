@@ -10,8 +10,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# What the main process itself needs; runtimes install debox with no extras.
+# What the main process itself needs, first-party plugins included; runtimes install debox
+# with no extras, and only the plugins a call uses (its features).
 main = [
+    "debox-dataset>=0.1,<1",
     "duckdb>=1.1,<3",
     "keyring>=25,<26",  # OS keyring for profile secrets
     "requests>=2.32,<3",
@@ -29,6 +31,7 @@ debox = "debox.cli:main"
 
 [tool.uv.sources]
 debox-kit = { path = "toolkit", editable = true }  # used by the toolkit plugin
+debox-dataset = { workspace = true }
 
 [tool.uv.workspace]
 members = ["plugins/*"]

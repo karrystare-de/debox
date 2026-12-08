@@ -428,14 +428,9 @@ class LakeTarget(Protocol):
     def keys(self) -> tuple[str, ...]: ...
 
 
-NEEDS_DATASET_HINT = (
-    "The dataset plugin is not in this debox yet: call fetch_all without `to` "
-    "(and `mode`, `keys`) to get the table, or read it in batches with fetch_many."
-)
-
-
 def plan_fetch_targets(planner: Planner, params: LakeTarget) -> None:
-    """A fetch with `to=` lets the runtime run `dataset.write`; refused without the plugin."""
+    """A fetch with `to=` lets the runtime run `dataset.write`, whose own plan checks the
+    table; refused when the dataset plugin is not registered."""
     if params.to is None:
         return
     if not any(o.name == "dataset.write" for o in planner.context.dispatcher.operations()):
@@ -443,7 +438,8 @@ def plan_fetch_targets(planner: Planner, params: LakeTarget) -> None:
             ErrorCategory.UNSUPPORTED,
             "NEEDS_DATASET",
             "`to` writes the rows to a lake table, which needs the dataset plugin",
-            NEEDS_DATASET_HINT,
+            "Main gets the dataset plugin with its `main` extra (uv sync --extra main); or "
+            "call fetch_all without `to` (and `mode`, `keys`) to get the table.",
         )
     planner.child("dataset.write", table=params.to, mode=params.mode, keys=params.keys)
 

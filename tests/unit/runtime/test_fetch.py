@@ -14,7 +14,7 @@ from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime import FetchConfig, FetchHandler, Handler, ModuleSpec, Outcome, Request
+from debox.runtime import FetchConfig, FetchHandler, Handler, ModuleSpec
 from debox.testing import inline_session
 
 
@@ -55,11 +55,19 @@ def test_fetch_all_truncates_partial_with_hint(s):
     assert isinstance(table, pa.Table) and ids(table) == [0, 1, 2, 3, 4]
 
 
-def test_fetch_all_to_needs_dataset(s):
-    res = s.dispatch("echo.fetch_all", n=3, to="sales.orders", mode="overwrite", keys=("id",))
-    assert res.status is Status.FAILED
-    (e,) = res.errors
-    assert e.code == "NEEDS_DATASET" and "fetch_all" in e.hint and "dataset" in e.message
+def test_fetch_all_to_plans_the_dataset_write(s):
+    """`to` makes the real dataset.write a child of the call: its own plan checks the
+    target before anything runs (without the plugin: test_files, NEEDS_DATASET)."""
+    for params, code in (
+        ({"to": "nolake.orders"}, "LAKE_NOT_FOUND"),
+        ({"to": "sales.orders", "mode": "overwrite", "keys": ("id",)}, "KEYS_NEED_MERGE"),
+        ({"to": "sales.orders", "mode": "merge", "keys": ("id",)}, "MERGE_NOT_YET"),
+    ):
+        res = s.dispatch("echo.fetch_all", n=3, **params)
+        assert res.status is Status.FAILED, params
+        (e,) = res.errors
+        assert e.code == code and e.hint, params
+        assert "opened" not in res.report  # refused while planning: no runtime ran
 
 
 def test_fetch_one_closes_source_and_keeps_columns_when_empty(s):
@@ -260,35 +268,18 @@ def test_fetch_verbs_need_a_fetch_config():
             assert "FetchConfig" in e.hint
 
 
-@dataclass(frozen=True, kw_only=True)
-class TableParams(Params):
-    table: str
-    mode: str = "append"
-    keys: tuple[str, ...] = ()
-
-
-class LakeWrite(Handler):
-    """A dataset.write that does nothing, so a fetch_all with `to` plans."""
-
-    name = "dataset.write"
-    module = "dataset"
-    params_cls = TableParams
-    safety_tier = "S1"
-    runs_in = "runtime"
-
-    def on_handle(self, request: Request) -> Outcome:
-        return Outcome()
-
-
-def test_fetch_all_to_is_refused_at_run_time_until_it_writes():
-    lake = ModuleSpec("dataset", ModuleConfig, (LakeWrite,))
-    with inline_session(modules=(debox_echo.MODULE, lake)) as s:
-        res = s.dispatch("echo.fetch_all", n=3, to="sales.orders")
-        assert res.status is Status.FAILED
-        (e,) = res.errors
-        assert e.code == "NEEDS_DATASET" and "fetch_many" in e.hint
-        assert res.value is None  # the rows are never returned instead of written
-        assert "opened" not in res.report  # the source was never opened
+def test_fetch_all_to_is_refused_at_run_time_until_it_writes(s):
+    """The plan reaches the real dataset.write, and a fetch_all with `to` still refuses to
+    run: it never returns the rows it was told to write, and writes nothing yet."""
+    assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
+    res = s.dispatch("echo.fetch_all", n=3, to="sales.orders")
+    assert res.status is Status.FAILED
+    (e,) = res.errors
+    assert e.code == "NEEDS_DATASET" and "dataset.write" in e.hint and "fetch_many" in e.hint
+    assert res.value is None  # the rows are never returned instead of written
+    assert "opened" not in res.report  # the source was never opened
+    # the planned write never ran, so its deferred register was never applied
+    assert s.dispatch("artifacts.find", type="lake_table").report["artifacts"] == []
 
 
 def test_opens_cursor_is_a_handler_class_variable():
