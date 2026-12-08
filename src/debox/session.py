@@ -232,7 +232,8 @@ class Session:
         # facades weakly, built on first use, so it is in no reference cycle and goes as soon
         # as nothing names it (a cursor names it while it is open).
         self._groups: dict[str, ModuleSpec] = {}
-        self._facades: weakref.WeakValueDictionary[str, Facade] = weakref.WeakValueDictionary()
+        # a Facade, or what the module's facade hook made of it (`s.dataset`)
+        self._facades: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
         for spec in specs:
             self.dispatcher.register(spec)
             groups = facade_groups(spec)
@@ -306,7 +307,7 @@ class Session:
 
     # -- facades and lifecycle --------------------------------------------------------
 
-    def __getattr__(self, name: str) -> Facade:
+    def __getattr__(self, name: str) -> Facade | Any:
         groups: dict[str, ModuleSpec] = self.__dict__.get("_groups", {})
         if name in groups:
             facades = self.__dict__["_facades"]

@@ -116,10 +116,14 @@ def facade_groups(spec: ModuleSpec) -> list[str]:
     return sorted({h.name.partition(".")[0] for h in spec.handlers if not h.hidden})
 
 
-def facade_for(spec: ModuleSpec, run: Callable[..., Any]) -> dict[str, Facade]:
-    """`{group: Facade}` for a module; `run(operation, **params)` executes a call."""
+def facade_for(spec: ModuleSpec, run: Callable[..., Any]) -> dict[str, Any]:
+    """`{group: Facade}` for a module; `run(operation, **params)` executes a call. The
+    module's own group goes through its `facade` hook when it has one."""
     groups: dict[str, dict[str, Callable[..., Any]]] = {}
     for h in (h for h in spec.handlers if not h.hidden):
         group = h.name.partition(".")[0]
         groups.setdefault(group, {})[method_name(h.name)] = _method(h.name, h, run)
-    return {g: Facade(g, m) for g, m in groups.items()}
+    facades: dict[str, Any] = {g: Facade(g, m) for g, m in groups.items()}
+    if spec.facade is not None and spec.name in facades:
+        facades[spec.name] = spec.facade(facades[spec.name])
+    return facades
