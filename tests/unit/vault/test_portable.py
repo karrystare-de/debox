@@ -246,6 +246,25 @@ def test_mains_old_metadata_only_export_reads_without_a_passphrase():
     assert portable.read(json.dumps(OLD).encode(), PASSPHRASE).entries == got.entries
 
 
+@pytest.mark.parametrize("version", [True, 1.0, "1"])
+def test_a_schema_version_that_only_equals_1_is_not_schema_1(version):
+    """JSON `true` and `1.0` compare equal to 1 in Python: neither is a schema version."""
+    e = refused(
+        "EXPORT_UNSUPPORTED",
+        portable.read,
+        json.dumps({**OLD, "schema_version": version}).encode(),
+        None,
+    )
+    assert repr(version) in e.message
+
+
+@pytest.mark.parametrize("version", [2.0, True])
+def test_a_sealed_document_needs_the_integer_2(fast_kdf, version):
+    doc = {**json.loads(portable.document([entry()], exported_at="t")), "schema_version": version}
+    blob = portable.seal(json.dumps(doc).encode(), PASSPHRASE)
+    refused("EXPORT_UNSUPPORTED", portable.read, blob, PASSPHRASE)
+
+
 NESTED = {**OLD, "profiles": [{"name": "x", "platform": "p", "params": [1]}]}
 
 

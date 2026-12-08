@@ -208,6 +208,8 @@ def _document(doc: Any, *, encrypted: bool) -> Document:
     if not isinstance(doc, dict) or doc.get("format") != FORMAT:
         raise _invalid(f"it is not a debox vault export (no format {FORMAT!r})")
     version = doc.get("schema_version")
+    if type(version) is not int:  # JSON true and 1.0 equal 1 in Python, and are no version
+        raise _unsupported(f"schema_version {version!r}")
     if version == SCHEMA_VERSION and not encrypted:
         raise _invalid(f"a schema {SCHEMA_VERSION} export is always encrypted, and this is not")
     if version not in (SCHEMA_VERSION, OLD_SCHEMA_VERSION) or (
