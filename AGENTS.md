@@ -41,8 +41,8 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 
 ## Core packages and modules
 
-- Core packages: `debox.core` (ages, catalog, checkout, classification, config, errors, ids,
-  jupyter, locks, names, packages, params, paths, shell, sql, tenant), `debox.dispatch`
+- Core packages: `debox.core` (ages, catalog, checkout, classification, config, dsl, errors, ids,
+  jupyter, locks, names, packages, params, paths, rules, shell, sql, tenant), `debox.dispatch`
   (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a
   module or plugin may import.
 - The repository is a uv workspace (`[tool.uv.workspace] members = ["plugins/*"]`). The managing

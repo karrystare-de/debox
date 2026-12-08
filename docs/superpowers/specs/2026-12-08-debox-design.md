@@ -456,13 +456,14 @@ debox code a module or plugin may import.
 
     `dataset.fetch_*(sql=...)`, the `sql` rule and the pipeline's `sql` step use all three.
   - **`debox.core.dsl`** (plan Task 20): the expression language, from the old
-    `src/debox/mapping/dsl.py` (see "Expressions"): `to_sql(expr, columns)` and
-    `ExpressionError`. `ast` in, DuckDB SQL text out.
+    `src/debox/mapping/dsl.py` (see "Expressions"): `parse(expr)`, `to_sql(expr, columns)`,
+    `predicate_to_sql(expr, columns)` and `ExpressionError`. `ast` in, DuckDB SQL text out.
   - **`debox.core.rules`** (plan Task 20): the rule engine, from the old
     `src/debox/lake/rules.py`. It holds the rule definitions, their validation and their
     compilation to SQL text over a named view (see "Quality rules"); `expect` compiles with
-    `debox.core.dsl`. It runs nothing: dataset and the pipeline's `check` step each run the
-    compiled SQL with their own DuckDB, under `types/duckdb/`.
+    `debox.core.dsl`. It imports no driver: it runs the compiled SQL on a connection its
+    caller opens (`evaluate`). Dataset and the pipeline's `check` step each open their own
+    sandboxed DuckDB under `types/duckdb/` and pass it in.
 - **`debox.core.classification`** (Task 18a): `LEVELS`, `strictest(*levels)` and
   `check_classification(value, target, allow, scope=)`, which refuses data stricter than its
   target with `CLASSIFICATION_BLOCKED` (hint: `--allow-classification`) or returns the
@@ -2585,11 +2586,13 @@ The rules are the old six (`not_null`, `unique`, `accepted_values`, `range`, `re
 `row_count`, `columns` (expected names and types) and `expect` (a boolean expression). Each has
 `level="error"|"warn"`, default `error`. Their semantics are the old code's.
 
-The engine is `debox.core.rules` *(owner)*: the rule definitions, their validation and their
-compilation to SQL text, with `debox.core.dsl` for `expect` (see "`debox.core`"). The `sql`
-rule is checked with `debox.core.sql`. Dataset runs the compiled SQL with its own DuckDB for
-`check` and contracts, and the pipeline's `check` step runs the same SQL with its own, so a
-rule means the same thing in both and no rule code is copied.
+The engine is `debox.core.rules` *(owner)*: the rule definitions, their validation, their
+compilation (`compile_rule`, to a `Query`) and `evaluate`, with `debox.core.dsl` for `expect`
+(see "`debox.core`"). It imports no driver: it runs the compiled SQL on a connection its
+caller opens. The `sql` rule is checked with `debox.core.sql`. Dataset calls `evaluate` with
+its own sandboxed DuckDB for `check` and contracts, and the pipeline's `check` step calls the
+same `evaluate` with its own, so a rule means the same thing in both and no rule code is
+copied. Each rule gives one `Verdict`.
 
 ### Contracts
 
@@ -2871,6 +2874,32 @@ SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
   `duckdb>=2.0,<3`: DuckDB 1.1 has no `allowed_directories` setting, so every query would
   fail, and DuckDB 1 has no `to_arrow_reader`, the reader the engine streams from (DuckDB 2
   deprecates `fetch_arrow_reader` for it).
+
+### Settled when it was built (Task 20a)
+
+The expression language and the rule engine in `debox.core`.
+
+- **`ExpressionError`** is a `DeboxError` (`INVALID_INPUT`, `EXPRESSION_INVALID`) and always
+  has a hint: the allowed functions for an unknown one, the close names (else the available
+  columns) for an unknown column. Its messages speak of "the expression". `parse(expr)` checks
+  syntax only; column names are checked when it compiles.
+- **`predicate_to_sql(expr, columns)`** adds `== != < <= > >=`, `and`, `or` and `not` over
+  `to_sql` operands, and calls `to_sql` in one place, so Task 36 changes `to_sql` once.
+  `parse_predicate` is its syntax check, which `expect` rules use when they load.
+- **`compile_rule(rule, now, *, view, columns, views)`** returns a `Query(sql, binds, kind)` for
+  all ten types: `rows` (the SQL selects violating rows), `count` (`row_count`) or `schema`
+  (`columns`: no SQL). `view` is a view name, quoted by the compiler.
+- **`evaluate(con, view, rules, now, *, sample, views)`** returns `Verdict`s (`rule`, `type`,
+  `name`, `level`, `passed`, `violations`, `sample`; `to_dict()`). `sample=0` still counts.
+  An error about the SQL text or schema is `INVALID_RULES` naming the rule; a sandbox refusal is
+  `SQL_SANDBOX_REFUSED`; any other driver error names its type only. Samples pass through
+  `json_safe` (Decimal as text, dates as ISO text, bytes as hex).
+- **`parse_rules_toml(text, *, source)`** reads `[[rules]]`; a TOML error names `source`
+  (a display name, never a host path) and the line. TOML dates become ISO text.
+  `load_rules(rules)` only validates (no I/O); a `relationship`'s `to` may not name a version.
+- **Ages take seconds** (`90s`), so an old `max_age = "90s"` still loads.
+- **Core imports only `debox.core.*`.** `scripts/architecture.py` refuses any other debox
+  import in a file under `src/debox/core/`.
 
 ## Files and fetchers
 

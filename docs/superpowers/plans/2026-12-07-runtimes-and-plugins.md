@@ -1301,9 +1301,9 @@ Each new plugin from here on is:
   `lake.reconcile` branch (view names, temp names, finite tolerance, `TABLES_DIFFER`).
 - Create `src/debox/core/dsl.py`, ported from `main:src/debox/mapping/dsl.py`, and
   `src/debox/core/rules.py`, the rule engine, ported from `main:src/debox/lake/rules.py` as
-  merged in #104 (everything but `evaluate`, which needs DuckDB).
-- Create `plugins/dataset/src/debox_dataset/types/duckdb/rules.py`: dataset runs the compiled
-  SQL with its own DuckDB (the old `evaluate`).
+  merged in #104, with `evaluate` over a connection `Protocol` (Task 20a).
+- Dataset opens its own sandboxed DuckDB under `types/duckdb/` and passes it to
+  `core.rules.evaluate`.
 - Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`;
   `tests/unit/core/test_dsl.py`, `test_rules.py`.
 
@@ -1322,21 +1322,24 @@ Each new plugin from here on is:
   for `TABLES_DIFFER`.
 - **Shared in `debox.core` (owner):** pure Python, no driver. Dataset and pipeline import
   these from core, never from each other (the import boundary):
-  - `dsl.to_sql(expr: str, columns: Collection[str]) -> str`, `dsl.parse` and
-    `ExpressionError`, with the old 10 functions. `to_python` is not ported: only mapping
-    used it. Task 36 widens the DSL for the pipeline;
-  - `rules`: the rule definitions (`RULES`) and their validation (`load_rules`, which
-    `dataset.read_rules` and, in Task 21, `dataset.contract` use in main);
-  - `rules.violations(rule, now, views={}, view=...)`, which compiles a rule to SQL text over
-    a named view and returns it with its bound values, plus the `columns` rule's schema
-    comparison. `expect` compiles with `dsl`, and `freshness` reads its age with
-    `debox.core.ages`. The `sql` rule uses `debox.core.sql` (Task 19) when it runs:
-    `single_select(con, sql, code="INVALID_RULES")` on the check's DuckDB connection, which
-    is opened with `sandbox_statements(allowed, temp)`, and `sql_error(exc)` for any DuckDB
-    error, so no message with row values reaches a verdict.
-- **Running the rules** is each user's own job, with its own DuckDB under `types/duckdb/`:
-  dataset's `check` here and its contracts in Task 21, the pipeline's `check` step in
-  Task 42.
+  - `dsl.parse(expr)`, `dsl.to_sql(expr, columns)`, `dsl.predicate_to_sql(expr, columns)`
+    and `ExpressionError` (a `DeboxError` with a hint), with the old 10 functions.
+    `to_python` is not ported: only mapping used it. Task 36 widens the DSL for the pipeline;
+  - `rules`: the rule definitions (`RULES`), `parse_rules_toml(text, *, source)` and
+    their validation (`load_rules(rules)`, which `dataset.read_rules` and, in Task 21,
+    `dataset.contract` use in main);
+  - `rules.compile_rule(rule, now, *, view, columns, views={}) -> Query(sql, binds, kind)`
+    for all ten types (`kind` is `rows`, `count` or `schema`). `expect` compiles with `dsl`,
+    and `freshness` reads its age with `debox.core.ages` (which takes `s` too);
+  - `rules.evaluate(con, view, rules, now, *, sample, views={}) -> list[Verdict]` over a
+    connection `Protocol` (`execute`, `fetchall`, `description`, `extract_statements`); core
+    imports no driver. The `sql` rule uses `debox.core.sql` (Task 19):
+    `single_select(con, sql, code="INVALID_RULES")` on the connection the caller opened with
+    `sandbox_statements(allowed, temp)`, and `sql_error(exc)` for any other driver error, so
+    no message with row values reaches a verdict. `rules.json_safe` makes samples JSON-safe.
+- **Running the rules:** dataset's `check` here and its contracts in Task 21, and the
+  pipeline's `check` step in Task 42, each open their own DuckDB under `types/duckdb/` and
+  call `core.rules.evaluate` (Task 20a).
 
 - [ ] Step 1: Write the tests. Port them from `main` and the stash, then add:
   - `test_duplicate_keys_differ`;
