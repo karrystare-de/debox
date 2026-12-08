@@ -102,3 +102,15 @@ def test_storage_says_path_too_long_with_the_core_hint():
     from debox.storage import uv
 
     assert uv.LONG_HINT is LONG_PATHS_HINT
+
+
+def test_a_lake_folders_known_names_live_in_core():
+    """Storage writes `lake.toml` into a lake, file browsers leave their litter, and the
+    dataset doctor treats both as known entries of a lake folder; a plugin may not import
+    storage, so both come from core, and storage uses the same names."""
+    from debox.core.paths import LAKE_TOML, OS_LITTER
+    from debox.storage import scopes
+
+    assert LAKE_TOML == "lake.toml"
+    assert frozenset({".DS_Store", "Thumbs.db", "desktop.ini"}) == OS_LITTER
+    assert scopes.LAKE_TOML is LAKE_TOML and scopes.OS_LITTER is OS_LITTER

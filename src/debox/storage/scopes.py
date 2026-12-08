@@ -18,10 +18,11 @@ from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
+from debox.core.paths import LAKE_TOML, OS_LITTER
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
-from debox.storage.configs import LAKE_TOML, SURROGATE, LakeConfig, ProjectConfig, lake_toml
+from debox.storage.configs import SURROGATE, LakeConfig, ProjectConfig, lake_toml
 
 MAX_DEPTH = 8
 SEALED_KINDS = ("project", "lake", "runtime", "store", "temp")  # plain folders only
@@ -34,7 +35,6 @@ RESERVED_ALIASES = frozenset(
     {"main", "memory", "temp", "scratch", "system", "information_schema", "pg_catalog"}
 )  # DuckDB schema names a lake alias would shadow
 LAKE_OWNER = "dataset"
-OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})  # written by file browsers
 LIST_COLS = "name, kind, status, classification, alias, owner, purpose, updated_at, id"
 Cat = StorageCatalog
 
