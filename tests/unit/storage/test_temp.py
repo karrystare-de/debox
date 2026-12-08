@@ -142,6 +142,7 @@ def test_temp_create_layout_and_row(d):
     assert got["path"] == str(path / "a.csv")
     # a temp scope has no level of its own: what a read there holds is internal
     assert (got["scope"], got["kind"], got["level"]) == (made["scope"], "temp", "internal")
+    assert got["scope_level"] == "internal"
     # the session's lock is held while the session is open
     assert lock_of(d.session_id).is_file() and try_lock(lock_of(d.session_id)) is None
     # its maker discards it: folder and row go

@@ -51,9 +51,9 @@ class Read(FetchHandler):
     """Rows of a file in a storage scope, of every file a pattern matches in one folder
     (orders_*.csv, read in name order as one table), or of one file outside debox (outside=,
     copied into the call's temp scope first). CSV, JSON, JSON Lines or Parquet, by the
-    extension or `format`. The rows are as strict as the files' place (a child scope's level
-    under the folder read counts), or internal for an outside file. A lake's files are
-    refused: read its tables with dataset."""
+    extension or `format`. The rows are as strict as the files' place: a file's scope, a
+    pattern's the scope holding its folder (it never reads a child scope's files); an outside
+    file's are internal. A lake's files are refused: read its tables with dataset."""
 
     module = "files"
     source_cls = SourceParams

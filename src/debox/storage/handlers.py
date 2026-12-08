@@ -630,9 +630,10 @@ class EnsureModuleScope(_Storage):
 class ResolvePath(_Storage):
     """A path inside a scope; write=True: owners in their scope, users in user scopes.
 
-    A read path also says the deepest scope holding it (`scope`), that scope's `kind`, and
-    the `level` of what can be read there: the strictest of that scope and every child scope
-    under the path."""
+    A read path also says the deepest scope holding it (`scope`), that scope's `kind`, the
+    `level` of what can be read there (the strictest of that scope and every child scope
+    under the path), and `scope_level`, the holding scope's own (what a read of one folder's
+    files, never its child scopes', holds)."""
 
     name = "storage.path"
     params_cls = PathParams
@@ -655,6 +656,7 @@ class ResolvePath(_Storage):
             "scope": holder,
             "kind": scopes.get(cat, holder)["kind"],
             "level": scopes.level_under(cat, name),
+            "scope_level": scopes.scope_level(cat, holder),
         }
 
 

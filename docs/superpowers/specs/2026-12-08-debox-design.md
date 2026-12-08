@@ -3295,8 +3295,9 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
 `.xlsx` and `.xml` are `FORMAT_NOT_SUPPORTED` until their readers land (Task 23b).
 
 - **Where.** `storage.path`'s read answer says `scope` (the deepest scope holding the path),
-  its `kind` and `level`: the strictest of that scope and every child scope under the path
-  (`scopes.level_under`, which `copy_in` uses too). A file's rows take that level; an outside
+  its `kind`, its own `scope_level`, and `level`: the strictest of that scope and every child
+  scope under the path (`scopes.level_under`, which `copy_in` uses too). A file's rows take
+  `level`; a pattern's take `scope_level` (below); an outside
   file's are `internal`; a level the caller passes (`classification`) is kept when stricter, so
   a shortcut reading its own download in its temp scope keeps its source's level. The origin
   passed to a `to=` write is `scope:<deepest scope>` or `outside`. A lake's files are refused
@@ -3309,7 +3310,8 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
   (`FORMAT_MIXED`, `FORMAT_REQUIRED`; the CLI asks for the format in a terminal and runs the
   call again). The files must share their column names (order may differ: each is put in the
   first file's order), else `SCHEMA_MISMATCH` names the file and the columns. A pattern's
-  level is its folder's, child scopes under it included: over-classified, never under.
+  level is the level of the scope holding its folder (`scope_level`): it reads that folder's
+  files only, and a child scope is a folder, so its files are never read.
 - **Outside.** `planner.stage` refuses, even on explain, another tenant's folder
   (`OTHER_TENANT_PATH`), this tenant's scopes (`INVALID_PARAMS`: read them by scope and name),
   debox's own state (`DEBOX_STATE_PATH`) and a folder (`OUTSIDE_NOT_A_FILE`); it never checks

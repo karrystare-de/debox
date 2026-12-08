@@ -419,6 +419,9 @@ def test_path_reports_deepest_level_and_kind(d):
         assert got["path"] == str(files().joinpath(*scope.split("/"), *relative.split("/")))
         return got["scope"], got["kind"], got["level"]
 
+    def scope_level(scope: str, relative: str = "") -> str:
+        return ok(d.dispatch("storage.path", scope=scope, relative=relative))["scope_level"]
+
     # a file in a child scope, asked through its parent, takes the child's level
     assert path("raw", "hr/pay.csv") == ("raw/hr", "folder", "restricted")
     assert path("raw", "2026/a.csv") == ("raw", "folder", "internal")
@@ -428,6 +431,10 @@ def test_path_reports_deepest_level_and_kind(d):
     assert path("lakes/sales", "orders/part-0.parquet") == ("lakes/sales", "lake", "public")
     # a child scope is never laxer than its parent
     assert path("secret", "open/a.csv") == ("secret/open", "folder", "confidential")
+    # the holding scope's own level, without the child scopes below the path (what a
+    # pattern over one folder's files reads)
+    assert scope_level("raw") == "internal" and scope_level("raw", "hr") == "restricted"
+    assert scope_level("secret", "open") == "confidential"
 
 
 def test_value_stream_failure_is_typed_and_cleaned_up(d):

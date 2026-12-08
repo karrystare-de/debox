@@ -134,6 +134,10 @@ def test_pattern_rows_take_the_folder_s_level(s):
     put(s, "hr/pay_1.csv", "id\n1\n")
     put(s, "hr/pay_2.csv", "id\n2\n")
     assert ok(fetch(s, "hr/pay_*.csv")).classification == "confidential"
+    # a pattern reads one folder's files, never a child scope's: raw's own level
+    put(s, "top_1.csv", "id\n1\n")
+    res = ok(fetch(s, "top_*.csv"))
+    assert (res.classification, res.value.num_rows) == ("internal", 1)
 
 
 def test_fetch_all_to_lake(s):

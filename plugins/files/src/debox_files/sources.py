@@ -122,18 +122,24 @@ def _relative(params: SourceParams) -> str:
 
 def read_path(params: SourceParams, ask: Ask) -> Mapping[str, Any]:
     """The one question a read in a scope asks: `storage.path` of the file, or of a
-    pattern's folder. Its answer has the deepest scope holding it, that scope's kind and the
-    level of what is read there (a folder's counts every child scope under it)."""
+    pattern's folder. Its answer has the deepest scope holding it, that scope's kind and
+    level, and the level of everything under the path."""
     relative = params.dir.strip("/") if is_pattern(params) else _relative(params)
     return ask("storage.path", scope=params.scope, relative=relative)
 
 
+def _place_level(params: SourceParams, answer: Mapping[str, Any]) -> Classification:
+    """A file's level is its scope's; a pattern's is the level of the scope holding its
+    folder, since it reads that folder's files only, never a child scope's."""
+    return answer["scope_level"] if is_pattern(params) else answer["level"]
+
+
 def level(params: SourceParams, ask: Ask) -> Classification:
-    """The level of the rows: the file's place (its scope's, with every child scope under
-    it), or `internal` for a file from outside debox; never laxer than the level the calling
-    operation passed (`classification`)."""
-    place = "internal" if params.outside is not None else read_path(params, ask)["level"]
-    return strictest(place, params.classification)
+    """The level of the rows: the file's place, or `internal` for a file from outside
+    debox; never laxer than the level the calling operation passed (`classification`)."""
+    if params.outside is not None:
+        return strictest("internal", params.classification)
+    return strictest(_place_level(params, read_path(params, ask)), params.classification)
 
 
 def origin(params: SourceParams, ask: Ask) -> str:
@@ -163,7 +169,7 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
     if not path.is_file():
         raise _missing(params, path, label)
     fmt = readable(params.source_format())
-    level_ = strictest(answer["level"], params.classification)
+    level_ = strictest(_place_level(params, answer), params.classification)
     return Found((Input.of(path, label),), fmt, level_)
 
 
@@ -176,7 +182,7 @@ def _pattern(params: SourceParams, answer: Mapping[str, Any]) -> Found:
         raise not_found(params, wanted, file_names(folder))
     fmt = _pattern_format(params, names)
     inputs = tuple(Input.of(folder / n, _join(params.dir, n)) for n in names)
-    level_ = strictest(answer["level"], params.classification)
+    level_ = strictest(_place_level(params, answer), params.classification)
     if not links:
         return Found(inputs, fmt, level_)
     skipped = Issue(
