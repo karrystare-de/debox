@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import tomllib
 from pathlib import Path
 
 import pyarrow as pa
@@ -448,3 +449,17 @@ def test_without_duckdb_the_call_says_how_to_install_it(lakes, monkeypatch):
     e = error(sql(lakes, "SELECT 1"))
     assert (e.code, e.category) == ("NOT_INSTALLED", ErrorCategory.UNSUPPORTED)
     assert "dataset" in e.hint
+
+
+def test_main_and_the_plugin_need_duckdb_2():
+    """DuckDB 1.1 has no allowed_directories setting, so every query would fail, and DuckDB
+    1 has no to_arrow_reader: main's extra and the plugin's both start at 2.0."""
+    import duckdb
+
+    plugin = Path(__file__).parents[1] / "pyproject.toml"
+    root = Path(__file__).parents[3] / "pyproject.toml"
+    for toml, extra in ((root, "main"), (plugin, "run")):
+        meta = tomllib.loads(toml.read_text(encoding="utf-8"))
+        wanted = meta["project"]["optional-dependencies"][extra]
+        assert [r for r in wanted if r.startswith("duckdb")] == ["duckdb>=2.0,<3"], toml
+    assert duckdb.__version__.split(".")[0] == "2"

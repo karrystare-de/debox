@@ -87,7 +87,7 @@ class Query:
             single_select(con, self.sql)
             views = self._views(con)
             try:
-                reader = _arrow_reader(con.sql(self.sql), self.size)
+                reader = con.sql(self.sql).to_arrow_reader(self.size)
             except db.Error as exc:
                 raise _query_error(db, exc, views) from None
             yield from _rows(db, reader)
@@ -150,13 +150,6 @@ def _skipped(ref: TableRef, exc: BaseException) -> Issue:
         f"{ref.name} cannot be read, so the query cannot see it ({why})",
         f"The other tables were queried. See what is wrong with: debox dataset show {ref.name}",
     )
-
-
-def _arrow_reader(relation: Any, size: int) -> pa.RecordBatchReader:
-    """The result as an Arrow stream of batches of up to `size` rows. DuckDB 2 deprecates
-    fetch_arrow_reader for to_arrow_reader, which DuckDB 1 does not have."""
-    read = getattr(relation, "to_arrow_reader", None) or relation.fetch_arrow_reader
-    return read(size)
 
 
 def _rows(db: Any, reader: pa.RecordBatchReader) -> Iterator[pa.RecordBatch]:

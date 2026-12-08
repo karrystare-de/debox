@@ -8,7 +8,7 @@ dependencies = ["debox"]
 [project.optional-dependencies]
 run = [
     "deltalake>=1.7,<2",  # the Delta tables themselves
-    "duckdb>=1.1,<3",  # SQL over the lakes (main's own lower bound and cap)
+    "duckdb>=2.0,<3",  # SQL over the lakes (main's own lower bound and cap)
 ]
 
 [tool.uv.sources]

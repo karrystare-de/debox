@@ -2836,9 +2836,10 @@ SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
 - **The report** is `versions`: each view's `alias.table` and the version it read. The rows
   stream from DuckDB's Arrow reader in batches of the module's `fetch_size`; `max_rows`,
   `fetch_one` and a cursor work as for a table.
-- **DuckDB versions.** The plugin's range is `duckdb>=1.1,<3`. DuckDB 2 deprecates
-  `fetch_arrow_reader` for `to_arrow_reader`, which DuckDB 1 does not have, so the engine uses
-  the one the relation has.
+- **DuckDB 2 or later.** The plugin's `run` extra and main's extra both need
+  `duckdb>=2.0,<3`: DuckDB 1.1 has no `allowed_directories` setting, so every query would
+  fail, and DuckDB 1 has no `to_arrow_reader`, the reader the engine streams from (DuckDB 2
+  deprecates `fetch_arrow_reader` for it).
 
 ## Files and fetchers
 
