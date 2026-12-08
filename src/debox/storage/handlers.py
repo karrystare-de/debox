@@ -229,7 +229,7 @@ class TrashListParams(Params):
 class GcParams(Params):
     older_than: str | None = field(
         default=None,
-        metadata={"help": "Age like 7d, 12h or 30m (default: StorageConfig trash_days)."},
+        metadata={"help": "Age like 7d, 12h, 30m or 90s (default: StorageConfig trash_days)."},
     )
     dry_run: bool = field(default=False, metadata={"help": "Only list what would be emptied."})
 

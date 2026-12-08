@@ -65,6 +65,12 @@ def to_sql(expr: str, columns: Collection[str]) -> str:
     return _sql(parse(expr), frozenset(columns))
 
 
+def parse_predicate(expr: str) -> ast.expr:
+    """Check the syntax of a boolean `expr`: comparisons joined by `and`, `or` and `not`,
+    over operands that `parse` accepts. Column names are not checked here."""
+    return _check_predicate(_tree(expr))
+
+
 def predicate_to_sql(expr: str, columns: Collection[str]) -> str:
     """A boolean `expr` as SQL: comparisons (`== != < <= > >=`) joined by `and`, `or` and
     `not` over `to_sql` operands. A bare operand is a boolean column or call."""
@@ -80,16 +86,30 @@ def predicate_to_sql(expr: str, columns: Collection[str]) -> str:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return f"(NOT {walk(node.operand)})"
         if isinstance(node, ast.Compare):
-            if len(node.ops) != 1 or type(node.ops[0]) not in _OPS:
-                raise ExpressionError(
-                    "only one comparison at a time is allowed in the expression",
-                    "Compare with == != < <= > >=, and join comparisons with and, or, not.",
-                )
             left, right = operand(node.left), operand(node.comparators[0])
             return f"({left} {_OPS[type(node.ops[0])]} {right})"
         return operand(node)
 
-    return walk(_tree(expr))
+    return walk(parse_predicate(expr))
+
+
+def _check_predicate(node: ast.expr) -> ast.expr:
+    if isinstance(node, ast.BoolOp):
+        for value in node.values:
+            _check_predicate(value)
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        _check_predicate(node.operand)
+    elif isinstance(node, ast.Compare):
+        if len(node.ops) != 1 or type(node.ops[0]) not in _OPS:
+            raise ExpressionError(
+                "only one comparison at a time is allowed in the expression",
+                "Compare with == != < <= > >=, and join comparisons with and, or, not.",
+            )
+        _check(node.left)
+        _check(node.comparators[0])
+    else:
+        _check(node)
+    return node
 
 
 def _tree(expr: object) -> ast.expr:

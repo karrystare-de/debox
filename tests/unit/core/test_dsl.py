@@ -6,7 +6,7 @@ import pickle
 
 import pytest
 
-from debox.core.dsl import ExpressionError, parse, predicate_to_sql, to_sql
+from debox.core.dsl import ExpressionError, parse, parse_predicate, predicate_to_sql, to_sql
 from debox.core.errors import DeboxError, ErrorCategory
 
 COLUMNS = ("CLIENT_NM", "DOB", "AMT", "CODE")
@@ -129,3 +129,10 @@ def test_predicate_refusals_have_hints(expr):
     with pytest.raises(ExpressionError) as exc:
         predicate_to_sql(expr, COLUMNS)
     assert exc.value.hint
+
+
+def test_parse_predicate_checks_syntax_only():
+    parse_predicate("NOPE > 1 and not upper(CODE) == 'X'")  # names are checked when compiled
+    for bad in ("AMT < 1 < 2", "evil(AMT) > 1", "AMT >"):
+        with pytest.raises(ExpressionError):
+            parse_predicate(bad)
