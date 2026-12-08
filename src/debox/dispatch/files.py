@@ -18,6 +18,8 @@ runtime's clock.
 
 from __future__ import annotations
 
+import codecs
+import difflib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -49,9 +51,10 @@ _EXTENSIONS: dict[str, FileFormat] = {
 _BLOCK_FORMATS: dict[str, tuple[str, ...]] = {  # option block -> formats it applies to
     "csv": ("csv",),
     "excel": ("xlsx",),
-    "json": ("json",),
+    "json": ("json", "jsonl"),
     "xml": ("xml",),
 }
+_BLOCK_OF = {f: block for block, formats in _BLOCK_FORMATS.items() for f in formats}
 _DIR_PLACEHOLDERS = ("date", "time", "run_id")
 _NAME_PLACEHOLDERS = (*_DIR_PLACEHOLDERS, "name", "stem", "ext")
 _RESERVED = {
@@ -73,6 +76,87 @@ def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxErro
 
 # -- format options ----------------------------------------------------------------------
 
+# the type names a hint suggests: the common ones, in the form `arrow_type` reads
+TYPE_NAMES = (
+    "string",
+    "int64",
+    "int32",
+    "double",
+    "float",
+    "bool",
+    "date32",
+    "time64[us]",
+    "timestamp[us]",
+    "timestamp[us, tz=UTC]",
+    "decimal128(38, 2)",
+    "binary",
+)
+_DECIMAL = re.compile(r"^decimal128\((\d+),\s*(\d+)\)$")
+_TIMESTAMP = re.compile(r"^timestamp\[(s|ms|us|ns)(?:,\s*tz=([\w/+:-]+))?\]$")
+_OFFSET = re.compile(r"^[+-]\d{2}:\d{2}$")
+
+
+def arrow_type(text: str) -> Any:
+    """The `pyarrow.DataType` a type name stands for: an alias (`string`, `int64`, `double`,
+    `bool`, `date32`, `time64[us]`), `decimal128(p, s)`, or `timestamp[unit]` with an optional
+    `, tz=ZONE` (`UTC`, `+02:00` or an IANA name). INVALID_PARAMS, with close names, for any
+    other text. pyarrow is imported here, when a type is read: main's CLI starts without it."""
+    import pyarrow as pa
+
+    name = text.strip()
+    if match := _DECIMAL.match(name):
+        precision, scale = int(match[1]), int(match[2])
+        if 1 <= precision <= 38 and scale <= precision:
+            return pa.decimal128(precision, scale)
+        raise _bad_type(text, "decimal128(38, 2)", "precision is 1 to 38, and scale at most it")
+    if match := _TIMESTAMP.match(name):
+        zone = match[2]
+        if zone is not None and not _known_zone(zone):
+            raise _bad_type(text, "timestamp[us, tz=UTC]", f"{zone!r} is not a time zone")
+        return pa.timestamp(match[1], tz=zone)
+    try:
+        return pa.type_for_alias(name)
+    except (ValueError, KeyError):
+        raise _bad_type(text) from None
+
+
+def _known_zone(zone: str) -> bool:
+    import zoneinfo
+
+    if zone == "UTC" or _OFFSET.match(zone):
+        return True
+    try:
+        zoneinfo.ZoneInfo(zone)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        return False
+    return True
+
+
+def _bad_type(text: str, near: str | None = None, why: str = "") -> DeboxError:
+    if near is None:
+        found = difflib.get_close_matches(text.strip(), TYPE_NAMES, n=1)
+        near = found[0] if found else "string"
+    return _invalid(
+        f"{text!r} is not an Arrow type" + (f": {why}" if why else ""),
+        f"Did you mean `{near}`? Type names: {', '.join(TYPE_NAMES)}.",
+    )
+
+
+def _check_types(owner: str, types: Mapping[str, str]) -> None:
+    """Every column of a `types` option names a type `arrow_type` reads."""
+    for column, text in types.items():
+        if not column:
+            raise _invalid(
+                f"{owner}.types names an empty column",
+                "Name each column as the file's header has it, e.g. types={'amount': 'string'}.",
+            )
+        try:
+            arrow_type(text)
+        except DeboxError as exc:
+            raise _invalid(
+                f"{owner}.types, column `{column}`: {exc.message}", exc.hint or ""
+            ) from None
+
 
 @dataclass(frozen=True, kw_only=True)
 class CsvOptions(Config):
@@ -82,6 +166,8 @@ class CsvOptions(Config):
     encoding: str = "utf-8"
     skip_rows: int = 0
     null_values: tuple[str, ...] = ("",)
+    # column -> Arrow type name (`arrow_type`), over what the reader would pick
+    types: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -98,6 +184,16 @@ class CsvOptions(Config):
                 "Set `skip_rows` to the number of lines to skip before the header (0 for none).",
                 "INVALID_CONFIG",
             )
+        try:
+            codecs.lookup(self.encoding)
+        except LookupError:
+            raise _invalid(
+                f"CsvOptions.encoding: {self.encoding!r} is not an encoding Python knows",
+                "Use a Python codec name, e.g. utf-8, utf-8-sig (UTF-8 with a BOM), cp1252 or "
+                "latin-1.",
+                "INVALID_CONFIG",
+            ) from None
+        _check_types("CsvOptions", self.types)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -105,6 +201,7 @@ class ExcelOptions(Config):
     sheet: str | None = None  # None: the first sheet
     header_row: int = 1
     range: str | None = None
+    skip_rows: int = 0  # rows after the header to skip before the data
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -114,11 +211,41 @@ class ExcelOptions(Config):
                 "Rows count from 1: set `header_row` to the row that holds the column names.",
                 "INVALID_CONFIG",
             )
+        if self.skip_rows < 0:
+            raise _invalid(
+                "ExcelOptions.skip_rows must be 0 or more",
+                "Set `skip_rows` to the number of rows to skip below the header (0 for none).",
+                "INVALID_CONFIG",
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
 class JsonOptions(Config):
+    """JSON and JSON Lines. `flatten`: nested objects become `a.b` columns (`dotted`, arrays
+    as JSON text), Arrow structs (`struct`), or one `json` text column (`none`)."""
+
     records: str | None = None  # the path to the list of records inside the document
+    flatten: Literal["dotted", "struct", "none"] = "dotted"
+    types: Mapping[str, str] = field(default_factory=dict)  # as CsvOptions.types
+    sample_rows: int = 10_000  # the records the types are inferred from
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.records is not None and not self.records.strip("."):
+            raise _invalid(
+                "JsonOptions.records is empty",
+                "Set `records` to the dotted path of the list, e.g. records='data.items', or "
+                "leave it out when the document is the list.",
+                "INVALID_CONFIG",
+            )
+        if self.sample_rows < 1:
+            raise _invalid(
+                "JsonOptions.sample_rows must be 1 or more",
+                "Set `sample_rows` to how many records the types are inferred from "
+                "(default: 10_000).",
+                "INVALID_CONFIG",
+            )
+        _check_types("JsonOptions", self.types)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -154,12 +281,15 @@ class FileSource(Params):
             "complete": "scope",
         },
     )
-    dir: str = field(default="", metadata={"help": "The folder inside the scope."})
+    dir: str = field(
+        default="", metadata={"help": "The folder inside the scope.", "complete": "scope_path"}
+    )
     name: str | None = field(
         default=None,
         metadata={
             "help": "The file name, a pattern (orders_*.csv), or DIR/NAME.",
             "positional": True,
+            "complete": "scope_path",
         },
     )
     outside: str | None = field(
@@ -201,9 +331,7 @@ class FileSource(Params):
     def options(self) -> Config | None:
         """The option block for this file's format (defaults if none was given), or None for
         a format without options."""
-        block = {"csv": "csv", "xlsx": "excel", "json": "json", "xml": "xml"}.get(
-            self.source_format()
-        )
+        block = _BLOCK_OF.get(self.source_format())
         return None if block is None else self._block(block)
 
     def check(self) -> None:
@@ -255,6 +383,12 @@ class FileSource(Params):
                         else f": {found} has no options."
                     ),
                 )
+        if found == "jsonl" and self._block("json").records is not None:
+            raise _invalid(
+                "`records` names a list inside one JSON document, and JSON Lines has none",
+                "JSON Lines has one record per line; drop records (or pass format='json' for "
+                "one document).",
+            )
 
     def _format(self) -> str | None:
         if self.format is not None:
@@ -602,6 +736,7 @@ __all__ = [
     "JsonOptions",
     "ParquetOptions",
     "XmlOptions",
+    "arrow_type",
     "download_report",
     "fill_dir_template",
     "fill_name_template",

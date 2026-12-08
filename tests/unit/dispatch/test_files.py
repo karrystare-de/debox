@@ -13,7 +13,7 @@ import pytest
 from debox.contracts import Status
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.core.params import Params
+from debox.core.params import Params, describe
 from debox.core.tenant import TenantContext
 from debox.dispatch import (
     Dispatcher,
@@ -32,6 +32,7 @@ from debox.dispatch.files import (
     JsonOptions,
     ParquetOptions,
     XmlOptions,
+    arrow_type,
     download_report,
     fill_dir_template,
     fill_name_template,
@@ -111,6 +112,90 @@ def test_options_defaults_and_blocks():
     assert e.value.code == "INVALID_CONFIG"
     with pytest.raises(DeboxError):
         XmlOptions(records=1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("string", "string"),
+        ("int64", "int64"),
+        ("double", "double"),
+        ("bool", "bool"),
+        ("date32", "date32[day]"),
+        ("decimal128(10, 2)", "decimal128(10, 2)"),
+        ("decimal128(38,4)", "decimal128(38, 4)"),
+        ("timestamp[us]", "timestamp[us]"),
+        ("timestamp[ms, tz=UTC]", "timestamp[ms, tz=UTC]"),
+        ("timestamp[us, tz=Europe/Paris]", "timestamp[us, tz=Europe/Paris]"),
+        ("time64[us]", "time64[us]"),
+    ],
+)
+def test_arrow_type_reads_type_names(text, expected):
+    assert str(arrow_type(text)) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "near"),
+    [
+        ("int46", "int64"),
+        ("strng", "string"),
+        ("decimal128(39, 2)", "decimal128(38, 2)"),
+        ("decimal128(5, 9)", "decimal128(38, 2)"),
+        ("timestamp[us, tz=Mars/Base]", "timestamp[us, tz=UTC]"),
+        ("", "string"),
+    ],
+)
+def test_arrow_type_refuses_unknown_names_with_close_ones(text, near):
+    with pytest.raises(DeboxError) as e:
+        arrow_type(text)
+    assert e.value.code == "INVALID_PARAMS" and near in e.value.hint
+
+
+def test_options_the_readers_need():
+    """The option blocks carry what a reader needs to be fixable: column types, JSON's
+    flattening and sample, Excel's skipped rows (C6)."""
+    csv = CsvOptions(types={"amount": "decimal128(10, 2)", "code": "string"})
+    assert csv.types == {"amount": "decimal128(10, 2)", "code": "string"}
+    assert CsvOptions().types == {} and CsvOptions(encoding="cp1252").encoding == "cp1252"
+    with pytest.raises(DeboxError) as e:
+        CsvOptions(types={"amount": "int46"})
+    assert e.value.code == "INVALID_PARAMS" and "amount" in e.value.message
+    assert "int64" in e.value.hint
+    with pytest.raises(DeboxError) as e:  # a codec Python does not know
+        CsvOptions(encoding="utf-9")
+    assert e.value.code == "INVALID_CONFIG" and "cp1252" in e.value.hint
+    json_ = JsonOptions()
+    assert (json_.records, json_.flatten, json_.types, json_.sample_rows) == (
+        None,
+        "dotted",
+        {},
+        10_000,
+    )
+    assert JsonOptions(flatten="struct", types={"id": "string"}).flatten == "struct"
+    for bad in ({"sample_rows": 0}, {"flatten": "flat"}, {"records": ""}, {"types": {"a": "x"}}):
+        with pytest.raises(DeboxError) as e:
+            JsonOptions.from_dict(bad)
+        assert e.value.code in ("INVALID_CONFIG", "INVALID_PARAMS") and e.value.hint
+    assert ExcelOptions(skip_rows=2).skip_rows == 2 and ExcelOptions().skip_rows == 0
+    with pytest.raises(DeboxError) as e:
+        ExcelOptions(skip_rows=-1)
+    assert e.value.code == "INVALID_CONFIG"
+
+
+def test_json_options_apply_to_json_lines_without_records():
+    lines = FileSource(scope="s", name="a.jsonl", json={"flatten": "none", "sample_rows": 5})
+    lines.check()
+    assert lines.options() == JsonOptions(flatten="none", sample_rows=5)
+    assert FileSource(scope="s", name="a.ndjson").options() == JsonOptions()
+    with pytest.raises(DeboxError) as e:
+        FileSource(scope="s", name="a.jsonl", json={"records": "data.items"}).check()
+    assert e.value.code == "INVALID_PARAMS" and "drop records" in e.value.hint
+    FileSource(scope="s", name="a.json", json={"records": "data.items"}).check()
+
+
+def test_file_source_completes_dir_and_name_as_scope_paths():
+    fields = {f.name: f for f in describe(FileSource)}
+    assert fields["dir"].complete == "scope_path" and fields["name"].complete == "scope_path"
 
 
 # -- templates and names ------------------------------------------------------------------
@@ -846,6 +931,9 @@ def test_download_targets_defers_the_write_with_the_level():
         CsvOptions(),
         ExcelOptions(sheet="Q1", header_row=2, range="A1:C9"),
         JsonOptions(records="data.rows"),
+        JsonOptions(flatten="struct", types={"id": "string"}, sample_rows=5),
+        CsvOptions(types={"amount": "decimal128(10, 2)"}),
+        ExcelOptions(skip_rows=3),
         XmlOptions(records="//row"),
         ParquetOptions(compression="snappy"),
     ],
