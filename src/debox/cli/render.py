@@ -117,8 +117,13 @@ def render(
         return exit_code(result)
     if value is not None:
         print(table_text(value))
-    elif result.report:  # a failed call's report too: dataset.check's verdicts live in it
+    elif result.ok and result.report:
         print(plain(result.report, result.executor_keys))
+    elif shape_of(result.report, result.executor_keys):
+        # a failed call keeps what its handler reported (a quality check's verdicts), not the
+        # keys an executor adds to say how it ran
+        own = {k: v for k, v in result.report.items() if k not in result.executor_keys}
+        print(plain(own))
     return issues(result, fields)
 
 

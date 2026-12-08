@@ -666,7 +666,10 @@ per rule, with up to `sample_rows` (default 20, 0 to 1000 in the dataset config)
 rows. The rule types are `not_null`, `unique`, `accepted_values`, `range`, `relationship`,
 `freshness`, `sql`, `row_count`, `columns` and `expect`; a rule's `level` is `error` (the
 default) or `warn`. A `sql` rule selects the violating rows from the view `data`, the table
-being checked, and sees no other lake table. Rules come inline or from a TOML file of
+being checked, plus the views of the relationship targets the same check reads (`__to_N`);
+every target's level counts in the result's classification. It never sees other lake tables.
+The metrics count `rules`, `failed` (failed `error` rules) and `warned` (failed `warn` rules).
+Rules come inline or from a TOML file of
 `[[rules]]` tables in a scope; a relationship's other table is read at its current version.
 `alias.table@N` profiles or checks version N. A failed `error` rule fails the call (exit 1)
 and the report keeps every verdict; a failed `warn` rule is a `RULE_WARNING` and the call
@@ -816,7 +819,8 @@ returns the newest identical, intact version instead of extracting again. When i
 `debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml` runs
 quality rules (`not_null`, `unique`, `accepted_values`, `range`, `relationship`, `freshness`,
 `sql`, `row_count`, `columns`, `expect`) and exits 1 when an error-level rule fails; a `sql`
-rule sees only the checked table, as `data`.
+rule sees the checked table as `data` and the relationship targets the same check reads
+(`__to_N`), never other lake tables.
 `debox dataset reconcile A B --key id [--group-by branch,currency --measure balance]`
 compares two versions (for example the same table from two engines) after normalizing
 types, and reports each differing key, column and group.

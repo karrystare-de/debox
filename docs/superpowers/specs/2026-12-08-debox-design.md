@@ -2927,8 +2927,11 @@ The expression language and the rule engine in `debox.core`.
   starts no runtime. A relationship's `to` with `@N` is refused by `load_rules`
   (`INVALID_RULES`, naming the rule) before the target is looked up.
 - **Classification** of a check is the strictest of the table's lake and its relationship
-  targets' lakes. A `sql` rule sees the table as `data` and no other lake table (their names
-  are not views on its connection), so it widens nothing. Profile's is the table's lake.
+  targets' lakes. A `sql` rule sees the table as view `data`, plus the
+  views of the relationship targets the same check reads (`__to_N`: it shares their
+  connection, and splitting it would reorder or repeat work); every target's level counts in
+  the result's classification. It never sees other lake tables. Profile's is the table's lake.
+  Metrics: `rules`, `failed` (error-level), `warned` (warn-level).
 - **Facade.** `Facade.as_rows(records, result)` (in `debox.api`) lets the dataset facade return
   `Rows` over `columns` and `verdicts` without importing `debox.api`, which a plugin may not;
   `table` and `version` stay on `rows.result.report`.

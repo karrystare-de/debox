@@ -13,7 +13,6 @@ import debox_dataset
 from debox.contracts import Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home
-from debox.dispatch import Planner
 from debox.testing import inline_session
 from debox_dataset import quality
 from debox_dataset.configs import DatasetConfig
@@ -48,10 +47,29 @@ def read_rules(s, **params):
     return s.dispatcher.session_call("dataset.read_rules", **params)
 
 
+def host_paths() -> list[str]:
+    """What a message must not hold: the home and the tenant's files folder, as given and
+    resolved. (Not the anchor: on POSIX that is `/`, which every `scope/path` holds.)"""
+    home = debox_home()
+    folders = [home, home / "tenants", home / "tenants" / "t" / "files"]
+    return sorted({str(p) for f in folders for p in (f, f.resolve())})
+
+
+def leaks(text: str, forbidden: list[str]) -> bool:
+    return any(path in text for path in forbidden)
+
+
 def assert_no_host_path(*texts: str) -> None:
-    home = str(debox_home())
+    forbidden = host_paths()
     for text in texts:
-        assert home not in text and str(debox_home().anchor) not in text.replace(" ", ""), text
+        assert not leaks(text, forbidden), text
+
+
+def test_the_host_path_check_works_for_posix_paths():
+    posix = ["/home/u/.debox", "/home/u/.debox/tenants/t/files"]
+    assert not leaks("work/rules:a.toml: '../../x.toml' resolves outside the scope", posix)
+    assert leaks("cannot read /home/u/.debox/tenants/t/files/work/a.toml", posix)
+    assert all(str(debox_home()) in p or p == str(debox_home().resolve()) for p in host_paths())
 
 
 def test_read_rules_parses_a_toml_file_in_main(s, rules_scope):
@@ -91,8 +109,12 @@ def test_read_rules_refuses_large_file(s, rules_scope):
 def test_read_rules_missing_file(s, rules_scope):
     e = error(read_rules(s, scope=rules_scope, path="nope.toml"))
     assert e.code == "RULES_UNREADABLE"
-    assert "nope.toml" in e.message
+    assert "nope.toml" in e.message and e.category is ErrorCategory.NOT_FOUND
     assert_no_host_path(e.message, e.hint)
+    put_rules(s, rules_scope, "people.toml")
+    close = error(read_rules(s, scope=rules_scope, path="peple.toml"))
+    assert "Did you mean `people.toml`?" in close.hint
+    assert_no_host_path(close.message, close.hint)
     folder = error(read_rules(s, scope=rules_scope, path=""))  # a folder is not a file
     assert folder.code == "RULES_UNREADABLE"
 
@@ -100,7 +122,7 @@ def test_read_rules_missing_file(s, rules_scope):
 def test_read_rules_not_utf8_is_unreadable(s, rules_scope):
     put_rules(s, rules_scope, "bad.toml", b"\xff\xfe\x00 not text")
     e = error(read_rules(s, scope=rules_scope, path="bad.toml"))
-    assert e.code == "RULES_UNREADABLE"
+    assert (e.code, e.category) == ("RULES_UNREADABLE", ErrorCategory.INVALID_INPUT)
     assert_no_host_path(e.message, e.hint)
 
 
@@ -307,15 +329,15 @@ def test_sql_rule_sees_the_table_as_data_and_no_other_table(t):
 
 
 def test_bad_rule_shapes(t):
-    for rules in (
-        [{"type": "nope"}],
-        [{"type": "not_null"}],
-        [{"type": "relationship", "column": "id", "to": ["x"], "to_column": "id"}],
-        [{"type": "expect", "expr": "nope > 1"}],
-        [],
+    relationship = {"type": "relationship", "column": "id", "to": ["x"], "to_column": "id"}
+    for rules, code in (
+        ([{"type": "nope"}], "INVALID_RULES"),
+        ([{"type": "not_null"}], "INVALID_RULES"),
+        ([relationship], "INVALID_RULES"),
+        ([{"type": "expect", "expr": "nope > 1"}], "EXPRESSION_INVALID"),
+        ([], "INVALID_RULES"),  # an empty list is a rule set with no rules, not "no rules given"
     ):
-        e = error(check(t, rules=rules))
-        assert e.code in {"INVALID_RULES", "RULES_REQUIRED", "EXPRESSION_INVALID"}, rules
+        assert error(check(t, rules=rules)).code == code, rules
     # a column the table does not have is the rule's error, with a close name
     e = error(check(t, rules=[{"type": "not_null", "column": "nte"}]))
     assert e.code == "INVALID_RULES" and "note" in (e.hint + e.message)
@@ -405,21 +427,25 @@ def test_bad_inline_rule_refused_before_runtime(t, plan_only):
     assert e.code == "INVALID_RULES" and "column" in e.message
 
 
-def test_check_rules_file_read_in_main_and_answered(t, rules_scope):
+def test_check_rules_file_read_in_main_and_answered(t, rules_scope, monkeypatch):
+    from debox_dataset import manage
+
     put_rules(t, rules_scope, "people.toml", NOTE_TOML)
-    handler = t.dispatcher.handler_for("dataset.check")
-    planner = Planner(
-        t.dispatcher._context_for("dataset"), run_id="R", temp_scope="tmp", dry_run=False
-    )
-    params = handler.params_cls(
-        table="sales.people", rules_scope=rules_scope, rules_file="people.toml"
-    )
-    plan = planner.plan(handler, params)
-    # the ticket carries the parsed rules: the runtime asks the same question and is answered
-    (answer,) = [a for a in plan.answers if a.call.operation == "dataset.read_rules"]
-    assert answer.report == {"rules": [{"type": "not_null", "column": "note", "level": "error"}]}
+    reads: list[str] = []
+    real = manage._rules_text
+
+    def counting(path, shown):
+        reads.append(shown)
+        return real(path, shown)
+
+    monkeypatch.setattr(manage, "_rules_text", counting)
     res = check(t, rules_scope=rules_scope, rules_file="people.toml")
     assert res.status is Status.FAILED and verdicts(res)[0]["violations"] == 1
+    # main read the file once, while planning; the runtime was answered from the ticket
+    assert reads == ["work/rules:people.toml"]
+    put_rules(t, rules_scope, "other.toml", RULES_TOML)
+    ok(check(t, rules_scope=rules_scope, rules_file="other.toml"))  # one read per call
+    assert len(reads) == 2
     gone = check(t, rules_scope=rules_scope, rules_file="gone.toml")
     assert error(gone).code == "RULES_UNREADABLE"
 
@@ -428,7 +454,7 @@ def test_check_rules_file_read_in_main_and_answered(t, rules_scope):
 
 
 def test_failed_check_returns_verdicts_with_failed_status(t):
-    t.dispatch("dataset.write", pa.table({"id": [1], "note": [SENTINEL]}), table="sales.p2")
+    ok(write(t, "sales.p2", pa.table({"id": [1], "note": [SENTINEL]})))
     rules = [
         {"type": "not_null", "column": "id", "name": "ids"},
         {"type": "accepted_values", "column": "note", "values": ["ok"], "name": "notes"},
@@ -440,10 +466,10 @@ def test_failed_check_returns_verdicts_with_failed_status(t):
     assert verdicts(res)[1]["sample"] == [{"id": 1, "note": SENTINEL}]  # in the report
     (e,) = res.errors
     assert (e.code, e.category) == ("RULE_FAILED", ErrorCategory.CONFLICT)
-    assert "notes" in e.message and "1" in e.message and "ids" not in e.message
+    assert "notes (1 violations)" in e.message and "ids" not in e.message
     assert SENTINEL not in e.message and SENTINEL not in (e.hint or "")
     assert "verdicts" in e.hint and "sample" in e.hint
-    assert res.metrics["rules"] == 2 and res.metrics["failed"] == 1
+    assert (res.metrics["rules"], res.metrics["failed"], res.metrics["warned"]) == (2, 1, 0)
 
 
 def test_warn_rule_is_warning_not_failure(t):
@@ -451,13 +477,13 @@ def test_warn_rule_is_warning_not_failure(t):
     res = check(t, rules=rules)
     assert res.status is Status.SUCCESS and res.errors == ()
     (w,) = res.warnings
-    assert w.code == "RULE_WARNING" and "not_null" in w.message and "1" in w.message
+    assert w.code == "RULE_WARNING" and "1:not_null (1 violations)" in w.message
     assert verdicts(res)[0]["passed"] is False
-    assert res.metrics["failed"] == 0
+    assert (res.metrics["failed"], res.metrics["warned"]) == (0, 1)
 
 
 def test_failed_check_is_not_a_stored_secret(t):
-    t.dispatch("dataset.write", pa.table({"id": [1], "note": [SENTINEL]}), table="sales.p2")
+    ok(write(t, "sales.p2", pa.table({"id": [1], "note": [SENTINEL]})))
     rule = {"type": "accepted_values", "column": "note", "values": ["ok"]}
     check(t, "sales.p2", rules=[rule])
     runs = t.dispatch("runs.list", operation="dataset.check")
@@ -566,3 +592,21 @@ def test_cli_profile_prints_the_columns(cli):
     code, out, err = cli("dataset", "profile", "sales.people")
     assert code == 0, err
     assert "column_name" in out and "null_percentage" in out
+
+
+def test_failed_check_keeps_restricted_classification(t):
+    ok(s_create_lake(t, "hr", "restricted"))
+    ok(write(t, "hr.staff", pa.table({"id": [1, 1]}), allow_classification="restricted"))
+    res = check(t, "hr.staff", rules=[{"type": "unique", "columns": ["id"]}])
+    assert res.status is Status.FAILED and res.classification == "restricted"
+    assert verdicts(res)[0]["violations"] == 1
+
+
+def test_sql_rule_cannot_read_a_lake_table_that_is_not_a_target(t):
+    ok(write(t, "sales.other", people()))
+    rule = {"type": "sql", "sql": "SELECT * FROM sales.other"}
+    assert error(check(t, rules=[rule])).code == "INVALID_RULES"
+
+
+def test_a_facade_hides_as_rows_from_dir(t):
+    assert "as_rows" not in dir(t.storage) and "create" in dir(t.storage)

@@ -20,7 +20,7 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Outcome, Request
 from debox_dataset import refs
-from debox_dataset.handlers import _asker, _Dataset, _duckdb, _find
+from debox_dataset.handlers import DatasetHandler, asker, duckdb_engine, find_table
 from debox_dataset.params import CheckParams, ProfileParams
 
 if TYPE_CHECKING:
@@ -32,7 +32,7 @@ _FILE_FORM = "debox dataset check sales.orders --rules-scope work/rules --rules-
 _RULES_FORMS = f"Pass rules inline: {_INLINE_FORM}; or from a TOML file in a scope: {_FILE_FORM}"
 
 
-class Profile(_Dataset):
+class Profile(DatasetHandler):
     """Profile a lake table: type, range, distinct count, nulls and quartiles of each column.
 
     DuckDB's SUMMARIZE over every row of the table (`alias.table@3`: version 3). Returns one
@@ -44,11 +44,11 @@ class Profile(_Dataset):
 
     @classmethod
     def plan(cls, params: ProfileParams, planner: Planner) -> None:
-        _find(planner.ask, refs.parse_table(params.table))
+        find_table(planner.ask, refs.parse_table(params.table))
 
     def on_handle(self, request: Request) -> Outcome:
-        found = _find(_asker(self.context), refs.parse_table(request.params.table))
-        version, columns = _duckdb().profile(found, temp=self.context.tenant.temp)
+        found = find_table(asker(self.context), refs.parse_table(request.params.table))
+        version, columns = duckdb_engine().profile(found, temp=self.context.tenant.temp)
         rows = columns[0]["count"] if columns else 0
         return Outcome(
             report={"table": found.ref.name, "version": version, "columns": columns},
@@ -57,14 +57,16 @@ class Profile(_Dataset):
         )
 
 
-class Check(_Dataset):
+class Check(DatasetHandler):
     """Check a lake table against quality rules: one verdict per rule, with sample rows.
 
     Rules are `rules=[{"type": "not_null", "column": "id"}, ...]` or a TOML file of [[rules]]
     tables (`rules_scope` and `rules_file`); `alias.table@3` checks version 3. The types are
     not_null, unique, accepted_values, range, relationship, freshness, sql, row_count,
     columns and expect; a rule's `level` is error (default) or warn. A `sql` rule selects the
-    violating rows from view `data`, the checked table, and sees no other table.
+    violating rows from view `data`, the checked table, plus the views of the relationship
+    targets the same check reads (`__to_N`); every target's level counts in the result's
+    classification. It never sees other lake tables.
 
     A failed error-level rule fails the call (CLI exit 1) but the report keeps every verdict:
     `report["verdicts"]`, with up to `sample_rows` violating rows each. From Python a failed
@@ -81,8 +83,8 @@ class Check(_Dataset):
 
     def on_handle(self, request: Request) -> Outcome:
         p: CheckParams = request.params
-        found, rules, targets = _setup(_asker(self.context), p)
-        version, verdicts = _duckdb().check(
+        found, rules, targets = _setup(asker(self.context), p)
+        version, verdicts = duckdb_engine().check(
             found,
             rules,
             targets,
@@ -99,7 +101,7 @@ def _setup(
 ) -> tuple[refs.Located, list[dict[str, Any]], dict[str, refs.Located]]:
     """What a check needs, in the order its refusals come: the table, the rules, then each
     relationship target. `plan()` and the runtime both call it, so they ask the same things."""
-    found = _find(ask, refs.parse_table(params.table))
+    found = find_table(ask, refs.parse_table(params.table))
     rules = _rules_of(ask, params)
     return found, rules, _targets(ask, rules)
 
@@ -145,7 +147,7 @@ def _targets(ask: refs.Ask, rules: Sequence[Mapping[str, Any]]) -> dict[str, ref
     for rule in rules:
         if rule["type"] != "relationship" or rule["to"] in targets:
             continue
-        targets[rule["to"]] = _find(ask, refs.parse_table(rule["to"]))
+        targets[rule["to"]] = find_table(ask, refs.parse_table(rule["to"]))
     return targets
 
 
@@ -162,7 +164,7 @@ def _outcome(
         report={"table": table, "version": version, "verdicts": [v.to_dict() for v in verdicts]},
         warnings=tuple(_warning(v) for v in warned),
         errors=(_failure(errors),) if errors else (),
-        metrics={"rules": len(verdicts), "failed": len(errors)},
+        metrics={"rules": len(verdicts), "failed": len(errors), "warned": len(warned)},
         classification=level,
     )
 

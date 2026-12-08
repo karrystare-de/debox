@@ -267,17 +267,32 @@ def _rules_text(path: Path, shown: str) -> str:
         return raw.decode("utf-8")
     except DeboxError:
         raise
-    except (OSError, UnicodeDecodeError) as exc:
-        why = "is not UTF-8 text" if isinstance(exc, UnicodeDecodeError) else "cannot be read"
+    except UnicodeDecodeError:
         raise DeboxError(
-            ErrorCategory.NOT_FOUND
-            if isinstance(exc, FileNotFoundError)
-            else ErrorCategory.EXTERNAL,
+            ErrorCategory.INVALID_INPUT,
             "RULES_UNREADABLE",
-            f"the rules file {shown} {why}",
-            "Check the scope and the path (debox storage show SCOPE), and that the file is "
-            "UTF-8 text.",
+            f"the rules file {shown} is not UTF-8 text",
+            "Save the file as UTF-8 text (TOML files are).",
         ) from None
+    except OSError as exc:
+        missing = isinstance(exc, FileNotFoundError)
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND if missing else ErrorCategory.EXTERNAL,
+            "RULES_UNREADABLE",
+            f"the rules file {shown} cannot be read",
+            _near_files(path)
+            + "Check the scope and the path (debox storage show SCOPE), and that it is a file.",
+        ) from None
+
+
+def _near_files(path: Path) -> str:
+    """`Did you mean `name`? ` from the files beside `path`: names only, never a path."""
+    try:
+        names = sorted(p.name for p in path.parent.iterdir() if p.is_file())
+    except OSError:
+        return ""
+    near = difflib.get_close_matches(path.name, names, n=1)
+    return f"Did you mean `{near[0]}`? " if near else ""
 
 
 def _too_large(shown: str) -> DeboxError:

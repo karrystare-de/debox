@@ -54,6 +54,9 @@ class Facade:
         report itself (a plugin may not import debox.api, so it asks its Facade)."""
         return Rows(records, result)
 
+    def __dir__(self) -> list[str]:
+        return self._names  # operations only: `as_rows` is for module facades
+
     def __repr__(self) -> str:
         lines = [f"{self._group}:"]
         for n in self._names:

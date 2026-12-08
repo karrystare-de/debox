@@ -36,32 +36,32 @@ def _delta() -> Any:
     return tables
 
 
-def _duckdb() -> Any:
+def duckdb_engine() -> Any:
     """The DuckDB engine, imported when an SQL fetch runs (it imports duckdb)."""
     from debox_dataset.types.duckdb import engine
 
     return engine
 
 
-def _asker(context: HandlerContext) -> refs.Ask:
+def asker(context: HandlerContext) -> refs.Ask:
     """A runtime's `ask`: the same calls as `plan()`'s, answered from the ticket."""
     return lambda operation, **params: context.dispatch(operation, **params).report
 
 
-def _find(ask: refs.Ask, ref: refs.TableRef) -> refs.Located:
+def find_table(ask: refs.Ask, ref: refs.TableRef) -> refs.Located:
     """An existing table: TABLE_NOT_FOUND, with close names, otherwise."""
     found = refs.locate(ask, ref)
     refs.require_table(found)
     return found
 
 
-class _Dataset(Handler):
+class DatasetHandler(Handler):
     module = "dataset"
     safety_tier = "S0"
     runs_in = "runtime"
 
 
-class Write(_Dataset):
+class Write(DatasetHandler):
     """Write rows to a lake table: append them, or overwrite the table; the first write makes it.
 
     The rows are the call's value: a pyarrow.Table (or RecordBatch) from Python, or a
@@ -105,7 +105,7 @@ class Write(_Dataset):
     def on_handle(self, request: Request) -> Outcome:
         p: WriteParams = request.params
         ref = _target(p)
-        ask = _asker(self.context)
+        ask = asker(self.context)
         found = refs.locate(ask, ref, write=not p.dry_run)
         artifact = refs.artifact_id(ask, ref)
         created = artifact is None
@@ -180,7 +180,7 @@ def _target(params: WriteParams) -> refs.TableRef:
     return ref
 
 
-class Show(_Dataset):
+class Show(DatasetHandler):
     """Show a lake table: its version, rows, files, bytes, columns, lake level and artifact."""
 
     name = "dataset.show"
@@ -189,12 +189,12 @@ class Show(_Dataset):
 
     @classmethod
     def plan(cls, params: TableParams, planner: Planner) -> None:
-        found = _find(planner.ask, refs.parse_table(params.table))
+        found = find_table(planner.ask, refs.parse_table(params.table))
         refs.artifact_id(planner.ask, found.ref)
 
     def on_handle(self, request: Request) -> Outcome:
-        ask = _asker(self.context)
-        found = _find(ask, refs.parse_table(request.params.table))
+        ask = asker(self.context)
+        found = find_table(ask, refs.parse_table(request.params.table))
         artifact = refs.artifact_id(ask, found.ref)
         facts = _delta().describe(found)
         return Outcome(
@@ -209,7 +209,7 @@ class Show(_Dataset):
         )
 
 
-class History(_Dataset):
+class History(DatasetHandler):
     """List a lake table's versions, newest first: when, the operation, rows added, the run."""
 
     name = "dataset.history"
@@ -222,7 +222,7 @@ class History(_Dataset):
 
     def on_handle(self, request: Request) -> Outcome:
         p: HistoryParams = request.params
-        found = _history_of(_asker(self.context), p)
+        found = _history_of(asker(self.context), p)
         versions = _delta().history(found, p.limit)
         return Outcome(
             report={"table": found.ref.name, "versions": versions},
@@ -240,7 +240,7 @@ def _history_of(ask: refs.Ask, params: HistoryParams) -> refs.Located:
         )
     ref = refs.parse_table(params.table)
     refs.no_version(ref, "history lists every version of the table")
-    return _find(ask, ref)
+    return find_table(ask, ref)
 
 
 class Rows(FetchHandler):
@@ -268,7 +268,7 @@ class Rows(FetchHandler):
         if kind == "sql":
             refs.visible_lakes(planner.ask)  # the paths the runtime reads; no scratch database
         else:
-            _find(planner.ask, refs.parse_table(text))
+            find_table(planner.ask, refs.parse_table(text))
         super().plan(params, planner)
 
     def batches(self, params: RowsParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
@@ -277,7 +277,7 @@ class Rows(FetchHandler):
         if kind == "sql":
             yield from self._select(text, context)
             return
-        found = _find(_asker(context), refs.parse_table(text))
+        found = find_table(asker(context), refs.parse_table(text))
         self._levels[(kind, text)] = found.level
         version, batches = _delta().read_batches(found, context.config.fetch_size)
         self._read = {"table": found.ref.name, "version": version}
@@ -286,11 +286,11 @@ class Rows(FetchHandler):
     def _select(self, sql: str, context: HandlerContext) -> Iterator[pa.RecordBatch]:
         """The SELECT's rows, on a DuckDB connection of the call's own whose spill files go
         to the call's temp folder (and nothing else to any folder)."""
-        lakes = refs.visible_lakes(_asker(context))
+        lakes = refs.visible_lakes(asker(context))
         self._levels[("sql", sql)] = _strictest(lakes)
         self._strictest = _strictest_lake(lakes)
         temp = context.tenant.temp  # the call's own in a runtime
-        self._query = _duckdb().Query(sql, lakes, temp=temp, size=context.config.fetch_size)
+        self._query = duckdb_engine().Query(sql, lakes, temp=temp, size=context.config.fetch_size)
         yield from self._query.batches()
 
     def source_report(self) -> Mapping[str, Any]:
@@ -313,7 +313,7 @@ class Rows(FetchHandler):
         kind, text = _source(params)
         if kind == "sql":
             return _strictest(refs.visible_lakes(ask))
-        return _find(ask, refs.parse_table(text)).level
+        return find_table(ask, refs.parse_table(text)).level
 
     @classmethod
     def classification_origin(cls, params: RowsParams, ask: refs.Ask) -> str | None:

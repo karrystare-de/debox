@@ -178,11 +178,10 @@ def check(
 
 def _view(con: Any, found: Located, registered: str) -> int:
     """The table's latest version as view "<alias>"."<table>"; its version."""
-    table = tables.open_table(found)
-    con.register(registered, table.to_pyarrow_dataset())
+    version = _register(con, found, registered)
     view = f"{_ident(found.ref.alias)}.{_ident(found.ref.table)}"
     con.execute(f"CREATE VIEW {view} AS SELECT * FROM {_ident(registered)}")
-    return table.version()
+    return version
 
 
 def _unreadable() -> tuple[type[BaseException], ...]:
