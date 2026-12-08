@@ -2844,6 +2844,10 @@ SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
 - **The report** is `versions`: each view's `alias.table` and the version it read. The rows
   stream from DuckDB's Arrow reader in batches of the module's `fetch_size`; `max_rows`,
   `fetch_one` and a cursor work as for a table.
+- **A result may show the call's temp path.** `current_setting('temp_directory')` and
+  `duckdb_settings()` are ordinary SELECTs, so a query can return the call's spill folder
+  as a value. That is the caller's own folder for one call, not a secret; the sandbox
+  refuses reading it.
 - **DuckDB 2 or later.** The plugin's `run` extra and main's extra both need
   `duckdb>=2.0,<3`: DuckDB 1.1 has no `allowed_directories` setting, so every query would
   fail, and DuckDB 1 has no `to_arrow_reader`, the reader the engine streams from (DuckDB 2
