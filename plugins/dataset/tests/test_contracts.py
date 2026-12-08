@@ -818,9 +818,12 @@ def test_fetch_all_to_refused_by_contract_names_rules(t):
     res = t.dispatch("dataset.fetch_all", table="sales.raw", to="sales.orders")
     e = error(res)
     assert (e.code, e.category) == ("CONTRACT_FAILED", ErrorCategory.CONFLICT)
-    # the parent cannot see the child's report: its message names the rules that failed
-    assert "1 contract rule failed on sales.orders: 1:unique (2 violations)" in e.message
-    assert "child run" in e.hint
+    assert e.message == "1 contract rule failed on sales.orders: 1:unique (2 violations)"
+    # the hint's `verdicts` are in the call's report: the write's, under `written`
+    assert "`verdicts`" in e.hint
+    (verdict,) = res.report["written"]["verdicts"]
+    assert sorted(row["id"] for row in verdict["sample"]) == [0, 1]
+    assert res.report["table"] == "sales.raw" and res.classification == "internal"
     assert shown(t)["version"] == 0
     ok(t.dispatch("dataset.fetch_all", table="sales.raw", to="sales.copy"))  # no contract
 
