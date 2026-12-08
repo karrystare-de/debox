@@ -482,11 +482,25 @@ def test_stage_skipped_on_explain_and_dry_run():
         assert p.finish().staged == ()
 
 
-def test_stage_copies_into_temp_scope_as_the_executor():
+def test_stage_copies_into_temp_scope_as_the_executor(tmp_path, monkeypatch):
+    (tmp_path / "in.csv").write_bytes(b"x")
+    monkeypatch.chdir(tmp_path)
     p = planner(temp_scope="tmp1")
-    assert p.stage("/data/in.csv") == "in.csv"
-    assert SEEN == [("storage.copy_in", "exec", {"scope": "tmp1", "source": "/data/in.csv"})]
+    assert p.stage("in.csv") == "in.csv"
+    # copy_in gets the absolute path: never taken for its SCOPE:PATH form
+    source = str(tmp_path / "in.csv")
+    assert [("storage.copy_in", "exec", {"scope": "tmp1", "source": source})] == SEEN
     assert p.finish().staged == ("in.csv",)
+
+
+def test_stage_of_a_missing_file_says_how_to_read_a_scope_s_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for path, scope_form in (("raw:a.csv", True), (str(tmp_path / "gone.csv"), False)):
+        with pytest.raises(DeboxError) as e:
+            planner(temp_scope="tmp1").stage(path)
+        assert (e.value.code, e.value.category) == ("FILE_NOT_FOUND", ErrorCategory.NOT_FOUND)
+        assert ("debox files fetch-all SCOPE PATH" in e.value.hint) is scope_form
+    assert SEEN == []
 
 
 def test_staged_name_is_the_name_copy_in_gives():

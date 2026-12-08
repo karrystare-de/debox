@@ -4,10 +4,14 @@ there by the runtime, classified internal; and the paths outside= may not name."
 from __future__ import annotations
 
 import gc
+import sys
 from pathlib import Path
 
-from plugins.files.tests.files_helpers import error, explain, ok
+import pyarrow as pa
+import pytest
+from plugins.files.tests.files_helpers import error, explain, ok, put, put_parquet
 
+from debox.core.errors import ErrorCategory
 from debox.core.tenant import debox_home
 
 
@@ -92,3 +96,31 @@ def test_outside_format_is_checked_before_copying(s, tmp_path):
 def test_missing_outside_file_is_not_found(s, tmp_path):
     e = error(s.dispatch("files.fetch_all", outside=str(tmp_path / "gone.csv")))
     assert e.code == "FILE_NOT_FOUND"
+
+
+def test_outside_is_no_side_door_into_a_scope(s, tmp_path, monkeypatch):
+    """copy_in's SCOPE:PATH form never reaches outside=: a lake's raw Parquet (its tables'
+    versions) and a scope's file are read through their scopes, at their levels."""
+    monkeypatch.chdir(tmp_path)  # nothing there is called lakes/ or raw:...
+    ok(s.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    table = pa.table({"amount": [987654321]})
+    put_parquet(s, "orders/part-0.parquet", table, scope="lakes/sales")
+    put(s, "top_1.csv", "id\n1\n")
+    for outside in ("lakes/sales:orders/part-0.parquet", "raw:top_1.csv"):
+        res = s.dispatch("files.fetch_all", outside=outside)
+        e = error(res)
+        assert (e.code, e.category) == ("FILE_NOT_FOUND", ErrorCategory.NOT_FOUND), outside
+        assert "use scope= and name= (debox files fetch-all SCOPE PATH)" in e.hint
+        assert res.value is None
+    copies = s.dispatch("runs.list", operation="storage.copy_in", all=True).report["runs"]
+    assert copies == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a colon in a file name is POSIX's")
+def test_an_outside_file_named_like_scope_colon_path_is_read(s, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "raw:x.csv").write_bytes(b"id\n7\n")
+    put(s, "x.csv", "id\n1\n")  # the scope's file of that name is not the one read
+    res = ok(s.dispatch("files.fetch_all", outside="raw:x.csv"))
+    assert res.value.column("id").to_pylist() == [7]
+    assert res.report["inputs"][0]["outside"] == "raw:x.csv"

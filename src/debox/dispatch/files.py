@@ -660,20 +660,31 @@ def plan_download_targets(
     return to_dir
 
 
+# copy_in's SCOPE:PATH form (raw:2026/a.csv); a drive (C:/, C:\) is not one
+_SCOPE_FORM = re.compile(r"^[a-z0-9][a-z0-9_./-]*:")
+_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _absolute(path: str) -> Path:
+    return Path(os.path.abspath(Path(path).expanduser()))
+
+
 def staged_name(path: str) -> str:
     """The name an outside file has in the call's temp scope: its own name once the path is
     made absolute (`data/in.csv/.` is `in.csv`), as `storage.copy_in` names it. The runtime
     reads `context.tenant.temp / staged_name(path)`."""
-    return Path(os.path.abspath(Path(path).expanduser())).name
+    return _absolute(path).name
 
 
 def plan_stage(planner: Planner, path: str) -> str:
     """Copy an outside file into the call's temp scope, as the executor's module (which made
     that scope). Returns its path inside the scope. A path in debox's own folders or a folder
     is refused first, on explain and dry run too (where the path is, not whether it exists);
-    explain and dry run copy nothing."""
+    explain and dry run copy nothing. copy_in is handed the absolute path, so a path that
+    reads like its SCOPE:PATH form (raw:a.csv) is never taken for a scope's file."""
+    full = _absolute(path)
     _check_outside(planner.context.tenant, path)
-    inside = staged_name(path)
+    inside = full.name
     if planner.dry_run:
         return inside
     if not planner.temp_scope:
@@ -694,12 +705,24 @@ def plan_stage(planner: Planner, path: str) -> str:
             "no module provides an executor, so there is nothing to stage the file into",
             "Install the runtimes module, or use `debox.testing.inline_session` in tests.",
         )
+    if not full.exists():
+        raise _outside_not_found(path)
     report = (
         dispatcher._context_for(holder)
-        .dispatch("storage.copy_in", scope=planner.temp_scope, source=path)
+        .dispatch("storage.copy_in", scope=planner.temp_scope, source=str(full))
         .report
     )
     return str(report["path"])
+
+
+def _outside_not_found(path: str) -> DeboxError:
+    """FILE_NOT_FOUND for an outside file; one written like SCOPE:PATH is a scope's file,
+    which outside= never reads."""
+    if _SCOPE_FORM.match(path) and not _DRIVE.match(path):
+        hint = "To read a file in a scope, use scope= and name= (debox files fetch-all SCOPE PATH)."
+    else:
+        hint = "Give the path of a file outside debox, e.g. C:/data/a.csv or /data/a.csv."
+    return DeboxError(ErrorCategory.NOT_FOUND, "FILE_NOT_FOUND", f"no file {path}", hint)
 
 
 def _check_outside(tenant: TenantContext, path: str) -> None:
