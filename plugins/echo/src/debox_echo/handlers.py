@@ -8,7 +8,15 @@ from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from debox.core.errors import ErrorCategory
-from debox.runtime import FetchHandler, Handler, HandlerContext, HandlerError, Outcome, Request
+from debox.runtime import (
+    FetchHandler,
+    Handler,
+    HandlerContext,
+    HandlerError,
+    Outcome,
+    Request,
+    connector_schema_handler,
+)
 from debox_echo.params import (
     NameParams,
     OperationParams,
@@ -205,4 +213,16 @@ class Rows(FetchHandler):
         return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}
 
 
-HANDLERS = (Say, Env, Stdin, AskPath, Register, Sneak, Nested, Secret, Token, *Rows.verbs())
+HANDLERS = (
+    Say,
+    Env,
+    Stdin,
+    AskPath,
+    Register,
+    Sneak,
+    Nested,
+    Secret,
+    Token,
+    *Rows.verbs(),
+    connector_schema_handler("echo"),
+)

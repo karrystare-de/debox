@@ -108,6 +108,51 @@ def _check_keys(cls: type, keys: Any) -> None:
             )
 
 
+def _check_required(cls: type, data: Mapping[str, Any], hints: dict[str, Any]) -> None:
+    missing = [f.name for f in dataclasses.fields(cls) if _no_default(f) and f.name not in data]
+    if missing:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_CONFIG",
+            f"{cls.__name__}: missing " + ", ".join(f"`{m}`" for m in missing),
+            hint=" ".join(f"Set `{m}` ({_name(hints[m])})." for m in missing),
+        )
+
+
+def _no_default(f: dataclasses.Field) -> bool:
+    return f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+
+
+def describe_config(cls: type[Config]) -> list[dict[str, Any]]:
+    """Each field of a config class: its name, type, default (None when it has none) and
+    help (the field's `help` metadata), in declaration order."""
+    hints = _hints(cls)
+    out = []
+    for f in dataclasses.fields(cls):
+        default = None if f.default is dataclasses.MISSING else f.default
+        if f.default_factory is not dataclasses.MISSING:
+            default = f.default_factory()
+        if dataclasses.is_dataclass(default):  # a nested config: its fields
+            default = dataclasses.asdict(default)
+        out.append(
+            {
+                "name": f.name,
+                "type": _type_text(hints[f.name]),
+                "default": default,
+                "help": f.metadata.get("help", ""),
+            }
+        )
+    return out
+
+
+def _type_text(annotation: Any) -> str:
+    """A field's type as people read it: `int`, `tuple[str, ...]`, `one of a|b`."""
+    origin = typing.get_origin(annotation)
+    if origin is None or origin is Literal:
+        return _name(annotation)
+    return str(annotation).replace("typing.", "").replace("collections.abc.", "")
+
+
 @dataclass(frozen=True, kw_only=True)
 class Config:
     """Frozen config base; every field is checked against its annotation.
@@ -135,6 +180,7 @@ class Config:
         since JSON has no tuples (`{"null_values": ["", "NA"]}`)."""
         _check_keys(cls, data)
         hints = _hints(cls)
+        _check_required(cls, data, hints)
         return cls(**{k: _json_list_as_tuple(v, hints[k]) for k, v in data.items()})
 
     def replace(self, **changes: Any) -> Self:

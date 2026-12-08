@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 import debox_echo
+from debox.contracts import Status
 from debox.runtime import Dispatcher, FetchConfig, NullRunStore
 from debox.testing import inline_session
 
@@ -15,7 +16,8 @@ def test_echo_plugin_registers():
     assert {"echo.say", "echo.ask_path", "echo.register", "echo.sneak", "echo.nested"} <= set(ops)
     assert "echo.env" in ops
     assert {"echo.fetch_one", "echo.fetch_many", "echo.fetch_all"} <= set(ops)
-    assert all(o.runs_in == "runtime" for o in ops.values())
+    assert all(o.runs_in == "runtime" for n, o in ops.items() if n != "echo.connector_schema")
+    assert ops["echo.connector_schema"].runs_in == "main"  # the core handler, hidden
     assert ops["echo.say"].module == "echo"
     assert debox_echo.MODULE.config_cls is FetchConfig  # echo fetches rows (echo.fetch_*)
     assert debox_echo.MODULE.artifact_types == ("echo",)
@@ -27,6 +29,18 @@ def test_every_operation_has_a_whole_sentence_of_help():
     d.register(debox_echo.MODULE)
     cut = [o.name for o in d.operations() if not o.help.endswith(".")]
     assert cut == []
+
+
+def test_echo_owns_an_internal_platform_checked_by_the_core_schema_operation():
+    """A profile's platform needs an owner: echo's `echo` platform gives tests a real one."""
+    assert set(debox_echo.MODULE.connector_configs) == {"echo"}
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        res = s.dispatch("echo.connector_schema", platform="echo", values={"retries": 2})
+        assert res.status is Status.SUCCESS, res.errors
+        assert [f["name"] for f in res.report["fields"]] == ["greeting", "retries"]
+        bad = s.dispatch("echo.connector_schema", platform="echo", values={"greting": "x"})
+        (e,) = bad.errors
+        assert e.code == "INVALID_CONFIG" and "Did you mean `greeting`?" in e.hint
 
 
 def test_echo_runs_through_the_ticket_path():
