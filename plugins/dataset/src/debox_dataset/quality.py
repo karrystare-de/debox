@@ -135,7 +135,7 @@ class Reconcile(DatasetHandler):
             sample=self.context.config.sample_rows,
         )
         summary = got.summary
-        differences = _differences(got)
+        differences = _differences(summary)
         report = core_rules.json_safe(
             {
                 "left": left.ref.name,
@@ -153,6 +153,7 @@ class Reconcile(DatasetHandler):
             status=Status.FAILED if differences else Status.SUCCESS,
             report=report,
             errors=(_differ(summary),) if differences else (),
+            warnings=tuple(got.warnings),
             metrics={k: v for k, v in summary.items() if isinstance(v, int)},
             classification=strictest(left.level, right.level),
         )
@@ -194,8 +195,7 @@ def _refuse_bad_params(params: ReconcileParams) -> None:
         )
 
 
-def _differences(got: Any) -> bool:
-    s = got.summary
+def _differences(s: Mapping[str, Any]) -> bool:
     return any(
         s[k]
         for k in (

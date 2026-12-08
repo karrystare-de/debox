@@ -28,8 +28,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.sql import sql_error
+from debox_dataset.types.duckdb.sqltext import ident, lit
 
 LEFT, RIGHT = "__left", "__right"
 _NUMERIC = re.compile(r"^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|U\w*INT|DECIMAL\((\d+),(\d+)\))$")
@@ -47,6 +49,7 @@ class Comparison:
     duplicate_keys: dict[str, list[dict[str, Any]]]
     mismatches: list[dict[str, Any]]
     groups: list[dict[str, Any]]
+    warnings: list[Issue]
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,7 @@ class Plan:
     floats: list[str]  # compared with the tolerance
     scales: dict[str, int]  # numeric columns: the wider scale of the two sides
     skip: set[str]
+    shared: list[str]  # the columns both tables have
 
 
 def compare(
@@ -80,9 +84,24 @@ def compare(
     lt, rt = _types(con, LEFT), _types(con, RIGHT)
     plan = _plan(lt, rt, keys, group_by, measures, exclude)
     try:
-        return _compare(con, lt, rt, plan, tolerance, sample)
+        return _compare(con, lt, rt, plan, exclude, tolerance, sample)
     except duckdb.Error as exc:
-        raise sql_error(exc) from None
+        raise _failed(exc) from None
+
+
+def _failed(exc: BaseException) -> DeboxError:
+    """`sql_error` (its text is safe to keep), with a hint for a comparison."""
+    error = sql_error(exc)
+    if error.code != "SQL_ERROR":
+        return error
+    return DeboxError(
+        error.category,
+        error.code,
+        error.message,
+        "A column's values did not fit the comparison, for example a decimal too wide for "
+        "DECIMAL(38, s) at the wider scale of the two tables, or an overflowing sum. Skip the "
+        "column with exclude, or narrow it in the table; if it is a measure, leave it out.",
+    )
 
 
 def _plan(
@@ -123,6 +142,7 @@ def _plan(
         floats,
         scales,
         skip,
+        shared,
     )
 
 
@@ -144,6 +164,7 @@ def _compare(
     lt: Mapping[str, tuple[str, str]],
     rt: Mapping[str, tuple[str, str]],
     plan: Plan,
+    exclude: Sequence[str],
     tolerance: float,
     sample: int,
 ) -> Comparison:
@@ -171,23 +192,46 @@ def _compare(
         "mismatched_values": values[1],
         "group_differences": groups[1],
         "float_columns": ", ".join(plan.floats) or None,
-        "excluded_columns": ", ".join(sorted(plan.skip)) or None,
+        "excluded_columns": ", ".join(sorted(plan.skip & set(plan.shared))) or None,
     }
     named = {side: [_key_of(k, plan.keys) for k in dupes[s][1]] for s, side in _SIDES}
-    return Comparison(summary, named, values[0], groups[0])
+    return Comparison(summary, named, values[0], groups[0], _unknown_excludes(exclude, plan))
+
+
+def _unknown_excludes(exclude: Sequence[str], plan: Plan) -> list[Issue]:
+    """A warning for the `exclude` names that are not columns of both tables: they are
+    ignored (the safe reading: nothing is skipped by mistake), but a typo should show."""
+    shared = [*plan.shared]
+    missing = [c for c in dict.fromkeys(exclude) if c.lower() not in shared]
+    if not missing:
+        return []
+    near = [
+        f"`{n[0]}` for `{c}`"
+        for c in missing
+        if (n := difflib.get_close_matches(c.lower(), shared))
+    ]
+    did = f"Did you mean {', '.join(near)}? " if near else ""
+    return [
+        Issue(
+            "EXCLUDE_NOT_FOUND",
+            f"exclude names columns that are not in both tables, so they are ignored: "
+            f"{', '.join(missing)}",
+            f"{did}The columns both tables have: {', '.join(shared[:_LISTED])}"
+            f"{', ...' if len(shared) > _LISTED else ''}.",
+        )
+    ]
 
 
 def _side(view: str, types: Mapping[str, tuple[str, str]], plan: Plan) -> str:
     canon = _canon(types, plan)
-    fields = ", ".join(f"{canon[c]} AS {_ident('c_' + c)}" for c in plan.exact)
+    fields = ", ".join(f"{canon[c]} AS {ident('c_' + c)}" for c in plan.exact)
     floats = "".join(
-        f", CAST({_ident(types[c][0])} AS DOUBLE) AS {_ident('f_' + c)}" for c in plan.floats
+        f", CAST({ident(types[c][0])} AS DOUBLE) AS {ident('f_' + c)}" for c in plan.floats
     )
     key = "to_json([" + ", ".join(canon[k] for k in plan.keys) + "])"
     row = "md5(to_json([" + ", ".join(canon[c] for c in plan.exact) + "]))"
     return (
-        f"SELECT {key} AS k, {row} AS h{', ' + fields if fields else ''}{floats} "
-        f"FROM {_ident(view)}"
+        f"SELECT {key} AS k, {row} AS h{', ' + fields if fields else ''}{floats} FROM {ident(view)}"
     )
 
 
@@ -210,16 +254,16 @@ def _mismatches(
     """The value mismatches (ordered first) then the keys one side lacks: the first `sample`
     of them, and the number of value mismatches (every one, not only the first few)."""
     tests = [
-        f"SELECT 0 AS o, k, {_lit(c)} AS col, CAST(l.{_ident('c_' + c)} AS VARCHAR) AS lv, "
-        f"CAST(r.{_ident('c_' + c)} AS VARCHAR) AS rv FROM {_CL} l JOIN {_CR} r USING (k) "
-        f"WHERE l.h <> r.h AND l.{_ident('c_' + c)} IS DISTINCT FROM r.{_ident('c_' + c)}"
+        f"SELECT 0 AS o, k, {lit(c)} AS col, CAST(l.{ident('c_' + c)} AS VARCHAR) AS lv, "
+        f"CAST(r.{ident('c_' + c)} AS VARCHAR) AS rv FROM {_CL} l JOIN {_CR} r USING (k) "
+        f"WHERE l.h <> r.h AND l.{ident('c_' + c)} IS DISTINCT FROM r.{ident('c_' + c)}"
         for c in plan.exact
         if c not in plan.keys
     ]
     for c in plan.floats:
-        lf, rf = f"l.{_ident('f_' + c)}", f"r.{_ident('f_' + c)}"
+        lf, rf = f"l.{ident('f_' + c)}", f"r.{ident('f_' + c)}"
         tests.append(
-            f"SELECT 0 AS o, k, {_lit(c)} AS col, CAST({lf} AS VARCHAR) AS lv, "
+            f"SELECT 0 AS o, k, {lit(c)} AS col, CAST({lf} AS VARCHAR) AS lv, "
             f"CAST({rf} AS VARCHAR) AS rv FROM {_CL} l JOIN {_CR} r USING (k) "
             f"WHERE ({lf} IS NULL) <> ({rf} IS NULL) "
             f"OR ({lf} IS DISTINCT FROM {rf} AND abs({lf} - {rf}) > {float(tolerance)!r})"
@@ -254,17 +298,17 @@ def _groups(
         scale = plan.scales[measure]
         left, right = (_summed(v, t, plan, measure, scale) for v, t in ((LEFT, lt), (RIGHT, rt)))
         join = " AND ".join(
-            f"l.{_ident('g_' + g)} IS NOT DISTINCT FROM r.{_ident('g_' + g)}" for g in plan.group_by
+            f"l.{ident('g_' + g)} IS NOT DISTINCT FROM r.{ident('g_' + g)}" for g in plan.group_by
         )
         dims = ", ".join(
-            f"coalesce(l.{_ident('g_' + g)}, r.{_ident('g_' + g)})" for g in plan.group_by
+            f"coalesce(l.{ident('g_' + g)}, r.{ident('g_' + g)})" for g in plan.group_by
         )
         parts.append(
-            f"SELECT {_lit(measure)} AS measure, to_json([{dims}]) AS grp, "
+            f"SELECT {lit(measure)} AS measure, to_json([{dims}]) AS grp, "
             f"CAST(l.total AS VARCHAR) AS lv, CAST(r.total AS VARCHAR) AS rv, "
             f"CAST(coalesce(l.total, 0) - coalesce(r.total, 0) AS VARCHAR) AS diff "
             f"FROM ({left}) l FULL JOIN ({right}) r ON {join} "
-            f"WHERE l.total IS DISTINCT FROM r.total"
+            f"WHERE l.n IS NULL OR r.n IS NULL OR l.total IS DISTINCT FROM r.total"
         )
     con.execute(f"CREATE TEMP TABLE {_CG} AS {' UNION ALL '.join(parts)}")
     count = _one(con, f"SELECT count(*) FROM {_CG}")
@@ -287,11 +331,11 @@ def _summed(
     view: str, types: Mapping[str, tuple[str, str]], plan: Plan, measure: str, scale: int
 ) -> str:
     dims = ", ".join(
-        f"{_canonical(types[g][0], types[g][1], plan.scales.get(g))} AS {_ident('g_' + g)}"
+        f"{_canonical(types[g][0], types[g][1], plan.scales.get(g))} AS {ident('g_' + g)}"
         for g in plan.group_by
     )
-    total = f"sum(CAST({_ident(types[measure][0])} AS DECIMAL(38,{scale})))"
-    return f"SELECT {dims}, {total} AS total FROM {_ident(view)} GROUP BY ALL"
+    total = f"sum(CAST({ident(types[measure][0])} AS DECIMAL(38,{scale})))"
+    return f"SELECT {dims}, {total} AS total, count(*) AS n FROM {ident(view)} GROUP BY ALL"
 
 
 def _key_of(text: str, names: Sequence[str]) -> dict[str, Any]:
@@ -300,7 +344,7 @@ def _key_of(text: str, names: Sequence[str]) -> dict[str, Any]:
 
 def _types(con: Any, view: str) -> dict[str, tuple[str, str]]:
     """lower name -> (native name, DuckDB type)."""
-    rows = con.execute(f"DESCRIBE SELECT * FROM {_ident(view)}").fetchall()
+    rows = con.execute(f"DESCRIBE SELECT * FROM {ident(view)}").fetchall()
     return {r[0].lower(): (r[0], r[1]) for r in rows}
 
 
@@ -316,7 +360,7 @@ def _is_float(left: str, right: str) -> bool:
 
 
 def _canonical(column: str, duck_type: str, scale: int | None) -> str:
-    ref = _ident(column)
+    ref = ident(column)
     upper = duck_type.upper()
     if scale is not None:
         return f"CAST(CAST({ref} AS DECIMAL(38,{scale})) AS VARCHAR)"
@@ -333,11 +377,3 @@ def _canonical(column: str, duck_type: str, scale: int | None) -> str:
 
 def _one(con: Any, sql: str) -> int:
     return int(con.execute(sql).fetchall()[0][0])
-
-
-def _ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _lit(text: str) -> str:
-    return "'" + text.replace("'", "''") + "'"

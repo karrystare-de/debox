@@ -537,26 +537,9 @@ def test_tables_and_scopes_complete(t):
 
 
 @pytest.fixture
-def cli(t, monkeypatch, capsys):
-    """`debox ...` against the session's tenant, run through an inline executor."""
-    import importlib
-
-    monkeypatch.setattr(
-        importlib.import_module("debox.cli.main"),
-        "session",
-        lambda tenant=None, environment=None: inline_session(
-            tenant or "t", modules=(debox_dataset.MODULE,)
-        ),
-    )
-
-    def run(*argv: str):
-        from debox.cli import main
-
-        code = main(["--tenant", "t", *argv])
-        out, err = capsys.readouterr()
-        return code, out, err
-
-    return run
+def cli(t, cli):
+    """The shared `cli` fixture, after `t` has written sales.people."""
+    return cli
 
 
 def test_cli_check_prints_verdicts_and_exits_1(cli):

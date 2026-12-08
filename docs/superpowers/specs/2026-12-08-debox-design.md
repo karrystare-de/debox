@@ -2966,6 +2966,15 @@ The expression language and the rule engine in `debox.core`.
   `UNKNOWN_COLUMNS` with did-you-mean over the columns both have; a measure must be an integer
   or decimal column. A DuckDB failure while comparing (a decimal too wide for the common scale)
   keeps only its type (`sql_error`), as it can hold values.
+- **`exclude`.** It skips a column's value comparison only. Excluding a key, group or measure
+  column is accepted: a key still matches rows, and a group or measure column still builds the
+  group sums (nothing refuses it, as a key such as a load id may be excluded by design in the
+  row hash). A name that is not a column of both tables is ignored, with an
+  `EXCLUDE_NOT_FOUND` warning that names it and suggests a close column; `summary` lists only
+  the columns it skipped.
+- **A group only one side has** is reported whatever its sum (even an all-NULL one).
+- **A failed comparison** (a decimal too wide for `DECIMAL(38, s)` at the wider scale, an
+  overflowing sum) is `SQL_ERROR` with the error's type only and a hint that names `exclude`.
 - **Classification** is the strictest of the two tables' lakes.
 - **Params** take lists from Python (`keys=["id"]`); the CLI repeats the flag.
 

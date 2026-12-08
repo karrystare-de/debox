@@ -703,7 +703,7 @@ tables is `UNKNOWN_COLUMNS`. The result is as strict as the stricter of the two 
 
 ```sh
 uv run debox dataset reconcile sales.orders@0 sales.orders --keys id        # exit 1 if they differ
-uv run debox dataset reconcile sales.a sales.b --keys account_id --group-by branch --measures balance --json
+uv run debox dataset reconcile sales.orders sales.orders_copy --keys id --group-by region --measures amount --json   # illustrative: your own tables and columns
 ```
 
 ```python

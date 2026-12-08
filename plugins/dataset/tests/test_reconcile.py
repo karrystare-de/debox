@@ -13,6 +13,7 @@ from plugins.dataset.tests.dataset_helpers import error, ok, orders, write
 import debox_dataset
 from debox.contracts import Status
 from debox.testing import inline_session
+from debox_dataset import quality
 from debox_dataset.configs import DatasetConfig
 
 
@@ -205,12 +206,11 @@ def test_same_table_two_versions(s):
 @pytest.mark.parametrize("bad", [float("inf"), float("nan"), -1.0, float("-inf")])
 def test_tolerance_inf_nan_negative_refused_at_plan_time(s, bad, monkeypatch):
     two(s, orders(), orders())
-    from debox_dataset.types.duckdb import engine
 
     def reached(*args, **kwargs):
-        raise AssertionError("the call reached the engine")
+        raise AssertionError("the call reached the runtime")
 
-    monkeypatch.setattr(engine, "reconcile", reached)
+    monkeypatch.setattr(quality.Reconcile, "on_handle", reached)  # only plan() may run
     e = error(reconcile(s, float_tolerance=bad))
     assert e.code == "INVALID_PARAMS" and "1e-9" in e.hint
 
@@ -220,15 +220,24 @@ def test_offset_timestamp_equals_utc(s):
     instant = dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.UTC)
     two(
         s,
-        pa.table({"id": [1], "at": pa.array([instant], pa.timestamp("us", tz="UTC"))}),
+        pa.table({"id": [1, 2], "at": pa.array([instant] * 2, pa.timestamp("us", tz="UTC"))}),
         pa.table(
             {
-                "id": [1],
-                "at": pa.array([instant.astimezone(london)], pa.timestamp("us", tz="+01:00")),
+                "id": [1, 2],
+                "at": pa.array(  # id 1 the same instant at +01:00, id 2 an hour later
+                    [
+                        instant.astimezone(london),
+                        (instant + dt.timedelta(hours=1)).astimezone(london),
+                    ],
+                    pa.timestamp("us", tz="+01:00"),
+                ),
             }
         ),
     )
-    ok(reconcile(s))
+    res = reconcile(s)
+    assert mismatches(res) == [
+        (("2",), "at", "2026-03-29T01:30:00.000000Z", "2026-03-29T02:30:00.000000Z")
+    ]
 
 
 def test_unknown_key_suggests_close_name(s):
@@ -295,11 +304,29 @@ def test_differ_message_has_no_values(s):
     assert secret in json.dumps(res.report, default=dict)  # the report holds the values, capped
 
 
-def test_temp_names_do_not_clash_with_a_table_named_cl(s):
-    ok(write(s, "sales.cl", pa.table({"id": [1, 2], "v": ["a", "b"]})))
-    ok(write(s, "sales.cr", pa.table({"id": [1, 2], "v": ["a", "c"]})))
-    res = reconcile(s, left="sales.cl", right="sales.cr")
-    assert mismatches(res) == [(("2",), "v", "b", "c")]
+def test_the_temp_tables_it_makes_are_all_named_debox(s):
+    import duckdb
+
+    from debox_dataset.types.duckdb import reconcile as sql
+
+    con = duckdb.connect()
+    try:
+        con.register(sql.LEFT, pa.table({"id": [1, 2], "x": [1.0, 2.0], "m": [1, 2]}))
+        con.register(sql.RIGHT, pa.table({"id": [1, 3], "x": [1.0, 2.5], "m": [1, 2]}))
+        con.execute("CREATE TEMP TABLE cl AS SELECT 1 AS id")  # a user's table of that name
+        got = sql.compare(
+            con, keys=["id"], group_by=["id"], measures=["m"], exclude=[], tolerance=0.0, sample=5
+        )
+        assert got.summary["only_left"] == 1
+        made = [r[0] for r in con.execute("SELECT table_name FROM duckdb_tables()").fetchall()]
+        assert "cl" in made and sorted(m for m in made if m != "cl") == [
+            "__debox_cg",
+            "__debox_cl",
+            "__debox_cm",
+            "__debox_cr",
+        ]
+    finally:
+        con.close()
 
 
 def test_views_do_not_clash_with_columns_named_like_them(s):
@@ -340,29 +367,6 @@ def test_facade_reconcile_returns_the_report_and_raises_on_a_difference(s):
     assert e.value.result.errors[0].code == "TABLES_DIFFER"
 
 
-@pytest.fixture
-def cli(s, monkeypatch, capsys):
-    """`debox ...` against the session's tenant, run through an inline executor."""
-    import importlib
-
-    monkeypatch.setattr(
-        importlib.import_module("debox.cli.main"),
-        "session",
-        lambda tenant=None, environment=None: inline_session(
-            tenant or "t", modules=(debox_dataset.MODULE,)
-        ),
-    )
-
-    def run(*argv: str):
-        from debox.cli import main
-
-        code = main(["--tenant", "t", *argv])
-        out, err = capsys.readouterr()
-        return code, out, err
-
-    return run
-
-
 def test_cli_reconcile_exits_1_on_a_difference_and_prints_the_report(s, cli):
     two(s, accounts(["1", "2", "3", "4"]), accounts(["1", "2", "3", "5"]))
     args = ("dataset", "reconcile", "sales.a", "sales.b", "--keys", "account_id")
@@ -377,3 +381,82 @@ def test_cli_reconcile_exits_1_on_a_difference_and_prints_the_report(s, cli):
     assert code == 1 and json.loads(out)["report"]["summary"]["group_differences"] == 1
     code, out, err = cli("dataset", "reconcile", "sales.a", "sales.a", "--keys", "account_id")
     assert code == 0, err
+
+
+def test_a_decimal_too_wide_for_the_common_scale_fails_safely_and_closes(s, monkeypatch):
+    from debox_dataset.types.duckdb import engine
+
+    huge = Decimal(10**37 + 12345)
+    two(
+        s,
+        pa.table({"id": [1], "v": pa.array([huge], pa.decimal128(38, 0))}),
+        pa.table({"id": [1], "v": pa.array([Decimal("1.5")], pa.decimal128(38, 10))}),
+    )
+    opened = []
+    real = engine.sandboxed
+
+    class Watched:
+        def __init__(self, con):
+            self.con, self.closed = con, False
+
+        def __getattr__(self, name):
+            return getattr(self.con, name)
+
+        def close(self):
+            self.closed = True
+            self.con.close()
+
+    def sandboxed(temp):
+        opened.append(Watched(real(temp)))
+        return opened[-1]
+
+    monkeypatch.setattr(engine, "sandboxed", sandboxed)
+    e = error(reconcile(s))
+    assert e.code == "SQL_ERROR"
+    assert "12345" not in e.message and "10000000" not in e.message
+    assert "DECIMAL" in e.hint and "exclude" in e.hint
+    assert len(opened) == 1 and opened[0].closed
+
+
+def test_an_unknown_exclude_is_ignored_with_a_warning(s):
+    two(s, orders(), orders())
+    res = ok(reconcile(s, exclude=["nte", "id"]))  # `nte` is nowhere, `id` is the key
+    (w,) = res.warnings
+    assert w.code == "EXCLUDE_NOT_FOUND" and "nte" in w.message and "`note` for `nte`" in w.hint
+    assert not ok(reconcile(s, exclude=["note"])).warnings
+
+
+def test_a_group_on_one_side_only_is_reported_whatever_its_sum(s):
+    two(
+        s,
+        pa.table(
+            {
+                "id": [1, 2],
+                "branch": ["HN", "SG"],
+                "m": pa.array([Decimal("1"), None], pa.decimal128(10, 0)),
+            }
+        ),
+        pa.table(
+            {
+                "id": [1],
+                "branch": ["HN"],
+                "m": pa.array([Decimal("1")], pa.decimal128(10, 0)),
+            }
+        ),
+    )
+    res = reconcile(s, group_by=["branch"], measures=["m"])
+    assert res.report["summary"]["group_differences"] == 1
+    (g,) = res.report["groups"]
+    assert g["group"] == {"branch": "SG"} and g["left_value"] is None and g["right_value"] is None
+
+
+def test_duplicate_keys_are_capped_at_sample_rows():
+    small = DatasetConfig(sample_rows=2)
+    with inline_session("u", modules=(debox_dataset.MODULE,), dataset=small) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        dup = pa.table({"id": [1, 1, 2, 2, 3, 3, 4, 4], "v": list("abcdefgh")})
+        two(s, dup, dup)
+        res = reconcile(s)
+        assert res.report["summary"]["left_duplicate_keys"] == 4
+        assert len(res.report["duplicate_keys"]["left"]) == 2
+        assert len(res.report["duplicate_keys"]["right"]) == 2

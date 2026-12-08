@@ -25,6 +25,7 @@ from debox.core.sql import sandbox_statements, single_select, sql_error
 from debox_dataset.refs import Lake, Located, TableRef, table_names
 from debox_dataset.types.delta import tables
 from debox_dataset.types.duckdb import reconcile as reconcile_sql
+from debox_dataset.types.duckdb.sqltext import ident
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -117,7 +118,7 @@ class Query:
             for name in table_names(lake.root)
         ]
         for lake in {f.ref.alias for f in found}:
-            con.execute(f"CREATE SCHEMA {_ident(lake)}")
+            con.execute(f"CREATE SCHEMA {ident(lake)}")
         for n, table in enumerate(found):
             try:
                 self.versions[table.ref.name] = _view(con, table, f"__lake_{n}")
@@ -144,7 +145,7 @@ def profile(found: Located, *, temp: Path) -> tuple[int, list[dict[str, Any]]]:
     con = sandboxed(temp)
     try:
         version = _register(con, found, DATA)
-        cursor = con.execute(f"SUMMARIZE SELECT * FROM {_ident(DATA)}")
+        cursor = con.execute(f"SUMMARIZE SELECT * FROM {ident(DATA)}")
         names = [d[0] for d in cursor.description]
         columns = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
         return version, core_rules.json_safe(columns)
@@ -213,8 +214,8 @@ def reconcile(
 def _view(con: Any, found: Located, registered: str) -> int:
     """The table's latest version as view "<alias>"."<table>"; its version."""
     version = _register(con, found, registered)
-    view = f"{_ident(found.ref.alias)}.{_ident(found.ref.table)}"
-    con.execute(f"CREATE VIEW {view} AS SELECT * FROM {_ident(registered)}")
+    view = f"{ident(found.ref.alias)}.{ident(found.ref.table)}"
+    con.execute(f"CREATE VIEW {view} AS SELECT * FROM {ident(registered)}")
     return version
 
 
@@ -308,9 +309,4 @@ def _close(name: str, views: Sequence[TableRef]) -> TableRef | None:
 
 def _name(ref: TableRef) -> str:
     """A view's name as SQL: "alias"."table"."""
-    return f"{_ident(ref.alias)}.{_ident(ref.table)}"
-
-
-def _ident(name: str) -> str:
-    """A quoted SQL identifier: a `"` in it is doubled."""
-    return '"' + name.replace('"', '""') + '"'
+    return f"{ident(ref.alias)}.{ident(ref.table)}"
