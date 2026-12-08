@@ -546,9 +546,11 @@ storage approve_secrets SCOPE` lists the profiles and asks in a terminal; script
 notebooks pass `--confirm` (`confirm=True`). The report shows the previous and the new
 approvals, and a changed `[tool.debox.secrets]` needs a new approval (`SECRET_NOT_APPROVED`).
 Approvals live in debox's catalog, never in the project. Anything that can run debox in your
-main workspace can approve: the boundary prevents mistakes, it is not a sandbox. Secret
-values come from the vault module (*rewrite in progress: until it lands, a task that uses
-secrets is refused with `NOT_AVAILABLE`; tasks without secrets run*).
+main workspace can approve: the boundary prevents mistakes, it is not a sandbox. The values
+come from the vault (`vault.secret_env`): for prefix `API` and its profile, `API_<SETTING>`
+for each of the profile's settings (`API_HOST`) and `API_SECRET` when it has a secret. A
+profile tagged for another environment is refused (`PROFILE_WRONG_ENVIRONMENT`) before the
+task starts.
 
 Trashing a project (or a scope holding one) with work that exists only there is refused with
 `PROJECT_HAS_WORK`, naming what was found: commits other than the scaffold commit, other

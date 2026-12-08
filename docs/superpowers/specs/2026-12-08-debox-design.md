@@ -582,7 +582,11 @@ A plugin's light part (everything outside `types/`) imports with only `debox` in
   generated from `params_cls`. `--json` prints the result contract. An operation's dashed name
   works as well as its own (`fetch-many`, `fetch_many`).
 - **Several values.** Any tuple or list param takes several values (see "Settled when it was
-  built (Task 14)").
+  built (Task 14)"). A mapping param with text keys takes a repeated `--settings KEY=VALUE`
+  (each VALUE read as JSON when it is JSON, else as text) or one JSON object (see "Settled when
+  it was built (Task 17a)").
+- **Asked for in a terminal.** A required param left out is asked for; so is an optional one
+  whose field is marked `ask` (Enter leaves it out; a secret one is typed hidden).
 - **Files** can be given as one `dir/name` argument (see "Files: scope, folder and name").
 - **Run scripts.** `run.sh TENANT` / `run.bat TENANT` set `DEBOX_HOME` to the current folder,
   `DEBOX_TENANT`, and `TEMP`/`TMP`/`TMPDIR` to the tenant's `temp/`, then start the main
@@ -2245,9 +2249,77 @@ also be called on its own.
 - **Connector configs layer** class defaults < the profile's `connector` values < per call
   (`oracle={...}`, `postgres={...}`).
 - **Artifacts.** Profiles are artifacts of type `profile`.
-- Until the vault is built (Phase 5), runtime tests use a fake vault module, and a profile's
-  secret cannot reach a real runtime (see "Settled when it was built (Task 16b)", the
-  end-to-end test).
+- The vault is built (Task 17a: profiles, secrets and the planner's answers). Runtime unit
+  tests use the real vault with a memory store (`debox.testing`). A profile's secret has not
+  yet reached a real runtime in the end-to-end test; Task 17b adds that path (see "Settled
+  when it was built (Task 16b)", the end-to-end test).
+
+#### Settled when it was built (Task 17a)
+
+Profiles, secrets and the planner contract. `vault.test`, export and import, `vault.doctor`
+and the end-to-end secret path are Task 17b.
+
+- **The tag field.** A profile's environment is the param **`tag`** (`--tag prod`), in
+  `vault.add`, `vault.edit` and `vault.list`: `environment` is a global flag
+  (`PARAM_NAME_RESERVED`). Reports keep the key `environment`. A tag follows the tenant name
+  rule; `vault.edit --tag ''` makes a profile untagged. A new tag never lowers the
+  classification: it becomes the stricter of the old one and the new tag's default (pass
+  `--classification` to lower it).
+- **Operations and tiers.** S0: `show`, `list`, `resolve`, `secret`, `secret_env`. S1: `add`,
+  `edit`, `archive`. `resolve`, `secret` and `secret_env` are child-only and hidden.
+  `add(name, platform, settings={}, secret=None, tag=None, connector={},
+  classification=None)`; `edit(name, settings=None, secret=None, connector=None, tag=None,
+  classification=None)`: `None` keeps a value; `settings` and `connector` are merged into the
+  profile's, and `KEY=null` removes a key. Names are unique among active profiles; an archived
+  profile's name can be added again, as a new profile with a new id (`PROFILE_ARCHIVED` says
+  so).
+- **The answers.** `vault.resolve(name) -> {platform, settings, connector, classification,
+  environment}`. `vault.secret(name) -> {secret}`: `{"secret": None}` for a profile that never
+  had one; `SECRET_UNAVAILABLE` (hint `debox vault edit NAME --secret -`) when its store entry
+  is gone. `vault.secret_env(names)`: the report is `{"names": [...]}`, the variable names
+  only; the value is `{VAR: text}` with `<PREFIX>_<SETTING>` (the setting's name in upper
+  case; `true`/`false` for a boolean) and `<PREFIX>_SECRET` only for a profile with a secret.
+  The prefix is the project's, as approved. All three apply the environment rule, so a wrong
+  environment fails while a call is planned, before any worker starts, and `storage.run`
+  fails before its task starts.
+- **Run history.** `vault.secret` and `vault.secret_env` keep no report key; the secret param
+  of `add` and `edit` is a secret field. A mapping param's value under a key that names a
+  secret (`password`, `passwd`, `pwd`, `secret*`, any case) is redacted in every operation's
+  run history (`debox.core.params.SECRET_KEY`), so a refused setting is never kept either.
+- **Settings are never secrets.** Each setting is a name of letters, digits and `_` (it
+  becomes `<PREFIX>_<SETTING>`) with one text, number or true/false; a key matching
+  `SECRET_KEY` is refused with `SECRET_IN_SETTINGS`, which names the key, never the value.
+- **The secret store.** `SecretStore` (`get`, `set`, `delete`) in `debox.vault.store`; the OS
+  keyring in `vault/types/keyring/store.py` imports `keyring` lazily. An entry is service
+  `debox/<tenant>`, user the profile's id (stable across edits; an archived profile keeps its
+  entry, and a re-added name gets a new id, so an old entry never answers for it). A keyring
+  failure is `KEYRING_UNAVAILABLE`, naming the failure's type only. Tests give the store in
+  `VaultConfig.secret_store` (a Python-only field): `debox.testing.inline_session` uses a
+  `MemorySecrets`, and the root `conftest.py` sets `PYTHON_KEYRING_BACKEND` to keyring's fail
+  backend, so a missed injection fails loud.
+- **A failed add leaves nothing.** `vault.add` writes the row, keeps the secret, then
+  registers the artifact (child dispatch). If keeping or registering fails, the row and the
+  secret are undone. `archive` sets the artifact's status to `archived`; a classification
+  change is passed to the artifact. Either failing is a warning, never a lost change.
+- **Connector values: one core operation.** A module that lists `connector_configs` adds
+  `debox.runtime.connector_schema_handler(<module>)` to its handlers and gets
+  `<module>.connector_schema(platform, values=None)` (S0, hidden): `{platform, fields: [{name,
+  type, default, help}]}`, or with `values` the class's own `from_dict` check
+  (`INVALID_CONFIG` with the close name). `vault.add` and `vault.edit` child-dispatch it to
+  every owner of the platform, found by `debox.runtime.platform_owners`, the one lookup the
+  planner uses too. An unowned platform is `PROFILE_PLATFORM_UNOWNED`, with the close name and
+  the platforms there are. The internal `echo` plugin owns platform `echo`
+  (`EchoConnector`), for tests.
+- **Generic CLI.** A field marked `ask` (`metadata={"ask": True}`) is asked for in a
+  terminal when it is optional and left out; Enter leaves it out, and a secret field is typed
+  hidden. `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no
+  secret, and the report's `note` says how to give one (`debox vault edit NAME --secret -`). A
+  mapping param with text keys (`settings`, `connector`) takes a repeated `--settings
+  KEY=VALUE`, as `runs.list --where` does; each VALUE is JSON when it is JSON (`1521`, `true`,
+  `null`), else text; one JSON object still works.
+- **Completion and `@last`.** Profile names complete from `artifacts.find type=profile` (as
+  runtimes do) and take `@last`; `--platform` completes from the registered
+  `connector_configs` keys.
 
 ## Dataset (`debox-dataset`)
 

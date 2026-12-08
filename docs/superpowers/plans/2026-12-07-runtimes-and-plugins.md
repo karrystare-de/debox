@@ -1181,8 +1181,11 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
     `probe`.
   - `test_planner_profile_with_real_vault_feature_and_answers`.
   - `test_wrong_environment_refused_at_plan_time`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/vault tests/unit/runtime -q`,
-  then commit `Add the vault with connector schemas and planner answers`.
+- [ ] Steps 2–5: Fail, implement, pass (`modules.py`, `debox.runtime` and `debox.testing` are
+  core and root files: run what `uv run python scripts/affected_tests.py` selects), then
+  commit `Add the vault with connector schemas and planner answers`. Task 17a (profiles,
+  secrets, the planner's answers) and Task 17b (`vault.test`, export and import, the end-to-end
+  secret path) each commit their part; 17b ticks these steps.
 - [ ] Step 6: Open **PR 5**.
 
 ---

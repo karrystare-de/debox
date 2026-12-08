@@ -211,7 +211,7 @@ a verb that makes no sense for it and never adds a synonym.
 
 | Operation | Runs in | Tier | Gives |
 |---|---|---|---|
-| `connector_schema(platform)` | main, hidden | S0 | the `ConnectorConfig` fields, so `vault.add` and `vault.edit` can check connector values without importing the plugin |
+| `connector_schema(platform)` | main, hidden | S0 | the `ConnectorConfig` fields, so `vault.add` and `vault.edit` can check connector values without importing the plugin; a module gets it by listing `debox.runtime.connector_schema_handler("<module>")` in its handlers |
 | `probe(profile)` | runtime | S0 | logs in, runs one trivial call, and says what the login may do |
 | `list(profile, ...)` | runtime | S0 | what exists at the source: tables, remote files, messages (a report) |
 | `show(profile, ...)` | runtime | S0 | one thing in detail: columns, DDL, a file's details (a report) |
@@ -294,6 +294,11 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
       with inline_session(modules=(debox_echo.MODULE,)) as s:
           assert s.echo.say(text="hi")["text"] == "hi"
   ```
+- A call that takes a profile needs one in the vault: `debox.testing.add_profile(s, "erp",
+  "<platform>", secret="...", settings={...})` adds it through `vault.add`. The inline
+  session's vault keeps secrets in a `MemorySecrets` (pass `secrets=` to share one between
+  sessions), never the OS keyring; `inline_session(environment="prod")` sets the session's
+  environment, for a tagged profile.
 - Run one plugin with `uv run pytest plugins/<name>`. Set up the workspace first with
   `uv sync --all-packages --all-extras`.
 - Cover failure paths and check that no secret appears in output, errors or stored runs.
