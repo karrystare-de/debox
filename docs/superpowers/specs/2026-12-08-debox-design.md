@@ -673,7 +673,8 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   - **Everyone else**, users included, writes only through `storage.write_file` (which
     `files.write` and every `download` use), and it refuses owned scopes and lakes.
   - **Removing a table:** `dataset.drop` child-dispatches `storage.trash(lake_table=True)`,
-    which storage allows for the lake's owner.
+    which storage allows for the lake's owner; `dataset.restore` child-dispatches
+    `storage.restore`, which refuses anyone else's restore of a lake table.
 - **Classification is enforced, not just stored.**
   - **Carrying it:** `Outcome.classification` carries the strictest level of the data a call
     returns: the profile's level for a fetch from a source (part of the `vault.resolve`
@@ -2002,7 +2003,7 @@ to select which package to install")*.
 | Plugin | Features (dependencies) | Runs in a runtime | Runs in main | Catalog, scope | Artifact types |
 |---|---|---|---|---|---|
 | db | `db` (pyarrow), `db[oracle]` (oracledb), `db[postgres]` (psycopg), `db[sqlite]` (none) | probe, list, show, fetch_*, download | connector_schema | none | none |
-| dataset | `dataset` (pyarrow, deltalake, duckdb) | fetch_*, write, show, history, profile, check, reconcile, inspect_tables | tables, annotate, contract, contract_rules, drop, doctor | DatasetCatalog; lakes | lake_table |
+| dataset | `dataset` (pyarrow, deltalake, duckdb) | fetch_*, write, show, history, profile, check, reconcile, inspect_tables | tables, annotate, contract, contract_rules, drop, restore, doctor | DatasetCatalog; lakes | lake_table |
 | files | `files` (pyarrow), `files[excel]` (openpyxl), `files[xml]` (defusedxml) | fetch_* | show, write, pack, unpack | none | none |
 | query | none | none | save, show, list, search, diff, rename, text, fetch_* (its child `db.fetch_*` runs in a runtime) | QueryCatalog; `query` | query |
 | httpapi | `httpapi` (pyarrow) | probe, fetch_*, download | connector_schema | none | none |
@@ -2215,9 +2216,11 @@ also be called on its own.
 - **`FileSource`, `FileTarget` and the format options:** see "Files: scope, folder and name".
 - **`FetchConfig`:** `max_rows=1_000_000`, `fetch_size=10_000`. Every fetching module's config
   extends it.
-- **`planner.fetch_targets(params)`:** `to` → `child("dataset.write", table=to, mode=mode,
-  keys=keys)`. Until the fetch verbs write to the lake, `fetch_all` also refuses `to` at run
-  time (`NEEDS_DATASET`), so it never returns rows it was told to write.
+- **`planner.fetch_targets(params, classification=None)`:** `to` → `child("dataset.write",
+  table=to, mode=mode, keys=keys, allow_classification=allow_classification,
+  classification=<the rows' level>)`. In the runtime `fetch_all` dispatches that child with
+  the source as a `pyarrow.RecordBatchReader` and returns the write's report, never the rows
+  it was told to write (see "Settled when it was built (Task 18b)").
 - **`planner.download_targets(params, classification=...)`:** checks that the scope
   exists (`ask storage.show`) and that the filled `to_dir` is a folder a grant can match, then
   `defer("storage.write_file", scope=to_scope, path=to_dir, path_under=to_dir,
@@ -2508,16 +2511,20 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
 
 ### In main
 
-- `tables(lake=None)`: from `artifacts.find(type=lake_table)` and `storage.list(kind=lake)`.
+- `tables(lake=None)`: the lakes' folders that hold a Delta log (`storage.list(kind=lake)`,
+  `storage.path`), joined with their `lake_table` artifacts.
 - `annotate(table, note)`: a note kept with the table, shown by `dataset.show`.
 - `contract(table, rules=None, rules_file=None, clear=False)`: rules stored with the table,
   shown by `show`, and removed with `clear=True`. Rules are parsed and validated in main. The
   rule schema is plain Python. `annotate` and `contract` refuse a missing table with
   `TABLE_NOT_FOUND`.
 - `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for.
-- `drop(table)`: `storage.trash(lake_table=True)` as owner, `artifacts.remove`, and the
-  catalog rows (its note and contract). Delta handles live in short-lived workers, so
-  `RESOURCE_BUSY` on Windows becomes rare. It stays mapped.
+- `drop(table, dry_run=False)`: `storage.trash(lake_table=True)` as owner, then archives the
+  `lake_table` artifact (Task 18b: not `artifacts.remove`, so `restore` brings it back), and
+  the catalog rows (its note and contract, Task 21). Delta handles live in short-lived
+  workers, so `RESOURCE_BUSY` on Windows becomes rare. It stays mapped.
+- `restore(trash_id, allow_classification=None)`: `storage.restore` as owner, then the
+  archived `lake_table` artifact is made active again, or registered anew if it is gone.
 - `doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN` for a note or contract
   whose table is gone. It child-dispatches the hidden runtime operation
   `dataset.inspect_tables(lake)` for the Delta checks. It is the lake-health check: "check"
@@ -2645,8 +2652,9 @@ docs.
     runtime alike: `artifacts.find(type="lake_table", name=table, exact=True)`, because a
     plain `find` matches a part of a name and keeps the newest 100. Its artifact is a
     deferred `artifacts.register(type="lake_table", name=table)` without an id.
-  - Until a producer's level reaches a write (Task 18b), the value is `internal`, compared
-    with the lake's level by `check_classification`.
+  - The value's level is its producer's: the internal `classification` param a calling
+    operation sets (Task 18b), else `internal` for a top-level value. `check_classification`
+    compares it with the lake's level.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
     naming the columns, hint `--mode overwrite`. Each commit carries its run id
     (`debox.run_id`).
@@ -2677,7 +2685,81 @@ docs.
   in main reads a batch's level. `storage.show` and `storage.list` report `level`, the
   effective level, next to the scope's own `classification`.
 - **`fetch_all(to=)`** plans the real `dataset.write` as its child, whose plan checks the
-  target, and still refuses at run time with `NEEDS_DATASET` until Task 18b wires it.
+  target. (Task 18b made it write; it refused at run time until then.)
+
+### Settled when it was built (Task 18b)
+
+`tables`, `drop` and `restore`, `fetch_all(to=)`, completion and `@last`, the facade, and
+explain in `inline_session`.
+
+- **`dataset.tables(lake=None)`** (main, S0): one row per folder of a lake that holds a
+  `_delta_log` (other folders and files are not tables), sorted by lake alias then table:
+  `lake` (the alias), `table` (`alias.table`), `artifact_id` (its active `lake_table`
+  artifact, exact name), `level` (the lake's effective level) and `registered` (false for a
+  folder with no active artifact; its next write registers it). `lake=` takes an alias
+  (`LAKE_NOT_FOUND` with the closest one). A lake that is gone lists nothing.
+- **`dataset.drop(table, dry_run=False)`** (main, S1): finds the table as a read does
+  (`TABLE_NOT_FOUND`, `LAKE_NOT_FOUND`; `@N` is `TABLE_VERSION_INVALID`), then
+  `storage.trash(scope, path=table, lake_table=True)` as the owner, then
+  `artifacts.set_status(archived)`. The folder moves first: a busy table (`RESOURCE_BUSY`,
+  Windows error 32) leaves the artifact as it was, and a failed archive after a good move is an
+  `ARTIFACT_MISSING` warning with the `artifacts set_status` fix. The report is `table`,
+  `scope`, `bytes`, `artifact_id`, `dry_run`, and, for a real drop, `trash_id` and `restore`
+  (`debox dataset restore <trash_id>`). `dry_run=True` reports what would go and changes
+  nothing. The archived artifact is the run's artifact.
+- **`dataset.restore(trash_id, allow_classification=None)`** (main, S1): the trash item must be
+  a dropped table (kind `table`, or a stranded item from a lake): `TRASH_NOT_FOUND` with the
+  closest dropped table's id, or `NOT_A_LAKE_TABLE` with the `storage restore` hint. Then
+  `storage.restore` as the owner; its `LAKE_NOT_FOUND` and `RESTORE_CONFLICT` get hints a
+  dataset user can follow (restore the lake first; drop the new table of that name first),
+  since a lake table takes no `--as` or `--to`. The artifact: active already, else the newest
+  archived one of exactly that name made active (`reactivated`), else `artifacts.register`
+  (`registered`); a failure is `ARTIFACT_MISSING` (`artifact: missing`). The report is
+  `trash_id`, `table`, `scope`, `artifact_id`, `artifact`, plus `classification_override`.
+- **The archived artifact outlives an emptied trash.** `storage.gc` removes storage's own
+  artifacts only, and `artifacts.remove` is the owner's: a dropped table's archived
+  `lake_table` artifact stays until `dataset.doctor` (Task 21) removes the ones whose trash
+  entry is gone.
+- **`fetch_all(to=)` writes.** The plan refuses `max_rows` with `to` (`INVALID_PARAMS`: `to`
+  writes every row; the module's `max_rows` caps returned tables only), plans the source, then
+  `fetch_targets`. In the runtime the source becomes a `pyarrow.RecordBatchReader` (its first
+  batch read for the schema, the rest as the write reads), passed as the value of the
+  `dataset.write` child with `table`, `mode`, `keys`, `allow_classification` and
+  `classification`. The call's report is the source's plus `written` (the write's report),
+  its metrics the write's, its value none (from Python, `Session.run` returns the report), its
+  classification the rows' level. A source that fails mid-stream fails the call with its own
+  error, the source closed, and nothing is committed.
+- **The rows' level reaches the write.** `dataset.write` has an internal `classification`
+  param (a calling operation's only; top level is `INVALID_PARAMS`). The level must be in the
+  child's grant, which matches every param exactly, so it has to be known while planning; the
+  18a hook, `FetchHandler.source_classification(params)`, is asked only once rows are read. So
+  `FetchHandler.planned_classification(params, ask)` (a classmethod, default None) gives it
+  from main's answers, asked with `planner.ask` while planning and with the ticket's answers in
+  the runtime: the same calls, so plan and run agree. The dataset plugin's `Rows` gives the
+  lake's level from the calls `plan()` makes anyway. `fetch_all(table="conf.t",
+  to="internal.t")` is `CLASSIFICATION_BLOCKED` unless `allow_classification`.
+- **A child write's own `dry_run`** plans no deferred `artifacts.register` (it would never be
+  applied), so a parent's explain lists none.
+- **`@last` and completion.** A real write to an existing table lists its artifact on the run
+  (`Outcome.artifacts`), so `@last` finds it through `artifacts.recent`; a new table's joins
+  through the applied register. `table=` and `to=` complete as `lake_table` (the active
+  artifacts' names); `lake=` completes the lake aliases (`storage.list(kind="lake")`) and
+  offers no `@last`: an alias is no artifact's name (storage's `lake` artifact is named by its
+  scope), so `@last` there is `NOT_AVAILABLE`.
+- **The facade hook.** `ModuleSpec.facade` wraps the module's own group facade: the session
+  calls it once with the generic facade. The dataset plugin's `DatasetFacade` (its `facade.py`)
+  delegates every operation and adds `s.dataset["alias.table"]` (`@N` too), the value of
+  `fetch_all(table=...)`. `debox.Datasets` is made on first use by the root package's
+  `__getattr__`, a subclass of the plugin's `Datasets` whose own session is `debox.session()`:
+  `Datasets(session=None)` delegates to `session.dataset` and closes only a session it opened.
+- **The CLI cannot write a value.** `Handler.value_required` (a hint) makes main refuse a
+  top-level call with no value right after its params parse, before planning and without a run
+  (`VALUE_REQUIRED`); a child call is not refused, so `fetch_all(to=)` still plans its write
+  before any row exists. `dataset.write`'s hint names `s.dataset.write(...)` and `debox
+  dataset fetch-all ... --to alias.table`.
+- **Explain in tests.** The explain handler and its report live in `debox.runtime.explain`;
+  the runtimes module's `runtimes.explain` adds the runtime part, and `inline_session`'s
+  stand-in executor module has an `explain` of its own without it.
 
 ## Files and fetchers
 

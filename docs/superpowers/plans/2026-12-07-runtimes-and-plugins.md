@@ -1369,6 +1369,14 @@ Each new plugin from here on is:
     <table>: <types>"), with the verdicts in the report, and nothing is written;
   - a failed warn-level rule gives `CONTRACT_WARNING`;
   - `dataset.write(dry_run=True)` evaluates the contract only.
+- **A dry-run parent passes `dry_run=True` to its `dataset.write` child** (note from Task
+  18b). The child plans a read path and no register only when its own `dry_run` is set; a
+  dry-run parent whose child is not a dry run still plans the write path, and explain or a
+  dry run refuses `write=True`.
+- **`dataset.doctor` removes archived `lake_table` artifacts whose trash entry is gone**
+  (note from Task 18b). `dataset.drop` archives the table's artifact so `dataset.restore`
+  can bring it back; `storage.gc` empties the trash but cannot remove another module's
+  artifacts, so the doctor reports them and removes them as the owner.
 
 - [ ] Step 1: Write the tests.
   - Contract cases:
@@ -2118,6 +2126,10 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
     `child dataset.write`. In a dry run the child is `dataset.write(dry_run=True)`, which
     evaluates the contract only, so nothing is written.
   - **Classification** is the strictest of the inputs.
+    - *Note from Task 18b:* before the runner reads a cursor step's level, add an optional
+      `classification` to `BatchMessage` (additive, no schema bump) and set it on the first
+      message and on both executors' open outcomes. Today an open cursor's batches carry no
+      level; it reaches main only with the close.
   - **Clean-up:** close DuckDB, then delete the folder on success or a dry run. On failure
     keep it and name it in the report. The runner holds a lock file in the run folder while
     it runs. The runtime is granted only its own run folder, so pruning old folders is
@@ -2300,6 +2312,9 @@ checks,io,sources}.py` (each registers into `OPS`); Modify
   - `api(profile, ...)`: plans the profile and `child httpapi.fetch_all`;
   - `SOURCE_TRUNCATED` unless `max_rows` is set;
   - binds are only constants or scalar `p.run` overrides.
+- **Dry runs** (note from Task 18b): a step that writes to the lake (a `write`, or a source
+  fetched with `to=`) passes the run's `dry_run=True` to its `dataset.write` child. The child
+  plans a read path and no register only when its own `dry_run` is set.
 
 - [ ] Step 1: Write the tests. Each step test is parametrized, runs the op directly on a small
   Arrow table, and compares exact output rows. Include:

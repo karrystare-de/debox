@@ -264,19 +264,45 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   `TRUNCATED` at `max_rows`), and a `Cursor` from `fetch_many` in a notebook
   (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the
   Dispatcher, the result's report holds the cursor's id (`cursor`) and whether it is `done`;
-  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it. `fetch_all(to=...)`
-  plans `dataset.write` as its child, whose plan checks the lake table; until the verbs write
-  to the lake, the call is refused when it runs (`NEEDS_DATASET`). Get the table and write it
-  with `dataset.write` instead.
+  `Dispatcher.next_batch(id, size)` and `close_cursor(id)` serve it.
+- **`fetch_all(to="alias.table")`** writes every row to that lake table instead of returning
+  them: it plans `dataset.write` as its child (whose plan checks the table), and in the
+  runtime hands it the source as a `pyarrow.RecordBatchReader`, read as the write goes. The
+  call returns the write's report (`written`), no table; `max_rows` is refused with `to`.
+  Without the dataset plugin, planning refuses `to` with `NEEDS_DATASET` (main gets the
+  plugin with its `main` extra).
 - **`source_classification(params)`** (optional) is the level of the data the source gives
   (a lake's, a profile's): `fetch_one` and `fetch_all` set it on what they return. An open
   cursor's batches carry no level; main gets it on the cursor's run when the cursor closes.
   Return None (the default) when the source names none.
+- **`planned_classification(params, ask)`** (optional, a classmethod) is the same level,
+  known before any row is read, from main's answers. `fetch_all(to=)` tells its
+  `dataset.write` child this level, and the child's grant names it, so it is asked twice:
+  while planning (`ask` is `planner.ask`) and in the runtime (`ask` is answered from the
+  ticket). Make the same `ask` calls both times, as the dataset plugin's `Rows` does. None
+  (the default): the write takes the rows as internal.
 - **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
   `close()` in one could run while the other's batch is read). Hold your own lock if you must.
 - **A later batch gets only what the plan granted,** like the first: a child call `plan()`
   did not declare fails the cursor with `NOT_GRANTED`. A source whose own cleanup raises is a
   `SOURCE_NOT_CLOSED` warning; the rows already read are complete.
+
+## The Python facade
+
+`s.<module>` is made from the module's operations: one method each, with the operation's
+params as keyword-only arguments (and `value=` for an operation that `takes_value`). A
+module can wrap it with `ModuleSpec(..., facade=Wrapper)`: the session calls
+`Wrapper(generic)` once, with the generic facade, and returns what it makes. Keep every
+generic method (delegate in `__getattr__`) and add only what the operations cannot say.
+The dataset plugin's `DatasetFacade` (`plugins/dataset/src/debox_dataset/facade.py`) adds
+`s.dataset["alias.table"]`, which calls `fetch_all(table=...)`. Keep the wrapper in the
+light part, in `facade.py`: `debox.api` and the root package import a module's `facade`
+submodule and `MODULE` only.
+
+An operation whose data can only come as the call's value (Arrow, from Python) sets
+`value_required` to the hint a call without one gets: main then refuses a top-level call with
+no value (`VALUE_REQUIRED`) before planning it, so `debox <module> <op>` on the CLI never
+starts a runtime for nothing. A child call is not refused: its caller hands the value over.
 
 ## Tests
 
@@ -302,6 +328,15 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
       with inline_session(modules=(debox_echo.MODULE,)) as s:
           assert s.echo.say(text="hi")["text"] == "hi"
   ```
+- A first-party plugin is registered already (`debox.modules` lists it): passing its own
+  `MODULE` again is fine, `inline_session(modules=(debox_dataset.MODULE,))`, and registers it
+  once. A different module with a taken name is refused (`MODULE_EXISTS`); give a test
+  module a name of its own.
+- `s.dispatch("runtimes.explain", operation="<module>.<op>", params={...})` plans a call
+  without running it, as `debox runtimes explain` does (without the runtime part: calls run
+  inline here). Its report names what the call would read, run as children and write
+  (`reads`, `children`, `writes`), so a test can check a plan, for example that a dry run
+  defers no write.
 - A call that takes a profile needs one in the vault: `debox.testing.add_profile(s, "erp",
   "<platform>", secret="...", settings={...})` adds it through `vault.add`. The inline
   session's vault keeps secrets in a `MemorySecrets` (pass `secrets=` to share one between

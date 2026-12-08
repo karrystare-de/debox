@@ -567,14 +567,62 @@ folder describes itself (alias, classification, purpose; rewritten when they cha
 changes only through Datasets (`ds.write`, `ds.drop`): storage commands that would write into
 one (`mkdir`, `move` in or out, deleting or restoring a path, fetch/api/load outputs,
 `file.unpack`, a SQLite `scope:` path) fail with `LAKE_READ_ONLY`. Deleting or renaming the
-whole lake still works. `debox lake drop sales.orders` moves a table to the storage trash
-(`storage restore TRASH_ID` brings it back, while its lake still exists), and `debox lake doctor [--lake ALIAS]` reports
+whole lake still works. `debox dataset drop sales.orders` moves a table to the storage trash
+(`debox dataset restore TRASH_ID` brings it back, while its lake still exists), and
+`debox lake doctor [--lake ALIAS]` reports
 anything that isn't a healthy table: stray files or folders (`STRAY_ENTRY`), unreadable tables
 (`BAD_TABLE`), bad names (`BAD_TABLE_NAME`) and a `lake.toml` out of step (`LAKE_TOML_DRIFT`). Each lake has an alias,
 its schema name in DuckDB, which defaults to the last segment of the scope name (`work/2026.q3`
 becomes `2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share
 one. Like projects, lakes hold plain folders only. Deleting the scope deletes its tables;
 nothing about them is kept anywhere else.
+
+**Lakes and datasets.** The dataset plugin writes and reads a lake's tables. A table is
+named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writing and
+reading run in a runtime, which gets the `dataset` feature (deltalake, duckdb) on first use;
+listing, dropping and restoring run in main. Rows go in from Python (or with a fetch's
+`to`): the CLI cannot hand rows to `dataset write`, and `VALUE_REQUIRED` says so before
+anything is planned.
+
+```sh
+uv run debox storage create work/sales --kind lake    # a lake; its alias is `sales`
+```
+
+```python
+import debox
+import pyarrow as pa
+
+with debox.session() as s:
+    s.dataset.write(table="sales.orders", value=pa.table({"id": [1, 2]}))  # makes it: version 0
+    s.dataset.write(table="sales.orders", value=pa.table({"id": [3]}))  # appends: version 1
+    s.dataset["sales.orders"]  # a pyarrow.Table, the latest version
+    s.dataset["sales.orders@0"]  # version 0
+    s.dataset.fetch_all(table="sales.orders", to="sales.copy")  # copies it in the runtime
+
+with debox.Datasets() as ds:  # the same, on a session of its own
+    ds["sales.orders"]
+```
+
+```sh
+uv run debox dataset fetch-all sales.orders               # the latest version, printed
+uv run debox dataset fetch-all sales.orders@0             # version 0, as it was
+uv run debox dataset fetch-all sales.orders --to sales.copy2  # any module's fetch-all takes --to
+uv run debox dataset show sales.orders        # version, rows, files, columns, level, artifact
+uv run debox dataset history sales.orders     # every version, newest first, with its run
+uv run debox dataset tables --lake sales      # the lake's tables and their artifacts
+uv run debox dataset show @last               # the table a run touched last (sales.copy2)
+uv run debox dataset drop sales.orders --dry-run   # what would go to the trash
+uv run debox dataset drop sales.orders        # to the trash; prints the restore command
+uv run debox dataset restore TRASH_ID         # back, every version, artifact active again
+```
+
+A write appends (or `mode="overwrite"` replaces the table, columns too; older versions stay
+readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
+the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
+passes its source's level to the write, so a confidential lake's rows never land in an
+internal lake by accident. `dry_run=True` checks the table and counts the rows without
+writing. Each table is a `lake_table` artifact; `drop` archives it and `restore` makes it
+active again. Run history keeps names, versions and counts, never rows.
 
 From Python the same operations take typed configs:
 
