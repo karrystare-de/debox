@@ -175,6 +175,34 @@ def test_main_lists_the_managing_modules_then_the_first_party_plugins():
     assert "runtimes" in names and "echo" not in names  # echo is a test fixture
 
 
+def _distribution(requirement: str) -> str:
+    """A requirement's distribution name, normalized (PEP 503): `debox-dataset>=0.1` is
+    `debox-dataset`."""
+    name = re.match(r"[A-Za-z0-9._-]+", requirement).group(0)
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def test_modules_lists_exactly_the_plugins_the_main_extra_installs():
+    """MODULES, the main extra and the plugins' own `[tool.debox]` tables agree: every
+    non-internal plugin is in the main extra and its module in MODULES, and nothing else is
+    (an internal plugin is a test fixture, never installed in main)."""
+    from debox import modules
+
+    meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    extra = {_distribution(r) for r in meta["project"]["optional-dependencies"]["main"]}
+    expected, packages = [], set()
+    for toml in sorted((ROOT / "plugins").glob("*/pyproject.toml")):
+        plugin = tomllib.loads(toml.read_text(encoding="utf-8"))
+        if plugin["tool"]["debox"].get("internal"):
+            continue
+        packages.add(_distribution(plugin["project"]["name"]))
+        expected.append(plugin["tool"]["debox"]["module"])
+    assert packages == {d for d in extra if d.startswith("debox-")}, "fix the main extra"
+    managing = {m.name for m in modules.MANAGING}
+    plugins = [m.name for m in modules.MODULES if m.name not in managing]
+    assert sorted(plugins) == sorted(expected), "list the plugin's MODULE in debox.modules"
+
+
 def test_main_without_its_plugins_says_how_to_install_them(light_runtime):
     from debox import modules
     from debox.core.errors import DeboxError
