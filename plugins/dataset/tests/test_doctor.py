@@ -104,18 +104,57 @@ def test_doctor_reports_what_is_not_a_table(s):
     ]
     assert res.metrics == {"lakes": 1, "tables": 2, "issues": 3}
     (bad,) = found(res, "BAD_TABLE_NAME")
-    assert bad.message == "work/sales/Bad Name holds a Delta table, but its name is no table name"
+    assert bad.message == "'work/sales/Bad Name' holds a Delta table, but its name is no table name"
     assert "a-z, 0-9" in bad.hint and "by hand" in bad.hint
     stray = sorted(found(res, "STRAY_ENTRY"), key=lambda w: w.message)
     assert [w.message for w in stray] == [
-        "work/sales/empty is not a Delta table: a lake holds only tables",
-        "work/sales/notes.txt is not a Delta table: a lake holds only tables",
+        "'work/sales/empty' is not a Delta table: a lake holds only tables",
+        "'work/sales/notes.txt' is not a Delta table: a lake holds only tables",
     ]
     assert "debox storage show work/sales" in stray[0].hint
     # folders are never repaired: the user decides what a stray folder is
     fixed = doctor(s, repair=True)
     assert codes(fixed) == codes(res) and fixed.report["repaired"] == []
     assert (lake / "notes.txt").is_file() and (lake / "empty").is_dir()
+
+
+def test_doctor_quotes_the_names_users_made(s):
+    """A name in a lake's folder is whatever its maker typed: a finding quotes it, so a
+    newline or a trailing space cannot change what the message says."""
+    ok(write(s, "sales.orders", orders()))
+    lake = lake_folder(s)
+    (lake / "x y").mkdir()
+    (stray,) = doctor(s).warnings
+    assert stray.message.startswith("'work/sales/x y' is not a Delta table")
+    try:
+        (lake / "a\nb").mkdir()
+    except OSError:  # Windows refuses the name; the quoting above is the same code
+        pytest.skip("this platform refuses a newline in a file name")
+    shown = [w.message for w in doctor(s).warnings]
+    assert "'work/sales/a\\nb' is not a Delta table: a lake holds only tables" in shown
+    assert not any("\n" in m for m in shown)
+
+
+def test_doctor_lists_no_table_folders_contents(s, monkeypatch):
+    """A table folder holds every Parquet file of every version: the folder check asks only
+    whether it has a Delta log, and lists a folder only to tell a lock left behind from a
+    stray folder, stopping at the first name that is neither."""
+    ok(write(s, "sales.orders", orders()))
+    lake = lake_folder(s)
+    (lake / "half").mkdir()  # a lock and something else: a stray folder
+    for name in ("_debox_write.lock", "a.parquet", "b.parquet"):
+        (lake / "half" / name).write_bytes(b"")
+    listed: list[Path] = []
+    real = Path.iterdir
+
+    def iterdir(self):
+        listed.append(self)
+        return real(self)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    (w,) = doctor(s).warnings
+    assert w.code == "STRAY_ENTRY" and "half" in w.message
+    assert lake / "orders" not in listed and lake / "half" in listed
 
 
 def test_doctor_clean_lake(s):

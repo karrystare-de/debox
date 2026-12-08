@@ -396,25 +396,32 @@ def _folder(lake: _Lake) -> tuple[list[str], list[_Finding]]:
     found: list[_Finding] = []
     mine = frozenset({lake.lake_id})
     for entry in sorted(lake.root.iterdir(), key=lambda entry: entry.name):
-        name, where = entry.name, f"{lake.scope}/{entry.name}"
-        if name in _KNOWN or _lock_left(entry):
+        # quoted: a name in the folder is whatever its maker typed (a newline, a space)
+        name, where = entry.name, repr(f"{lake.scope}/{entry.name}")
+        if name in _KNOWN:
             continue
-        if not (entry / refs.DELTA_LOG).is_dir():
+        if (entry / refs.DELTA_LOG).is_dir():  # a table: its files are never listed
+            if refs.is_table_name(name):
+                tables.append(name)
+            else:
+                found.append(_Finding(_bad_name(where), mine))
+        elif not _lock_left(entry):
             found.append(_Finding(_stray(where, lake.scope), mine))
-        elif not refs.is_table_name(name):
-            found.append(_Finding(_bad_name(where), mine))
-        else:
-            tables.append(name)
     return tables, found
 
 
 def _lock_left(entry: Path) -> bool:
     """A folder that holds only a table's write lock (and litter): what a write to a table
-    removed by hand leaves when Windows kept the lock file open. Known, never stray."""
+    removed by hand leaves when Windows kept the lock file open. Known, never stray. It
+    stops at the first name that is neither."""
     if not entry.is_dir():
         return False
-    names = {child.name for child in entry.iterdir()}
-    return refs.WRITE_LOCK in names and names <= _LOCK_LEFT
+    lock = False
+    for child in entry.iterdir():
+        if child.name not in _LOCK_LEFT:
+            return False
+        lock = lock or child.name == refs.WRITE_LOCK
+    return lock
 
 
 def _targets(ask: refs.Ask, row: Stored, lake: _Lake) -> list[_Finding]:
