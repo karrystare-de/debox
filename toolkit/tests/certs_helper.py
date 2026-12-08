@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import select
 import socket
 import ssl
 import threading
@@ -13,6 +14,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+
+from loopback import listen_on_loopback
 
 
 def _name(cn: str) -> x509.Name:
@@ -59,7 +62,8 @@ def key_pem(key) -> bytes:
 
 
 class TlsServer:
-    """Serves TLS handshakes on 127.0.0.1 with the given chain until stopped."""
+    """Serves TLS handshakes with the given chain until stopped, on 127.0.0.1 and ::1 (one
+    port), so a test reaches it as 127.0.0.1 or as localhost without a wait."""
 
     def __init__(self, folder: Path, chain, key):
         cert_file, key_file = folder / "server.pem", folder / "server.key"
@@ -67,29 +71,32 @@ class TlsServer:
         key_file.write_bytes(key_pem(key))
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(cert_file, key_file)
-        self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen()
-        self.sock.settimeout(0.2)
-        self.port = self.sock.getsockname()[1]
+        self.socks = listen_on_loopback()
+        self.port = self.socks[0].getsockname()[1]
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
     def _loop(self):
         while not self.stop.is_set():
-            try:
-                conn, _ = self.sock.accept()
-            except OSError:
-                continue
-            conn.settimeout(2)
-            try:
-                with self.context.wrap_socket(conn, server_side=True) as tls:
-                    tls.recv(1)
-            except (OSError, ssl.SSLError):
-                pass
+            ready, _, _ = select.select(self.socks, [], [], 0.2)
+            for sock in ready:
+                self._serve(sock)
+
+    def _serve(self, sock: socket.socket) -> None:
+        try:
+            conn, _ = sock.accept()
+        except OSError:
+            return
+        conn.settimeout(2)
+        try:
+            with self.context.wrap_socket(conn, server_side=True) as tls:
+                tls.recv(1)
+        except (OSError, ssl.SSLError):
+            pass
 
     def close(self):
         self.stop.set()
         self.thread.join(2)
-        self.sock.close()
+        for sock in self.socks:
+            sock.close()

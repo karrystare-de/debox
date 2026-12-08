@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from certs_helper import key_pem, make_cert, pem
+from loopback import localhost_http_server
 from tool_harness import load_util, run_util
 
 ht = load_util("httptrace")
@@ -59,7 +60,7 @@ def tls_server(tmp_path):
     (tmp_path / "leaf.pem").write_bytes(pem(leaf))
     (tmp_path / "leaf.key").write_bytes(key_pem(leaf_key))
     (tmp_path / "ca.pem").write_bytes(pem(ca))
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd = localhost_http_server(Handler)  # reached as localhost, the certificate's name
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(tmp_path / "leaf.pem", tmp_path / "leaf.key")
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
