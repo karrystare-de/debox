@@ -9,6 +9,7 @@ from tests.unit.vault.vault_helpers import ASKER, SECRET, RefusingSecrets, faile
 import debox_echo
 from debox.contracts import Status
 from debox.core.config import ConnectorConfig, ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.runtime import ModuleSpec
 from debox.testing import MemorySecrets, add_profile, inline_session
 from debox.vault.catalog import VaultCatalog
@@ -68,6 +69,51 @@ def test_a_refused_store_leaves_an_edit_undone():
         after = ok(s.dispatch("vault.show", name="erp"))
         assert after == {k: v for k, v in before.items() if k != "note"}  # nothing changed
         assert secrets.entries == {}
+
+
+def _busy_row_updates(monkeypatch, then=lambda: None) -> None:
+    """The catalog refuses an update that sets has_secret, as when another process holds it
+    (after calling `then`)."""
+    real = VaultCatalog.update
+
+    def busy(self, profile_id, **changes):
+        if "has_secret" in changes:
+            then()
+            raise DeboxError(
+                ErrorCategory.RESOURCE, "CATALOG_BUSY", "vault.sqlite is locked", "retry"
+            )
+        return real(self, profile_id, **changes)
+
+    monkeypatch.setattr(VaultCatalog, "update", busy)
+
+
+def test_an_edit_whose_row_update_fails_keeps_the_old_secret(monkeypatch):
+    """`vault edit --secret` stores the new secret before it updates the row: when the update
+    fails, the old secret is put back (or the new entry deleted, when there was none)."""
+    secrets = MemorySecrets()
+    with session(secrets=secrets) as s:
+        erp = add_profile(s, "erp", "echo", secret="the-old-secret", settings={"host": "db1"})
+        bare = add_profile(s, "bare", "echo")
+        before = {n: ok(s.dispatch("vault.show", name=n)) for n in ("erp", "bare")}
+        _busy_row_updates(monkeypatch)
+        for name in ("erp", "bare"):
+            res = s.dispatch("vault.edit", name=name, settings={"host": "db2"}, secret=SECRET)
+            failed(res, "CATALOG_BUSY")
+            assert SECRET not in res.to_json()
+            assert ok(s.dispatch("vault.show", name=name)) == before[name]
+        assert secrets.entries == {("debox/t", erp["id"]): "the-old-secret"}
+        assert ("debox/t", bare["id"]) not in secrets.entries
+
+
+def test_an_edit_whose_undo_fails_says_where_the_secret_is(monkeypatch):
+    secrets = RefusingSecrets()
+    with session(secrets=secrets) as s:
+        erp = add_profile(s, "erp", "echo", secret="the-old-secret")
+        _busy_row_updates(monkeypatch, then=lambda: secrets.refuse.add("set"))  # undo refused
+        res = s.dispatch("vault.edit", name="erp", secret=SECRET)
+        e = failed(res, "CATALOG_BUSY")
+        assert f"debox/t, key {erp['id']}" in e.hint and "debox vault edit erp --secret -" in e.hint
+        assert SECRET not in res.to_json() and "the-old-secret" not in res.to_json()
 
 
 def _lose_the_artifact(s, name: str) -> None:

@@ -2311,7 +2311,10 @@ and the end-to-end secret path are Task 17b.
   backend, so a missed injection fails loud.
 - **A failed add leaves nothing.** `vault.add` writes the row, keeps the secret, then
   registers the artifact (child dispatch). If keeping or registering fails, the row and the
-  secret are undone. `archive` sets the artifact's status to `archived`; a classification
+  secret are undone. `vault.edit --secret` keeps the new secret first (a refused store
+  changes nothing), then updates the row; *(ruled in the final review:)* if the update
+  fails, the old secret is put back, or the new entry deleted when there was none.
+  `archive` sets the artifact's status to `archived`; a classification
   change is passed to the artifact. Either failing is a warning, never a lost change.
 - **Connector values: one core operation.** A module that lists `connector_configs` adds
   `debox.runtime.connector_schema_handler(<module>)` to its handlers and gets

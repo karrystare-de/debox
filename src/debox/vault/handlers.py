@@ -395,15 +395,41 @@ class Edit(VaultHandler):
                 f"Pass what to change, e.g. debox vault edit {row.name} --settings host=db2 "
                 "(or --connector KEY=VALUE, --secret -, --tag TAG, --classification LEVEL).",
             )
-        if p.secret is not None:  # first: if the store refuses, nothing has changed
-            self.store.set(self.service, row.id, p.secret)
-            changes["has_secret"] = True
-        cat.update(row.id, **changes, updated_at=profiles.timestamp())
+        if p.secret is None:
+            cat.update(row.id, **changes, updated_at=profiles.timestamp())
+        else:
+            self.replace_secret(cat, row, p.secret, changes)
         now = profiles.find(cat, row.name)
         warnings = self.reclassify(row, now)
         report = {**profiles.summary(now), "changed": sorted(_shown(changes))}
         artifacts = (now.artifact_id,) if now.artifact_id else ()
         return Outcome(report=report, warnings=warnings, artifacts=artifacts)
+
+    def replace_secret(
+        self, cat: VaultCatalog, row: ProfileRow, secret: str, changes: dict[str, Any]
+    ) -> None:
+        """Keep the new secret, then update the row. The secret goes first: if the store
+        refuses, nothing has changed. If the update fails, the old secret is put back (the
+        entry is deleted when there was none), so the profile and its secret still agree."""
+        old = self.store.get(self.service, row.id)
+        self.store.set(self.service, row.id, secret)
+        changes["has_secret"] = True
+        try:
+            cat.update(row.id, **changes, updated_at=profiles.timestamp())
+        except BaseException as exc:  # Ctrl-C too
+            try:
+                if old is None:
+                    self.store.delete(self.service, row.id)
+                else:
+                    self.store.set(self.service, row.id, old)
+            except DeboxError:
+                add_hint(
+                    exc,
+                    f"The new secret is in the OS keyring under {self.service}, key {row.id}, "
+                    f"and the profile was not changed; set the secret you want again: debox "
+                    f"vault edit {row.name} --secret -",
+                )
+            raise
 
     def reclassify(self, old: ProfileRow, new: ProfileRow) -> tuple[Issue, ...]:
         """Keep the profile's artifact at its classification."""
