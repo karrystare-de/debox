@@ -830,12 +830,13 @@ def test_move_source_changed_keeps_original(d, tmp_path, monkeypatch):
     assert not (files() / "proj/a.csv").exists() and _no_temp_files()
 
 
-def test_move_busy_source_is_resource_busy(d, tmp_path, monkeypatch):
+@pytest.mark.parametrize("winerror", [32, 33])  # a sharing, or a lock, violation
+def test_move_busy_source_is_resource_busy(d, tmp_path, monkeypatch, winerror):
     from debox.storage import reading
 
     def busy(a, b):
         exc = PermissionError(errno.EACCES, "The process cannot access the file")
-        exc.winerror = 32  # what Windows says of a file another program holds open
+        exc.winerror = winerror  # what Windows says of a file another program holds open
         raise exc
 
     monkeypatch.setattr(reading, "_rename", busy)
@@ -849,11 +850,15 @@ def test_move_busy_source_is_resource_busy(d, tmp_path, monkeypatch):
     assert src.read_bytes() == b"a,b\n1,2\n" and not (files() / "proj/a.csv").exists()
 
 
-def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch):
+@pytest.mark.parametrize("winerror", [None, 5])  # POSIX, and Windows' access denied
+def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch, winerror):
     from debox.storage import reading
 
-    def refused(a, b):  # POSIX: the drop folder is read-only, or another user's
-        raise PermissionError(errno.EACCES, "Permission denied")
+    def refused(a, b):  # the drop folder is read-only, or another user's
+        exc = PermissionError(errno.EACCES, "Permission denied")
+        if winerror is not None:
+            exc.winerror = winerror
+        raise exc
 
     monkeypatch.setattr(reading, "_rename", refused)
     src = _drop(tmp_path)
@@ -863,6 +868,7 @@ def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch):
         "MOVE_NOT_PERMITTED",
     )
     assert e.category.value == "PERMISSION" and "copy-in" in e.hint
+    assert "On Windows, also close any program" in e.hint  # a folder holding an open file
     assert src.read_bytes() == b"a,b\n1,2\n" and not (files() / "proj/a.csv").exists()
 
 

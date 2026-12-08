@@ -519,6 +519,7 @@ MOVE_BUSY_HINT = (
     "Close the program using it, or copy instead (the default mode): debox storage copy-in "
     "SCOPE SOURCE."
 )
+WIN_BUSY = (32, 33)  # a sharing or a lock violation; access denied (5) is a permission
 
 
 def _rename(src: Path, dest: Path) -> None:
@@ -638,7 +639,8 @@ def _no_group_write(path: Path) -> None:
 def _renamed(root: Path, src: Path, dest: Path) -> bool:
     """Move `src` to `dest` by a rename: True when done, False across disks (EXDEV), where
     only a copy can move it. A file another program holds open is RESOURCE_BUSY, with no
-    copy to fall back to: its delete would fail too."""
+    copy to fall back to: its delete would fail too. Access denied is MOVE_NOT_PERMITTED,
+    also on Windows, which says so of a folder holding a file that is open."""
     made = _mkdirs(root, dest.parent)
     try:
         _rename(src, dest)
@@ -646,7 +648,7 @@ def _renamed(root: Path, src: Path, dest: Path) -> bool:
         _undo_dirs(made)
         if exc.errno == errno.EXDEV:
             return False
-        if busy := busy_error(exc, src.name, MOVE_BUSY_HINT):
+        if busy := busy_error(exc, src.name, MOVE_BUSY_HINT, WIN_BUSY):
             raise busy from exc
         if isinstance(exc, PermissionError):  # a read-only folder, or another user's
             raise _err(
@@ -654,7 +656,8 @@ def _renamed(root: Path, src: Path, dest: Path) -> bool:
                 "MOVE_NOT_PERMITTED",
                 f"{src.name} can't be taken out of its folder: no permission to change it",
                 "Copy it instead (the default mode): debox storage copy-in SCOPE SOURCE; or "
-                "move it as a user who may change that folder.",
+                "move it as a user who may change that folder. On Windows, also close any "
+                "program that has a file in it open.",
             ) from exc
         raise
     return True

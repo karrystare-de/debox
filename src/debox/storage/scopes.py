@@ -692,10 +692,13 @@ def move_error(exc: OSError, label: str, other: str) -> DeboxError | None:
     return busy_error(exc, label)
 
 
-def busy_error(exc: BaseException, name: str, hint: str | None = None) -> DeboxError | None:
+def busy_error(
+    exc: BaseException, name: str, hint: str | None = None, codes: tuple[int, ...] = (5, 32)
+) -> DeboxError | None:
     """Windows refuses to replace or move a file another program holds open; `hint` replaces
-    the default fix when the caller knows a better one."""
-    if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in (5, 32):
+    the default fix when the caller knows a better one, and `codes` are the Windows errors
+    that mean "busy" to the caller (access denied, 5, is one for most callers)."""
+    if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in codes:
         return _err(
             ErrorCategory.RESOURCE,
             "RESOURCE_BUSY",
