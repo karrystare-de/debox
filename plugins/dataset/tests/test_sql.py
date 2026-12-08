@@ -166,6 +166,11 @@ def test_result_classification_strictest(lakes):
         if not opened.report["done"]:
             closed = lakes.dispatcher.close_cursor(opened.run_id)
             assert closed.classification == "confidential"
+    # a cursor that is done when it opens (its first take read past the last row) closes at
+    # once: its result carries the level. With size=1 it would stay open, not yet knowing
+    done = ok(lakes.dispatch("dataset.fetch_many", sql="SELECT 1 AS x", size=10))
+    assert done.report["done"] and done.value.to_pylist() == [{"x": 1}]
+    assert done.classification == "confidential"
     ok(lakes.dispatch("storage.create", scope="secret", kind="lake"))
     ok(lakes.dispatch("storage.mark", scope="secret", classification="restricted"))
     assert ok(sql(lakes, "SELECT 1")).classification == "restricted"  # a lake with no table
