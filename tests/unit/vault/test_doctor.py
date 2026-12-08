@@ -3,8 +3,11 @@ reads only and never shows a secret."""
 
 from __future__ import annotations
 
+import sys
+
 import keyring.backends.fail
 import keyring.backends.null
+import keyring.core
 import pytest
 from tests.unit.vault.vault_helpers import (
     ASKER,
@@ -73,6 +76,24 @@ def test_keyrings_fail_and_null_backends_are_unusable(os_keyring, backend):
     keyring.set_keyring(backend())
     why = KeyringStore().unusable()
     assert why and backend.__module__ in why
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        "no_such_module.Keyring",  # ModuleNotFoundError
+        "keyring.backends.fail.NoSuchClass",  # AttributeError
+        "nodot",  # ValueError: an empty module name
+        "keyring.backends.macOS.Keyring" if sys.platform != "darwin" else "nodot",  # RuntimeError
+    ],
+)
+def test_a_keyring_backend_that_does_not_load_is_unusable(monkeypatch, named):
+    """PYTHON_KEYRING_BACKEND names a backend keyring can't load: keyring raises (its
+    `load_env` catches only KeyError). The reason names the variable, never its value."""
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)  # load it again, from the env
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", named)
+    why = KeyringStore().unusable()
+    assert why and "PYTHON_KEYRING_BACKEND" in why and named not in why
 
 
 def test_a_real_keyring_and_the_memory_store_are_usable(os_keyring):

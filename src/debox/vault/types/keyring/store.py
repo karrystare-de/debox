@@ -40,7 +40,15 @@ class KeyringStore:
         keyring, _ = _keyring()  # NOT_INSTALLED first, when it is missing
         from keyring.backends import fail, null
 
-        backend = keyring.get_keyring()
+        try:
+            backend = keyring.get_keyring()
+        # PYTHON_KEYRING_BACKEND names a backend that does not import, has no such class, is
+        # no dotted name, or can't run here (RuntimeError): keyring's load_env catches none
+        except (ImportError, AttributeError, ValueError, RuntimeError) as exc:
+            return (
+                "the OS keyring's backend, named by PYTHON_KEYRING_BACKEND, could not be "
+                f"loaded ({type(exc).__name__})"
+            )
         if not isinstance(backend, fail.Keyring | null.Keyring):
             return None
         name = f"{type(backend).__module__}.{type(backend).__qualname__}"
