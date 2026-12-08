@@ -37,6 +37,11 @@ help. Never import a driver there.
   - `deltalake` and `duckdb` only in the `dataset` and `pipeline` plugins;
   - `keyring` never. It belongs to main's vault; a plugin gets secrets from the vault,
     through the planner.
+- A plugin that runs SQL a person wrote uses `debox.core.sql`, never its own copy:
+  `single_select(con, sql)` refuses anything but one SELECT, `sql_error(exc)` turns a
+  driver's error into one safe to keep (no row values), and `sandbox_statements(allowed,
+  temp)` are the `SET`s that shut DuckDB off from files and extensions. The dataset plugin's
+  `types/duckdb/engine.py` uses all three.
 - The README is generated above its notes markers. After you change `pyproject.toml` or an
   operation, run `uv run python scripts/gen_plugin_readmes.py`. CI runs it with `--check` and
   fails when a README differs.
@@ -260,6 +265,10 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   any other config the verbs fail with `NOT_A_FETCH_CONFIG`.
 - **`source_report()`** (optional) adds keys about the source to the call's report, once the
   source is closed. Name the ones run history may keep in `history_keys`.
+- **`source_warnings()`** (optional) returns the `Issue`s the source met without stopping,
+  such as a part it skipped; each verb adds them to the call's warnings once the source is
+  closed, like `source_report()`. The dataset plugin's SQL fetch names a lake table it could
+  not read (`TABLE_SKIPPED`) and queries the rest.
 - **What a caller gets:** a `pyarrow.Table` from `fetch_one` and `fetch_all` (PARTIAL with
   `TRUNCATED` at `max_rows`), and a `Cursor` from `fetch_many` in a notebook
   (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the

@@ -28,7 +28,7 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 
 | Feature | What it adds |
 |---|---|
-| `run` | installs deltalake and duckdb: read and write lake tables |
+| `run` | installs deltalake and duckdb: read and write lake tables, and query them with SQL |
 
 ## Tests
 
@@ -37,5 +37,15 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 ## Notes
 
 <!-- notes: begin (hand-written; kept when the README is regenerated) -->
-- (none yet)
+- **Read a table or query the lakes.** The fetch verbs take `table` (`alias.table`, or
+  `alias.table@3` for version 3) or `sql`, never both (`TABLE_OR_SQL`). `sql` is one
+  SELECT over every active lake's tables, each a view `"alias"."table"`:
+  `debox dataset fetch-all --sql "SELECT * FROM sales.orders WHERE id > 1"`.
+- **The SQL sandbox.** The query runs in the runtime, in DuckDB with external access off:
+  no files (`read_csv`, `read_text`, `COPY`), no extensions, no attached databases
+  (`SQL_SANDBOX_REFUSED`), and timestamps in UTC. It spills to the call's temp folder.
+  The check, the sandbox and the safe errors are `debox.core.sql`'s.
+- **The level is the strictest lake's.** A query can read every active lake, so its rows
+  are as strict as the strictest one, even when it reads only a looser lake's tables. A
+  table that cannot be read is left out of the views with a `TABLE_SKIPPED` warning.
 <!-- notes: end -->

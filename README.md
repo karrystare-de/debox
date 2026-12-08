@@ -616,6 +616,29 @@ uv run debox dataset drop sales.orders        # to the trash; prints the restore
 uv run debox dataset restore TRASH_ID         # back, every version, artifact active again
 ```
 
+**SQL over the lakes.** `fetch_*(sql=...)` runs one `SELECT` over every lake's tables at
+once. Each table is a view `"<alias>"."<table>"` (`sales.orders` for short), so one query can
+join tables of different lakes; each is read at its latest version, and the report's
+`versions` says which. The `SELECT` is the only statement allowed (anything else, or two
+statements joined by `;`, is `READ_ONLY_SQL`), and it runs in a DuckDB sandbox of its own:
+no files, extensions or attached databases (`SQL_SANDBOX_REFUSED`), spill files only in the
+call's temp folder, and timestamps in UTC. The result is as strict as the strictest lake the
+query can see, even for `SELECT 1` (fail-closed): when the tenant has a confidential lake,
+writing the result into an internal lake with `to=` needs `allow_classification`. An
+archived lake is not visible, and a table that cannot be read is left out with a
+`TABLE_SKIPPED` warning.
+
+```python
+with debox.session() as s:
+    s.dataset.fetch_all(sql="SELECT count(*) AS n FROM sales.orders")  # a pyarrow.Table
+    s.dataset.fetch_all(sql="SELECT * FROM sales.orders WHERE id > 1", to="sales.recent")
+```
+
+```sh
+uv run debox dataset fetch-all --sql "SELECT id FROM sales.orders ORDER BY id DESC"
+uv run debox dataset fetch-one --sql "SELECT max(id) AS newest FROM sales.orders"
+```
+
 A write appends (or `mode="overwrite"` replaces the table, columns too; older versions stay
 readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
 the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
@@ -645,11 +668,10 @@ their contents are managed with the normal storage commands. If you already have
 with one of these names, debox asks you to rename yours rather than taking it over.
 
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
-as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today.
-Planned in the plan's Phase 6, and not built yet: SQL over every lake table at once
-(`dataset.fetch_*(sql=...)`, each lake a DuckDB schema named by its alias, one read-only
-`SELECT`; Task 19), `dataset.profile`, `dataset.check` and `dataset.reconcile` (Task 20), and
-notes, contracts and `dataset.doctor` (Task 21). The design,
+as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
+SQL over every lake table at once among them. Planned in the plan's Phase 6, and not built
+yet: `dataset.profile`, `dataset.check` and `dataset.reconcile` (Task 20), and notes,
+contracts and `dataset.doctor` (Task 21). The design,
 `docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a

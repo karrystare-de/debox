@@ -1260,16 +1260,21 @@ Each new plugin from here on is:
 
 **Interfaces:**
 - **`dataset.fetch_*(sql=...)`:**
-  - plans read paths for every lake table of the tenant (`ask storage.list(kind="lake")`,
-    then `ask storage.path` for each);
+  - plans a read path for every active lake of the tenant (`ask storage.list(kind="lake")`,
+    then `ask storage.path` for each lake that is not archived);
   - one `SELECT` only, checked with `debox.core.sql`, with the sandbox settings from `main`;
-  - the result takes the strictest classification of the tables it reads;
+  - the result takes the strictest classification of every lake the query can see
+    (fail-closed, as `main`: see the design's "Settled when it was built (Task 19)");
   - DuckDB spills into the ticket's temp scope.
-- **Shared in `debox.core` (owner):** `sql.single_select(con, sql: str) -> None` refuses
-  anything but exactly one `SELECT` with a hinted `HandlerError`. `con` is the caller's DuckDB
-  connection, typed by a `Protocol` with `extract_statements`, so core imports no driver.
-  `fetch_*(sql=...)` uses it here; the `sql` rule (Task 20) and the pipeline's `sql` step
-  (Task 42) use it later. Dataset and pipeline import it from core, never from each other.
+- **Shared in `debox.core` (owner):** `sql.single_select(con, sql: str, *, code=
+  "READ_ONLY_SQL") -> None` refuses anything but exactly one `SELECT` with a hinted
+  `HandlerError`. `con` is the caller's DuckDB connection, typed by a `Protocol`
+  (`Statements`, with `extract_statements`), so core imports no driver. Beside it,
+  `sql.sql_error(exc)` turns a DuckDB error into one safe to keep, and
+  `sql.sandbox_statements(allowed, temp)` lists the `SET`s that open a sandboxed connection.
+  `fetch_*(sql=...)` uses all three here; the `sql` rule (Task 20) and the pipeline's `sql`
+  step (Task 42) use them later. Dataset and pipeline import them from core, never from each
+  other.
 - **QoL:** an unknown table gets a "did you mean" hint.
 
 - [ ] Step 1: Write the tests.
@@ -1325,8 +1330,10 @@ Each new plugin from here on is:
   - `rules.violations(rule, now, views={}, view=...)`, which compiles a rule to SQL text over
     a named view and returns it with its bound values, plus the `columns` rule's schema
     comparison. `expect` compiles with `dsl`, and `freshness` reads its age with
-    `debox.core.ages`. The `sql` rule is checked with `sql.single_select` (Task 19) when it
-    runs.
+    `debox.core.ages`. The `sql` rule uses `debox.core.sql` (Task 19) when it runs:
+    `single_select(con, sql, code="INVALID_RULES")` on the check's DuckDB connection, which
+    is opened with `sandbox_statements(allowed, temp)`, and `sql_error(exc)` for any DuckDB
+    error, so no message with row values reaches a verdict.
 - **Running the rules** is each user's own job, with its own DuckDB under `types/duckdb/`:
   dataset's `check` here and its contracts in Task 21, the pipeline's `check` step in
   Task 42.
@@ -2299,7 +2306,10 @@ checks,io,sources}.py` (each registers into `OPS`); Modify
     (Task 23), with `path` split into `dir` and `name`, so the files plugin refuses paths
     that leave the scope;
   - `sql(query)`: one `SELECT`, checked with `debox.core.sql` (Task 19) as
-    `dataset.fetch_*(sql=...)` is, with inputs visible as views named by step id.
+    `dataset.fetch_*(sql=...)` is, with inputs visible as views named by step id: the run's
+    DuckDB is opened with `sandbox_statements(allowed=[the run folder], temp=<the run
+    folder>)`, the query passes `single_select`, and every DuckDB error goes through
+    `sql_error`. None of the three is copied into the pipeline.
 - **sources:**
   - `source(profile, query | saved_query, binds)`: plans the profile and
     `child db.fetch_all`;

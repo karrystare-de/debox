@@ -439,10 +439,19 @@ debox code a module or plugin may import.
 - **Shared by dataset and pipeline** *(owner)*, built in Phase 6 and ported from the old code.
   They are pure Python and import no driver. Both plugins import them from core, which the
   import boundary allows; neither imports the other.
-  - **`debox.core.sql`** (plan Task 19, for `dataset.fetch_*(sql=...)`):
-    `single_select(con, sql)`, the old single-`SELECT` statement check (`src/debox/lake/`).
-    `con` is the caller's DuckDB connection, typed by a `Protocol` with `extract_statements`.
-    `dataset.fetch_*(sql=...)`, the `sql` rule and the pipeline's `sql` step use it.
+  - **`debox.core.sql`** (Task 19, built for `dataset.fetch_*(sql=...)`), from the old
+    `src/debox/lake/` statement check, `_sql_error` and sandbox:
+    - `single_select(con, sql, *, code="READ_ONLY_SQL")`: anything but exactly one `SELECT`
+      is refused with `code` (the `sql` rule passes `INVALID_RULES`); blank SQL before it is
+      parsed. `con` is the caller's DuckDB connection, typed by the `Statements` protocol
+      (`extract_statements`, each statement's `.type.name`).
+    - `sql_error(exc)`: a DuckDB error as a `DeboxError`, judged by its class name.
+      `ParserException`, `BinderException` and `CatalogException` keep DuckDB's words
+      (`SQL_ERROR`); `PermissionException` is `SQL_SANDBOX_REFUSED`; any other names its type
+      only (`SQL_ERROR`), because DuckDB puts row values in its other messages.
+    - `sandbox_statements(allowed, temp)`: the `SET`s that lock a connection in (see "SQL").
+
+    `dataset.fetch_*(sql=...)`, the `sql` rule and the pipeline's `sql` step use all three.
   - **`debox.core.dsl`** (plan Task 20): the expression language, from the old
     `src/debox/mapping/dsl.py` (see "Expressions"): `to_sql(expr, columns)` and
     `ExpressionError`. `ast` in, DuckDB SQL text out.
@@ -2538,7 +2547,7 @@ All plan read paths with `ask storage.path(lake, name)` as dataset.
 
 | Operation | Plans as well | Was |
 |---|---|---|
-| `fetch_*(table=None, sql=None)` | exactly one of `table` or `sql`; `table="alias.table@N"` reads version N. `sql` plans read paths for every lake of the tenant (views over every table, as on main). | `read`, `sql` |
+| `fetch_*(table=None, sql=None)` | exactly one of `table` or `sql` (`TABLE_OR_SQL`); `table="alias.table@N"` reads version N. `sql` plans a read path for every active lake of the tenant (views over every table, as on main). | `read`, `sql` |
 | `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)`; for a new table, `defer artifacts.register(type=lake_table, name=table)` | |
 | `show(table)` | the note and the contract | `describe` |
 | `history(table)`, `profile(table)` | | |
@@ -2603,9 +2612,11 @@ rule means the same thing in both and no rule code is copied.
 ### SQL
 
 `dataset.fetch_*(sql=...)` runs one `SELECT` only (the old statement-type check, now
-`debox.core.sql`) in the old DuckDB sandbox: external access off, allowed directories only,
-no extension autoload. How it builds its views over many lakes is left to the builder, as on
-main.
+`debox.core.sql`) in the old DuckDB sandbox (`sandbox_statements`): UTC timestamps, no
+extension installed or loaded on its own, spill files under the call's temp folder, files
+only in the allowed folders (the call's temp folder), and external access off, set last so
+DuckDB refuses to change the others. Each active lake's tables are views `"<alias>"."<table>"`
+(see "Settled when it was built (Task 19)").
 
 ### Settled when it was built (Task 18a)
 
@@ -2779,6 +2790,52 @@ explain in `inline_session`.
 - **Explain in tests.** The explain handler and its report live in `debox.runtime.explain`;
   the runtimes module's `runtimes.explain` adds the runtime part, and `inline_session`'s
   stand-in executor module has an `explain` of its own without it.
+
+### Settled when it was built (Task 19)
+
+SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
+
+- **Params.** The fetch verbs read `table=None` (positional, as before) or `sql=None`:
+  exactly one, else `TABLE_OR_SQL` while planning (with neither, or both); a blank `sql` is
+  `INVALID_PARAMS` while planning too. `show`, `history` and `write` keep `table` required.
+- **One read path per active lake, no scratch database (A7).** The plan asks
+  `storage.list(kind="lake")` once and a read `storage.path(scope)` for each lake that is not
+  archived; the runtime asks the same (`refs.visible_lakes`). Nothing persists between
+  calls: no scratch file, no session-wide connection.
+- **One connection per call** (`types/duckdb/engine.py`), opened when the first rows are
+  asked for and closed on every path (done, refused, failed, stopped early, a cursor closed).
+  It runs `sandbox_statements(allowed=[<the call's temp folder>], temp=<the call's temp
+  folder>)` first, so its only files are its spill files in `<temp>/duckdb`. The runtime lists
+  each lake's table folders and registers each table as a view `"<alias>"."<table>"`
+  (identifiers quoted, a `"` doubled) over the table's latest Arrow dataset, read by
+  deltalake (`types/delta`): DuckDB's own file system never touches a lake.
+- **The statement check runs in the runtime,** on that connection
+  (`debox.core.sql.single_select`): main's light part imports no DuckDB, so the plan checks
+  only the params. A refused statement costs a runtime start (warm after the first).
+- **Fail-closed classification (C6).** The result's level is the strictest of every active
+  lake the query can see, even for `SELECT 1` and for a lake with no table: telling which
+  tables a query reads would take a parse. It is known while planning from the lake list's
+  `level`, so `planned_classification` and `source_classification` give the same level, and
+  `fetch_all(sql=..., to=...)` carries it into its `dataset.write` child
+  (`CLASSIFICATION_BLOCKED` into a laxer lake unless `allow_classification`). Results are
+  over-classified, never under.
+- **A table that cannot be read is skipped,** with a `TABLE_SKIPPED` warning naming the table
+  and the error's code or type (never its message), so one broken table does not break every
+  query; the skipped table is no view. The warning reaches the call through a new fetch hook,
+  `FetchHandler.source_warnings()`, asked once the source is closed (as `source_report`), on
+  every verb's result, a failed one's and a cursor's close.
+- **Errors.** `sql_error` maps DuckDB's errors (see "`debox.core`"); a failure while the
+  result streams comes through Arrow as an `OSError` carrying DuckDB's message, so it is
+  mapped by its type too. An unknown table (`CatalogException`, `BinderException`) gets the
+  closest view in the hint (`Did you mean "sales"."orders"?`), else the views it can read; an
+  unknown column points to `debox dataset show`. A sandbox refusal is `SQL_SANDBOX_REFUSED`
+  (PERMISSION); anything but one `SELECT` is `READ_ONLY_SQL`.
+- **The report** is `versions`: each view's `alias.table` and the version it read. The rows
+  stream from DuckDB's Arrow reader in batches of the module's `fetch_size`; `max_rows`,
+  `fetch_one` and a cursor work as for a table.
+- **DuckDB versions.** The plugin's range is `duckdb>=1.1,<3`. DuckDB 2 deprecates
+  `fetch_arrow_reader` for `to_arrow_reader`, which DuckDB 1 does not have, so the engine uses
+  the one the relation has.
 
 ## Files and fetchers
 

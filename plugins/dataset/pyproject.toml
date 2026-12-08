@@ -21,7 +21,7 @@ module = "dataset"
 tags = ["lake", "delta", "tables"]
 
 [tool.debox.features]
-run = "installs deltalake and duckdb: read and write lake tables"
+run = "installs deltalake and duckdb: read and write lake tables, and query them with SQL"
 
 [build-system]
 requires = ["hatchling"]
