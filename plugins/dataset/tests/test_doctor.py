@@ -297,6 +297,75 @@ def test_deep_without_a_runtime_is_a_warning(s, runtime_calls):
     assert res.report["not_opened"] == 2
 
 
+def two_lakes_with_tables(s) -> Path:
+    """Lakes hr (inspected first) and sales, a table each; hr's folder."""
+    ok(write(s, "sales.orders", orders()))
+    ok(s.dispatch("storage.create", scope="work/hr", kind="lake"))
+    ok(write(s, "hr.staff", orders()))
+    return Path(ok(s.dispatch("storage.path", scope="work/hr")).report["path"])
+
+
+def test_a_lake_that_cannot_be_listed_is_its_own_finding(s, monkeypatch):
+    """The runtime ran, but one lake's folder could not be listed: that lake is
+    INSPECT_FAILED (the error's type only), and the next lake is still opened."""
+    from debox_dataset import refs
+
+    hr = two_lakes_with_tables(s)
+    real = refs.table_names
+
+    def table_names(root):
+        if Path(root) == hr:
+            raise PermissionError(13, SENTINEL)
+        return real(root)
+
+    monkeypatch.setattr(refs, "table_names", table_names)
+    res = doctor(s, deep=True)
+    (w,) = res.warnings
+    assert w.code == "INSPECT_FAILED"
+    assert w.message == "the tables of lake hr were not opened (PermissionError)"
+    assert "debox storage show work/hr" in w.hint and SENTINEL not in w.message + w.hint
+    assert [(r["lake"], r["opened"], r["issues"]) for r in res.report["lakes"]] == [
+        ("hr", 0, 1),
+        ("sales", 1, 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "runtime", "stops"),
+    [
+        ("RUNTIME_CRASHED", "default", False),  # its worker ran: this lake's failure
+        ("SPAWN_FAILED", "default", True),  # no worker could start in the runtime
+        ("UV_FAILED", None, True),  # the runtime could not be made ready
+    ],
+)
+def test_only_a_runtime_that_cannot_start_ends_the_deep_pass(s, monkeypatch, code, runtime, stops):
+    two_lakes_with_tables(s)
+    real, calls = InlineExecutor.execute, []
+
+    def execute(self, call):
+        calls.append(call.request.params.lake)
+        if call.request.params.lake != "hr":
+            return real(self, call)
+        failed = Issue(code, "it failed", "Fix it like this.", ErrorCategory.EXTERNAL)
+        return Outcome(
+            Status.FAILED, errors=(failed,), execution={"runtime": runtime} if runtime else {}
+        )
+
+    monkeypatch.setattr(InlineExecutor, "execute", execute)
+    res = doctor(s, deep=True)
+    (w,) = res.warnings
+    opened = {r["lake"]: r["opened"] for r in res.report["lakes"]}
+    if stops:
+        assert calls == ["hr"] and w.code == "INSPECT_SKIPPED"
+        assert w.message == f"the tables of lake(s) hr, sales were not opened ({code})"
+        assert opened == {"hr": 0, "sales": 0}
+    else:
+        assert calls == ["hr", "sales"] and w.code == "INSPECT_FAILED"
+        assert w.message == f"the tables of lake hr were not opened ({code})"
+        assert w.hint.startswith("Fix it like this.") and "--deep --lake hr" in w.hint
+        assert opened == {"hr": 0, "sales": 1}
+
+
 # -- the dataset catalog ----------------------------------------------------------------
 
 

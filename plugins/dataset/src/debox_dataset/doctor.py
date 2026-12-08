@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from debox.contracts import Issue
+from debox.contracts import DispatchResult, Issue
 from debox.core import rules as core_rules
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import is_id
@@ -46,6 +46,9 @@ if TYPE_CHECKING:
 REPAIR = "debox dataset doctor --repair"
 _KNOWN = frozenset({LAKE_TOML, *OS_LITTER})
 _LOCK_LEFT = frozenset({refs.WRITE_LOCK, *OS_LITTER})
+# a runtime call that failed with one of these never ran its worker: no worker could start
+# in the runtime (storage.env_spawn's and the runtimes executor's codes)
+_NO_WORKER = frozenset({"SPAWN_FAILED", "RUNTIME_NOT_BUILT", "PATH_TOO_LONG"})
 # findings that say a table is gone: while its lake's folder is missing, that is not known
 _FOLDER_BOUND = frozenset({"CONTRACT_ORPHAN", "ENTRY_TRASH_GONE", "ALIAS_ORPHAN"})
 
@@ -161,18 +164,22 @@ class Doctor(InMain):
 
     def _inspect(self, lakes: Sequence[_Lake]) -> tuple[dict[str, int], list[_Finding]]:
         """Each lake's tables opened in a runtime (`dataset.inspect_tables`), and what it
-        found. The first call that fails (a runtime that cannot start) ends it: the lakes
-        left are INSPECT_SKIPPED with that call's code and hint, and none tries again."""
+        found. A call that failed in its runtime is that lake's INSPECT_FAILED, and the
+        next lake is still opened. A runtime that cannot start ends it: the lakes left are
+        INSPECT_SKIPPED with that call's code and hint, and none tries again."""
         opened: dict[str, int] = {}
         found: list[_Finding] = []
         for n, lake in enumerate(lakes):
             res = self.context.dispatch("dataset.inspect_tables", check=False, lake=lake.alias)
-            if not res.ok:
-                why = res.errors[0] if res.errors else None
-                found.append(_Finding(_skipped(lakes[n:], why), None))
+            if res.ok:
+                opened[lake.lake_id] = int(res.report["opened"])
+                found += [_Finding(w, frozenset({lake.lake_id})) for w in res.warnings]
+            elif _no_runtime(res):
+                found.append(_Finding(_skipped(lakes[n:], res.errors[0]), None))
                 break
-            opened[lake.lake_id] = int(res.report["opened"])
-            found += [_Finding(w, frozenset({lake.lake_id})) for w in res.warnings]
+            else:
+                failed = _inspect_failed(lake, res.errors[0].code, res.errors[0].hint)
+                found.append(_Finding(failed, frozenset({lake.lake_id})))
         return opened, found
 
     # -- the dataset catalog -----------------------------------------------------------
@@ -380,7 +387,15 @@ class InspectTables(DatasetHandler):
     def on_handle(self, request: Request) -> Outcome:
         lake, root = _lake_root(asker(self.context), request.params.lake)
         alias, scope = str(lake["alias"]), str(lake["name"])
-        names = [name for name in refs.table_names(root) if refs.is_table_name(name)]
+        try:
+            names = [name for name in refs.table_names(root) if refs.is_table_name(name)]
+        except OSError as exc:  # this lake's folder cannot be listed: its finding, by type
+            failed = _inspect_failed(_Lake(alias, scope, str(lake["id"]), root), type(exc).__name__)
+            return Outcome(
+                report={"lake": alias, "tables": 0, "opened": 0},
+                warnings=(failed,),
+                metrics={"tables": 0, "opened": 0},
+            )
         bad = []
         for name in names:
             failed = delta_engine().unopened(root / name)
@@ -568,16 +583,36 @@ def _bad_table(alias: str, scope: str, name: str, failed: str) -> Issue:
     )
 
 
-def _skipped(lakes: Sequence[_Lake], error: Issue | None) -> Issue:
-    """The lakes whose tables were not opened, with the failed call's code and hint (a call
-    that failed without saying why: FAILED)."""
+def _no_runtime(res: DispatchResult) -> bool:
+    """Whether a failed inspect never ran its worker, as every lake's would fail: the runtime
+    could not be made ready (planning, creating or installing it failed, so the result
+    names no runtime) or no worker could start in it."""
+    return "runtime" not in res.executor_keys or res.errors[0].code in _NO_WORKER
+
+
+def _skipped(lakes: Sequence[_Lake], error: Issue) -> Issue:
+    """The lakes whose tables were not opened, with the failed call's code and hint (the
+    dispatcher gives every failed call an error)."""
     shown = ", ".join(lake.alias for lake in lakes)
-    code = "FAILED" if error is None else error.code
-    hint = (error.hint if error is not None else None) or "The runtime call failed."
+    hint = error.hint or "The runtime call failed."
     return Issue(
         "INSPECT_SKIPPED",
-        f"the tables of lake(s) {shown} were not opened ({code})",
+        f"the tables of lake(s) {shown} were not opened ({error.code})",
         f"{hint} The other checks ran; once it is fixed, run: debox dataset doctor --deep",
+    )
+
+
+def _inspect_failed(lake: _Lake, why: str, hint: str | None = None) -> Issue:
+    """One lake's tables not opened, by the error's code or type only; the other lakes'
+    were."""
+    first = hint or (
+        f"Check that debox can read the lake's folder (debox storage show {lake.scope} shows "
+        "where)."
+    )
+    return Issue(
+        "INSPECT_FAILED",
+        f"the tables of lake {lake.alias} were not opened ({why})",
+        f"{first} Then run: debox dataset doctor --deep --lake {lake.alias}",
     )
 
 
