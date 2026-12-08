@@ -2340,7 +2340,9 @@ and the end-to-end secret path are Task 17b.
   (`metadata={"confirm": True}`) is typed twice in a terminal, at the prompt and for
   `--NAME -` read from a terminal (a pipe gives one line, read once); a mismatch asks again,
   three times at most, then fails `CONFIRM_MISMATCH` (nothing was done). Fields are asked in
-  their declaration order. A field marked `ask` (`metadata={"ask": True}`) is asked for in a
+  their declaration order. An optional choice (`Literal[...] | None`, e.g. `--on-conflict`,
+  `--classification`) lists its choices in help and completes them on Tab, as a bare
+  `Literal` does. A field marked `ask` (`metadata={"ask": True}`) is asked for in a
   terminal when it is optional and left out; Enter leaves it out, and a secret field is typed
   hidden. `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no
   secret, and the report's `note` says how to give one (`debox vault edit NAME --secret -`). A

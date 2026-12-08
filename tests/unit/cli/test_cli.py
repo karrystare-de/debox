@@ -891,6 +891,19 @@ def test_a_confirm_field_read_from_a_pipe_is_read_once(
     assert asked == [] and "length: 10" in out
 
 
+def test_an_optional_choice_completes_on_tab(capsys):
+    def complete(*words):
+        code, out, _ = run(capsys, "_complete", *words)
+        assert code == 0
+        return out.split()
+
+    assert complete("vault", "import", "--on-conflict", "") == ["skip", "rename", "replace"]
+    assert complete("vault", "add", "x", "--classification", "c") == ["confidential"]
+    with pytest.raises(SystemExit):
+        main(["vault", "import", "--help"])
+    assert "{skip,rename,replace}" in capsys.readouterr().out
+
+
 def test_vault_export_and_import_ask_for_the_file_first(acme, monkeypatch, capsys, tmp_path):
     """The file before the passphrase: a terminal asks for what the handler checks first."""
     from debox.vault import portable

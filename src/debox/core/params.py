@@ -74,7 +74,7 @@ def describe(cls: type[Params]) -> list[FieldInfo]:
                 required=_required(f),
                 default=default,
                 help=f.metadata.get("help", ""),
-                choices=typing.get_args(ann) if typing.get_origin(ann) is Literal else None,
+                choices=_choices(ann),
                 secret=bool(f.metadata.get("secret")),
                 complete=f.metadata.get("complete"),
                 positional=bool(f.metadata.get("positional")),
@@ -84,6 +84,15 @@ def describe(cls: type[Params]) -> list[FieldInfo]:
             )
         )
     return out
+
+
+def _choices(annotation: Any) -> tuple | None:
+    """A Literal's values, also when it is optional (`Literal[...] | None`), so the CLI lists
+    and completes them; None for any other type."""
+    kept = [a for a in _candidates(annotation) if a is not type(None)]
+    if len(kept) == 1 and typing.get_origin(kept[0]) is Literal:
+        return typing.get_args(kept[0])
+    return None
 
 
 def is_option_block(annotation: Any) -> bool:

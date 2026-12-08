@@ -91,6 +91,22 @@ def test_literal_choices_in_describe():
     assert list(info)[0] == "table"
 
 
+def test_an_optional_literal_has_its_choices_in_describe():
+    """`Literal[...] | None` (an optional choice, e.g. vault import's on_conflict) lists its
+    choices as a bare Literal does; a union with another type has none to list."""
+
+    @dataclass(frozen=True, kw_only=True)
+    class Optional(Params):
+        when: Literal["skip", "rename"] | None = None
+        level: typing.Optional[Literal["low", "high"]] = None  # noqa: UP045 (the old spelling)
+        mixed: Literal["x"] | int | None = None
+
+    info = {f.name: f for f in describe(Optional)}
+    assert info["when"].choices == ("skip", "rename")
+    assert info["level"].choices == ("low", "high")
+    assert info["mixed"].choices is None
+
+
 def test_sanitize_drops_secret_and_binds():
     out = sanitize(parse(P, {"table": "t", "token": "pw", "binds": (1, 2)}))
     assert out["token"] == "<redacted>" and out["binds"] == "<redacted>"
