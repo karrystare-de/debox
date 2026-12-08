@@ -4,7 +4,7 @@ when the doctor is asked to (`deep=True`). Ported from the old lake doctor's tes
 
 from __future__ import annotations
 
-import importlib
+import json
 import shutil
 import sqlite3
 from pathlib import Path
@@ -22,7 +22,7 @@ from plugins.dataset.tests.dataset_helpers import (
 
 import debox_dataset
 from debox.contracts import Issue, Status
-from debox.core.errors import ErrorCategory
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home
 from debox.dispatch import InlineExecutor, Outcome
 from debox.testing import inline_session
@@ -214,7 +214,12 @@ def test_cli_doctor(s, cli):
     (lake_folder(s) / "notes.txt").write_text("x", encoding="utf-8")
     code, out, err = cli("dataset", "doctor", "--lake", "sales")
     assert code == 0 and "STRAY_ENTRY" in err  # a warning: the call itself succeeded
-    assert "1       0       1" in out  # one table, none opened, one issue
+    code, out, _ = cli("dataset", "doctor", "--lake", "sales", "--json")
+    doc = json.loads(out)
+    assert code == 0 and [w["code"] for w in doc["warnings"]] == ["STRAY_ENTRY"]
+    assert doc["report"]["lakes"] == [
+        {"lake": "sales", "scope": "work/sales", "tables": 1, "opened": 0, "issues": 1}
+    ]
     code, out, err = cli("dataset", "doctor", "--lake", "nope")
     assert code == 3 and "LAKE_NOT_FOUND" in err
 
@@ -687,6 +692,36 @@ def test_ambiguous_alias_orphan_never_repaired(s):
     assert fixed.report["repaired"] == [] and artifact_ids(s)["sales.orders"] == artifact
 
 
+def test_a_repair_that_fails_is_reported_and_the_others_still_run(s, monkeypatch):
+    """A repair's child dispatch that fails is REPAIR_FAILED (its code, and its hint), and
+    the doctor goes on with the rest."""
+    from debox.artifacts import handlers as artifacts
+
+    ok(write(s, "sales.orders", orders()))
+    ok(write(s, "sales.lines", orders()))
+    ok(s.dispatch("dataset.annotate", table="sales.lines", note="kept"))
+    ids = artifact_ids(s)
+    shutil.rmtree(lake_folder(s) / "lines")
+    ok(s.dispatch("storage.mark", scope="work/sales", alias="shop"))
+
+    def taken(self, cat, p, r):
+        raise DeboxError(ErrorCategory.CONFLICT, "NAME_TAKEN", "the name is taken", "Pick one.")
+
+    monkeypatch.setattr(artifacts.Rename, "run", taken)
+    fixed = doctor(s, repair=True)
+    (w,) = fixed.warnings
+    assert w.code == "REPAIR_FAILED" and w.hint.startswith("Pick one.")
+    assert w.message == (
+        f"ALIAS_ORPHAN of {ids['sales.orders']} (sales.orders) was not repaired (NAME_TAKEN)"
+    )
+    assert sorted((r["code"], r["what"], r["done"]) for r in fixed.report["repaired"]) == [
+        ("ALIAS_ORPHAN", f"{ids['sales.lines']} (sales.lines)", "archived"),
+        ("CONTRACT_ORPHAN", "shop.lines", "removed"),
+    ]
+    assert fixed.metrics["repaired"] == 2 and stored(s) == []
+    assert artifact_ids(s) == {"sales.orders": ids["sales.orders"]}  # left as it was
+
+
 def test_repair_on_archived_tenant_refused():
     from debox.tenants import service
 
@@ -709,28 +744,34 @@ def test_doctor_list_cut_warns(s, monkeypatch):
     for name in ("a", "b", "c"):
         ok(write(s, f"sales.{name}", orders(1)))
     assert doctor(s).warnings == ()
+    before = artifact_ids(s)
     monkeypatch.setattr(manage, "FIND_LIMIT", 2)
     (w,) = doctor(s).warnings
     assert w.code == "DOCTOR_LIST_CUT"
     assert w.message == "only the 2 newest active lake_table artifacts were checked"
     assert "debox artifacts find --type lake_table" in w.hint
+    fixed = doctor(s, repair=True)  # the part it read is fine: nothing live changes
+    assert [w.code for w in fixed.warnings] == ["DOCTOR_LIST_CUT"]
+    assert fixed.report["repaired"] == [] and artifact_ids(s) == before
 
 
-def test_debox_doctor_runs_dataset_doctor_offline(s, runtime_calls, capsys, monkeypatch):
-    """`debox doctor` runs every doctor with no params: the dataset's stays in main."""
+def test_debox_doctor_runs_dataset_doctor_offline(s, capsys, monkeypatch):
+    """`debox doctor` runs every doctor with no params, in a real session: the dataset's
+    stays in main and makes no runtime call."""
     from debox.cli import main
+    from debox.runtimes.executor import RuntimeExecutor
 
-    monkeypatch.setattr(
-        importlib.import_module("debox.cli.doctor"),
-        "session",
-        lambda tenant=None, environment=None: inline_session(
-            tenant or "t", modules=(debox_dataset.MODULE,)
-        ),
-    )
+    calls: list[str] = []
+
+    def no_runtime(self, call):
+        calls.append(call.request.operation)
+        raise AssertionError("debox doctor made a runtime call")
+
+    monkeypatch.setattr(RuntimeExecutor, "execute", no_runtime)
     (lake_folder(s) / "orders" / "_delta_log").mkdir(parents=True)
     code, out = main(["--tenant", "t", "doctor"]), capsys.readouterr().out
-    assert "dataset.doctor: ok" in out, out
+    assert code == 0 and "dataset.doctor: ok" in out, out
     (lake_folder(s) / "notes.txt").write_text("x", encoding="utf-8")
     code, out = main(["--tenant", "t", "doctor"]), capsys.readouterr().out
     assert code == 5 and "dataset.doctor: found" in out and "STRAY_ENTRY" in out
-    assert runtime_calls == []
+    assert calls == []
