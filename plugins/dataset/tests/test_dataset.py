@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
-import decimal
 import os
 import sys
 from collections.abc import Iterator
@@ -13,6 +12,17 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
+from plugins.dataset.tests.dataset_helpers import (
+    artifact_ids,
+    error,
+    lake_folder,
+    lake_table_artifacts,
+    ok,
+    orders,
+    own,
+    read,
+    write,
+)
 
 import debox_dataset
 from debox.contracts import Status
@@ -25,58 +35,6 @@ from debox_dataset import handlers, refs
 from debox_dataset.configs import DatasetConfig
 
 SENTINEL = "ROW-SENTINEL-91c2"
-
-
-def orders(n: int = 2, note: str = "x") -> pa.Table:
-    return pa.table(
-        {
-            "id": pa.array(range(n), pa.int64()),
-            "amt": pa.array(
-                [decimal.Decimal("1.50"), None][:n] + [None] * max(0, n - 2), pa.decimal128(18, 2)
-            ),
-            "ts": pa.array(
-                [dt.datetime(2026, 12, 6, tzinfo=dt.UTC)] * n, pa.timestamp("us", "UTC")
-            ),
-            "note": pa.array([note] * n, pa.string()),
-        }
-    )
-
-
-def ok(res):
-    assert res.status is Status.SUCCESS, res.errors
-    return res
-
-
-def error(res):
-    assert res.status is Status.FAILED, res.report
-    (e,) = res.errors
-    assert e.hint, e.code
-    return e
-
-
-def write(s, table, value, **params):
-    return s.dispatch("dataset.write", value, table=table, **params)
-
-
-def read(s, table, **params):
-    return s.dispatch("dataset.fetch_all", table=table, **params)
-
-
-def own(report) -> dict:
-    """A write's own report: main adds the deferred writes it applied as `effects`."""
-    return {k: v for k, v in report.items() if k != "effects"}
-
-
-def lake_table_artifacts(s) -> list[str]:
-    found = s.dispatch("artifacts.find", type="lake_table").raise_for_error()
-    return sorted(a["name"] for a in found.report["artifacts"])
-
-
-@pytest.fixture
-def s():
-    with inline_session(modules=(debox_dataset.MODULE,)) as session:
-        ok(session.dispatch("storage.create", scope="work/sales", kind="lake"))
-        yield session
 
 
 @pytest.fixture
@@ -93,10 +51,6 @@ def plan_only(monkeypatch):
         monkeypatch.setattr(handlers.Rows, "batches", ran)  # the three fetch verbs
 
     return forbid
-
-
-def lake_folder(s) -> Path:
-    return Path(s.dispatch("storage.path", scope="work/sales").raise_for_error().report["path"])
 
 
 def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
@@ -733,224 +687,6 @@ def test_fetch_all_to_writes_a_table_read_in_many_batches():
         assert (again.report["written"]["version"], again.metrics["rows"]) == (1, 8)
 
 
-def tables(s, **params) -> list[dict]:
-    return [dict(row) for row in ok(s.dispatch("dataset.tables", **params)).report["tables"]]
-
-
-def artifact_ids(s, status: str = "active") -> dict[str, str]:
-    found = s.dispatch("artifacts.find", type="lake_table", status=status).raise_for_error()
-    return {a["name"]: a["id"] for a in found.report["artifacts"]}
-
-
-def test_tables_lists_each_lakes_delta_tables_with_their_artifacts(s):
-    ok(s.dispatch("storage.create", scope="work/hr", kind="lake"))
-    ok(s.dispatch("storage.mark", scope="work/hr", classification="confidential"))
-    assert tables(s) == []
-    ok(write(s, "sales.orders", orders()))
-    ok(write(s, "hr.staff", orders(1)))
-    (lake_folder(s) / "notes").mkdir()  # no Delta log: not a table
-    (lake_folder(s) / "readme.txt").write_text("not a table", encoding="utf-8")
-    ids = artifact_ids(s)
-    assert tables(s) == [
-        {
-            "lake": "hr",
-            "table": "hr.staff",
-            "artifact_id": ids["hr.staff"],
-            "level": "confidential",
-            "registered": True,
-        },
-        {
-            "lake": "sales",
-            "table": "sales.orders",
-            "artifact_id": ids["sales.orders"],
-            "level": "internal",
-            "registered": True,
-        },
-    ]
-    assert [t["table"] for t in tables(s, lake="sales")] == ["sales.orders"]
-    e = error(s.dispatch("dataset.tables", lake="sale"))
-    assert (e.code, e.category) == ("LAKE_NOT_FOUND", ErrorCategory.NOT_FOUND)
-    assert "Did you mean `sales`?" in e.hint
-    # a table folder with no active artifact is still a table: listed, not registered
-    ok(s.dispatch("artifacts.set_status", id=ids["sales.orders"], status="archived"))
-    (row,) = tables(s, lake="sales")
-    assert (row["table"], row["artifact_id"], row["registered"]) == ("sales.orders", None, False)
-
-
-def test_drop_and_restore(s):
-    ok(write(s, "sales.orders", orders()))
-    ok(write(s, "sales.orders", orders(3), mode="overwrite"))
-    artifact = artifact_ids(s)["sales.orders"]
-    folder = lake_folder(s) / "orders"
-
-    dry = dict(ok(s.dispatch("dataset.drop", table="sales.orders", dry_run=True)).report)
-    assert dry.pop("bytes") > 0
-    assert dry == {
-        "table": "sales.orders",
-        "scope": "work/sales",
-        "artifact_id": artifact,
-        "dry_run": True,
-    }
-    assert folder.is_dir() and artifact_ids(s) == {"sales.orders": artifact}  # unchanged
-
-    dropped = ok(s.dispatch("dataset.drop", table="sales.orders"))
-    tid = dropped.report["trash_id"]
-    assert dropped.report["restore"] == f"debox dataset restore {tid}"
-    assert (dropped.report["table"], dropped.report["artifact_id"]) == ("sales.orders", artifact)
-    assert not folder.exists() and tables(s) == []
-    assert artifact_ids(s) == {} and artifact_ids(s, "archived") == {"sales.orders": artifact}
-    assert error(read(s, "sales.orders")).code == "TABLE_NOT_FOUND"
-    (item,) = s.dispatch("storage.trash_list").report["trash"]
-    assert (item["trash_id"], item["kind"], item["path"]) == (tid, "table", "orders")
-    e = error(s.dispatch("storage.restore", trash_id=tid))  # a person's restore: refused
-    assert e.code == "LAKE_READ_ONLY" and "debox dataset restore" in e.hint
-
-    back = ok(s.dispatch("dataset.restore", trash_id=tid))
-    assert dict(back.report) == {
-        "trash_id": tid,
-        "table": "sales.orders",
-        "scope": "work/sales",
-        "artifact_id": artifact,
-        "artifact": "reactivated",
-    }
-    assert artifact_ids(s) == {"sales.orders": artifact}  # the same artifact, active again
-    assert ok(read(s, "sales.orders")).value.num_rows == 3
-    assert ok(read(s, "sales.orders@0")).value.num_rows == 2  # every version came back
-    assert [t["registered"] for t in tables(s)] == [True]
-
-
-def test_restore_registers_a_table_whose_artifact_is_gone(s):
-    ok(write(s, "sales.orders", orders()))
-    ok(write(s, "sales.other", orders()))
-    ids = artifact_ids(s)
-    gone = {"id": ids["sales.orders"], "superseded_by": ids["sales.other"]}
-    ok(
-        s.dispatch("artifacts.set_status", status="superseded", **gone)
-    )  # neither active nor archived
-    dropped = ok(s.dispatch("dataset.drop", table="sales.orders"))
-    assert dropped.report["artifact_id"] is None and not dropped.warnings
-    back = ok(s.dispatch("dataset.restore", trash_id=dropped.report["trash_id"]))
-    assert back.report["artifact"] == "registered"
-    assert back.report["artifact_id"] not in ids.values()
-    assert artifact_ids(s) == {
-        "sales.orders": back.report["artifact_id"],
-        **{"sales.other": ids["sales.other"]},
-    }
-
-
-def test_drop_refuses_what_is_not_a_table(s):
-    ok(write(s, "sales.orders", orders()))
-    for table, code in (
-        ("sales.order", "TABLE_NOT_FOUND"),
-        ("sale.orders", "LAKE_NOT_FOUND"),
-        ("sales.orders@0", "TABLE_VERSION_INVALID"),
-    ):
-        assert error(s.dispatch("dataset.drop", table=table)).code == code, table
-    assert artifact_ids(s) == {"sales.orders": artifact_ids(s)["sales.orders"]}
-    assert (lake_folder(s) / "orders").is_dir()
-
-
-def test_windows_busy_drop(s, monkeypatch):
-    """A table a program holds open (Windows error 32) cannot move to the trash: the drop is
-    RESOURCE_BUSY, nothing changes, and it works once the file is closed. Simulated on every
-    OS, as storage's own tests do."""
-    ok(write(s, "sales.orders", orders()))
-    artifact = artifact_ids(s)["sales.orders"]
-
-    def busy(src, dst):
-        exc = PermissionError(13, "in use")
-        exc.winerror = 32
-        raise exc
-
-    with monkeypatch.context() as m:
-        m.setattr(os, "rename", busy)
-        e = error(s.dispatch("dataset.drop", table="sales.orders"))
-    assert (e.code, e.category) == ("RESOURCE_BUSY", ErrorCategory.RESOURCE)
-    assert "Close" in e.hint
-    assert (lake_folder(s) / "orders").is_dir() and artifact_ids(s) == {"sales.orders": artifact}
-    assert s.dispatch("storage.trash_list").report["trash"] == []
-    again = ok(s.dispatch("dataset.drop", table="sales.orders"))  # closed now: it works
-    assert artifact_ids(s, "archived") == {"sales.orders": artifact} and again.report["trash_id"]
-
-
-def test_a_drop_whose_artifact_update_fails_warns_artifact_missing(s, monkeypatch):
-    from debox.artifacts import handlers as artifact_handlers
-    from debox.core.errors import DeboxError
-
-    ok(write(s, "sales.orders", orders()))
-    artifact = artifact_ids(s)["sales.orders"]
-
-    def broken(self, cat, p, r):
-        raise DeboxError(ErrorCategory.RESOURCE, "CATALOG_BUSY", "the catalog is busy", "Retry.")
-
-    monkeypatch.setattr(artifact_handlers.SetStatus, "run", broken)
-    dropped = s.dispatch("dataset.drop", table="sales.orders")
-    assert dropped.status is Status.SUCCESS  # the table is in the trash: that is the drop
-    (w,) = dropped.warnings
-    assert w.code == "ARTIFACT_MISSING" and "CATALOG_BUSY" in w.message
-    assert f"debox artifacts set_status {artifact} archived" in w.hint
-    assert not (lake_folder(s) / "orders").exists() and dropped.report["trash_id"]
-
-
-def test_a_restore_whose_artifact_update_fails_warns_artifact_missing(s, monkeypatch):
-    from debox.artifacts import handlers as artifact_handlers
-    from debox.core.errors import DeboxError
-
-    ok(write(s, "sales.orders", orders()))
-    artifact = artifact_ids(s)["sales.orders"]
-    tid = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
-
-    def broken(self, cat, p, r):
-        raise DeboxError(ErrorCategory.RESOURCE, "CATALOG_BUSY", "the catalog is busy", "Retry.")
-
-    monkeypatch.setattr(artifact_handlers.SetStatus, "run", broken)
-    back = s.dispatch("dataset.restore", trash_id=tid)
-    assert back.status is Status.SUCCESS  # the table is back: that is the restore
-    (w,) = back.warnings
-    assert w.code == "ARTIFACT_MISSING" and "CATALOG_BUSY" in w.message
-    assert f"debox artifacts set_status {artifact} active" in w.hint
-    assert (back.report["artifact"], back.report["artifact_id"]) == ("missing", None)
-    assert ok(read(s, "sales.orders")).value.num_rows == 2
-
-
-def test_restore_refuses_a_trash_id_that_is_not_a_dropped_table(s):
-    ok(write(s, "sales.orders", orders()))
-    ok(s.dispatch("storage.create", scope="work/docs"))
-    ok(s.dispatch("storage.write_file", b"x", scope="work/docs", path="a.txt"))
-    plain = ok(s.dispatch("storage.trash", scope="work/docs", path="a.txt")).report["trash_id"]
-    e = error(s.dispatch("dataset.restore", trash_id=plain))
-    assert (e.code, e.category) == ("NOT_A_LAKE_TABLE", ErrorCategory.INVALID_INPUT)
-    assert f"debox storage restore {plain}" in e.hint
-    dropped = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
-    typo = dropped[:-1] + ("Y" if dropped.endswith("Z") else "Z")
-    e = error(s.dispatch("dataset.restore", trash_id=typo))
-    assert e.code == "TRASH_NOT_FOUND" and f"Did you mean `{dropped}`?" in e.hint
-    assert "debox storage trash_list" in e.hint
-
-
-def test_a_dropped_table_whose_lake_is_gone(s):
-    ok(write(s, "sales.orders", orders()))
-    tid = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
-    lake = ok(s.dispatch("storage.trash", scope="work/sales")).report["trash_id"]
-    assert tables(s) == []  # no lake, no tables: nothing to fail on
-    e = error(s.dispatch("dataset.restore", trash_id=tid))
-    assert (e.code, e.category) == ("LAKE_NOT_FOUND", ErrorCategory.NOT_FOUND)
-    assert "debox storage restore" in e.hint and f"debox dataset restore {tid}" in e.hint
-    assert "--to" not in e.hint  # a table goes back into its own lake
-    ok(s.dispatch("storage.restore", trash_id=lake))
-    ok(s.dispatch("dataset.restore", trash_id=tid))
-    assert [t["table"] for t in tables(s)] == ["sales.orders"]
-
-
-def test_restore_when_the_table_was_made_again(s):
-    ok(write(s, "sales.orders", orders()))
-    tid = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
-    ok(write(s, "sales.orders", orders(1)))  # a new table of the same name
-    e = error(s.dispatch("dataset.restore", trash_id=tid))
-    assert (e.code, e.category) == ("RESTORE_CONFLICT", ErrorCategory.CONFLICT)
-    assert "debox dataset drop sales.orders" in e.hint and "--as" not in e.hint
-
-
 def test_tables_and_lakes_complete_and_last_finds_the_table_written(s):
     from debox.cli.complete import candidates
     from debox.session import operations
@@ -981,61 +717,6 @@ def test_tables_and_lakes_complete_and_last_finds_the_table_written(s):
     e = error(s.dispatch("dataset.tables", lake="@last"))
     assert (e.code, e.category) == ("NOT_AVAILABLE", ErrorCategory.NOT_FOUND)
     assert "debox storage list --kind lake" in e.hint
-
-
-def test_the_facade_reads_a_table_by_name(s):
-    from debox.api import Item, OperationError
-
-    ok(write(s, "sales.orders", orders()))
-    ok(write(s, "sales.orders", orders(1)))
-    assert s.dataset["sales.orders"].num_rows == 3  # the latest version
-    assert s.dataset["sales.orders@0"].equals(orders())
-    with pytest.raises(OperationError) as e:
-        s.dataset["sales.order"]
-    assert e.value.code == "TABLE_NOT_FOUND" and "sales.orders" in e.value.hint
-    with pytest.raises(TypeError, match="alias.table"):
-        s.dataset[0]
-    made = s.dataset.write(table="sales.new", value=orders())
-    assert isinstance(made, Item) and made["created"] is True
-    assert [t["table"] for t in s.dataset.tables()] == ["sales.new", "sales.orders"]
-    assert {"write", "fetch_all", "tables", "drop", "restore"} <= set(dir(s.dataset))
-    assert '["alias.table"]' in repr(s.dataset) and "write(" in repr(s.dataset)
-    with pytest.raises(AttributeError, match="'write'"):
-        _ = s.dataset.wirte
-
-
-def test_debox_datasets(s, monkeypatch):
-    import debox
-
-    ok(write(s, "sales.orders", orders()))
-    assert debox.Datasets is debox.Datasets and debox.Datasets.__module__ == "debox"
-    ds = debox.Datasets(session=s)
-    assert ds["sales.orders"].equals(orders())
-    ds.write(table="sales.orders", value=orders(1))
-    assert ds.fetch_all(table="sales.orders").num_rows == 3
-    ds.close()  # a session it was given stays open
-    assert s.dataset["sales.orders"].num_rows == 3
-
-    monkeypatch.setenv("DEBOX_TENANT", "t")
-    with debox.Datasets() as own:  # its own session, debox.session(): closed with it
-        assert [t["table"] for t in own.tables()] == ["sales.orders"]
-        opened = own.session
-    assert opened is not s and not opened._finalizer.alive
-    assert "Datasets" in dir(debox)
-
-
-def test_the_facades_signatures_are_the_operations_params(s):
-    import inspect
-
-    import debox
-    from debox.core.params import describe
-
-    for facade in (s.dataset, debox.Datasets(session=s)):
-        for handler in debox_dataset.MODULE.handlers:
-            method = getattr(facade, handler.name.partition(".")[2])
-            names = list(inspect.signature(method).parameters)
-            want = [f.name for f in describe(handler.params_cls)]
-            assert names == want + (["value"] if handler.takes_value else []), handler.name
 
 
 @dataclass(frozen=True, kw_only=True)
