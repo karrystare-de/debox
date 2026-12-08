@@ -16,6 +16,7 @@ default-groups = ["dev", "utils"]
 dev = [
     "moto[iam,s3,sts]>=5,<6",
     "pytest>=8",
+    "pytest-xdist>=3.6,<4",
     "ruff>=0.8",
 ]
 # What the utilities in utils/ import, so their tests run against the real libraries.
@@ -76,7 +77,7 @@ dev-mode-dirs = ["src"]
 # tests and the shared harness (tool_harness.py), importable from every test.
 testpaths = ["tests", "tools", "utils"]
 pythonpath = ["tests"]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers --import-mode=importlib"
 markers = [
     "integration: needs a disposable database or installed driver (not run in default CI)",
 ]

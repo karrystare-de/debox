@@ -106,9 +106,11 @@ jobs:
         run: |
           uv run python template/sync_common.py --check
           uv run python template/gen_readmes.py --check
+      # In parallel, one worker per CPU thread: these tests use the CPU (keys, moto, process
+      # scans), so more workers than threads only slow them and starve the timing tests.
       - name: Tests of the changed items (${{ needs.changes.outputs.names || 'none' }})
         if: needs.changes.outputs.tests != ''
-        run: uv run pytest -m "not integration" ${{ needs.changes.outputs.tests }}
+        run: uv run pytest -m "not integration" -n logical --dist worksteal ${{ needs.changes.outputs.tests }}
 
   # Builds real package bundles (uv, Python and wheels downloaded) for every tool and runs them
   # as a user would. Each package must create its venv without network; the run then stops at
