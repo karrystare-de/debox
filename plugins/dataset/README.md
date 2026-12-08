@@ -56,4 +56,13 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **The level is the strictest lake's.** A query can read every active lake, so its rows
   are as strict as the strictest one, even when it reads only a looser lake's tables. A
   table that cannot be read is left out of the views with a `TABLE_SKIPPED` warning.
+- **Notes and contracts.** `annotate` and `contract` keep a note and quality rules with a
+  table, in main's dataset catalog (`catalog.py`, keyed by the lake's scope id and the
+  table's folder, so an alias change keeps them; `drop` hides them, `restore` brings them
+  back). Every write checks the contract in its runtime, on the table as the write would
+  leave it, before it commits: `CONTRACT_FAILED` writes nothing and keeps the verdicts in
+  the report; a warn rule gives `CONTRACT_WARNING`. Such a write holds the table's
+  `_debox_write.lock` (`TABLE_BUSY` after a minute) and reads a `RecordBatchReader` value
+  once, into Parquet in the call's temp folder. `check` with no rules checks the contract:
+  `debox dataset contract sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'`.
 <!-- notes: end -->

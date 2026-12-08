@@ -1360,21 +1360,26 @@ Each new plugin from here on is:
 
 ### Task 21: Notes, contracts, doctor
 
-**Files:** `plugins/dataset/src/debox_dataset/{catalog,handlers}.py`; Test:
-`plugins/dataset/tests/test_contracts.py`, `test_doctor.py`.
+**Files:** `plugins/dataset/src/debox_dataset/{catalog,contracts,handlers}.py`; Test:
+`plugins/dataset/tests/test_contracts.py`, `test_doctor.py`. Notes and contracts were built
+in Task 21a (the design's "Settled when it was built (Task 21a)"); the doctor is left.
 
 **Interfaces:**
 - **Run in main:**
   - `dataset.annotate(table, note)` and
-    `dataset.contract(table, rules=None, rules_file=None, clear=False)`, kept in
-    `DatasetCatalog` (tables `notes(table PK, note, updated_at)` and
-    `contracts(table PK, rules_json, updated_at)`). Both refuse a missing table with
-    `TABLE_NOT_FOUND`;
-  - `dataset.contract_rules(table)`: S0, hidden, child-only;
+    `dataset.contract(table, rules=None, rules_scope=None, rules_file=None, clear=False)`,
+    kept in `DatasetCatalog` (one table, `entries(lake_id, folder, note, rules_json,
+    updated_at, trash_id)`, keyed by the lake's scope id and the table's folder, so an alias
+    change keeps them: ruling C5). Both refuse a missing table with `TABLE_NOT_FOUND`;
+  - `dataset.contract_rules(table)` and `dataset.entry(table)` (what `show` plans): S0,
+    hidden, child-only;
   - `dataset.doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN`. It
     child-dispatches `dataset.inspect_tables(lake)`, a hidden runtime operation that runs the
     Delta checks (stray entries, bad tables, `lake.toml` drift).
-- **`dataset.show(table)`** now also plans the note and the contract (`ask`), and shows them.
+- **`dataset.show(table)`** now also plans the note and the contract (`ask
+  dataset.entry`), and shows them.
+- **`dataset.drop` marks the entry with the trash id, and `dataset.restore` unmarks it**
+  (ruling C4): a restored table keeps its note and contract.
 - **The contract is checked in the runtime** on every write, against the table as it would be
   after the write:
   - append: existing plus new; overwrite: new; merge: the merged result;
@@ -1383,9 +1388,12 @@ Each new plugin from here on is:
   - a failed warn-level rule gives `CONTRACT_WARNING`;
   - `dataset.write(dry_run=True)` evaluates the contract only.
 - **A dry-run parent passes `dry_run=True` to its `dataset.write` child** (note from Task
-  18b). The child plans a read path and no register only when its own `dry_run` is set; a
-  dry-run parent whose child is not a dry run still plans the write path, and explain or a
-  dry run refuses `write=True`.
+  18b). The child plans a read path and no register when the call or the child is a dry
+  run. A child that is not a dry run under a call that is one is refused while planning,
+  before a runtime starts, with `DRY_RUN_CHILD_WRITES` ("pass dry_run=True to
+  dataset.write"): `planner.call_dry_run and not params.dry_run`. A top-level call's
+  planner is a dry run exactly when the call is, so a top-level write and its explain are
+  never refused (ruling C7, built in Task 21a).
 - **`dataset.doctor` renames or archives stale `lake_table` artifacts after an alias change**
   (note from the PR 6a review). Artifacts are named `alias.table`, so `storage mark SCOPE
   --alias NEW` orphans them: the tables show `registered: false`, the next write registers a
@@ -1398,20 +1406,26 @@ Each new plugin from here on is:
   can bring it back; `storage.gc` empties the trash but cannot remove another module's
   artifacts, so the doctor reports them and removes them as the owner.
 
-- [ ] Step 1: Write the tests.
+The tests:
   - Contract cases:
     - `test_append_duplicate_in_existing_refused_version_unchanged`: a `unique` contract,
       and the duplicate sits in the existing rows, not the new batch. The write is refused
       with `CONTRACT_FAILED`, and the Delta version is unchanged;
     - `test_warn_rule_writes_with_warning`;
     - `test_overwrite_checks_new_only`;
-    - `test_drop_removes_note_and_contract`;
+    - `test_drop_hides_and_restore_brings_back_note_and_contract`;
     - `test_dry_run_reports_without_writing`.
   - `test_annotate_and_contract_refuse_missing_table` (`TABLE_NOT_FOUND`).
   - `test_contract_checked_in_runtime_with_rules_from_main`.
   - `test_doctor_dispatches_inspect_tables`.
   - `test_contract_orphan`.
-- [ ] Steps 2–5: Fail, implement, pass, and commit `Add notes, contracts and dataset doctor`.
+- [x] Steps 1–5 for notes and contracts (Task 21a): every test above but the doctor's, in
+  `test_contracts.py`, plus the alias change, the lock, staging, a relationship rule, C7 and
+  `check` without rules; commits `Key a lake table by its lake's scope id`, `Add notes and
+  contracts in the dataset catalog`, `Check a table's contract on every write`, `Refuse a
+  dry-run parent's real child write` and `Document notes and contracts`.
+- [ ] Steps 1–5 for the doctor: its tests, then fail, implement, pass, and commit `Add
+  dataset doctor`.
 - [ ] Step 6: Open **PR 6b**.
 
 ---
@@ -2122,7 +2136,8 @@ scope through `storage.ensure_module_scope`); Test: `plugins/pipeline/tests/test
     run folder or, when `dry_run=True`, inside the call's own temp scope, where a dry run's
     step files are. Any other path is refused. It streams the file with
     `pyarrow.dataset.dataset(path).scanner().to_reader()` into `write_deltalake`, and the
-    contract view reads it with `read_parquet`;
+    contract view registers that Arrow dataset, as Task 21a's staged rows are (ruling C6:
+    the contract's DuckDB reads no file, so never `read_parquet`);
   - classification comes from the internal `classification` param, which only a child
     dispatch (the pipeline's) sets. A user param of that name is refused.
 - Test: `plugins/pipeline/tests/test_runner.py`.

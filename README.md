@@ -592,9 +592,11 @@ DuckDB, which defaults to the last segment of the scope name (`work/2026.q3` bec
 `2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share one. A
 lake's tables are registered under its alias (`sales.orders` is a `lake_table` artifact), so
 changing the alias leaves them unregistered under the new name until the planned
-`dataset.doctor` puts them right: change it before the lake has tables. Like projects, lakes
-hold plain folders only. Deleting the scope deletes its tables; nothing about them is kept
-anywhere else.
+`dataset.doctor` puts them right: change it before the lake has tables. Their notes and
+contracts are kept by the lake's id, not its alias, so they stay with the tables. Like
+projects, lakes hold plain folders only. Deleting the scope deletes its tables; their notes
+and contracts stay in main's dataset catalog, under an id no other lake gets, until the
+planned `dataset.doctor` reports them.
 
 **Lakes and datasets.** The dataset plugin writes and reads a lake's tables. A table is
 named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writing and
@@ -626,7 +628,8 @@ with debox.Datasets() as ds:  # the same, on a session of its own
 uv run debox dataset fetch-all sales.orders               # the latest version, printed
 uv run debox dataset fetch-all sales.orders@0             # version 0, as it was
 uv run debox dataset fetch-all sales.orders --to sales.copy2  # any module's fetch-all takes --to
-uv run debox dataset show sales.orders        # version, rows, files, columns, level, artifact
+uv run debox dataset show sales.orders        # version, rows, files, columns, level, artifact,
+                                              # note and contract
 uv run debox dataset history sales.orders     # every version, newest first, with its run
 uv run debox dataset tables --lake sales      # the lake's tables and their artifacts
 uv run debox dataset show @last               # the table a run touched last (sales.copy2)
@@ -678,8 +681,8 @@ succeeds.
 ```sh
 uv run debox dataset profile sales.orders
 uv run debox dataset check sales.orders --rules '[{"type": "not_null", "column": "id"}]'
-# put a rules file into a scope first (orders.toml holds [[rules]] tables):
-uv run debox storage create work
+# put a rules file into a scope first (orders.toml holds [[rules]] tables); the scope
+# `work` is there already: making work/sales made it
 uv run debox storage write_file work rules/orders.toml --from-file orders.toml
 uv run debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml
 uv run debox dataset check sales.orders@0 --rules-scope work --rules-file rules/orders.toml --json
@@ -690,6 +693,49 @@ with debox.session() as s:
     s.dataset.profile(table="sales.orders")  # Rows, one per column
     rows = s.dataset.check(table="sales.orders", rules=[{"type": "row_count", "min": 1}])
     # a failed rule raises OperationError; its .result.report["verdicts"] has them all
+```
+
+**Notes and contracts.** `annotate` keeps a note with a table, and `contract` keeps quality
+rules with it, in `check`'s form (inline, or a TOML file in a scope), which every write to
+the table must pass. A write checks the contract on the table as the write would leave it,
+before it commits: an append's rows already there plus the new ones, an overwrite's new rows
+alone. A failed `error` rule writes nothing and fails the call with `CONTRACT_FAILED` (exit 1):
+its message names the rules and their violation counts, never a value, and the report's
+`verdicts` hold every rule's result with up to `sample_rows` violating rows. A failed `warn`
+rule writes, with a `CONTRACT_WARNING`. A dry run (`dry_run=True`) checks the contract too
+and writes nothing. `check` with no rules checks the table's contract. A table with a
+contract takes one write at a time: another write waits for the first, up to a minute, then
+gives `TABLE_BUSY`. A write to a table with no contract works as before.
+
+Notes and contracts are kept in main's dataset catalog, by the lake's id and the table's
+folder name, so they survive `storage mark SCOPE --alias NAME`. `show` prints them, `drop`
+hides them with the table, and `restore` brings them back. A contract replaces the last one,
+and `--clear` removes it; an empty note clears the note. A write is checked in its runtime
+with the rules main read; a relationship rule's other table is read at its current version.
+
+```sh
+uv run debox dataset annotate sales.orders "The web shop's orders, one row per order."
+uv run debox dataset contract sales.orders --rules-scope work --rules-file rules/orders.toml
+uv run debox dataset contract sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'
+uv run debox dataset show sales.orders        # "note", and "contract": its count and rules
+uv run debox dataset check sales.orders       # no rules given: the table's contract
+uv run debox dataset fetch-all sales.orders --to sales.orders   # exit 1: CONTRACT_FAILED,
+                                              # every id would be there twice
+uv run debox dataset contract sales.orders --clear
+```
+
+```python
+import pyarrow as pa
+from debox.api import OperationError
+
+with debox.session() as s:
+    s.dataset.contract(table="sales.orders", rules=[{"type": "unique", "columns": ["id"]}])
+    try:
+        s.dataset.write(table="sales.orders", value=pa.table({"id": [3]}))  # 3 is there
+    except OperationError as e:  # nothing was written
+        e.result.report["verdicts"]  # [{"rule": "1:unique", "passed": False, "violations": 1,
+        # "sample": [{"id": 3, "duplicates": 2}], ...}, ...]
+    s.dataset.write(table="sales.orders", value=pa.table({"id": [4]}), dry_run=True)
 ```
 
 **Reconcile.** `reconcile` compares two lake tables, or two versions of one
@@ -719,9 +765,11 @@ A write appends (or `mode="overwrite"` replaces the table, columns too; older ve
 readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
 the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
 passes its source's level to the write, so a confidential lake's rows never land in an
-internal lake by accident. `dry_run=True` checks the table and counts the rows without
-writing. Each table is a `lake_table` artifact; `drop` archives it and `restore` makes it
-active again. Run history keeps names, versions and counts, never rows.
+internal lake by accident. `dry_run=True` checks the table (and its contract) and counts the
+rows without writing; an operation that is a dry run passes it on to its own write
+(`DRY_RUN_CHILD_WRITES` otherwise, before anything runs). Each table is a `lake_table`
+artifact; `drop` archives it and `restore` makes it active again. Run history keeps names,
+versions and counts, never rows.
 
 From Python the same operations take typed configs:
 
@@ -747,9 +795,9 @@ DuckDB scratch file: an SQL fetch's DuckDB lives in memory for one call.
 
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
 as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
-SQL over every lake table at once among them. Planned in the plan's Phase 6, and not built
-yet: notes, contracts and `dataset.doctor` (Task 21). The design,
-`docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
+SQL over every lake table at once, notes and contracts among them. Planned in the plan's
+Phase 6, and not built yet: `dataset.doctor` (Task 21). The design,
+`docs/superpowers/specs/2026-12-08-debox-design.md`, describes it.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
 notebook for one tenant, with the folder you start it from as the debox home: run it from your
