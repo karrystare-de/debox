@@ -6,7 +6,7 @@ table is not copied. A value file is written beside its final name and moved int
 a reader never sees half a file.
 
 On Windows a memory-mapped file may not be deletable while a table still uses it: storage
-leaves such a temp scope for the next sweep (see the runtimes spec, "Temp scopes").
+leaves such a temp scope for the next sweep (see the design, "Temp scopes").
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Runtime maintenance (the runtimes spec, operations table): reset, check, test, fetch, remove
+"""Runtime maintenance (the design, "Operations"): reset, check, test, fetch, remove
 and gc. Like the module's other operations they touch no folder themselves: each is one of
 storage's environment operations, or `storage.trash` for a removal (only the runtimes module,
 the scope's owner, may trash a runtime), dispatched as a child run.

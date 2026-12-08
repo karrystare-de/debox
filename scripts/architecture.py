@@ -1,4 +1,4 @@
-"""Import-boundary checker for src/debox and plugins/*/src (see the foundation design,
+"""Import-boundary checker for src/debox and plugins/*/src (see the design,
 "Import boundary", and plugins/README.md)."""
 
 from __future__ import annotations

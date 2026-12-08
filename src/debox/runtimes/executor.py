@@ -1,5 +1,5 @@
 """The runtime executor: main's Dispatcher hands it every `runs_in="runtime"` call, and it
-runs the call in a runtime's worker process (the runtimes spec, "The executor").
+runs the call in a runtime's worker process (the design, "The worker: running one ticket").
 
 One call, in order:
 
@@ -31,7 +31,7 @@ pipe read, so Ctrl-C is felt at once (on Windows a blocking read cannot be inter
 With DEBOX_DEBUG=1 main starts the worker with `--debug`: the worker's clean environment
 has no DEBOX_* variable to carry it.
 
-Cursors (`fetch_many`; the runtimes spec, "Cursors"). A cursor call runs steps 1 to 4 as any
+Cursors (`fetch_many`; the design, "Cursors (`fetch_many`)"). A cursor call runs steps 1 to 4 as any
 call does, but a cursor ticket's first message may be its result: the worker refused the
 ticket, or the source failed or was empty before its first batch. That result is applied
 and no cursor stays open. Otherwise the first message is the first batch, and the cursor

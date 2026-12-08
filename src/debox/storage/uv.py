@@ -1,6 +1,6 @@
 """Running uv for runtime environments: the `UvRunner` seam (tests inject a fake), the real
 `SubprocessUv`, `Uv` (one operation's flags and environment) and what uv's failures mean
-(the runtimes spec, "Environment operations").
+(the design, "Environment operations").
 
 uv's stderr can quote the proxy and index settings it read (`HTTPS_PROXY`, `UV_INDEX_URL`,
 ...), and those may hold `user:password@` or a token. `redact` strips them, and every

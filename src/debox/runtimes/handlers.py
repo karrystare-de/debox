@@ -1,4 +1,4 @@
-"""The runtimes module's operations (the runtimes spec, "The `runtimes` module"): the plugin
+"""The runtimes module's operations (the design, "The `runtimes` module (main)"): the plugin
 catalog, and runtimes made by hand (create, install, uninstall, list, show).
 
 The module never touches a runtime's folder, runs uv or starts a process: every change is a

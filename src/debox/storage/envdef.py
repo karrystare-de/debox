@@ -1,4 +1,4 @@
-"""A runtime's definition (the runtimes spec, "Environment operations"): `runtime.toml`, the
+"""A runtime's definition (the design, "Environment operations"): `runtime.toml`, the
 checkout it installs debox and its plugins from, its features and plain packages, and the
 `pyproject.toml` generated from them. Nothing here runs uv; the operations are in
 `debox.storage.envs`.

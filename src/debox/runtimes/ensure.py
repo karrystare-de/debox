@@ -1,4 +1,4 @@
-"""Making a runtime ready for a call (the runtimes spec, "Choosing a runtime", and the
+"""Making a runtime ready for a call (the design, "Choosing a runtime", and the
 executor's step 3). `ensure_runtime` is what the executor calls before it runs a ticket:
 
 1. It chooses the runtime: the plan's own (`Plan.runtime`, from `planner.use_runtime`), else
@@ -279,7 +279,7 @@ class _Ensure(RuntimeChanges):
             if not self.config.auto_create and target.kind != "dedicated":
                 raise _missing(target, self.needed, exists=False, flag="auto_create")
             progress(target.name, f"creating it {target.why}")
-            # default starts with debox alone (the spec); the others are made for these
+            # default starts with debox alone (the design); the others are made for these
             # features, in one build: a clash among them leaves it broken and never built,
             # and the next such call tries that build again (`needs`)
             made_with = () if target.kind == "default" else self.needed

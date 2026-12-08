@@ -1,4 +1,4 @@
-"""Runtime environments (the runtimes spec, "Environment operations"): the work of storage's
+"""Runtime environments (the design, "Environment operations"): the work of storage's
 env_* operations. The handlers check the caller, then hand over to `EnvOps`. A runtime's
 definition (`runtime.toml`, its features, the generated `pyproject.toml`) is
 `debox.storage.envdef`; uv runs through a `UvRunner` (`debox.storage.uv`); the package store

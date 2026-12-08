@@ -1,4 +1,4 @@
-"""The processor catalog (the plugins spec, "Kits"): what a runtime can install, read from
+"""The processor catalog (the design, "The plugin catalog"): what a runtime can install, read from
 the checkout main runs from. A plugin is `plugins/<name>/` (`[tool.debox]`); its features are
 `<name>` and `<name>[<extra>]`. A kit is a folder under `toolkit/tools/` or `toolkit/utils/`
 (`[tool.kit]`); it runs through the toolkit plugin, so its feature is `toolkit[<kit>]`."""

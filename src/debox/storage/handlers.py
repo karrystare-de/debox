@@ -955,7 +955,7 @@ class CopyIn(_Storage):
 
 
 class _Temp(_Storage):
-    """Temp scopes, for the executor and the session only (the runtimes spec, "Temp
+    """Temp scopes, for the executor and the session only (the design, "Temp
     scopes"). Each handler holds the lock of every session it served until it shuts down
     with that session, so a sweep elsewhere sees the session is open."""
 
@@ -1380,7 +1380,7 @@ class EnvSpawnParams(Params):
 
 
 class _Env(_Storage):
-    """Runtime environments: hidden, and for the runtimes module only (the runtimes spec,
+    """Runtime environments: hidden, and for the runtimes module only (the design,
     "Environment operations"). The work is in `envs.EnvOps`."""
 
     hidden = True

@@ -1,4 +1,4 @@
-"""What a runtime leaves behind in storage, and the package store's gc (the runtimes spec,
+"""What a runtime leaves behind in storage, and the package store's gc (the design,
 "Environment operations"): when its owner trashes a runtime scope (`storage.trash`), `forget`
 drops it from store.toml's users and deletes the logs env_test kept for it; `gc_store`
 (`storage.env_gc_store`, which runtimes gc calls) deletes the wheels no runtime uses."""
