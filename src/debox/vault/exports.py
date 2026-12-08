@@ -90,6 +90,7 @@ class Export(VaultHandler):
         entry is gone."""
         secret = self.store.get(self.service, row.id) if row.has_secret else None
         return portable.Entry(
+            id=row.id,
             name=row.name,
             platform=row.platform,
             tag=row.environment,

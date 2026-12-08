@@ -1830,11 +1830,17 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
   - keyring entries through `vault.export` (child);
   - runtime scopes, the store, temp scopes and `temp/` are skipped, but each `runtime.toml` is
     kept.
-- **The vault's part (from Task 17):** `backup.create` and `backup.restore` take a
-  `passphrase` param (secret, asked hidden). Create passes it to `vault.export` as a child
-  without `path` and stores the encrypted bytes it gets as the call's value; restore passes
-  them back to `vault.import` as a child (`data=`, with the passphrase). Neither the bytes nor
-  the passphrase reach a run.
+- **The vault's part (from Task 17, ruled in PR 5's final review):** `backup.create` and
+  `backup.restore` take a `passphrase` param (secret, asked hidden). Create passes it to
+  `vault.export` as a child without `path` and stores the encrypted bytes it gets as the
+  call's value. The export holds each profile's `id`. Restore copies the catalogs back
+  (`vault.sqlite` and `artifacts.sqlite` too, so each profile's row and artifact return with
+  its id), then passes the bytes and the passphrase to a child-only vault operation that this
+  task builds: it writes each entry's secret under its `id` when an active profile has that
+  id, and reports the rest (an entry whose id no active profile has; a profile that needs a
+  secret no entry gives). `vault.import` is not the restore path: it adds new profiles with
+  new ids, for moving profiles to another tenant or machine. Neither the bytes nor the
+  passphrase reach a run.
 
 - [ ] Step 1: Write the tests.
   - `test_backup_restores_tenant_round_trip`.

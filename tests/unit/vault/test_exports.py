@@ -38,6 +38,7 @@ def test_export_writes_a_new_encrypted_file_of_the_active_profiles(tmp_path):
         res = s.dispatch("vault.export", passphrase=PASSPHRASE, path=str(out))
         report = ok(res)
         assert report == {"path": str(out.resolve()), "profiles": 2, "needs_secret": []}
+        ids = {n: ok(s.dispatch("vault.show", name=n))["id"] for n in ("erp", "plain")}
         no_leak(res, s)
         (run,) = [r for r in s.runs.list() if r["operation"] == "vault.export"]
         shown = s.runs.show(run_id=run["run_id"])
@@ -47,6 +48,7 @@ def test_export_writes_a_new_encrypted_file_of_the_active_profiles(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["debox_home", "vault.dbxvault"]
     got = portable.read(blob, PASSPHRASE)
     erp, plain = got.entries  # by name; the archived profile stays out
+    assert (erp.id, plain.id) == (ids["erp"], ids["plain"])  # a restore keys secrets by id
     assert (erp.name, erp.secret, erp.tag, erp.settings) == (
         "erp",
         SECRET,

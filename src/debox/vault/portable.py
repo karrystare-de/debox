@@ -12,7 +12,7 @@ header must not cost gigabytes of memory. A wrong passphrase and a damaged file 
 EXPORT_NOT_DECRYPTED (AES-GCM can't tell them apart).
 
 The document is main's shape (`format`, `schema_version`, `exported_at`, `profiles`) at schema
-version 2, each profile with its settings, connector values, tag and classification, and its
+version 2, each profile with its id, settings, connector values, tag and classification, and its
 secret (null when none). A reader ignores unknown fields and refuses other schema versions.
 Main's old metadata-only export (plain JSON, schema version 1, no secrets) reads without a
 passphrase: `params` become settings, `environment` the tag, and each profile needs its secret
@@ -59,8 +59,11 @@ _READS = (
 @dataclass(frozen=True, kw_only=True)
 class Entry:
     """One profile in an export. `needs_secret`: it has no secret here but needs one (its
-    store entry was gone when it was exported, or it comes from an old export)."""
+    store entry was gone when it was exported, or it comes from an old export). `id`: the
+    profile's id where it was exported, for backup's restore, which puts each secret back
+    under its id; `vault.import` adds new profiles with new ids and ignores it."""
 
+    id: str | None = None
     name: str
     platform: str
     tag: str | None
@@ -151,6 +154,7 @@ def document(entries: Sequence[Entry], *, exported_at: str) -> bytes:
         "exported_at": exported_at,
         "profiles": [
             {
+                "id": e.id,
                 "name": e.name,
                 "platform": e.platform,
                 "environment": e.tag,
@@ -233,6 +237,7 @@ def _entry(item: Any, where: str) -> Entry:
     """A schema 2 profile; unknown fields are ignored."""
     item = _object(item, where)
     return Entry(
+        id=_optional_text(item, "id", where),
         name=_text(item, "name", where),
         platform=_text(item, "platform", where),
         tag=_optional_text(item, "environment", where),

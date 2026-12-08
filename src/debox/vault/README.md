@@ -165,8 +165,10 @@ refuses anything else before it derives a key (`EXPORT_UNSUPPORTED`). A wrong pa
 a damaged file are one error, `EXPORT_NOT_DECRYPTED` (AES-GCM can't tell them apart).
 
 The document is JSON: `format` `debox.vault.profiles`, `schema_version` 2, `exported_at`, and
-`profiles`, each with `name`, `platform`, `environment` (the tag), `settings`, `connector`,
-`classification`, `secret` (null for none) and `needs_secret`. A reader ignores fields it
+`profiles`, each with `id`, `name`, `platform`, `environment` (the tag), `settings`,
+`connector`, `classification`, `secret` (null for none) and `needs_secret`. The `id` is for
+backup's restore, which puts each secret back under the profile's id; `vault import` adds new
+profiles with new ids and ignores it. A reader ignores fields it
 does not know and refuses other schema versions. `cryptography` (main's extra) is imported
 only when a file is sealed or opened.
 

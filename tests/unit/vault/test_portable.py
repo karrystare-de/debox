@@ -166,12 +166,16 @@ def test_without_cryptography_it_says_how_to_install_it(monkeypatch, fast_kdf):
 
 
 def test_the_document_is_schema_2_and_reads_back(fast_kdf):
-    profiles = [entry(), entry("plain", secret=None, tag=None, classification=None)]
+    profiles = [
+        entry(id="01ERPID"),
+        entry("plain", secret=None, tag=None, classification=None),  # no id: None
+    ]
     data = portable.document(profiles, exported_at="2026-12-08T10:00:00+00:00")
     doc = json.loads(data)
     assert (doc["format"], doc["schema_version"]) == ("debox.vault.profiles", 2)
     assert doc["exported_at"] == "2026-12-08T10:00:00+00:00"
     assert doc["profiles"][0] == {
+        "id": "01ERPID",  # a restore puts each secret back under its profile's id
         "name": "erp",
         "platform": "echo",
         "environment": "dev",
@@ -289,9 +293,10 @@ def test_a_file_that_is_no_export_says_what_is_wrong(data, code):
     assert e.message
 
 
-def test_a_bad_entry_in_an_encrypted_export_names_where(fast_kdf):
+@pytest.mark.parametrize("key", ["secret", "id"])
+def test_a_bad_entry_in_an_encrypted_export_names_where(fast_kdf, key):
     doc = json.loads(portable.document([entry()], exported_at="t"))
-    doc["profiles"][0]["secret"] = 42
+    doc["profiles"][0][key] = 42
     blob = portable.seal(json.dumps(doc).encode(), PASSPHRASE)
     e = refused("EXPORT_INVALID", portable.read, blob, PASSPHRASE)
-    assert "profiles[0].secret" in e.message
+    assert f"profiles[0].{key}" in e.message

@@ -2370,8 +2370,10 @@ person using it.
   check the passphrase; the file may be damaged). `cryptography` (main's extra) is imported
   only when an export is sealed or opened (`NOT_INSTALLED` with `uv sync --extra main`).
 - **The document** is main's shape at schema version 2: `format = "debox.vault.profiles"`,
-  `schema_version`, `exported_at`, `profiles` (each `name`, `platform`, `environment` (the
-  tag), `settings`, `connector`, `classification`, `secret` or null, `needs_secret`). Readers
+  `schema_version`, `exported_at`, `profiles` (each `id`, `name`, `platform`, `environment`
+  (the tag), `settings`, `connector`, `classification`, `secret` or null, `needs_secret`).
+  *(Added in the final review:)* `id` is the profile's id where it was exported, an additive
+  field (readers ignore unknown fields, so schema 2 stays); `vault.import` ignores it. Readers
   ignore unknown fields and refuse other versions (`EXPORT_UNSUPPORTED`, with how to get one
   this debox reads). Schema 2 is always encrypted; plain JSON at schema 2, a non-export, a
   file over main's `MAX_IMPORT_BYTES` (10 MiB, refused before it is read) and duplicate names
@@ -2432,6 +2434,15 @@ person using it.
   a reason in `KeyringStore.unusable()` and `KEYRING_UNAVAILABLE` from `get`, `set` and
   `delete` (one loader, `_backend()`), naming the variable and the error's type, never the
   variable's value; a `vault add --secret` that meets it leaves nothing.
+- **The restore path** *(ruled in the final review, for Task 35)*. `vault.import` is for
+  moving profiles to another tenant or machine: it adds new profiles with new ids, so it
+  can't restore a backup, whose catalogs already hold every profile (every name would be a
+  conflict). Backup's restore copies the catalogs back (`vault.sqlite` and `artifacts.sqlite`
+  with the rest, so each profile's row and artifact return with its id), then passes the
+  export's bytes and passphrase to a child-only vault operation, built in Task 35. It writes
+  each entry's secret under the entry's `id` when an active profile has that id, and reports
+  the rest: an entry whose id no active profile has, and a profile that needs a secret no
+  entry gives.
 - **The facade keyword rule.** An operation whose suffix is a Python keyword gets a trailing
   underscore as its facade method, for every module: `s.vault.import_(...)`. The CLI and the
   operation name keep `import`.
@@ -3158,7 +3169,9 @@ runtime.
   `prune`, which keeps `keep_last`.
 - **What a backup holds.** One tenant folder:
   - catalogs are copied with SQLite's backup API, which is safe while they are open;
-  - keyring entries are exported encrypted through `vault.export` (child);
+  - keyring entries are exported encrypted through `vault.export` (child); restore copies
+    the catalogs back, then puts each secret back under its profile's id (see "Settled when
+    it was built (Task 17b)", the restore path);
   - runtime scopes, the package store, temp scopes and `temp/` are skipped. They are
     rebuildable or throwaway, and each `runtime.toml` is kept *(call)*.
 - The old backup operations are the reference for the rest
