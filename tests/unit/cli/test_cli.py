@@ -719,3 +719,62 @@ def test_a_mapping_param_takes_repeated_key_value_flags(pairs_plugin, capsys):
     with pytest.raises(SystemExit):
         main(["pairs", "set", "--help"])
     assert "KEY=VALUE" in capsys.readouterr().out
+
+
+# -- the `ask` marker: an optional field asked for in a terminal --------------------------------
+
+
+@pytest.fixture
+def asks_plugin(acme, monkeypatch):
+    """A module whose operation has optional fields marked `ask` (one of them secret)."""
+    from dataclasses import dataclass, field
+
+    from debox import modules
+    from debox.core.config import ModuleConfig
+    from debox.runtime import Handler, ModuleSpec, Outcome
+
+    @dataclass(frozen=True, kw_only=True)
+    class AddP(Params):
+        name: str = field(metadata={"help": "A name.", "positional": True})
+        secret: str | None = field(
+            default=None, metadata={"help": "Its secret.", "secret": True, "ask": True}
+        )
+        note: str | None = field(default=None, metadata={"help": "A note.", "ask": True})
+
+    class Add(Handler):
+        """Report what was given, never the secret."""
+
+        name = "asks.add"
+        module = "asks"
+        params_cls = AddP
+        safety_tier = "S0"
+
+        def on_handle(self, request):
+            p = request.params
+            length = None if p.secret is None else len(p.secret)
+            return Outcome(report={"name": p.name, "length": length, "note": p.note})
+
+    spec = ModuleSpec("asks", ModuleConfig, (Add,))
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, spec))
+
+
+def test_an_ask_field_is_asked_for_in_a_terminal_secret_hidden(asks_plugin, monkeypatch, capsys):
+    import getpass
+
+    tty(monkeypatch)
+    hidden, asked = [], []
+    monkeypatch.setattr(getpass, "getpass", lambda p="": hidden.append(p) or "s3cret")
+    monkeypatch.setattr(builtins, "input", lambda p="": asked.append(p) or "")  # Enter: none
+    code, out, err = run(capsys, "asks", "add", "x", "--json")
+    assert code == 0 and not hidden and not asked  # --json never asks
+    code, out, err = run(capsys, "asks", "add", "x")
+    assert code == 0, err
+    assert len(hidden) == 1 and "secret" in hidden[0] and "Enter" in hidden[0]
+    assert len(asked) == 1 and "note" in asked[0]
+    assert "length: 6" in out and "s3cret" not in out and "note: -" in out
+
+
+def test_an_ask_field_given_or_outside_a_terminal_is_not_asked(asks_plugin, no_tty, capsys):
+    code, out, err = run(capsys, "asks", "add", "x", "--note", "n")
+    assert code == 0, err
+    assert "length: -" in out and "note: n" in out

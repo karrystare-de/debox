@@ -27,7 +27,8 @@ class Params:
     """Frozen base for operation params. Field metadata keys: help, secret, complete,
     internal (child dispatch only), positional, params_of (the field holds the params of the
     operation another field names: the CLI parses the words after it with that operation's
-    own parser)."""
+    own parser), ask (the CLI asks for the optional field in a terminal when it is not
+    given, hidden when it is secret; Enter leaves it out)."""
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class FieldInfo:
     complete: str | None
     positional: bool = False
     params_of: str | None = None
+    ask: bool = False  # asked for in a terminal even though it is optional
 
 
 def _required(f: dataclasses.Field) -> bool:
@@ -71,6 +73,7 @@ def describe(cls: type[Params]) -> list[FieldInfo]:
                 complete=f.metadata.get("complete"),
                 positional=bool(f.metadata.get("positional")),
                 params_of=f.metadata.get("params_of"),
+                ask=bool(f.metadata.get("ask")),
             )
         )
     return out

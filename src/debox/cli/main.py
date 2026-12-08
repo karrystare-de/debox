@@ -235,11 +235,13 @@ def _interactive() -> bool:
 
 def _prompt(f: FieldInfo) -> str | None:
     """Ask for one missing value until it fits; choices and known names are numbered.
-    Enter (or end of input) skips, and the operation then reports what is missing."""
+    Enter (or end of input) skips: the operation then reports a required value missing, and
+    an optional one (`ask`) is left out."""
     options = values(f)
     for i, o in enumerate(options, 1):
         print(f"  {i}) {o}")
-    label = f.name + (f" ({f.help.rstrip('.')})" if f.help else "") + ": "
+    label = f.name + (f" ({f.help.rstrip('.')})" if f.help else "")
+    label += ("" if f.required else " [Enter for none]") + ": "
     while True:
         try:
             answer = getpass.getpass(label) if f.secret else input(label).strip()
@@ -386,8 +388,9 @@ def _take_flag(words: list[str], name: str, raw: dict, key: str) -> list[str]:
 
 
 def _ask_missing(raw: dict, fields: list[FieldInfo]) -> None:
+    """Ask for each required field not given, and each optional one marked `ask`."""
     for f in fields:
-        if f.required and f.name not in raw and (answer := _prompt(f)) is not None:
+        if (f.required or f.ask) and f.name not in raw and (answer := _prompt(f)) is not None:
             raw[f.name] = answer
 
 
