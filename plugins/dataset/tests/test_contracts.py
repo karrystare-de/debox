@@ -731,6 +731,7 @@ class PourParams(Params):
         default=False, metadata={"help": "A dry run whose child write is not one (a bug)."}
     )
     fail: bool = field(default=False, metadata={"help": "Break the stream after a batch."})
+    mismatch: bool = field(default=False, metadata={"help": "Rows of other columns."})
 
 
 def _child_dry_run(p: PourParams) -> bool:
@@ -756,15 +757,20 @@ class Pour(Handler):
         planner.child("dataset.write", table=params.table, dry_run=_child_dry_run(params))
 
     def on_handle(self, request: Request) -> Outcome:
+        def rows(start: int) -> pa.RecordBatch:
+            if request.params.mismatch:
+                return pa.record_batch({"code": [str(start)]})
+            return with_ids(start, start + 1, start + 2).to_batches()[0]
+
         def batches() -> Iterator[pa.RecordBatch]:
             for start in (10, 13):
                 PULLED.append(start)
                 LOCKED.append(any(path.exists() for path in WATCHED))
-                yield with_ids(start, start + 1, start + 2).to_batches()[0]
+                yield rows(start)
                 if request.params.fail:
                     raise ValueError(f"the source broke at {SENTINEL}")
 
-        reader = pa.RecordBatchReader.from_batches(orders(0).schema, batches())
+        reader = pa.RecordBatchReader.from_batches(rows(0).schema, batches())
         p = request.params
         dry_run = _child_dry_run(p)
         res = self.context.dispatch("dataset.write", value=reader, table=p.table, dry_run=dry_run)
@@ -811,6 +817,24 @@ def test_a_reader_is_staged_before_the_table_lock_is_taken():
             WATCHED.clear()
         assert LOCKED == [False, False] and res.report["version"] == 1
         assert not lock_file(s).exists()
+
+
+def test_a_reader_of_other_columns_is_refused_before_it_is_read():
+    """A reader's columns are known before a row is read: one the table cannot take is
+    SCHEMA_MISMATCH at once, before staging spools the whole source (and before the lock)."""
+    with inline_session(modules=(debox_dataset.MODULE, POURER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        ok(write(s, "sales.orders", orders(2)))
+        ok(contract(s, rules=UNIQUE))
+        for dry_run in (False, True):
+            PULLED.clear()
+            res = s.dispatch("pourer.pour", table="sales.orders", mismatch=True, dry_run=dry_run)
+            e = error(res)
+            assert e.code == "SCHEMA_MISMATCH" and "code" in e.message
+            assert PULLED == []  # not one batch read
+        assert shown(s)["version"] == 0 and not lock_file(s).exists()
+        temp = s.dispatcher._context_for("dataset").tenant.temp
+        assert not list(temp.rglob("stage-*"))
 
 
 def test_a_producer_failing_while_staged_writes_nothing_and_leaves_nothing():
