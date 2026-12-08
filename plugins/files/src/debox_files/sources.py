@@ -1,0 +1,191 @@
+"""Where a read's files are, and at what level (light: no reader).
+
+Main plans a read with these functions, and the runtime finds the files again with the same
+ones: the questions they ask (`storage.path`) are answered from the ticket there, so the plan
+and the run see the same scope, level and files. Messages name files and columns, never what
+is in them.
+"""
+
+from __future__ import annotations
+
+import difflib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from debox.contracts import Issue
+from debox.core.classification import strictest
+from debox.core.config import Classification
+from debox.core.errors import DeboxError, ErrorCategory
+from debox_files.params import SourceParams
+
+# a read-only question to main: `planner.ask` while planning, the ticket's answer in a runtime
+Ask = Callable[..., Mapping[str, Any]]
+
+READABLE = ("csv", "json", "jsonl", "parquet")  # the formats this plugin reads
+
+
+@dataclass(frozen=True)
+class Input:
+    """One file to read: where it is, what messages and the file column call it (its path
+    inside the scope, or the outside file's name), and its size."""
+
+    path: Path
+    label: str
+    bytes: int
+    outside: bool = False  # a copy of a file from outside debox, in the call's temp scope
+
+    @classmethod
+    def of(cls, path: Path, label: str, *, outside: bool = False) -> Input:
+        return cls(path, label, path.stat().st_size, outside)
+
+    def report(self) -> dict[str, str | int]:
+        """How the call's report names it: its path in the scope, or the outside name."""
+        return {"outside" if self.outside else "path": self.label, "bytes": self.bytes}
+
+
+@dataclass(frozen=True)
+class Found:
+    """The files a read takes, in order, their format, and the level of their rows."""
+
+    inputs: tuple[Input, ...]
+    format: str
+    level: Classification
+    warnings: tuple[Issue, ...] = ()
+
+
+def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
+    return DeboxError(category, code, message, hint)
+
+
+def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxError:
+    return _err(ErrorCategory.INVALID_INPUT, code, message, hint)
+
+
+def check(params: SourceParams) -> None:
+    """`FileSource.check` and what this plugin adds: `columns` and `add_file_column` that name
+    something."""
+    params.check()
+    if params.add_file_column is not None and not params.add_file_column.strip():
+        raise _invalid(
+            "`add_file_column` is empty",
+            "Name the column that records each row's file, e.g. add_file_column='_file', or "
+            "leave it out.",
+        )
+    if params.columns is None:
+        return
+    if not params.columns or not all(c.strip() for c in params.columns):
+        raise _invalid(
+            "`columns` names no column" if not params.columns else "`columns` has an empty name",
+            "List the columns to read, e.g. columns=['id', 'amount'], or leave it out to read "
+            "them all.",
+        )
+    twice = sorted({c for c in params.columns if params.columns.count(c) > 1})
+    if twice:
+        raise _invalid(
+            f"`columns` names `{twice[0]}` twice",
+            "Name each column once.",
+        )
+
+
+def readable(fmt: str) -> str:
+    """`fmt`, when this plugin reads it; FORMAT_NOT_SUPPORTED otherwise."""
+    if fmt in READABLE:
+        return fmt
+    raise _err(
+        ErrorCategory.UNSUPPORTED,
+        "FORMAT_NOT_SUPPORTED",
+        f"files cannot read {fmt} files yet",
+        f"Save it as CSV first, or pass format= with one of: {', '.join(READABLE)}.",
+    )
+
+
+def _relative(params: SourceParams) -> str:
+    """The path asked of storage: the file, joined to its folder with `/`."""
+    folder = params.dir.strip("/")
+    return f"{folder}/{params.name}" if folder else str(params.name)
+
+
+def read_path(params: SourceParams, ask: Ask) -> Mapping[str, Any]:
+    """The one question a read in a scope asks: `storage.path` of the file. Its answer has the
+    deepest scope holding it, that scope's kind and the level of what is read there."""
+    return ask("storage.path", scope=params.scope, relative=_relative(params))
+
+
+def level(params: SourceParams, ask: Ask) -> Classification:
+    """The level of the rows: the file's place (its scope's, with every child scope under
+    it), or `internal` for a file from outside debox; never laxer than the level the calling
+    operation passed (`classification`)."""
+    place = "internal" if params.outside is not None else read_path(params, ask)["level"]
+    return strictest(place, params.classification)
+
+
+def origin(params: SourceParams, ask: Ask) -> str:
+    """What set the level: `scope:<the deepest scope>`, or `outside`."""
+    if params.outside is not None:
+        return "outside"
+    return f"scope:{read_path(params, ask)['scope']}"
+
+
+def in_scope(params: SourceParams, ask: Ask) -> Found:
+    """The file a read in a scope takes. A lake's files are refused (LAKE_FILES_REFUSED: a
+    table's rows are read through the dataset plugin); a missing file is FILE_NOT_FOUND with
+    the close names in its folder."""
+    answer = read_path(params, ask)
+    if answer["kind"] == "lake":
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "LAKE_FILES_REFUSED",
+            f"{answer['scope']} is a lake: its files are the versions of its tables, deleted "
+            "rows included until they are vacuumed",
+            "Read the table instead: debox dataset fetch-all ALIAS.TABLE (debox dataset tables "
+            "lists them).",
+        )
+    path, label = Path(answer["path"]), _relative(params)
+    if not path.is_file():
+        raise _missing(params, path, label)
+    fmt = readable(params.source_format())
+    level_ = strictest(answer["level"], params.classification)
+    return Found((Input.of(path, label),), fmt, level_)
+
+
+def _missing(params: SourceParams, path: Path, label: str) -> DeboxError:
+    """NOT_A_FILE for a folder or a device, else FILE_NOT_FOUND with the close names."""
+    if path.exists():
+        return _invalid(
+            f"{params.scope}:{label} is a folder, not a file"
+            if path.is_dir()
+            else f"{params.scope}:{label} is not a regular file",
+            f"Name a file in it (dir={label!r}, name='a.csv'), or every file a pattern "
+            "matches (name='*.csv')."
+            if path.is_dir()
+            else "Name a regular file.",
+            "NOT_A_FILE",
+        )
+    return not_found(params, label, file_names(path.parent))
+
+
+def file_names(folder: Path) -> list[str]:
+    """The names of the regular files in `folder` (dotfiles left out), for close names;
+    nothing when it cannot be listed."""
+    try:
+        return sorted(
+            e.name for e in folder.iterdir() if not e.name.startswith(".") and e.is_file()
+        )
+    except OSError:
+        return []
+
+
+def not_found(params: SourceParams, wanted: str, names: list[str]) -> DeboxError:
+    """FILE_NOT_FOUND for `wanted` (the file or pattern, with its folder) in the scope, with
+    up to three close names from its folder's files."""
+    near = difflib.get_close_matches(str(params.name), names, n=3, cutoff=0.6)
+    listing = f"debox storage search --scope {params.scope} --name '*'"
+    return _err(
+        ErrorCategory.NOT_FOUND,
+        "FILE_NOT_FOUND",
+        f"no file {wanted} in {params.scope}",
+        (f"Did you mean {', '.join(f'`{n}`' for n in near)}? " if near else "")
+        + f"To list the files: {listing}",
+    )

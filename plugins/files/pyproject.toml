@@ -1,0 +1,35 @@
+[project]
+name = "debox-files"
+version = "0.1.0"
+description = "Files into Arrow: CSV, JSON, JSON Lines and Parquet, from a scope or from outside debox."
+requires-python = ">=3.12,<3.13"
+dependencies = ["debox"]
+
+[project.optional-dependencies]
+run = []  # pyarrow reads CSV, JSON and Parquet, and it is a base dependency of debox
+excel = [
+    "openpyxl>=3.1,<4",  # .xlsx workbooks
+    "defusedxml>=0.7,<1",  # their XML, parsed safely: workbooks come from outside
+]
+xml = ["defusedxml>=0.7,<1"]  # XML files, parsed safely
+
+[tool.uv.sources]
+debox = { workspace = true }
+
+[tool.debox]
+title = "Files"
+summary = "Read files into Arrow: CSV, JSON, JSON Lines and Parquet, from a scope or from outside debox."
+module = "files"
+tags = ["files", "csv", "json", "parquet"]
+
+[tool.debox.features]
+run = "nothing more: CSV, JSON, JSON Lines and Parquet are read with pyarrow, which debox has"
+excel = "installs openpyxl and defusedxml: read .xlsx workbooks"
+xml = "installs defusedxml: read XML files"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/debox_files"]
