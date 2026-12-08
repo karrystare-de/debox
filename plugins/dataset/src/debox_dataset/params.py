@@ -165,7 +165,7 @@ class WriteParams(Params):
             "(older versions stay readable); merge is not built yet."
         },
     )
-    keys: tuple[str, ...] = field(
+    keys: Sequence[str] = field(
         default=(), metadata={"help": "The key columns of a merge (merge only)."}
     )
     dry_run: bool = field(

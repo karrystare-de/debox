@@ -806,3 +806,8 @@ def test_a_write_without_rows_is_refused_before_it_is_planned(s, monkeypatch):
     assert (e.code, e.category) == ("VALUE_REQUIRED", ErrorCategory.INVALID_INPUT)
     assert "s.dataset.write(table='sales.orders', value=table)" in e.hint
     assert "debox dataset fetch-all sales.raw --to sales.orders" in e.hint
+
+
+def test_write_keys_take_a_list_from_python(s):
+    e = error(write(s, "sales.orders", orders(), mode="merge", keys=["id"]))
+    assert e.code == "MERGE_NOT_YET"  # past the params check
