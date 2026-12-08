@@ -12,6 +12,10 @@ import errno
 import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# Binding ::1 fails with these when the host has no IPv6 loopback; a client's ::1 attempt then
+# fails at once too, so 127.0.0.1 alone is enough.
+NO_IPV6_LOOPBACK = (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT)
+
 
 def listen_on_loopback() -> list[socket.socket]:
     """Listening sockets on 127.0.0.1 and, where the host has an IPv6 loopback, ::1, both on
@@ -23,9 +27,11 @@ def listen_on_loopback() -> list[socket.socket]:
         try:
             v6 = socket.create_server(("::1", v4.getsockname()[1]), family=socket.AF_INET6)
         except OSError as exc:
-            if exc.errno != errno.EADDRINUSE:
-                return [v4]  # no IPv6 loopback: a client's ::1 attempt fails at once
-            v4.close()  # free on 127.0.0.1 only; try another port
+            if exc.errno in NO_IPV6_LOOPBACK:
+                return [v4]
+            # Free on 127.0.0.1 only: in use on ::1, or reserved there (Windows reserves port
+            # ranges for IPv4 and IPv6 separately). Try another port.
+            v4.close()
             continue
         return [v4, v6]
     raise OSError("no port is free on both 127.0.0.1 and ::1")
