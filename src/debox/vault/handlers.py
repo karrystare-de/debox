@@ -503,13 +503,19 @@ class Test(VaultHandler):
         probes = [f"{spec.name}.probe" for spec in owners if f"{spec.name}.probe" in ops]
         if probes:
             return probes[0]
-        names = ", ".join(spec.name for spec in owners)
+        names = [spec.name for spec in owners]
+        use = f"check profile {row.name} by using it in a call."
+        if len(names) == 1:
+            why = f"comes from {names[0]}, which has no probe operation"
+            hint = f"The {names[0]} plugin does not support `vault test` yet: {use}"
+        else:
+            listed = ", ".join(names[:-1]) + f" and {names[-1]}"
+            why = f"comes from {listed}, none of which has a probe operation"
+            hint = (
+                f"None of the plugins that provide it ({listed}) supports `vault test` yet: {use}"
+            )
         raise DeboxError(
-            ErrorCategory.UNSUPPORTED,
-            "PROBE_MISSING",
-            f"platform {row.platform!r} comes from {names}, which has no probe operation",
-            f"The {names} plugin does not support `vault test` yet: check profile {row.name} "
-            "by using it in a call.",
+            ErrorCategory.UNSUPPORTED, "PROBE_MISSING", f"platform {row.platform!r} {why}", hint
         )
 
 

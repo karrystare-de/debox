@@ -117,7 +117,28 @@ def test_a_probe_failure_is_the_probes_own_error(s):
 def test_an_owner_without_a_probe_is_probe_missing(s):
     add_profile(s, "quiet", "mute")
     e = failed(s.dispatch("vault.test", name="quiet"), "PROBE_MISSING")
-    assert "mute" in e.message and "does not support `vault test` yet" in e.hint
+    assert e.message == "platform 'mute' comes from mute, which has no probe operation"
+    assert e.hint.startswith("The mute plugin does not support `vault test` yet: check")
+
+
+HUSH = ModuleSpec(  # owns `mute` too, without a probe
+    "hush",
+    ModuleConfig,
+    (connector_schema_handler("hush"),),
+    connector_configs={"mute": FlakyConnector},
+)
+
+
+def test_several_owners_without_a_probe_are_named_as_several():
+    with inline_session("t", modules=(MUTE, HUSH), secrets=MemorySecrets()) as s:
+        add_profile(s, "quiet", "mute")
+        e = failed(s.dispatch("vault.test", name="quiet"), "PROBE_MISSING")
+        assert e.message == (
+            "platform 'mute' comes from mute and hush, none of which has a probe operation"
+        )
+        assert e.hint.startswith(
+            "None of the plugins that provide it (mute and hush) supports `vault test` yet"
+        )
 
 
 def test_the_environment_rule_applies_when_the_probe_is_planned():
