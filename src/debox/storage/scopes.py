@@ -866,9 +866,10 @@ def create(
 
 
 def show(cat: Cat, files: Path, name: str) -> dict[str, Any]:
+    """The scope's row, its effective `level` (`scope_level`) and its child scopes."""
     row = get(cat, name)
     children = [r["name"] for r in _subtree(cat, name) if r["name"] != name]
-    return {**describe(files, row), "children": children}
+    return {**describe(files, row), "level": scope_level(cat, name), "children": children}
 
 
 def list_scopes(
@@ -888,9 +889,11 @@ def list_scopes(
         where.append("(name = ? OR substr(name, 1, ?) = ?)")
         args += [under, len(under) + 1, under + "/"]
     sql = f"SELECT {LIST_COLS} FROM scopes"
-    return cat.rows(
+    rows = cat.rows(
         sql + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY name", args
     )
+    # next to the raw `classification`: the strictest over the scope and its ancestors
+    return [{**r, "level": scope_level(cat, r["name"])} for r in rows]
 
 
 def mark(

@@ -292,6 +292,23 @@ def test_list_filters(d):
     assert "work" in e.hint
 
 
+def test_show_and_list_report_the_effective_level_next_to_the_raw_one(d):
+    """A lake inside a confidential folder holds confidential data, whatever its own column
+    says: `level` is the strictest over the scope and its ancestors (internal if none)."""
+    ok(d.dispatch("storage.create", scope="hr", classification="confidential"))
+    ok(d.dispatch("storage.create", scope="hr/staff", kind="lake", classification="internal"))
+    ok(d.dispatch("storage.create", scope="open"))
+    shown = ok(d.dispatch("storage.show", scope="hr/staff"))
+    assert shown["classification"] == "internal" and shown["level"] == "confidential"
+    assert ok(d.dispatch("storage.show", scope="open"))["level"] == "internal"
+    rows = {r["name"]: r for r in ok(d.dispatch("storage.list"))["scopes"]}
+    assert {n: (r["classification"], r["level"]) for n, r in rows.items()} == {
+        "hr": ("confidential", "confidential"),
+        "hr/staff": ("internal", "confidential"),
+        "open": (None, "internal"),
+    }
+
+
 def test_operations_have_tiers_and_complete_scope_names():
     from debox.core.params import describe
 

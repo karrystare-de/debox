@@ -444,7 +444,7 @@ class Create(_Storage):
 
 
 class Show(_Storage):
-    """Show one scope with its folder path and child scopes (--size: and its bytes)."""
+    """Show one scope: folder path, effective level, child scopes (--size: and its bytes)."""
 
     name = "storage.show"
     params_cls = ShowParams
@@ -461,7 +461,7 @@ class Show(_Storage):
 
 
 class ListScopes(_Storage):
-    """List scopes with kind, status, classification and last change."""
+    """List scopes with kind, status, classification, effective level and last change."""
 
     name = "storage.list"
     params_cls = ListParams
