@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from debox.runtime import ModuleSpec
 from debox.vault.configs import VaultConfig
+from debox.vault.exports import HANDLERS as EXPORTS
 from debox.vault.handlers import ARTIFACT_TYPE, HANDLERS
 
-MODULE = ModuleSpec("vault", VaultConfig, HANDLERS, artifact_types=(ARTIFACT_TYPE,))
+MODULE = ModuleSpec("vault", VaultConfig, HANDLERS + EXPORTS, artifact_types=(ARTIFACT_TYPE,))

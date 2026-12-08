@@ -125,7 +125,9 @@ class SecretEnvParams(Params):
 # -- handlers ---------------------------------------------------------------------------------
 
 
-class _Vault(Handler):
+class VaultHandler(Handler):
+    """The vault's operations: the catalog, the secret store and the owner lookups."""
+
     module = MODULE_NAME
     params_cls = NameParams
     safety_tier = "S0"
@@ -208,7 +210,7 @@ def _check_secret(secret: str | None, hint: str) -> None:
         )
 
 
-class Add(_Vault):
+class Add(VaultHandler):
     """Add a connection profile: its platform, settings, connector values and secret."""
 
     name = "vault.add"
@@ -314,7 +316,7 @@ def _exists(name: str) -> DeboxError:
     )
 
 
-class Edit(_Vault):
+class Edit(VaultHandler):
     """Change a profile: its settings, connector values, secret, tag or classification."""
 
     name = "vault.edit"
@@ -385,7 +387,7 @@ def _shown(changes: Mapping[str, Any]) -> list[str]:
     return [names.get(k, k) for k in changes]
 
 
-class Show(_Vault):
+class Show(VaultHandler):
     """Show a profile, never its secret: only whether it has one."""
 
     name = "vault.show"
@@ -394,7 +396,7 @@ class Show(_Vault):
         return profiles.summary(profiles.find(cat, p.name))
 
 
-class ListProfiles(_Vault):
+class ListProfiles(VaultHandler):
     """List the active profiles: platform, tag, classification and whether each has a secret."""
 
     name = "vault.list"
@@ -417,7 +419,7 @@ class ListProfiles(_Vault):
         return Outcome(report={"profiles": rows}, metrics={"profiles": len(rows)})
 
 
-class Archive(_Vault):
+class Archive(VaultHandler):
     """Archive a profile: no call can use it, and its name is free again (its secret stays)."""
 
     name = "vault.archive"
@@ -445,7 +447,7 @@ class Archive(_Vault):
         return Outcome(report=report, warnings=warnings)
 
 
-class Test(_Vault):
+class Test(VaultHandler):
     """Test a profile: the plugin that provides its platform connects with it, in a runtime."""
 
     name = "vault.test"
@@ -478,7 +480,7 @@ class Test(_Vault):
         )
 
 
-class _Answer(_Vault):
+class _Answer(VaultHandler):
     """What the planner and storage ask: child-only, hidden, read-only."""
 
     hidden = True

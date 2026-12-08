@@ -22,7 +22,8 @@ SECRET = "S3CRET-VAULT-MARKER-91c4"
 @dataclass(frozen=True, kw_only=True)
 class AskParams(Params):
     op: str
-    args: dict[str, Any] = field(default_factory=dict)
+    # secret: they can hold a passphrase, which a real caller (backup) keeps out of its runs too
+    args: dict[str, Any] = field(default_factory=dict, metadata={"secret": True})
 
 
 class Ask(Handler):
@@ -90,6 +91,10 @@ class RefusingSecrets(MemorySecrets):
                 f"the store refused to {what} the secret",
                 "Unlock the keyring and retry.",
             )
+
+    def get(self, service: str, key: str) -> str | None:
+        self._check("get")
+        return super().get(service, key)
 
     def set(self, service: str, key: str, value: str) -> None:
         self._check("set")

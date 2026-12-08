@@ -119,7 +119,7 @@ def test_platform_and_profile_names_complete_with_last(secrets, monkeypatch, cap
     for op in ("show", "test"):
         assert complete("--tenant", "acme", "vault", op, "") == ["erp", "warehouse", "@last"]
     ops = complete("vault", "")
-    assert ops == ["add", "archive", "edit", "list", "show", "test"]  # the answers are hidden
+    assert ops == ["add", "archive", "edit", "export", "list", "show", "test"]  # answers hidden
     code, out, err = run(capsys, "vault", "show", "@last", "--json")
     assert code == 0, err
     assert json.loads(out)["report"]["name"] == "warehouse"
@@ -134,3 +134,24 @@ def test_vault_test_on_the_command_line(secrets, monkeypatch, capsys):
     assert (report["name"], report["platform"], report["ok"]) == ("erp", "echo", True)
     code, out, err = run(capsys, "vault", "test", "erp")
     assert code == 0 and "ok: yes" in out, out + err
+
+
+def test_export_asks_for_its_passphrase_hidden(secrets, monkeypatch, capsys, tmp_path, fast_kdf):
+    tty(monkeypatch)
+    monkeypatch.setattr(getpass, "getpass", lambda p="": SECRET)
+    assert run(capsys, "vault", "add", "erp", "--platform", "echo")[0] == 0
+    hidden = []
+    monkeypatch.setattr(getpass, "getpass", lambda p="": hidden.append(p) or "pass-word-9")
+    monkeypatch.setattr(builtins, "input", lambda p="": pytest.fail(f"asked in the clear: {p}"))
+    out_file = tmp_path / "v.dbxvault"
+    code, out, err = run(capsys, "vault", "export", "--path", str(out_file))
+    assert code == 0, out + err
+    (label,) = hidden
+    assert label.startswith("passphrase (") and "[Enter for none]" not in label  # required
+    assert "profiles: 1" in out and "pass-word-9" not in out + err and SECRET not in out + err
+    assert out_file.read_bytes().startswith(b"DBXVAULT")
+    code, out, err = run(capsys, "vault", "export", "--path", str(out_file))  # asked again
+    assert code == 1 and "FILE_EXISTS" in out + err and "--path NEW_FILE" in out + err
+    code, out, err = run(capsys, "vault", "export", "--path", str(tmp_path / "x"), "--json")
+    error = json.loads(out)["errors"][0]  # --json asks nothing: a required value is missing
+    assert code == 2 and error["code"] == "INVALID_PARAMS" and "passphrase" in error["message"]
