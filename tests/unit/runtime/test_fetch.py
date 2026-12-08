@@ -460,12 +460,13 @@ def test_a_source_whose_two_hooks_agree_writes_at_that_level():
         assert s.dispatch("storage.create", scope="work/pub", kind="lake").ok
         blocked = s.dispatch("agreed.fetch_all", n=3, to="pub.t")  # the lake is internal
         assert blocked.errors[0].code == "CLASSIFICATION_BLOCKED"
+        assert CLOSED == []  # refused while planning: the source never opened
         res = s.dispatch("agreed.fetch_all", n=3, to="pub.t", allow_classification="confidential")
         assert res.status is Status.SUCCESS, res.errors
         assert res.report["written"]["rows"] == 3 and res.classification == "confidential"
         override = res.report["written"]["classification_override"]
         assert override["value"] == "confidential"
-        assert CLOSED == ["agreed", "agreed"]
+        assert CLOSED == ["agreed"]
 
 
 def test_a_planned_level_stricter_than_the_sources_writes_at_the_planned_level():

@@ -2674,7 +2674,9 @@ docs.
     deferred `artifacts.register(type="lake_table", name=table)` without an id.
   - The value's level is its producer's: the internal `classification` param a calling
     operation sets (Task 18b), else `internal` for a top-level value. `check_classification`
-    compares it with the lake's level.
+    compares it with the lake's level in `plan()` (PR 6a review: `CLASSIFICATION_BLOCKED`
+    comes before a runtime starts, a value is sent or an SQL fetch's query runs; explain
+    refuses it as it refuses `MERGE_NOT_YET`), and again in the runtime.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
     naming the columns, hint `--mode overwrite`. Each commit carries its run id
     (`debox.run_id`).

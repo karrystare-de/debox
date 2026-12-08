@@ -89,7 +89,10 @@ class Write(_Dataset):
     def plan(cls, params: WriteParams, planner: Planner) -> None:
         ref = _target(params)
         # a dry run or explain gets a read path: nothing may be written (C9)
-        refs.locate(planner.ask, ref, write=not (planner.dry_run or params.dry_run))
+        found = refs.locate(planner.ask, ref, write=not (planner.dry_run or params.dry_run))
+        # refused here, before a runtime starts or a value (or a query's rows) is sent;
+        # on_handle checks again, with the same answers
+        _check_level(params, found)
         # a new table is registered after the write; a write that is a dry run itself (a
         # child of a call that is not) registers nothing, so it plans no register either
         if refs.artifact_id(planner.ask, ref) is None and not params.dry_run:
@@ -104,10 +107,7 @@ class Write(_Dataset):
         created = artifact is None
         delta = _delta()
         data = delta.arrow_value(request.value)
-        level = p.classification or VALUE_LEVEL
-        override = check_classification(
-            level, found.level, p.allow_classification, scope=found.scope
-        )
+        override = _check_level(p, found)
         batch_rows = self.context.config.write_batch_rows
         if p.dry_run:
             temp = self.context.tenant.temp
@@ -136,6 +136,13 @@ class Write(_Dataset):
             metrics={"rows": done.rows, "batches": done.batches},
             artifacts=touched,
         )
+
+
+def _check_level(params: WriteParams, found: refs.Located) -> dict[str, str] | None:
+    """The rows' level (their producer's, else a top-level value's) against the lake's:
+    CLASSIFICATION_BLOCKED, or the override `allow_classification` records."""
+    level = params.classification or VALUE_LEVEL
+    return check_classification(level, found.level, params.allow_classification, scope=found.scope)
 
 
 def _target(params: WriteParams) -> refs.TableRef:

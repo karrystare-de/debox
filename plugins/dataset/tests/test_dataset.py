@@ -272,6 +272,29 @@ def test_a_public_lake_needs_allow_classification_for_internal_rows(s):
     }
 
 
+def test_a_write_above_the_lakes_level_is_refused_while_planning(s, plan_only):
+    """Write.plan has the lake's level and the rows' (internal for a top-level value), so a
+    write into a public lake stops before a runtime starts or the value is sent."""
+    ok(s.dispatch("storage.mark", scope="work/sales", classification="public"))
+    ok(write(s, "sales.allowed", orders(), allow_classification="internal"))  # still lets it
+    plan_only()  # from here, reaching the runtime fails the call
+    e = error(write(s, "sales.orders", orders()))
+    assert (e.code, e.category) == ("CLASSIFICATION_BLOCKED", ErrorCategory.PERMISSION)
+    assert "--allow-classification internal" in e.hint
+    assert "AssertionError" not in e.message
+    assert lake_table_artifacts(s) == ["sales.allowed"]
+    assert not (lake_folder(s) / "orders").exists()
+    # explain refuses it as it refuses the other plan-time refusals (MERGE_NOT_YET)
+    for params, code in (
+        ({"table": "sales.orders"}, "CLASSIFICATION_BLOCKED"),
+        ({"table": "sales.orders", "mode": "merge"}, "MERGE_NOT_YET"),
+    ):
+        explained = s.dispatch("runtimes.explain", operation="dataset.write", params=params)
+        assert error(explained).code == code
+    allowed = {"table": "sales.orders", "allow_classification": "internal"}
+    ok(s.dispatch("runtimes.explain", operation="dataset.write", params=allowed))
+
+
 def test_unknown_names(s, plan_only):
     ok(write(s, "sales.orders", orders()))
     e = error(write(s, "sales.t", [1, 2]))  # the top level sends Arrow only

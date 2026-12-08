@@ -370,6 +370,18 @@ def test_fetch_all_sql_to_carries_the_level_into_the_write(lakes):
     assert ok(sql(lakes, "SELECT * FROM sales.orders", to="crm.orders")).ok
 
 
+def test_an_sql_write_above_the_lakes_level_is_refused_before_the_query_runs(lakes, plan_only):
+    """fetch_all(sql=..., to=...) is refused while planning: the query never runs."""
+    query = "SELECT id, name FROM crm.customer"
+    ok(sql(lakes, query, to="sales.allowed", allow_classification="confidential"))
+    plan_only()  # from here, running the query fails the call
+    e = error(sql(lakes, query, to="sales.copy"))
+    assert (e.code, e.category) == ("CLASSIFICATION_BLOCKED", ErrorCategory.PERMISSION)
+    assert "--allow-classification confidential" in e.hint
+    assert "AssertionError" not in e.message
+    assert lake_table_artifacts(lakes) == ["crm.customer", "sales.allowed", "sales.orders"]
+
+
 def test_the_sandbox_locks_every_setting(tmp_path):
     """Lifecycle, on the engine's own connection: once it is open, no setting changes, so a
     later statement (a pipeline's, a rule's) cannot undo the sandbox."""
