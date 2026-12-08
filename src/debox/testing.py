@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Protocol
 
 from debox import modules as registry
 from debox.core.config import ModuleConfig
@@ -22,6 +22,17 @@ from debox.session import Session
 
 EXECUTOR_MODULE = "runtimes"
 VAULT_MODULE = "vault"
+
+
+class Secrets(Protocol):
+    """Where the vault keeps secrets: `debox.vault.store.SecretStore`, restated because
+    debox.testing (a root) reaches the vault only through its MODULE."""
+
+    def get(self, service: str, key: str) -> str | None: ...
+
+    def set(self, service: str, key: str, value: str) -> None: ...
+
+    def delete(self, service: str, key: str) -> None: ...
 
 
 class MemorySecrets:
@@ -49,7 +60,7 @@ def inline_session(
     *,
     modules: Sequence[ModuleSpec] = (),
     environment: str | None = None,
-    secrets: Any = None,
+    secrets: Secrets | None = None,
     **configs: ModuleConfig,
 ) -> Session:
     """A session for `tenant` (created in DEBOX_HOME if missing) with the managing modules,
@@ -84,7 +95,7 @@ def inline_session(
 
 
 def _with_secrets(
-    configs: dict[str, ModuleConfig], specs: Sequence[ModuleSpec], secrets: Any
+    configs: dict[str, ModuleConfig], specs: Sequence[ModuleSpec], secrets: Secrets | None
 ) -> dict[str, ModuleConfig]:
     """`configs`, with the vault's store set to `secrets` (or a new MemorySecrets) when its
     config names none."""

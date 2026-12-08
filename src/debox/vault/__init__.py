@@ -5,6 +5,8 @@ Its light part (everything outside `types/`) imports with only `debox` installed
 loads this module (its handlers become stand-ins there), and `keyring` loads only when a
 handler starts in main."""
 
+from __future__ import annotations
+
 from debox.runtime import ModuleSpec
 from debox.vault.configs import VaultConfig
 from debox.vault.handlers import ARTIFACT_TYPE, HANDLERS
