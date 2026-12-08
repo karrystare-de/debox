@@ -519,6 +519,23 @@ def test_tagged_alias_orphan_whose_table_is_gone_is_archived(s):
     assert artifact_ids(s) == {} and artifact_ids(s, "archived") == {"sales.orders": artifact}
 
 
+def test_user_tags_shaped_like_debox_tags_are_not_taken_for_them(s):
+    """`trash-<id>` and `lake-<id>` are debox's only with an id after the dash: a user's
+    `trash-later` does not make an archived artifact a dropped table's, and `lake-x` does
+    not name a lake."""
+    ok(write(s, "sales.orders", orders()))
+    ok(write(s, "sales.lines", orders()))
+    ids = artifact_ids(s)
+    ok(s.dispatch("artifacts.set_status", id=ids["sales.lines"], status="archived"))
+    ok(s.dispatch("artifacts.tag", id=ids["sales.lines"], tags=["trash-later"]))
+    assert doctor(s).warnings == ()  # not a drop's: nothing to remove
+    ok(s.dispatch("artifacts.untag", id=ids["sales.orders"], tags=[f"lake-{lake_id(s)}"]))
+    ok(s.dispatch("artifacts.tag", id=ids["sales.orders"], tags=["lake-x"]))
+    ok(s.dispatch("storage.mark", scope="work/sales", alias="shop"))
+    (w,) = doctor(s).warnings  # found by its folder name, as an untagged one is
+    assert w.code == "ALIAS_ORPHAN" and w.hint == f"{REPAIR} renames it to shop.orders."
+
+
 def test_alias_change_archives_when_name_taken(s):
     """A write under the new alias registered the table again: the old artifact is
     archived. After two changes, the newest of two left behind takes the name."""

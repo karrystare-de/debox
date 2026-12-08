@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.ids import is_id
 from debox.core.paths import LAKE_TOML, OS_LITTER
 from debox.core.tenant import tenant_archived
 from debox.dispatch import Outcome, Request
@@ -491,10 +492,12 @@ def _repaired(f: _Finding) -> dict[str, str] | Issue:
 
 
 def _tagged(row: Mapping[str, Any], prefix: str) -> list[str]:
-    """What follows `prefix` in an artifacts.find row's tags (given joined with ", ": a tag
-    has no comma): the trash ids of `trash-<id>`, the lake ids of `lake-<id>`."""
+    """The ids that follow `prefix` in an artifacts.find row's tags (given joined with ", ":
+    a tag has no comma): the trash ids of `trash-<id>`, the lake ids of `lake-<id>`. A user's
+    tag of that shape with no id after the dash (`trash-later`) is not debox's."""
     tags = str(row.get("tags") or "").split(", ")
-    return [tag.removeprefix(prefix) for tag in tags if tag.startswith(prefix)]
+    ids = (tag.removeprefix(prefix) for tag in tags if tag.startswith(prefix))
+    return [i for i in ids if is_id(i)]
 
 
 def _lakes_of(row: Mapping[str, Any], lakes: Sequence[_Lake]) -> frozenset[str]:
