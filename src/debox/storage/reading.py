@@ -818,7 +818,9 @@ def copy_in(
             if move:
                 _check_copy(tmp, copier.digests[src], src, stamps[src], source)
 
-        write_atomic(root, dest, if_exists, write)
+        if write_atomic(root, dest, if_exists, write) == "skipped":  # it appeared meanwhile
+            report.update(files=0, bytes=0, skipped=[report["path"]])
+            return report, None  # nothing was copied: the original stays, whatever the mode
     else:
 
         def check(staged: Path) -> None:

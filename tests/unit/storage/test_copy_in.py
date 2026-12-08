@@ -971,6 +971,39 @@ def test_dry_run_shows_size(make_d, tmp_path, monkeypatch):
     )
 
 
+def test_skip_when_the_file_appears_while_asked(make_d, tmp_path, monkeypatch):
+    """`skip` keeps a file that appears in the scope while the prompt waits: nothing is
+    copied, the report says so, and a move leaves its original as it was."""
+    from debox.storage import projects
+
+    d = make_d(storage=StorageConfig(copy_warn_bytes=4))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+
+    def appears(name):
+        def ask(question: str) -> str:
+            (files() / "proj" / name).write_bytes(b"someone else's")
+            return "y"
+
+        monkeypatch.setattr(projects, "interactive", lambda: True)
+        monkeypatch.setattr(projects, "ask", ask)
+
+    src = _drop(tmp_path)
+    appears("a.csv")
+    args = {"scope": "proj", "source": str(src), "if_exists": "skip"}
+    rep = ok(d.dispatch("storage.copy_in", **args))
+    assert (rep["files"], rep["bytes"], rep["skipped"]) == (0, 0, ["a.csv"])
+    assert (files() / "proj/a.csv").read_bytes() == b"someone else's" and _no_temp_files()
+    _across_disks(monkeypatch)
+    moved = _drop(tmp_path, "m.csv")
+    mode = moved.stat().st_mode
+    appears("m.csv")
+    rep = ok(d.dispatch("storage.copy_in", **{**args, "source": str(moved), "mode": "move"}))
+    assert (rep["files"], rep["bytes"], rep["skipped"]) == (0, 0, ["m.csv"])
+    assert "sha256" not in rep and "original_kept" not in rep
+    assert moved.read_bytes() == b"a,b\n1,2\n" and moved.stat().st_mode == mode  # untouched
+    assert (files() / "proj/m.csv").read_bytes() == b"someone else's" and _no_temp_files()
+
+
 def test_dry_run_never_prompts(make_d, tmp_path, monkeypatch):
     d = make_d(storage=StorageConfig(copy_warn_bytes=4))
     _terminal(monkeypatch, None)
