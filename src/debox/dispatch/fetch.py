@@ -491,6 +491,9 @@ class FetchAll(_Verb):
             self._abort(reader)
             raise
         problem = reader.close()
+        # the write's report can hold rows of its table (a contract's verdict samples), so
+        # the call is as strict as the write's outcome too
+        seen = written.classification
         return Outcome(
             report={**self.source_report(), "written": dict(written.report)},
             warnings=(
@@ -499,7 +502,7 @@ class FetchAll(_Verb):
                 *self.source_warnings(),
             ),
             metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
-            classification=level,
+            classification=None if level is None and seen is None else strictest(level, seen),
         )
 
 

@@ -316,6 +316,24 @@ def test_fetch_all_to_writes_the_rows_to_the_lake_table(s):
     assert done["written"]["rows"] == 4 and done["written"]["version"] == 2
 
 
+def test_fetch_all_to_is_as_strict_as_the_verdict_samples_its_write_reports(s):
+    """A write's contract verdicts hold rows of the table it writes: a fetch from a looser
+    source that reports them is as strict as the table's lake, not the source."""
+    made = s.dispatch(
+        "storage.create", scope="work/vault", kind="lake", classification="confidential"
+    )
+    assert made.ok, made.errors
+    assert s.dispatch("echo.fetch_all", n=2, to="vault.orders").ok
+    warn = [{"type": "accepted_values", "column": "id", "values": [0], "level": "warn"}]
+    assert s.dispatch("dataset.contract", table="vault.orders", rules=warn).ok
+    res = s.dispatch("echo.fetch_all", n=2, to="vault.orders")
+    assert res.status is Status.SUCCESS, res.errors
+    (verdict,) = res.report["written"]["verdicts"]
+    assert [row["id"] for row in verdict["sample"]] == [1, 1]  # the table's row, the new one
+    assert [w.code for w in res.warnings] == ["CONTRACT_WARNING"]
+    assert res.classification == "confidential"
+
+
 def test_fetch_all_to_fails_with_the_source_and_writes_nothing(s):
     assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
     res = s.dispatch("echo.fetch_all", n=6, batch=2, fault="fail", fault_at=1, to="sales.t")
