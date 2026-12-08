@@ -1444,7 +1444,8 @@ PRs: 7a covers Tasks 22–24, 7b Tasks 25–27, 7c Tasks 28–29, and 7d Tasks 3
 ### Task 22: `storage.copy_in`: move when asked, and the size prompt
 
 **Files:** Modify `src/debox/storage/{reading,handlers,configs,scopes}.py`,
-`src/debox/runtimes/common.py`, `src/debox/cli/main.py`; Create `src/debox/core/sizes.py`;
+`src/debox/runtimes/common.py`, `src/debox/cli/main.py`; Create `src/debox/core/sizes.py`,
+`src/debox/storage/copying.py` (copy_in, moved out of `reading.py`);
 Test: `tests/unit/storage/test_copy_in.py`, `tests/unit/core/test_sizes.py`,
 `tests/unit/cli/test_cli.py`. Built as the design's "Settled when it was built (Task 22)"
 (pre-flight phase 7a: C1-C4, C10, G1-G5, G29, G31, G32, G34, A1).
@@ -1461,11 +1462,11 @@ Test: `tests/unit/storage/test_copy_in.py`, `tests/unit/core/test_sizes.py`,
   `would_prompt` and `mode`.
 - **Move** (outside sources only, `MOVE_NEEDS_OUTSIDE_SOURCE`; never into a temp scope,
   `MOVE_INTO_TEMP`):
-  - on the same disk it is an `os.replace` (the `reading._rename` seam), group and other write
+  - on the same disk it is an `os.replace` (the `copying._rename` seam), group and other write
     bits cleared on POSIX; a busy file is `RESOURCE_BUSY`, a refused one `MOVE_NOT_PERMITTED`;
   - across disks (`errno.EXDEV`), and for a hard-linked file, it copies, checks the SHA-256
     and the original's size and time (`MOVE_VERIFY_FAILED`, `SOURCE_CHANGED`), then deletes
-    the original (the `reading._delete_original` seam);
+    the original (the `copying._delete_original` seam);
   - an original that can't be deleted makes the call PARTIAL with `ORIGINAL_KEPT`, through
     storage's `PARTIAL` report marker.
 - **Links:** never created; a link, a junction or a folder holding one is never moved

@@ -23,7 +23,7 @@ from debox.core.paths import LAKE_TOML
 from debox.core.tenant import path_in_other_tenant
 from debox.dispatch import SESSION_CALLER, Handler, Outcome, Request
 from debox.dispatch.files import IfExists
-from debox.storage import envgc, envs, projects, reading, scopes, temp, trash
+from debox.storage import copying, envgc, envs, projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 from debox.storage.fsutil import tree_size
@@ -971,7 +971,7 @@ class CopyIn(_Storage):
     params_cls = CopyInParams
 
     def run(self, cat, files, p, r):
-        done = reading.copy_in(
+        done = copying.copy_in(
             cat,
             self.context.tenant,
             files,

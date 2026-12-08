@@ -170,14 +170,14 @@ def test_single_source_must_be_a_regular_file(d, tmp_path):
 
 
 def test_size_cap_while_copying(make_d, tmp_path, monkeypatch):
-    from debox.storage import reading
+    from debox.storage import copying
 
     d = make_d(storage=StorageConfig(max_copy_bytes=10))
     src = tmp_path / "grow"
     src.mkdir()
     (src / "a").write_bytes(b"x" * 6)
     (src / "b").write_bytes(b"x" * 6)
-    monkeypatch.setattr(reading, "_total", lambda pairs: 0)  # files grew after the check
+    monkeypatch.setattr(copying, "_total", lambda pairs: 0)  # files grew after the check
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_TOO_LARGE")
     assert not (files() / "proj/grow").exists()
@@ -324,13 +324,13 @@ def test_failed_put_back_keeps_the_backup(d, tmp_path, monkeypatch):
 
 
 def test_staging_lives_in_temp_not_the_scope(d, tmp_path, monkeypatch):
-    from debox.storage import reading
+    from debox.storage import copying
 
     src = tmp_path / "f"
     src.mkdir()
     (src / "a").write_bytes(b"1")
     seen = []
-    real = reading._merge_or_rename
+    real = copying._merge_or_rename
 
     def spy(*a, **k):
         dots = (p for p in (files() / "proj").rglob("*") if p.name.startswith("."))
@@ -338,7 +338,7 @@ def test_staging_lives_in_temp_not_the_scope(d, tmp_path, monkeypatch):
         seen.append(a[1])  # the staging folder
         return real(*a, **k)
 
-    monkeypatch.setattr(reading, "_merge_or_rename", spy)
+    monkeypatch.setattr(copying, "_merge_or_rename", spy)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     scaffold = set((files() / "proj").rglob("*"))  # .git, .gitignore: written by create
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
@@ -363,7 +363,7 @@ def _at_third_source(monkeypatch, src: Path, act) -> None:
     """Run `act` just before copy_in opens its third source file (two are staged)."""
     import builtins
 
-    from debox.storage import reading
+    from debox.storage import copying
 
     n = [0]
 
@@ -374,7 +374,7 @@ def _at_third_source(monkeypatch, src: Path, act) -> None:
                 act()
         return builtins.open(p, *a, **k)
 
-    monkeypatch.setattr(reading, "open", op, raising=False)
+    monkeypatch.setattr(copying, "open", op, raising=False)
 
 
 def _gc_copy_work() -> dict:
@@ -496,7 +496,7 @@ def _drop(tmp_path, name: str = "a.csv", data: bytes = b"a,b\n1,2\n") -> Path:
 
 def _across_disks(monkeypatch) -> list:
     """Make the move's rename fail as it does across disks (EXDEV); returns its calls."""
-    from debox.storage import reading
+    from debox.storage import copying
 
     calls = []
 
@@ -504,7 +504,7 @@ def _across_disks(monkeypatch) -> list:
         calls.append((a, b))
         raise OSError(errno.EXDEV, "Invalid cross-device link")
 
-    monkeypatch.setattr(reading, "_rename", refuse)
+    monkeypatch.setattr(copying, "_rename", refuse)
     return calls
 
 
@@ -540,12 +540,12 @@ def test_move_same_disk_is_rename(d, tmp_path):
 def test_move_across_disks_verifies_then_deletes(d, tmp_path, monkeypatch):
     import hashlib
 
-    from debox.storage import reading
+    from debox.storage import copying
 
     calls = _across_disks(monkeypatch)
     hashed = []
-    real = reading.sha256_of
-    monkeypatch.setattr(reading, "sha256_of", lambda p: hashed.append(Path(p)) or real(p))
+    real = copying.sha256_of
+    monkeypatch.setattr(copying, "sha256_of", lambda p: hashed.append(Path(p)) or real(p))
     src = _drop(tmp_path)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"))
@@ -597,7 +597,7 @@ def test_move_original_delete_fails_partial(d, tmp_path, monkeypatch):
     import os
 
     from debox.contracts import Status
-    from debox.storage import reading
+    from debox.storage import copying
 
     monkeypatch.setenv("HOME", str(tmp_path))  # the hint shortens the home folder to ~
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -608,7 +608,7 @@ def test_move_original_delete_fails_partial(d, tmp_path, monkeypatch):
         refused.append(Path(path).name)
         raise PermissionError(errno.EACCES, "in use")
 
-    monkeypatch.setattr(reading, "_delete_original", in_use)
+    monkeypatch.setattr(copying, "_delete_original", in_use)
     src = _drop(tmp_path)
     mode = src.stat().st_mode
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
@@ -628,7 +628,7 @@ def test_move_original_delete_fails_partial(d, tmp_path, monkeypatch):
     (folder / "y").write_bytes(b"2")
     real = os.unlink
     monkeypatch.setattr(
-        reading, "_delete_original", lambda p: in_use(p) if Path(p).name == "y" else real(p)
+        copying, "_delete_original", lambda p: in_use(p) if Path(p).name == "y" else real(p)
     )
     res = d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move")
     assert res.status is Status.PARTIAL and res.errors[0].code == "ORIGINAL_KEPT"
@@ -649,18 +649,18 @@ def _write_to(path: Path, data: bytes) -> None:
 def test_move_keeps_a_file_changed_after_its_check(d, tmp_path, monkeypatch):
     """A file written to after its copy was checked, before its delete, is kept (PARTIAL)."""
     from debox.contracts import Status
-    from debox.storage import reading
+    from debox.storage import copying
 
     _across_disks(monkeypatch)
     src = _drop(tmp_path)
-    real_write = reading.write_atomic
+    real_write = copying.write_atomic
 
     def then_written(root, dest, if_exists, write):
         action = real_write(root, dest, if_exists, write)
         _write_to(src, b"3,4\n")
         return action
 
-    monkeypatch.setattr(reading, "write_atomic", then_written)
+    monkeypatch.setattr(copying, "write_atomic", then_written)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     res = d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move")
     assert res.status is Status.PARTIAL and res.errors[0].code == "ORIGINAL_KEPT"
@@ -671,13 +671,13 @@ def test_move_keeps_a_file_changed_after_its_check(d, tmp_path, monkeypatch):
     folder.mkdir()
     (folder / "x").write_bytes(b"1")
     (folder / "y").write_bytes(b"2")
-    real_folder = reading._copy_folder
+    real_folder = copying._copy_folder
 
     def then_y_written(*args):
         real_folder(*args)
         _write_to(folder / "y", b"more")
 
-    monkeypatch.setattr(reading, "_copy_folder", then_y_written)
+    monkeypatch.setattr(copying, "_copy_folder", then_y_written)
     res = d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move")
     assert res.status is Status.PARTIAL and res.errors[0].code == "ORIGINAL_KEPT"
     assert "y changed after it was copied" in res.errors[0].message
@@ -687,7 +687,7 @@ def test_move_keeps_a_file_changed_after_its_check(d, tmp_path, monkeypatch):
 
 def test_original_kept_without_a_home_folder(d, tmp_path, monkeypatch):
     from debox.contracts import Status
-    from debox.storage import reading
+    from debox.storage import copying
 
     def no_home():
         raise RuntimeError("Could not determine home directory.")
@@ -696,7 +696,7 @@ def test_original_kept_without_a_home_folder(d, tmp_path, monkeypatch):
         raise PermissionError(errno.EACCES, "in use")
 
     _across_disks(monkeypatch)
-    monkeypatch.setattr(reading, "_delete_original", in_use)
+    monkeypatch.setattr(copying, "_delete_original", in_use)
     monkeypatch.setattr(Path, "home", staticmethod(no_home))
     src = _drop(tmp_path)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
@@ -777,14 +777,14 @@ def test_move_refuses_junctions(d, tmp_path):
 def test_move_hard_linked_file_copies(d, tmp_path, monkeypatch):
     import os
 
-    from debox.storage import reading
+    from debox.storage import copying
 
     src = _drop(tmp_path)
     other = tmp_path / "other.csv"
     os.link(src, other)  # a second name for the same bytes (works on NTFS too)
     renamed = []
-    real = reading._rename
-    monkeypatch.setattr(reading, "_rename", lambda a, b: renamed.append(a) or real(a, b))
+    real = copying._rename
+    monkeypatch.setattr(copying, "_rename", lambda a, b: renamed.append(a) or real(a, b))
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"))
     dest = files() / "proj/a.csv"
@@ -833,16 +833,16 @@ def test_move_into_temp_refused(d, tmp_path):
 
 
 def test_move_hash_mismatch_keeps_original(d, tmp_path, monkeypatch):
-    from debox.storage import reading
+    from debox.storage import copying
 
     _across_disks(monkeypatch)
-    real = reading.sha256_of
+    real = copying.sha256_of
 
     def corrupt(path):  # the staged copy goes bad before it is checked
         Path(path).write_bytes(b"garbage")
         return real(path)
 
-    monkeypatch.setattr(reading, "sha256_of", corrupt)
+    monkeypatch.setattr(copying, "sha256_of", corrupt)
     src = _drop(tmp_path)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     e = err(
@@ -866,11 +866,11 @@ def test_move_hash_mismatch_keeps_original(d, tmp_path, monkeypatch):
 def test_move_source_changed_keeps_original(d, tmp_path, monkeypatch):
     import os
 
-    from debox.storage import reading
+    from debox.storage import copying
 
     _across_disks(monkeypatch)
     src = _drop(tmp_path)
-    real = reading.sha256_of
+    real = copying.sha256_of
 
     def written_meanwhile(path):  # something writes to the original during the copy
         with open(src, "ab") as fh:
@@ -879,7 +879,7 @@ def test_move_source_changed_keeps_original(d, tmp_path, monkeypatch):
         os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
         return real(path)
 
-    monkeypatch.setattr(reading, "sha256_of", written_meanwhile)
+    monkeypatch.setattr(copying, "sha256_of", written_meanwhile)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     e = err(
         d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move"),
@@ -893,7 +893,7 @@ def test_move_source_changed_keeps_original(d, tmp_path, monkeypatch):
 def test_move_folder_changed_meanwhile_keeps_original(d, tmp_path, monkeypatch):
     """A file or a folder that arrives in the folder while it is copied stops the move: the
     copy is removed and the original stays whole."""
-    from debox.storage import reading
+    from debox.storage import copying
 
     _across_disks(monkeypatch)
     folder = tmp_path / "drop" / "f"
@@ -901,7 +901,7 @@ def test_move_folder_changed_meanwhile_keeps_original(d, tmp_path, monkeypatch):
     (folder / "x").write_bytes(b"1")
     (folder / "y").write_bytes(b"2")
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
-    real = reading.sha256_of
+    real = copying.sha256_of
     for arrives, kind in ((folder / "z", "file"), (folder / "new", "folder")):
 
         def meanwhile(path, arrives=arrives, kind=kind):  # while the copy is checked
@@ -909,7 +909,7 @@ def test_move_folder_changed_meanwhile_keeps_original(d, tmp_path, monkeypatch):
                 arrives.mkdir() if kind == "folder" else arrives.write_bytes(b"new")
             return real(path)
 
-        monkeypatch.setattr(reading, "sha256_of", meanwhile)
+        monkeypatch.setattr(copying, "sha256_of", meanwhile)
         e = err(
             d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"),
             "SOURCE_CHANGED",
@@ -925,14 +925,14 @@ def test_move_folder_changed_meanwhile_keeps_original(d, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("winerror", [32, 33])  # a sharing, or a lock, violation
 def test_move_busy_source_is_resource_busy(d, tmp_path, monkeypatch, winerror):
-    from debox.storage import reading
+    from debox.storage import copying
 
     def busy(a, b):
         exc = PermissionError(errno.EACCES, "The process cannot access the file")
         exc.winerror = winerror  # what Windows says of a file another program holds open
         raise exc
 
-    monkeypatch.setattr(reading, "_rename", busy)
+    monkeypatch.setattr(copying, "_rename", busy)
     src = _drop(tmp_path)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     e = err(
@@ -945,7 +945,7 @@ def test_move_busy_source_is_resource_busy(d, tmp_path, monkeypatch, winerror):
 
 @pytest.mark.parametrize("winerror", [None, 5])  # POSIX, and Windows' access denied
 def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch, winerror):
-    from debox.storage import reading
+    from debox.storage import copying
 
     def refused(a, b):  # the drop folder is read-only, or another user's
         exc = PermissionError(errno.EACCES, "Permission denied")
@@ -953,7 +953,7 @@ def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch, winerr
             exc.winerror = winerror
         raise exc
 
-    monkeypatch.setattr(reading, "_rename", refused)
+    monkeypatch.setattr(copying, "_rename", refused)
     src = _drop(tmp_path)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     e = err(
@@ -968,9 +968,9 @@ def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch, winerr
 def test_move_unreadable_folder_not_permitted(d, tmp_path, monkeypatch):
     """A folder that can't be read, listed first or again before the original goes, stops
     the move with nothing moved and names the folder."""
-    from debox.storage import reading
+    from debox.storage import copying
 
-    real, calls = reading._alone, []
+    real, calls = copying._alone, []
 
     def unreadable(after: int):
         def alone(p):  # lstat of a file in a folder the user can't search
@@ -988,13 +988,13 @@ def test_move_unreadable_folder_not_permitted(d, tmp_path, monkeypatch):
     (folder / "sub/secret").write_bytes(b"2")
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     args = {"scope": "proj", "source": str(folder), "mode": "move"}
-    monkeypatch.setattr(reading, "_alone", unreadable(0))
+    monkeypatch.setattr(copying, "_alone", unreadable(0))
     e = err(d.dispatch("storage.copy_in", **args), "MOVE_NOT_PERMITTED")
     assert e.category.value == "PERMISSION" and "sub" in e.message and "sub" in e.hint
     assert "Nothing was moved" in e.hint
     _across_disks(monkeypatch)  # copied, so the folder is listed again before it goes
     calls.clear()
-    monkeypatch.setattr(reading, "_alone", unreadable(1))
+    monkeypatch.setattr(copying, "_alone", unreadable(1))
     err(d.dispatch("storage.copy_in", **args), "MOVE_NOT_PERMITTED")
     assert len(calls) == 2 and _tree(folder) == {"x": b"1", "sub/secret": b"2"}
     assert not (files() / "proj/f").exists()
@@ -1025,12 +1025,12 @@ def test_move_unreadable_folder_for_real(d, tmp_path):
 
 def test_move_mode_not_changed_is_a_warning(d, tmp_path, monkeypatch):
     """Once renamed, the original name is gone: a mode that can't be cleared only warns."""
-    from debox.storage import reading
+    from debox.storage import copying
 
     def refused(path):
         raise PermissionError(errno.EPERM, "Operation not permitted")
 
-    monkeypatch.setattr(reading, "_no_group_write", refused)
+    monkeypatch.setattr(copying, "_no_group_write", refused)
     src = _drop(tmp_path)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     res = d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move")
@@ -1172,7 +1172,7 @@ def test_dry_run_shows_size(make_d, tmp_path, monkeypatch):
     args = {"source": str(src), "dry_run": True, "mode": "move"}
     rep = ok(d.dispatch("storage.copy_in", scope="proj", **args))
     assert (rep["mode"], rep["bytes"], rep["would_prompt"]) == ("move", 3 * 2**20 // 2, False)
-    monkeypatch.setattr("debox.storage.reading._same_disk", lambda src, dest: False)
+    monkeypatch.setattr("debox.storage.copying._same_disk", lambda src, dest: False)
     assert ok(d.dispatch("storage.copy_in", scope="proj", **args))["would_prompt"] is True
     assert sorted((files() / "proj").rglob("*")) == scaffold and src.exists()  # nothing done
     # it checks what the real run checks
@@ -1232,7 +1232,7 @@ def test_skip_when_the_file_appears_while_asked(make_d, tmp_path, monkeypatch):
 def test_merge_refusal_comes_before_the_prompt(make_d, tmp_path, monkeypatch):
     """A merge that would be refused (a folder where the source has a file, or a file where
     it has a folder) is refused before anyone is asked and before anything is staged."""
-    from debox.storage import reading
+    from debox.storage import copying
 
     d = make_d(storage=StorageConfig(copy_warn_bytes=1))
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
@@ -1241,7 +1241,7 @@ def test_merge_refusal_comes_before_the_prompt(make_d, tmp_path, monkeypatch):
     (folder / "x").write_bytes(b"1")
     (folder / "sub/y").write_bytes(b"2")
     staged = []
-    monkeypatch.setattr(reading, "_copy_folder", lambda *a, **k: staged.append(a))
+    monkeypatch.setattr(copying, "_copy_folder", lambda *a, **k: staged.append(a))
     _terminal(monkeypatch, None)  # being asked fails the test
     args = {"scope": "proj", "source": str(folder), "if_exists": "overwrite"}
     there = files() / "proj/f"
