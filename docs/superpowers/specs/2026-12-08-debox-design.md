@@ -2667,7 +2667,8 @@ docs.
   - The value is a `pyarrow.Table` (or `RecordBatch`) from the top level, and may be a
     `pyarrow.RecordBatchReader` only from an operation running in the same runtime: a
     top-level value travels to the runtime as an Arrow file. Anything else is
-    `VALUE_NOT_ARROW`.
+    `VALUE_NOT_ARROW`; from the top level its hint says to pass a table, and to read a
+    `RecordBatchReader` into one with `value=reader.read_all()`.
   - A new table is one with no active `lake_table` artifact of exactly its name, in plan and
     runtime alike: `artifacts.find(type="lake_table", name=table, exact=True)`, because a
     plain `find` matches a part of a name and keeps the newest 100. Its artifact is a

@@ -735,6 +735,32 @@ def test_values_travel_as_arrow_files_inline():
         assert temp_scopes(s) == []
 
 
+def test_a_top_level_value_that_is_not_a_table_says_how_to_pass_one():
+    """Main sends a call's value to the runtime, so a value it cannot send is the caller's
+    to fix: a RecordBatchReader from a notebook is told to read its rows into a table, not
+    that a runtime cannot send it back."""
+    import pyarrow as pa
+
+    table = pa.table({"a": [1, 2]})
+    reader = pa.RecordBatchReader.from_batches(table.schema, table.to_batches())
+    with inline_session(modules=(BOX,)) as s:
+        for value, kind in ((reader, "RecordBatchReader"), (b"bytes", "bytes")):
+            res = s.dispatch("box.bounce", value=value)
+            assert res.status is Status.FAILED
+            (e,) = res.errors
+            assert (e.code, e.category) == ("VALUE_NOT_ARROW", ErrorCategory.INVALID_INPUT)
+            assert e.message == (
+                f"the call's value is a {kind}; main sends it to the runtime as a table"
+            )
+            assert e.hint == (
+                "Pass the rows as value=: a pyarrow.Table (or RecordBatch). Read a "
+                "pyarrow.RecordBatchReader into one first: value=reader.read_all()."
+            )
+        out = s.dispatch("box.bounce", raw=True)  # the other way keeps its own words
+        assert "runtime operation returns its data" in out.errors[0].hint
+        assert temp_scopes(s) == []
+
+
 def test_inline_session_registers_a_module_it_already_has_once():
     """A module debox.modules lists (a first-party plugin's MODULE, a managing module) is
     the same module when a test passes it too: registered once, and the call works."""

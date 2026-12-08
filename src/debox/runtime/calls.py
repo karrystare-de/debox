@@ -37,7 +37,7 @@ from debox.runtime.dispatcher import in_call
 from debox.runtime.executor import RuntimeCall
 from debox.runtime.handler import Handler, HandlerContext, Outcome, Request
 from debox.runtime.planner import Plan, Planner, ticket_params
-from debox.runtime.values import read_value, value_path, write_value
+from debox.runtime.values import read_value, value_path, write_value_in
 from debox.runtime.wire import fields_to_json
 
 log = logging.getLogger("debox.calls")
@@ -236,7 +236,7 @@ def ticket_for(context: HandlerContext, call: RuntimeCall, plan: Plan, temp: Tem
     scope first (the runtime reads it from there). NOT_JSON when it holds a value that
     cannot travel."""
     request = call.request
-    value_in = None if request.value is None else write_value(request.value, temp.path)
+    value_in = None if request.value is None else write_value_in(request.value, temp.path)
     ticket = plan.ticket(
         operation=request.operation,
         params=ticket_params(request.params, request.caller),
