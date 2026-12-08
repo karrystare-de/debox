@@ -471,7 +471,7 @@ def _outcome(
     by = {a: [s for s in steps if s.action == a] for a in ("add", "rename", "replace", "skip")}
     unresolved = [s.name for s in steps if s.action == "conflict"]
     written = [s for s in steps if s.action in ("add", "rename", "replace")]
-    needs = [s.name for s in written if s.entry.needs_secret]
+    needs = [s.name for s in written if s.entry.needs_secret and s.entry.secret is None]
     order = [e.name for e in doc.entries]
     refusals = sorted(refused.items(), key=lambda kv: order.index(kv[0]))
     report = {

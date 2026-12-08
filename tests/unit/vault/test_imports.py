@@ -240,6 +240,13 @@ def test_a_profile_the_vault_would_refuse_is_refused_on_its_own(tmp_path):
         no_leak(res, s)
 
 
+def test_an_entry_that_has_its_secret_needs_none(tmp_path):
+    path = export(tmp_path, entry("erp", needs_secret=True))  # a file that says both
+    with session() as s:
+        assert ok(import_(s, path))["needs_secret"] == []
+        assert ok(s.dispatch("vault.show", name="erp"))["has_secret"] is True
+
+
 def _conflicted(tmp_path: Path, s) -> Path:
     """`erp` and `erp-2` exist; the file has erp, erp-2 (both conflict) and new."""
     add_profile(s, "erp", "echo", secret="the-old-secret", settings={"host": "old"})
