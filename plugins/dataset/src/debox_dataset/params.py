@@ -255,6 +255,37 @@ class TablesParams(Params):
 
 
 @dataclass(frozen=True, kw_only=True)
+class DoctorParams(Params):
+    lake: str | None = field(
+        default=None,
+        metadata={
+            "help": "Only this lake, by its alias (default: every lake).",
+            "complete": "lake",
+        },
+    )
+    deep: bool = field(
+        default=False,
+        metadata={
+            "help": "Also open each table with deltalake, in a runtime (BAD_TABLE); without "
+            "it the doctor stays in main and starts nothing."
+        },
+    )
+    repair: bool = field(
+        default=False,
+        metadata={
+            "help": "Fix what it lists: remove notes and contracts whose table is gone, and "
+            "artifacts whose trash is gone; rename or archive artifacts an alias change left "
+            "behind. Never a folder or a contract."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class InspectParams(Params):
+    lake: str = field(metadata={"help": "The lake whose tables to open, by its alias."})
+
+
+@dataclass(frozen=True, kw_only=True)
 class DropParams(Params):
     table: str = field(
         metadata={

@@ -35,7 +35,7 @@ VALUE_LEVEL: Classification = "internal"
 _SHOWN = 5  # the failed rules a message names; the report's verdicts hold them all
 
 
-def _delta() -> Any:
+def delta_engine() -> Any:
     """The Delta engine, imported when a call runs (it imports deltalake)."""
     from debox_dataset.types.delta import tables
 
@@ -126,7 +126,7 @@ class Write(DatasetHandler):
         found = refs.locate(ask, ref, write=not p.dry_run)
         artifact = refs.artifact_id(ask, ref)
         contract = _contract_of(ask, ref)
-        delta = _delta()
+        delta = delta_engine()
         data = delta.arrow_value(request.value)
         override = _check_level(p, found)
         if contract.rules:
@@ -154,7 +154,7 @@ class Write(DatasetHandler):
         table's write lock (held until the commit; a dry run takes none), the schema check,
         the contract over the table as the write would leave it, then the write."""
         p: WriteParams = request.params
-        delta = _delta()
+        delta = delta_engine()
         temp = self.context.tenant.temp
         batch_rows = self.context.config.write_batch_rows
         # the verdicts' samples hold the table's rows, the new rows and the targets' rows
@@ -436,7 +436,7 @@ class Show(DatasetHandler):
 
     def on_handle(self, request: Request) -> Outcome:
         found, artifact, entry = _shown(asker(self.context), request.params)
-        facts = _delta().describe(found)
+        facts = delta_engine().describe(found)
         rules = list(entry["rules"])
         return Outcome(
             report={
@@ -475,7 +475,7 @@ class History(DatasetHandler):
     def on_handle(self, request: Request) -> Outcome:
         p: HistoryParams = request.params
         found = _history_of(asker(self.context), p)
-        versions = _delta().history(found, p.limit)
+        versions = delta_engine().history(found, p.limit)
         return Outcome(
             report={"table": found.ref.name, "versions": versions},
             metrics={"versions": len(versions)},
@@ -531,7 +531,7 @@ class Rows(FetchHandler):
             return
         found = find_table(asker(context), refs.parse_table(text))
         self._levels[(kind, text)] = found.level
-        version, batches = _delta().read_batches(found, context.config.fetch_size)
+        version, batches = delta_engine().read_batches(found, context.config.fetch_size)
         self._read = {"table": found.ref.name, "version": version}
         yield from batches
 

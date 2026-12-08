@@ -18,12 +18,14 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 | `dataset.check` | runtime | S0 | Check a lake table against quality rules: one verdict per rule, with sample rows. |
 | `dataset.contract` | main | S1 | Set a lake table's contract: quality rules every write to the table must keep. |
 | `dataset.contract_rules` | main | S0 | Read a lake table's contract rules, for a write or a check to plan (none if unset). |
+| `dataset.doctor` | main | S0 | Check the lakes: their folders, notes and contracts, and lake_table artifacts. |
 | `dataset.drop` | main | S1 | Drop a lake table: move its folder, every version, to the trash and archive its artifact. |
 | `dataset.entry` | main | S0 | Read a lake table's note and contract, for dataset show to plan. |
 | `dataset.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`; or write them all to a lake table. |
 | `dataset.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `dataset.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
 | `dataset.history` | runtime | S0 | List a lake table's versions, newest first: when, the operation, rows added, the run. |
+| `dataset.inspect_tables` | runtime | S0 | Open each table of a lake with deltalake, for dataset.doctor --deep. |
 | `dataset.profile` | runtime | S0 | Profile a lake table: type, range, distinct count, nulls and quartiles of each column. |
 | `dataset.read_rules` | main | S0 | Read and check a TOML rules file in a scope, for `dataset.check` to plan. |
 | `dataset.reconcile` | runtime | S0 | Reconcile two lake tables, or two versions of one, and report what differs. |

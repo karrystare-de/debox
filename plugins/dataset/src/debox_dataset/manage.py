@@ -356,10 +356,13 @@ def _too_large(shown: str) -> DeboxError:
     )
 
 
+TRASH_TAG = "trash-"  # with the trash id: what trash_tag gives
+
+
 def trash_tag(tid: str) -> str:
     """The tag that ties a dropped table's archived artifact to its trash item: one word,
     well within the 50 characters a tag may have."""
-    return f"trash-{tid}"
+    return f"{TRASH_TAG}{tid}"
 
 
 def _missing(ref: refs.TableRef, how: str, code: str, fix: str) -> Issue:

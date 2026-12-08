@@ -53,6 +53,16 @@ class Entry:
 
 
 @dataclass(frozen=True)
+class Stored:
+    """A row as it is stored: the table's key, its note and rules, and the trash id that
+    hides a dropped table's (None while the table is live). What dataset.doctor reads."""
+
+    key: Key
+    entry: Entry
+    trash_id: str | None
+
+
+@dataclass(frozen=True)
 class Change:
     """What a change found: the table's entry before it, and the trash id of a dropped
     table's entry it replaced (a restore of that table then brings back neither)."""
@@ -72,10 +82,26 @@ class DatasetCatalog(Catalog):
             "WHERE lake_id = ? AND folder = ? AND trash_id IS NULL",
             key,
         )
-        if row is None:
-            return None
-        rules = None if row["rules_json"] is None else json.loads(row["rules_json"])
-        return Entry(row["note"], rules, row["updated_at"])
+        return None if row is None else _entry(row)
+
+    def entries(self) -> list[Stored]:
+        """Every row, live and dropped, by lake and folder. One SELECT: a consistent read
+        that takes no write lock (a transaction here would)."""
+        rows = self.rows("SELECT * FROM entries ORDER BY lake_id, folder")
+        return [Stored(Key(r["lake_id"], r["folder"]), _entry(r), r["trash_id"]) for r in rows]
+
+    def remove(self, key: Key, trash_id: str | None) -> bool:
+        """Remove the table's row if it is still as it was read: live (`trash_id` None) or
+        hidden by that trash id. Whether it was there to remove."""
+        found = "SELECT 1 FROM entries WHERE lake_id = ? AND folder = ? AND trash_id IS ?"
+        with self.transaction():
+            if self.one(found, (*key, trash_id)) is None:
+                return False
+            self.execute(
+                "DELETE FROM entries WHERE lake_id = ? AND folder = ? AND trash_id IS ?",
+                (*key, trash_id),
+            )
+        return True
 
     def set_note(self, key: Key, note: str | None, now: str) -> Change:
         """Set (None: clear) the table's note; its contract stays."""
@@ -123,3 +149,8 @@ class DatasetCatalog(Catalog):
     def unmark(self, trash_id: str) -> None:
         """Bring back the entry the drop with this trash id hid."""
         self.execute("UPDATE entries SET trash_id = NULL WHERE trash_id = ?", (trash_id,))
+
+
+def _entry(row: dict[str, Any]) -> Entry:
+    rules = None if row["rules_json"] is None else json.loads(row["rules_json"])
+    return Entry(row["note"], rules, row["updated_at"])

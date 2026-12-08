@@ -1,0 +1,529 @@
+"""The lakes' health: `dataset.doctor`, in main, and `dataset.inspect_tables`, which opens a
+lake's tables in a runtime when the doctor is asked to (`deep=True`).
+
+The doctor makes every check that needs no driver in main, so `debox doctor`, which runs it
+with no params, stays offline and starts nothing:
+- a lake's folder: an entry that is not a Delta table (STRAY_ENTRY), a Delta table whose name
+  is no table name (BAD_TABLE_NAME). `lake.toml` (storage's, which checks it), what file
+  browsers leave, and a table's write lock are known. Folders are never repaired.
+- the dataset catalog: a note or contract whose table is gone (CONTRACT_ORPHAN), a dropped
+  table's note or contract whose trash item is gone (ENTRY_TRASH_GONE), a contract whose
+  relationship rule names a table that is not there (CONTRACT_TARGET_GONE, never repaired:
+  the user updates the contract).
+- lake_table artifacts: an archived one whose trash item is gone (ARTIFACT_TRASH_GONE), an
+  active one named after an alias no lake has (ALIAS_ORPHAN, or ALIAS_ORPHAN_AMBIGUOUS when
+  two lakes could be its own: never repaired).
+`deep=True` opens each table with deltalake in a runtime (BAD_TABLE); a runtime that cannot
+start is INSPECT_SKIPPED, a warning. Every finding is a warning; the plain run lists what
+`repair=True` would do, and the repair says what it did.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from debox.contracts import Issue
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.paths import LAKE_TOML, OS_LITTER
+from debox.dispatch import Outcome, Request
+from debox_dataset import manage, refs
+from debox_dataset.catalog import DatasetCatalog, Stored
+from debox_dataset.handlers import DatasetHandler, asker, delta_engine, relationship_targets
+from debox_dataset.manage import InMain
+from debox_dataset.params import DoctorParams, InspectParams
+
+if TYPE_CHECKING:
+    from debox.dispatch import Planner
+
+REPAIR = "debox dataset doctor --repair"
+_KNOWN = frozenset({LAKE_TOML, *OS_LITTER})
+_LOCK_LEFT = frozenset({refs.WRITE_LOCK, *OS_LITTER})
+
+
+@dataclass(frozen=True)
+class _Lake:
+    alias: str
+    scope: str
+    lake_id: str
+    root: Path
+
+    def holds(self, folder: str) -> bool:
+        """Whether the lake holds a table (a folder with a Delta log) named `folder`."""
+        return (self.root / folder / refs.DELTA_LOG).is_dir()
+
+
+@dataclass(frozen=True)
+class _Finding:
+    """A warning, the lakes it is of (their scope ids; None: the run's, whatever lake was
+    named), and what `repair=True` does about it: `fix` changes it and says what it did."""
+
+    issue: Issue
+    lakes: frozenset[str] | None
+    what: str = ""
+    fix: Callable[[], str] | None = None
+
+
+class Doctor(InMain):
+    """Check the lakes: their folders, notes and contracts, and lake_table artifacts.
+
+    It finds what in a lake's folder is not a table, notes and contracts whose table is gone,
+    and lake_table artifacts a drop or an alias change left behind. It runs in main and opens
+    no table; `deep=True` also opens each table with deltalake, in a runtime. The plain run
+    lists what `repair=True` would do: remove orphaned notes and contracts and artifacts whose
+    trash is gone, rename or archive artifacts an alias change left behind. It never changes
+    a folder or a contract: their findings say what to do."""
+
+    name = "dataset.doctor"
+    params_cls = DoctorParams
+    safety_tier = "S0"
+    # no history_keys: the report names lakes and tables; history keeps the params and the
+    # counts (metrics)
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: DoctorParams = request.params
+        tenant = self.context.tenant
+        if p.repair and tenant.archived:
+            raise DeboxError(
+                ErrorCategory.PERMISSION,
+                "TENANT_ARCHIVED",
+                f"tenant {tenant.name!r} is archived; repair would change it",
+                f"debox tenant unarchive {tenant.name}",
+            )
+        ask = asker(self.context)
+        rows = ask("storage.list", kind="lake")["scopes"]
+        named = None if p.lake is None else str(refs.find_lake(rows, p.lake)["id"])
+        lakes = [_lake(ask, row) for row in sorted(rows, key=lambda row: str(row["alias"]))]
+        checked = [lake for lake in lakes if named in (None, lake.lake_id)]
+        tables: dict[str, list[str]] = {}
+        found: list[_Finding] = []
+        for lake in checked:
+            tables[lake.lake_id], in_folder = _folder(lake)
+            found += in_folder
+        opened: dict[str, int] = {}
+        if p.deep:
+            opened, deep = self._inspect([lake for lake in checked if tables[lake.lake_id]])
+            found += deep
+        trash = {str(item["trash_id"]) for item in ask("storage.trash_list")["trash"]}
+        found += self._catalog(ask, lakes, trash)
+        found += self._artifacts(ask, lakes, trash)
+        found = [f for f in found if named is None or f.lakes is None or named in f.lakes]
+        return self._outcome(p, checked, tables, opened, found)
+
+    def _outcome(
+        self,
+        p: DoctorParams,
+        checked: Sequence[_Lake],
+        tables: Mapping[str, list[str]],
+        opened: Mapping[str, int],
+        found: Sequence[_Finding],
+    ) -> Outcome:
+        """The report: each lake checked, what the repair did; the findings as warnings
+        (after a repair, those it did not fix)."""
+        rows = [
+            {
+                "lake": lake.alias,
+                "scope": lake.scope,
+                "tables": len(tables[lake.lake_id]),
+                "opened": opened.get(lake.lake_id, 0),
+                "issues": sum(1 for f in found if f.lakes is not None and lake.lake_id in f.lakes),
+            }
+            for lake in checked
+        ]
+        total = sum(row["tables"] for row in rows)
+        not_opened = total - sum(row["opened"] for row in rows)
+        report: dict[str, Any] = {"lakes": rows, "repaired": [], "not_opened": not_opened}
+        if not p.deep and not_opened:
+            report["note"] = (
+                f"{not_opened} table(s) not opened: debox dataset doctor --deep opens each with "
+                "deltalake, in a runtime"
+            )
+        warnings = [f.issue for f in found]
+        metrics = {"lakes": len(rows), "tables": total, "issues": len(found)}
+        if p.repair:
+            warnings = []
+            for f in found:
+                done = _repaired(f)
+                if isinstance(done, Issue):
+                    warnings.append(done)
+                else:
+                    report["repaired"].append(done)
+            metrics["repaired"] = len(report["repaired"])
+        return Outcome(report=report, warnings=tuple(warnings), metrics=metrics)
+
+    # -- deep --------------------------------------------------------------------------
+
+    def _inspect(self, lakes: Sequence[_Lake]) -> tuple[dict[str, int], list[_Finding]]:
+        """Each lake's tables opened in a runtime (`dataset.inspect_tables`), and what it
+        found. The first call that fails (a runtime that cannot start) ends it: the lakes
+        left are INSPECT_SKIPPED with that call's code and hint, and none tries again."""
+        opened: dict[str, int] = {}
+        found: list[_Finding] = []
+        for n, lake in enumerate(lakes):
+            res = self.context.dispatch("dataset.inspect_tables", check=False, lake=lake.alias)
+            if not res.ok:
+                why = res.errors[0] if res.errors else None
+                found.append(_Finding(_skipped(lakes[n:], why), None))
+                break
+            opened[lake.lake_id] = int(res.report["opened"])
+            found += [_Finding(w, frozenset({lake.lake_id})) for w in res.warnings]
+        return opened, found
+
+    # -- the dataset catalog -----------------------------------------------------------
+
+    def _catalog(self, ask: refs.Ask, lakes: Sequence[_Lake], trash: set[str]) -> list[_Finding]:
+        """The catalog's rows against the lakes and the trash: a dropped table's row is
+        fine while its trash item is there, a live one while its table is."""
+        by_id = {lake.lake_id: lake for lake in lakes}
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            rows = cat.entries()
+        found: list[_Finding] = []
+        for row in rows:
+            lake = by_id.get(row.key.lake_id)
+            here = lake is not None and lake.holds(row.key.folder)
+            if row.trash_id is not None:
+                if row.trash_id not in trash:
+                    found.append(self._trash_gone(row, lake, here))
+            elif not here:
+                found.append(self._orphan(row, lake))
+            elif row.entry.rules and lake is not None:
+                found += _targets(ask, row, lake)
+        return found
+
+    def _orphan(self, row: Stored, lake: _Lake | None) -> _Finding:
+        """CONTRACT_ORPHAN: a live row whose table is gone (its folder, or its lake)."""
+        if lake is None:
+            what = f"{row.key.folder} (scope id {row.key.lake_id})"
+            message = (
+                f"table {row.key.folder} of a lake that is gone (scope id {row.key.lake_id}) "
+                "has a note or contract"
+            )
+            hint = (
+                "If its lake is in the trash and you will restore it (debox storage "
+                f"trash_list), restore it first; otherwise {REPAIR} removes them for good."
+            )
+        else:
+            what = f"{lake.alias}.{row.key.folder}"
+            message = f"{what} has a note or contract, but its folder is gone"
+            hint = f"{REPAIR} removes them."
+        return _Finding(
+            Issue("CONTRACT_ORPHAN", message, hint),
+            frozenset({row.key.lake_id}),
+            what,
+            lambda: self._remove(row),
+        )
+
+    def _trash_gone(self, row: Stored, lake: _Lake | None, here: bool) -> _Finding:
+        """ENTRY_TRASH_GONE: a dropped table's row whose trash item is gone. Its table back
+        in its place is a restore that did not finish: the row becomes its own again; else
+        the trash was emptied, and the row goes."""
+        tid = str(row.trash_id)
+        what = (
+            f"{row.key.folder} (scope id {row.key.lake_id})"
+            if lake is None
+            else f"{lake.alias}.{row.key.folder}"
+        )
+        if here:
+            hint = (
+                "Its folder is back (a restore that did not finish): "
+                f"{REPAIR} makes them the table's again."
+            )
+            fix = lambda: self._unmark(tid)  # noqa: E731
+        else:
+            hint = f"The trash was emptied, so the table cannot come back: {REPAIR} removes them."
+            fix = lambda: self._remove(row)  # noqa: E731
+        message = (
+            f"{what} keeps the note or contract of a dropped table whose trash item {tid} is gone"
+        )
+        return _Finding(
+            Issue("ENTRY_TRASH_GONE", message, hint), frozenset({row.key.lake_id}), what, fix
+        )
+
+    def _remove(self, row: Stored) -> str:
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            gone = cat.remove(row.key, row.trash_id)
+        return "removed" if gone else "already changed: left as it is"
+
+    def _unmark(self, tid: str) -> str:
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+            cat.unmark(tid)
+        return "unmarked"
+
+    # -- artifacts ---------------------------------------------------------------------
+
+    def _artifacts(self, ask: refs.Ask, lakes: Sequence[_Lake], trash: set[str]) -> list[_Finding]:
+        """The lake_table artifacts, each list read once (`manage.FIND_LIMIT`, newest change
+        first; DOCTOR_LIST_CUT when it is cut): archived ones whose trash is gone, active
+        ones named after an alias no lake has."""
+        limit = manage.FIND_LIMIT
+        found: list[_Finding] = []
+        listed: dict[str, list[Mapping[str, Any]]] = {}
+        for status in ("active", "archived"):
+            rows = ask("artifacts.find", type=refs.ARTIFACT_TYPE, status=status, limit=limit)
+            listed[status] = rows["artifacts"]
+            if len(listed[status]) >= limit:
+                found.append(_Finding(_cut(status, limit), None))
+        for row in listed["archived"]:
+            found += self._dropped(row, lakes, trash)
+        claimed: dict[str, str] = {}  # a new name, by the artifact that takes it
+        for row in listed["active"]:  # newest first: the newest left behind takes the name
+            found += self._alias_orphan(ask, row, lakes, claimed)
+        return found
+
+    def _dropped(
+        self, row: Mapping[str, Any], lakes: Sequence[_Lake], trash: set[str]
+    ) -> list[_Finding]:
+        """ARTIFACT_TRASH_GONE: an archived artifact a drop tagged, none of whose drops'
+        trash items is left (two tags: its restore could not untag the first)."""
+        tids = _tagged(row, manage.TRASH_TAG)
+        if not tids or any(tid in trash for tid in tids):
+            return []
+        aid, what = str(row["id"]), f"{row['id']} ({row['name']})"
+        message = (
+            f"artifact {what} of a dropped table is archived, but its trash item "
+            f"{', '.join(tids)} is gone"
+        )
+        hint = f"The table cannot come back: {REPAIR} removes the artifact."
+        return [
+            _Finding(
+                Issue("ARTIFACT_TRASH_GONE", message, hint),
+                _lakes_of(row, lakes),
+                what,
+                lambda: self._artifact_op("artifacts.remove", "removed", id=aid),
+            )
+        ]
+
+    def _alias_orphan(
+        self,
+        ask: refs.Ask,
+        row: Mapping[str, Any],
+        lakes: Sequence[_Lake],
+        claimed: dict[str, str],
+    ) -> list[_Finding]:
+        """ALIAS_ORPHAN: an active artifact named alias.table whose alias no lake has (after
+        `storage mark --alias`). Its lake is the one its `lake-<id>` tag names; an older
+        artifact has none, and its lake is the one that holds a table of its folder name:
+        when two do, ALIAS_ORPHAN_AMBIGUOUS, never repaired."""
+        name = str(row["name"])
+        alias, _, folder = name.partition(".")
+        if not folder or any(lake.alias == alias for lake in lakes):
+            return []
+        aid, what = str(row["id"]), f"{row['id']} ({name})"
+        tagged = set(_tagged(row, refs.LAKE_TAG))
+        if tagged:
+            homes = [lake for lake in lakes if lake.lake_id in tagged]
+        else:
+            homes = [lake for lake in lakes if lake.holds(folder)]
+        ids = frozenset(tagged) | {lake.lake_id for lake in homes}
+        head = f"artifact {aid} is named {name}, but no lake has the alias {alias}"
+        if len(homes) > 1:
+            shown = ", ".join(lake.alias for lake in homes)
+            hint = (
+                "The doctor cannot tell which lake it is of, so it leaves it. Archive it "
+                f"(debox artifacts set_status {aid} archived): its table's next write "
+                "registers it under its name."
+            )
+            message = f"{head}, and lakes {shown} each hold a table {folder}"
+            return [_Finding(Issue("ALIAS_ORPHAN_AMBIGUOUS", message, hint), ids)]
+        archive = lambda: self._artifact_op(  # noqa: E731
+            "artifacts.set_status", "archived", id=aid, status="archived"
+        )
+        if not homes:
+            message = f"{head} or holds its table"
+            hint = f"{REPAIR} archives it."
+            return [_Finding(Issue("ALIAS_ORPHAN", message, hint), ids, what, archive)]
+        new = f"{homes[0].alias}.{folder}"
+        message = f"{head}: its table is {new}"
+        if new in claimed:
+            hint = f"{new} goes to {claimed[new]}, left behind later: {REPAIR} archives this one."
+            fix = archive
+        elif refs.artifact_id(ask, refs.TableRef(homes[0].alias, folder)) is not None:
+            hint = f"{new} has an active artifact already: {REPAIR} archives this one."
+            fix = archive
+        else:
+            claimed[new] = aid
+            hint = f"{REPAIR} renames it to {new}."
+            fix = lambda: self._artifact_op(  # noqa: E731
+                "artifacts.rename", f"renamed to {new}", id=aid, name=new
+            )
+        return [_Finding(Issue("ALIAS_ORPHAN", message, hint), ids, what, fix)]
+
+    def _artifact_op(self, operation: str, done: str, **params: Any) -> str:
+        """A repair through the artifacts module, as the owner (a failure raises)."""
+        self.context.dispatch(operation, **params)
+        return done
+
+
+class InspectTables(DatasetHandler):
+    """Open each table of a lake with deltalake, for dataset.doctor --deep.
+
+    A table it cannot open is BAD_TABLE, named with the error's type only."""
+
+    name = "dataset.inspect_tables"
+    params_cls = InspectParams
+    hidden = True
+    history_keys = ("lake", "tables", "opened")
+
+    @classmethod
+    def plan(cls, params: InspectParams, planner: Planner) -> None:
+        _lake_root(planner.ask, params.lake)  # the lake's read path, from the ticket
+
+    def on_handle(self, request: Request) -> Outcome:
+        lake, root = _lake_root(asker(self.context), request.params.lake)
+        alias, scope = str(lake["alias"]), str(lake["name"])
+        names = [name for name in refs.table_names(root) if refs.is_table_name(name)]
+        bad = []
+        for name in names:
+            failed = delta_engine().unopened(root / name)
+            if failed is not None:
+                bad.append(_bad_table(alias, scope, name, failed))
+        opened = len(names) - len(bad)
+        return Outcome(
+            report={"lake": alias, "tables": len(names), "opened": opened},
+            warnings=tuple(bad),
+            metrics={"tables": len(names), "opened": opened},
+        )
+
+
+def _lake(ask: refs.Ask, row: Mapping[str, Any]) -> _Lake:
+    root = Path(ask("storage.path", scope=row["name"])["path"])
+    return _Lake(str(row["alias"]), str(row["name"]), str(row["id"]), root)
+
+
+def _lake_root(ask: refs.Ask, alias: str) -> tuple[Mapping[str, Any], Path]:
+    """The lake `alias` (LAKE_NOT_FOUND otherwise) and its folder: the plan's and the
+    runtime's same two questions."""
+    lake = refs.find_lake(ask("storage.list", kind="lake")["scopes"], alias)
+    return lake, Path(ask("storage.path", scope=lake["name"])["path"])
+
+
+def _folder(lake: _Lake) -> tuple[list[str], list[_Finding]]:
+    """The lake's tables (well-named folders that hold a Delta log), and what else is in
+    its folder: STRAY_ENTRY, BAD_TABLE_NAME. A lake whose folder is gone holds nothing."""
+    if not lake.root.is_dir():
+        return [], []
+    tables: list[str] = []
+    found: list[_Finding] = []
+    mine = frozenset({lake.lake_id})
+    for entry in sorted(lake.root.iterdir(), key=lambda entry: entry.name):
+        name, where = entry.name, f"{lake.scope}/{entry.name}"
+        if name in _KNOWN or _lock_left(entry):
+            continue
+        if not (entry / refs.DELTA_LOG).is_dir():
+            found.append(_Finding(_stray(where, lake.scope), mine))
+        elif not refs.is_table_name(name):
+            found.append(_Finding(_bad_name(where), mine))
+        else:
+            tables.append(name)
+    return tables, found
+
+
+def _lock_left(entry: Path) -> bool:
+    """A folder that holds only a table's write lock (and litter): what a write to a table
+    removed by hand leaves when Windows kept the lock file open. Known, never stray."""
+    if not entry.is_dir():
+        return False
+    names = {child.name for child in entry.iterdir()}
+    return refs.WRITE_LOCK in names and names <= _LOCK_LEFT
+
+
+def _targets(ask: refs.Ask, row: Stored, lake: _Lake) -> list[_Finding]:
+    """CONTRACT_TARGET_GONE: a relationship rule of the contract names a table that is not
+    there, so every write to the table is refused. The same lookup a write plans
+    (`relationship_targets`), with its message and hint; never repaired."""
+    table = f"{lake.alias}.{row.key.folder}"
+    try:
+        relationship_targets(ask, row.entry.rules or [], own=table, contract_of=table)
+    except DeboxError as exc:
+        if exc.category is not ErrorCategory.NOT_FOUND:
+            raise
+        issue = Issue("CONTRACT_TARGET_GONE", exc.message, exc.hint)
+        return [_Finding(issue, frozenset({lake.lake_id}))]
+    return []
+
+
+def _repaired(f: _Finding) -> dict[str, str] | Issue:
+    """What the repair did, or the finding again when it has none (a folder, a contract),
+    or REPAIR_FAILED (its code or type only) when it failed."""
+    if f.fix is None:
+        return f.issue
+    try:
+        done = f.fix()
+    except (DeboxError, sqlite3.Error) as exc:
+        why = exc.code if isinstance(exc, DeboxError) else type(exc).__name__
+        hint = exc.hint if isinstance(exc, DeboxError) and exc.hint else f.issue.hint
+        return Issue("REPAIR_FAILED", f"{f.issue.code} of {f.what} was not repaired ({why})", hint)
+    return {"code": f.issue.code, "what": f.what, "done": done}
+
+
+def _tagged(row: Mapping[str, Any], prefix: str) -> list[str]:
+    """What follows `prefix` in an artifacts.find row's tags (given joined with ", ": a tag
+    has no comma): the trash ids of `trash-<id>`, the lake ids of `lake-<id>`."""
+    tags = str(row.get("tags") or "").split(", ")
+    return [tag.removeprefix(prefix) for tag in tags if tag.startswith(prefix)]
+
+
+def _lakes_of(row: Mapping[str, Any], lakes: Sequence[_Lake]) -> frozenset[str]:
+    """The lake an artifact is of: its `lake-<id>` tag, else its name's alias, if a lake
+    has it (none: a run that names a lake leaves it out)."""
+    tagged = _tagged(row, refs.LAKE_TAG)
+    if tagged:
+        return frozenset(tagged)
+    alias = str(row["name"]).partition(".")[0]
+    return frozenset(lake.lake_id for lake in lakes if lake.alias == alias)
+
+
+def _stray(where: str, scope: str) -> Issue:
+    return Issue(
+        "STRAY_ENTRY",
+        f"{where} is not a Delta table: a lake holds only tables",
+        f"Move it out of the lake's folder by hand (debox storage show {scope} shows where "
+        "the folder is): debox never removes what it did not write.",
+    )
+
+
+def _bad_name(where: str) -> Issue:
+    return Issue(
+        "BAD_TABLE_NAME",
+        f"{where} holds a Delta table, but its name is no table name",
+        "Rename the folder by hand to 1-100 characters of a-z, 0-9, '_' or '-', starting "
+        "with a letter or digit (and not a name Windows reserves): a table is named "
+        "alias.table.",
+    )
+
+
+def _bad_table(alias: str, scope: str, name: str, failed: str) -> Issue:
+    return Issue(
+        "BAD_TABLE",
+        f"{alias}.{name} cannot be opened ({failed})",
+        f"Its Delta log or files in {scope}/{name} are damaged: put the folder back from a "
+        f"backup, or drop the table to the trash: debox dataset drop {alias}.{name}",
+    )
+
+
+def _skipped(lakes: Sequence[_Lake], error: Issue | None) -> Issue:
+    """The lakes whose tables were not opened, with the failed call's code and hint (a call
+    that failed without saying why: FAILED)."""
+    shown = ", ".join(lake.alias for lake in lakes)
+    code = "FAILED" if error is None else error.code
+    hint = (error.hint if error is not None else None) or "The runtime call failed."
+    return Issue(
+        "INSPECT_SKIPPED",
+        f"the tables of lake(s) {shown} were not opened ({code})",
+        f"{hint} The other checks ran; once it is fixed, run: debox dataset doctor --deep",
+    )
+
+
+def _cut(status: str, limit: int) -> Issue:
+    return Issue(
+        "DOCTOR_LIST_CUT",
+        f"only the {limit} newest {status} lake_table artifacts were checked",
+        "Older ones were not. Archive or remove the ones you no longer need (debox artifacts "
+        f"find --type lake_table --status {status}), then run the doctor again.",
+    )
+
+
+HANDLERS = (Doctor, InspectTables)

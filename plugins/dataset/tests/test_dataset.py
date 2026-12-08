@@ -57,12 +57,14 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
     d = Dispatcher(None, {}, NullRunStore())
     d.register(debox_dataset.MODULE)
     ops = {o.name: o for o in d.operations()}
-    # folders, artifacts and the catalog; the rules file `check` plans, a contract's rules a
-    # write plans and the entry `show` plans (hidden, child-only)
+    # folders, artifacts and the catalog, and the doctor that checks them; the rules file
+    # `check` plans, a contract's rules a write plans and the entry `show` plans (hidden,
+    # child-only)
     in_main = {
         "dataset.tables",
         "dataset.drop",
         "dataset.restore",
+        "dataset.doctor",
         "dataset.read_rules",
         "dataset.annotate",
         "dataset.contract",
@@ -79,6 +81,7 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
         "dataset.fetch_one",
         "dataset.fetch_many",
         "dataset.fetch_all",
+        "dataset.inspect_tables",
         *in_main,
     }
     assert {n for n, o in ops.items() if o.runs_in == "main"} == in_main

@@ -21,6 +21,11 @@ from debox.core.names import is_reserved
 
 ARTIFACT_TYPE = "lake_table"
 DELTA_LOG = "_delta_log"
+# A table with a contract takes one write at a time: the writer holds an OS lock on this file
+# in the table's folder from the schema check to the commit (types/delta/tables.write_lock).
+# Delta never reads it, and the doctor knows it: on Windows a lock file someone had open when
+# it was released can stay.
+WRITE_LOCK = "_debox_write.lock"
 # a table is a folder name, and SQL views use it: the lake alias rule (storage's ALIAS)
 TABLE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 MAX_VERSION = 2**63 - 1  # a Delta version is a signed 64-bit integer
@@ -100,7 +105,7 @@ def parse_table(text: str) -> TableRef:
             "Name a table as alias.table, e.g. sales.orders: the lake's alias, a dot, the "
             f"table. See the lakes and their aliases with: {_LIST_LAKES}",
         )
-    if not TABLE_NAME.match(table) or is_reserved(table):
+    if not is_table_name(table):
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "INVALID_NAME",
@@ -131,6 +136,11 @@ def parse_table(text: str) -> TableRef:
             hint,
         )
     return TableRef(alias, table, int(digits))
+
+
+def is_table_name(name: str) -> bool:
+    """Whether `name` may name a table: `TABLE_NAME`, and not a name Windows reserves."""
+    return bool(TABLE_NAME.match(name)) and not is_reserved(name)
 
 
 def no_version(ref: TableRef, why: str) -> None:
@@ -204,12 +214,15 @@ def require_table(found: Located) -> None:
         raise table_not_found(found.ref, found.lake_root)
 
 
+LAKE_TAG = "lake-"  # with the lake's scope id: what lake_tag gives
+
+
 def lake_tag(lake_id: str) -> str:
     """The tag a table's artifact gets when it is registered: its lake's scope id, which an
     alias change keeps (the name, alias.table, it does not), so dataset.doctor can tell
     which lake an artifact left behind by `storage mark --alias` is of. One word, well
     within the 50 characters a tag may have."""
-    return f"lake-{lake_id}"
+    return f"{LAKE_TAG}{lake_id}"
 
 
 def artifact_id(ask: Ask, ref: TableRef) -> str | None:

@@ -17,18 +17,16 @@ from typing import TYPE_CHECKING, Any
 
 from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
-from debox_dataset.refs import DELTA_LOG, Located, table_not_found
+from debox_dataset.refs import DELTA_LOG, WRITE_LOCK, Located, table_not_found
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
 RUN_ID_KEY = "debox.run_id"  # the commit's custom metadata: which debox run wrote it
-# A table with a contract takes one write at a time: the writer holds an OS lock on this file
-# in the table's folder from the schema check to the commit. Delta never reads it (a
+# The write lock (`refs.WRITE_LOCK`) lives in the table's folder. Delta never reads it (a
 # reader reads only the files the log names), and vacuum, deltalake's and Spark's, skips
 # every name that starts with `_` as it skips `_delta_log`, so it is never taken for data or
 # removed while held. The writer removes it when it is done.
-WRITE_LOCK = "_debox_write.lock"
 LOCK_WAIT_S = 60.0  # how long a write waits for another one's lock before TABLE_BUSY
 
 
@@ -58,6 +56,18 @@ def deltalake() -> Any:
 
 def exists(found: Located) -> bool:
     return (found.path / DELTA_LOG).is_dir()
+
+
+def unopened(path: Path) -> str | None:
+    """None when deltalake opens the table in `path` (its log read to the newest version);
+    otherwise the type of what it raised, for dataset.doctor --deep (BAD_TABLE). Only the
+    type: deltalake's message can hold paths and values."""
+    dl = deltalake()
+    try:
+        dl.DeltaTable(str(path))
+    except Exception as exc:  # a boundary: whatever it raised is the finding, by its type
+        return type(exc).__name__
+    return None
 
 
 def open_table(found: Located) -> Any:

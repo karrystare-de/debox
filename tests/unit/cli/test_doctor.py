@@ -49,7 +49,7 @@ def test_doctor_summarizes_checks(dummy, acme, capsys):
     assert code == 5  # something was found: a script can tell
     assert "echo.doctor" in out and "ECHO_STALE: echo cache is stale" in out
     assert "hint: Run: echo fix" in out
-    assert "6 checks, 1 with findings" in out
+    assert "7 checks, 1 with findings" in out
 
 
 def test_doctor_without_checks(capsys, monkeypatch):
@@ -65,10 +65,11 @@ def test_doctor_without_tenant_says_how_to_make_one(capsys):
     assert code == 0 and "runs.doctor: skipped" in out and "debox tenant create" in out
     assert "artifacts.doctor: skipped" in out and "storage.doctor: skipped" in out
     assert "runtimes.doctor: skipped" in out and "vault.doctor: skipped" in out
-    assert "5 checks, 0 with findings, 5 skipped" in out
+    assert "dataset.doctor: skipped" in out
+    assert "6 checks, 0 with findings, 6 skipped" in out
     code, out, _ = run(capsys, "--json", "doctor")
     docs = json.loads(out)["doctors"]
-    assert code == 0 and len(docs) == 5
+    assert code == 0 and len(docs) == 6
     for res in docs:
         assert res["status"] == "success"
         assert res["warnings"][0]["code"] == "SKIPPED_NO_TENANT"
@@ -77,9 +78,9 @@ def test_doctor_without_tenant_says_how_to_make_one(capsys):
 def test_debox_doctor_aggregates(acme, capsys, monkeypatch):
     code, out, _ = run(capsys, "doctor")
     assert code == 0, out
-    for check in ("artifacts", "runs", "runtimes", "storage", "vault"):
+    for check in ("artifacts", "dataset", "runs", "runtimes", "storage", "vault"):
         assert f"{check}.doctor: ok" in out
-    assert "5 checks, 0 with findings" in out
+    assert "6 checks, 0 with findings" in out
     # a temp scope whose folder could not be removed: a file in it is still open
     with monkeypatch.context() as m:  # until the block ends, the file is still open
         with inline_session("acme", modules=(debox_echo.MODULE,)) as s:
@@ -92,7 +93,7 @@ def test_debox_doctor_aggregates(acme, capsys, monkeypatch):
         assert "storage.doctor: found" in out and "TEMP_DISCARD_FAILED" in out
         assert "doctor: success" not in out
         assert "hint: Close the session that holds it; the next debox command sweeps it." in out
-        assert "artifacts.doctor: ok" in out and "5 checks, 1 with findings" in out
+        assert "artifacts.doctor: ok" in out and "6 checks, 1 with findings" in out
         code, out, _ = run(capsys, "--json", "doctor")
         by_name = {d["operation"]: d for d in json.loads(out)["doctors"]}
         (failed,) = by_name["storage.doctor"]["report"]["temp_discard_failed"]
@@ -122,7 +123,7 @@ def test_debox_doctor_includes_the_runtimes_findings(acme, capsys):
     assert code == 5, out  # exits like the other checks when it finds something
     assert "runtimes.doctor: found" in out and "RUNTIME_HALF_REMOVED" in out
     assert "otherwise finish it: debox runtimes remove dev" in out
-    assert "5 checks, 1 with findings" in out
+    assert "6 checks, 1 with findings" in out
 
 
 def test_a_keyring_that_keeps_no_secret_is_found_once_a_profile_has_one(
