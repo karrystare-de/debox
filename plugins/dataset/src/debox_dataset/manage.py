@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from debox.contracts import Issue
+from debox.core import locks
 from debox.core import rules as core_rules
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Handler, HandlerContext, Outcome, Request
@@ -28,6 +29,7 @@ _TRASH_LIST = "debox storage trash_list"
 # list missed one by one, so a cut list never makes a table look unregistered
 FIND_LIMIT = 10_000
 MAX_RULES_BYTES = 1024 * 1024  # a rules file is a few lines; more is a mistake, not a rule set
+DROP_LOCK_WAIT_S = 5.0  # how long a drop waits for a running write's lock: then TABLE_BUSY
 
 
 def _ask(context: HandlerContext) -> refs.Ask:
@@ -97,6 +99,8 @@ class Drop(InMain):
         found = refs.locate(ask, ref)
         refs.require_table(found)
         artifact = refs.artifact_id(ask, ref)
+        if not p.dry_run:
+            _no_write_running(found)
         # the folder first: a failed move (a file held open) leaves the artifact as it was
         trashed = self.context.dispatch(
             "storage.trash", scope=found.scope, path=ref.table, lake_table=True, dry_run=p.dry_run
@@ -165,6 +169,34 @@ class Drop(InMain):
                     ),
                 )
         return ()
+
+
+def _no_write_running(found: refs.Located) -> None:
+    """TABLE_BUSY while a write holds the table's write lock (`refs.WRITE_LOCK`), after a
+    short wait: on POSIX the drop would move the folder from under it, and it would make a
+    new table, without the contract. The lock is released before the move (Windows cannot
+    move a folder holding an open file); a write that takes it after this finds the table
+    gone before it commits (TABLE_GONE)."""
+    path = found.path / refs.WRITE_LOCK
+    try:
+        fh = locks.wait_for(lambda: locks.try_lock(path), wait_s=DROP_LOCK_WAIT_S)
+    except OSError as exc:
+        raise DeboxError(
+            ErrorCategory.RESOURCE,
+            "TABLE_LOCK_FAILED",
+            f"the write lock of {found.ref.name} could not be taken ({type(exc).__name__})",
+            "Check the permissions of the lake's folder (debox storage show "
+            f"{found.scope}), then drop the table again.",
+        ) from None
+    if fh is None:
+        raise DeboxError(
+            ErrorCategory.CONFLICT,
+            "TABLE_BUSY",
+            f"{found.ref.name} is being written by another call, which holds its write lock",
+            f"A write is running (this drop waited {DROP_LOCK_WAIT_S:g} s): drop the table "
+            "again when it ends.",
+        )
+    locks.drop(fh, path)
 
 
 class Restore(InMain):

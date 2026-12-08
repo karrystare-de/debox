@@ -155,7 +155,8 @@ class Write(DatasetHandler):
         quick refusal, before a reader's whole source is staged or a lock waited for), the new
         rows staged once, the table's write lock (held until the commit; a dry run takes
         none), the schema check that counts (the table may have changed meanwhile), the
-        contract over the table as the write would leave it, then the write."""
+        contract over the table as the write would leave it, then the write, once the table
+        is confirmed still there (TABLE_GONE: a drop moved it meanwhile)."""
         p: WriteParams = request.params
         delta = delta_engine()
         temp = self.context.tenant.temp
@@ -172,6 +173,7 @@ class Write(DatasetHandler):
             rows = held.enter_context(delta.staged(data, temp, batch_rows))
             if not p.dry_run:
                 held.enter_context(delta.write_lock(found))
+            there = delta.exists(found)
             version = delta.check_schema(found, rows.schema, p.mode, temp)
             try:
                 current, verdicts = duckdb_engine().contract(
@@ -190,6 +192,8 @@ class Write(DatasetHandler):
                 return _contract_failed(p, found.ref, current, verdicts, level)
             if p.dry_run:
                 done = delta.Written(version, *delta.count(rows.rows(), batch_rows))
+            elif there and not delta.exists(found):  # a new table here would lack the contract
+                raise delta.table_gone(found)
             else:
                 done = delta.write(
                     found, rows.rows(), mode=p.mode, run_id=request.run_id, batch_rows=batch_rows

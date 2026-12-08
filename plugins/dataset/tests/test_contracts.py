@@ -709,6 +709,35 @@ def test_two_writers_serialised_by_the_table_lock(t, monkeypatch):
     assert res.report["version"] == 1 and not path.exists()
 
 
+def test_a_table_dropped_while_its_write_runs_is_table_gone(t, monkeypatch):
+    """POSIX lets a drop move a table's folder while a write holds the lock file in it; the
+    write would then make a new version-0 table, with no contract, where the table was.
+    Right before it commits, the write checks that the table is still there: TABLE_GONE,
+    and nothing is written."""
+    from debox_dataset.types.duckdb import engine
+
+    ok(contract(t, rules=UNIQUE))
+    log = lake_folder(t) / "orders" / "_delta_log"
+    away = log.with_name("_delta_log.away")
+    real = engine.contract
+
+    def contract_then_dropped(*args, **kwargs):
+        got = real(*args, **kwargs)
+        log.rename(away)  # the table is gone from where the write found it
+        return got
+
+    with monkeypatch.context() as m:
+        m.setattr(engine, "contract", contract_then_dropped)
+        e = error(write(t, "sales.orders", with_ids(5)))
+    assert (e.code, e.category) == ("TABLE_GONE", ErrorCategory.CONFLICT)
+    assert "sales.orders" in e.message and "debox dataset restore" in e.hint
+    assert not log.exists()  # no new table made in its place
+    assert not lock_file(t).exists()
+    away.rename(log)
+    assert shown(t)["version"] == 0  # nothing was written
+    assert ok(write(t, "sales.orders", with_ids(5))).report["version"] == 1
+
+
 def test_a_lock_that_cannot_be_taken_is_table_lock_failed(t, monkeypatch):
     ok(contract(t, rules=UNIQUE))
 

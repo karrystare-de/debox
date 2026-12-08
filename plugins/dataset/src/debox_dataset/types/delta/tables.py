@@ -321,6 +321,21 @@ def write_lock(found: Located) -> Iterator[None]:
         _remove_made(found, made)
 
 
+def table_gone(found: Located) -> DeboxError:
+    """TABLE_GONE: the table was there when its write took the lock, and is not right before
+    the commit. A drop moved its folder meanwhile (POSIX moves a folder that holds an open
+    file; Windows refuses): writing now would make a new table in its place, without the
+    dropped one's contract."""
+    name = found.ref.name
+    return DeboxError(
+        ErrorCategory.CONFLICT,
+        "TABLE_GONE",
+        f"{name} was dropped while this write ran: nothing was written",
+        "Bring it back with debox dataset restore TRASH_ID (debox storage trash_list shows the "
+        f"dropped tables), then write again; or write again to make a new table {name}.",
+    )
+
+
 def _remove_made(found: Located, made: bool) -> None:
     """The folder `write_lock` made, if it is still empty (nothing was written)."""
     if made and not exists(found):
