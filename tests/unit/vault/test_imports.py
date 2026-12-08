@@ -206,7 +206,7 @@ OLD = {
 }  # fmt: skip
 
 
-def test_mains_old_export_imports_without_a_passphrase_each_needing_its_secret(tmp_path):
+def test_mains_old_export_imports_without_a_passphrase_needing_a_secret_where_it_had_one(tmp_path):
     path = tmp_path / "old.json"
     path.write_text(json.dumps(OLD), encoding="utf-8")
     with session() as s:

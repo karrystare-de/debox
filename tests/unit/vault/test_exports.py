@@ -161,6 +161,34 @@ def test_a_write_that_fails_leaves_neither_the_file_nor_its_stage(tmp_path, monk
     assert list(folder.iterdir()) == []  # no target, no .v.dbxvault.<id>.tmp
 
 
+def test_a_stage_that_cannot_be_removed_is_named_in_the_hint(tmp_path, monkeypatch):
+    """The move fails and the stage can't be removed either (the same file held open): the
+    error stays EXPORT_NOT_WRITTEN, and its hint says where the encrypted stage is left."""
+    folder = tmp_path / "out"
+    folder.mkdir()
+    target = folder / "v.dbxvault"
+    real_replace, real_unlink = os.replace, Path.unlink
+
+    def refuse_move(src, dst):
+        if Path(dst) == target:
+            raise PermissionError(13, "denied")
+        return real_replace(src, dst)
+
+    def refuse_unlink(self, missing_ok=False):
+        if self.parent == folder:
+            raise PermissionError(13, "held")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(exports.os, "replace", refuse_move)
+    monkeypatch.setattr(Path, "unlink", refuse_unlink)
+    with session() as s:
+        add_profile(s, "erp", "echo", secret=SECRET)
+        res = s.dispatch("vault.export", passphrase=PASSPHRASE, path=str(target))
+        e = failed(res, "EXPORT_NOT_WRITTEN")
+        assert ".v.dbxvault." in e.hint and str(folder) in e.hint and "encrypted" in e.hint
+        no_leak(res, s)
+
+
 def test_a_profile_whose_secret_is_gone_is_exported_as_needs_secret(tmp_path):
     secrets = MemorySecrets()
     with session(secrets=secrets) as s:

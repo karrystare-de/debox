@@ -184,8 +184,11 @@ def write_new(path: Path, data: bytes) -> None:
                 "Choose a folder you can write to: a file another program holds open, a "
                 "synced or protected folder can refuse it.",
             ) from None
-    except BaseException:
-        tmp.unlink(missing_ok=True)
+    except BaseException as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:  # the first error is the one to report; say what it left
+            add_hint(exc, f"An encrypted stage may be left as {tmp.name} in {tmp.parent}.")
         raise
 
 
