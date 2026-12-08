@@ -2664,8 +2664,10 @@ docs.
   (`version`, `at`, `operation`, `rows` added, `run_id`), newest first, never an operation's
   parameters, which can hold values.
 - **In core and storage.** `FetchHandler.source_classification(params)` sets the level of what
-  every fetch verb returns, on a cursor's run too. `storage.show` and `storage.list` report
-  `level`, the effective level, next to the scope's own `classification`.
+  `fetch_one` and `fetch_all` return. An open cursor's batches carry no level (`BatchMessage`
+  has no field for it): main gets it on the cursor's run when the cursor closes, and nothing
+  in main reads a batch's level. `storage.show` and `storage.list` report `level`, the
+  effective level, next to the scope's own `classification`.
 - **`fetch_all(to=)`** plans the real `dataset.write` as its child, whose plan checks the
   target, and still refuses at run time with `NEEDS_DATASET` until Task 18b wires it.
 

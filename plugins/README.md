@@ -269,8 +269,9 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   to the lake, the call is refused when it runs (`NEEDS_DATASET`). Get the table and write it
   with `dataset.write` instead.
 - **`source_classification(params)`** (optional) is the level of the data the source gives
-  (a lake's, a profile's): every verb sets it on what it returns, a cursor's run too. Return
-  None (the default) when the source names none.
+  (a lake's, a profile's): `fetch_one` and `fetch_all` set it on what they return. An open
+  cursor's batches carry no level; main gets it on the cursor's run when the cursor closes.
+  Return None (the default) when the source names none.
 - **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
   `close()` in one could run while the other's batch is read). Hold your own lock if you must.
 - **A later batch gets only what the plan granted,** like the first: a child call `plan()`

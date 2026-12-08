@@ -204,8 +204,9 @@ class FetchHandler(Handler):
 
     def source_classification(self, params: Params) -> Classification | None:
         """Optional: the level of the data the source gives (the scope's or the lake's, the
-        profile's), set on what every verb returns (`Outcome.classification`) and on a
-        cursor's run. Asked once the first rows are read. None: the source names none."""
+        profile's), set on what fetch_one and fetch_all return (`Outcome.classification`) and
+        on a cursor's run. An open cursor's batches carry no level: main gets it when the
+        cursor closes. Asked once the first rows are read. None: the source names none."""
         return None
 
     @classmethod

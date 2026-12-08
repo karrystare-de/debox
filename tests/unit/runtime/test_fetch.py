@@ -240,6 +240,9 @@ def test_source_classification_reaches_every_verb_and_the_cursor():
         assert at_once.report["done"] is True and at_once.classification == "confidential"
         opened = s.dispatch("secretive.fetch_many", n=3, size=2)
         assert opened.report["done"] is False
+        # an open cursor's batches carry no level (BatchMessage has no field for it): main
+        # gets it with the close. Whoever adds it updates this, fetch.py and the docs.
+        assert opened.classification is None
         closed = s.dispatcher.close_cursor(opened.run_id)
         assert closed.status is Status.SUCCESS and closed.classification == "confidential"
         assert run_of(s, opened.run_id)["result"]["classification"] == "confidential"
