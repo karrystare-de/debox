@@ -14,11 +14,14 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 
 | Operation | Runs in | Tier | Help |
 |---|---|---|---|
+| `dataset.drop` | main | S1 | Drop a lake table: move its folder, every version, to the trash and archive its artifact. |
 | `dataset.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`; or write them all to a lake table. |
 | `dataset.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `dataset.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
 | `dataset.history` | runtime | S0 | List a lake table's versions, newest first: when, the operation, rows added, the run. |
+| `dataset.restore` | main | S1 | Put a dropped lake table back from the trash, every version, and its artifact with it. |
 | `dataset.show` | runtime | S0 | Show a lake table: its version, rows, files, bytes, columns, lake level and artifact. |
+| `dataset.tables` | main | S0 | List the lakes' tables: each folder that holds a Delta log, its level and artifact. |
 | `dataset.write` | runtime | S1 | Write rows to a lake table: append them, or overwrite the table; the first write makes it. |
 
 ## Features

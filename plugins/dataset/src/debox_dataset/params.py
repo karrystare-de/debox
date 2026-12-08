@@ -17,19 +17,28 @@ class TableParams(Params):
         metadata={
             "help": f"{_TABLE}; alias.table@3 reads version 3 (default: the latest).",
             "positional": True,
+            "complete": "lake_table",
         }
     )
 
 
 @dataclass(frozen=True, kw_only=True)
 class HistoryParams(Params):
-    table: str = field(metadata={"help": f"{_TABLE}.", "positional": True})
+    table: str = field(
+        metadata={"help": f"{_TABLE}.", "positional": True, "complete": "lake_table"}
+    )
     limit: int = field(default=50, metadata={"help": "At most this many versions, newest first."})
 
 
 @dataclass(frozen=True, kw_only=True)
 class WriteParams(Params):
-    table: str = field(metadata={"help": f"{_TABLE}; made by the first write.", "positional": True})
+    table: str = field(
+        metadata={
+            "help": f"{_TABLE}; made by the first write.",
+            "positional": True,
+            "complete": "lake_table",
+        }
+    )
     mode: WriteMode = field(
         default="append",
         metadata={
@@ -54,4 +63,44 @@ class WriteParams(Params):
             "help": "The rows' level, from their producer (default: internal).",
             "internal": True,  # set by the calling operation (fetch_all's to=), never a person
         },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TablesParams(Params):
+    lake: str | None = field(
+        default=None,
+        metadata={
+            "help": "Only this lake's tables, by its alias (default: every lake).",
+            "complete": "lake",
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DropParams(Params):
+    table: str = field(
+        metadata={
+            "help": f"{_TABLE}; every version goes to the trash.",
+            "positional": True,
+            "complete": "lake_table",
+        }
+    )
+    dry_run: bool = field(
+        default=False, metadata={"help": "Show what would go to the trash; change nothing."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class RestoreParams(Params):
+    trash_id: str = field(
+        metadata={
+            "help": "The trash id dataset drop gave (debox storage trash_list lists them).",
+            "positional": True,
+            "complete": "trash",
+        }
+    )
+    allow_classification: Classification | None = field(
+        default=None,
+        metadata={"help": "Bring rows up to this level back into a lake whose level is lower."},
     )
