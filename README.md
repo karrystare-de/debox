@@ -97,7 +97,7 @@ and dependencies are locked in `uv.lock`.
 ```sh
 uv sync --all-packages --all-extras   # .venv with the pinned interpreter, main and every plugin
 uv run debox --version
-uv run pytest -m "not integration and not e2e"   # unit tests
+uv run pytest -m "not integration and not e2e" -n logical --dist worksteal   # unit tests, in parallel
 uv run pytest -m e2e   # end to end, on its own: needs the network once and builds a runtime's venv
 uv run ruff check . && uv run ruff format --check .
 ```

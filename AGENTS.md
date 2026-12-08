@@ -140,6 +140,10 @@ suggestions), optional things have defaults, missing params are prompted for in 
   `uv run python scripts/affected_tests.py` prints this selection from `git diff` against the
   branch's base; pass it to pytest. Don't re-run the whole suite after every edit. CI runs
   the full suite on every pull request, so nothing is skipped before a merge.
+- Larger runs go in parallel with pytest-xdist: `-n logical --dist worksteal` (one worker
+  per CPU thread; not `-n auto`, which counts only physical cores). Leave it out, or pass
+  `-n0`, for one file or to debug with `pdb`. Each test has its own `tmp_path` and
+  `DEBOX_HOME`, so a test must not rely on another test's files or on a fixed port.
 
 ## Docs
 
@@ -218,8 +222,8 @@ suggestions), optional things have defaults, missing params are prompted for in 
 uv sync --all-packages --all-extras                                            # main plus every plugin
 uv run ruff check . && uv run ruff format --check .
 uv run python scripts/architecture.py && uv run python scripts/gen_plugin_readmes.py --check
-sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration and not e2e" $sel   # local: affected tests only
-uv run pytest -m "not integration and not e2e"                                 # full suite: CI, or before the final PR
+sel=$(uv run python scripts/affected_tests.py) && [ -n "$sel" ] && uv run pytest -m "not integration and not e2e" -n logical --dist worksteal $sel   # local: affected tests only
+uv run pytest -m "not integration and not e2e" -n logical --dist worksteal     # full suite: CI, or before the final PR
 uv run pytest -m e2e                       # end to end, on its own: needs the network once and builds a runtime's venv
 # toolkit changes, from toolkit/ (all tests, or only the items you changed):
 uv run pytest -m "not integration"

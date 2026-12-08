@@ -568,13 +568,19 @@ def test_waits_are_said_before_the_change(make_d, storage, capsys):
 
 
 def test_a_killed_builder_is_recovered(make_d, storage, capsys, tmp_path):
-    """A process killed while it changed default (its row still building): the OS dropped
-    its lock, so the next call takes over at once and rebuilds it (Review Focus 2)."""
+    """A process killed while it changed default (its row still building): once the OS has
+    freed its lock, the next call takes over without waiting out busy_wait_s and rebuilds it
+    (Review Focus 2)."""
     d = make_d(runtimes=RuntimesConfig(busy_wait_s=10))
     ensure(d, "db")
-    builder = start_holder(locks.folder(tenant(), "default"), "change", tmp_path / "ready")
+    where = locks.folder(tenant(), "default")
+    builder = start_holder(where, "change", tmp_path / "ready")
     update("default", status="building")  # what it was doing when it was killed
     kill(builder)
+    # Windows frees a dead process's lock after a delay that grows with the machine's load;
+    # wait for that (as test_a_killed_holder_frees_the_runtime does), so the call below
+    # meets a free lock and a row still building.
+    locks.for_change(where, wait_s=5).release()
     progress(capsys)
     start = time.monotonic()
     ready = ensure(d, "db")
