@@ -98,8 +98,9 @@ def sql_error(exc: BaseException) -> DeboxError:
 def sandbox_statements(allowed: Sequence[Path], temp: Path) -> list[str]:
     """The SETs that lock a new DuckDB connection in: UTC timestamps, no extension installed
     or loaded on its own, spill files under `temp`, files only in `allowed`, and no other
-    file, extension or database. Run them in order, before anything else: the last one
-    makes DuckDB refuse to change the others."""
+    file, extension or database. Run them in order, before anything else. Turning external
+    access off locks only the folders and itself; the last SET, `lock_configuration`, makes
+    DuckDB refuse to change any setting after it, so a later statement cannot undo these."""
     folders = ", ".join(_quoted(p) for p in allowed)
     return [
         "SET TimeZone = 'UTC'",  # else timestamps come back in the machine's local time
@@ -108,6 +109,7 @@ def sandbox_statements(allowed: Sequence[Path], temp: Path) -> list[str]:
         f"SET temp_directory = {_quoted(temp / SPILL_FOLDER)}",  # else <cwd>/.tmp, allowed too
         f"SET allowed_directories = [{folders}]",
         "SET enable_external_access = false",
+        "SET lock_configuration = true",
     ]
 
 

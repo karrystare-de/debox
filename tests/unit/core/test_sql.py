@@ -195,8 +195,10 @@ def test_sandbox_statements_lock_duckdb_into_its_folders(tmp_path):
         "SET autoload_known_extensions = false",
         f"SET temp_directory = '{temp / 'duckdb'}'",
         f"SET allowed_directories = ['{temp}', '{tmp_path / 'other'}']",
-        # last: once it is off, DuckDB refuses to change the settings above
+        # off, it locks only temp_directory, allowed_directories and itself
         "SET enable_external_access = false",
+        # last: DuckDB then refuses to change any setting, the ones above included
+        "SET lock_configuration = true",
     ]
 
 

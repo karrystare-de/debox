@@ -51,6 +51,19 @@ def duckdb() -> Any:
     return duckdb
 
 
+def sandboxed(temp: Path) -> Any:
+    """A new in-memory DuckDB connection (no database file), locked in by debox.core.sql's
+    sandbox before anything else runs on it; closed again if a SET fails."""
+    con = duckdb().connect()
+    try:
+        for statement in sandbox_statements([temp], temp):
+            con.execute(statement)
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
 class Query:
     """One SELECT over every readable table of `lakes`. `versions` (each view's table
     version) and `skipped` (TABLE_SKIPPED warnings) fill in as the query opens."""
@@ -68,11 +81,9 @@ class Query:
         are none. The connection closes when this generator does, on every path."""
         db = duckdb()
         tables.deltalake()  # NOT_INSTALLED now, not as a skipped table for every table
-        con = db.connect()  # in memory: no database file
+        con = sandboxed(self.temp)
         reader = None
         try:
-            for statement in sandbox_statements([self.temp], self.temp):
-                con.execute(statement)
             single_select(con, self.sql)
             views = self._views(con)
             try:

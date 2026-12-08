@@ -2614,9 +2614,11 @@ rule means the same thing in both and no rule code is copied.
 `dataset.fetch_*(sql=...)` runs one `SELECT` only (the old statement-type check, now
 `debox.core.sql`) in the old DuckDB sandbox (`sandbox_statements`): UTC timestamps, no
 extension installed or loaded on its own, spill files under the call's temp folder, files
-only in the allowed folders (the call's temp folder), and external access off, set last so
-DuckDB refuses to change the others. Each active lake's tables are views `"<alias>"."<table>"`
-(see "Settled when it was built (Task 19)").
+only in the allowed folders (the call's temp folder), and external access off. Last comes
+`lock_configuration`, so DuckDB refuses to change any setting after it: turning external
+access off alone locks only the folders and itself, and `TimeZone` or extension autoloading
+could be set again. Each active lake's tables are views `"<alias>"."<table>"` (see "Settled
+when it was built (Task 19)").
 
 ### Settled when it was built (Task 18a)
 
@@ -2805,7 +2807,8 @@ SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
 - **One connection per call** (`types/duckdb/engine.py`), opened when the first rows are
   asked for and closed on every path (done, refused, failed, stopped early, a cursor closed).
   It runs `sandbox_statements(allowed=[<the call's temp folder>], temp=<the call's temp
-  folder>)` first, so its only files are its spill files in `<temp>/duckdb`. The runtime lists
+  folder>)` first, so its only files are its spill files in `<temp>/duckdb`, and no setting
+  changes after them (`lock_configuration`). The runtime lists
   each lake's table folders and registers each table as a view `"<alias>"."<table>"`
   (identifiers quoted, a `"` doubled) over the table's latest Arrow dataset, read by
   deltalake (`types/delta`): DuckDB's own file system never touches a lake.

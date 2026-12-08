@@ -325,12 +325,45 @@ def test_fetch_all_sql_to_carries_the_level_into_the_write(lakes):
     assert ok(sql(lakes, "SELECT * FROM sales.orders", to="crm.orders")).ok
 
 
+def test_the_sandbox_locks_every_setting(tmp_path):
+    """Lifecycle, on the engine's own connection: once it is open, no setting changes, so a
+    later statement (a pipeline's, a rule's) cannot undo the sandbox."""
+    import duckdb as real
+
+    from debox_dataset.types.duckdb import engine
+
+    elsewhere = str(tmp_path / "elsewhere").replace("'", "''")
+    con = engine.sandboxed(tmp_path / "temp")
+    try:
+        for statement in (
+            "SET autoload_known_extensions = true",
+            "SET autoinstall_known_extensions = true",
+            "SET TimeZone = 'Asia/Ho_Chi_Minh'",
+            "RESET TimeZone",
+            "SET python_scan_all_frames = true",
+            f"SET extension_directory = '{elsewhere}'",
+            f"SET home_directory = '{elsewhere}'",
+            f"SET secret_directory = '{elsewhere}'",
+            f"SET temp_directory = '{elsewhere}'",
+            f"SET allowed_directories = ['{elsewhere}']",
+            "SET enable_external_access = true",
+            "SET memory_limit = '64GB'",
+            "SET lock_configuration = false",
+        ):
+            with pytest.raises(real.Error, match="Cannot change"):
+                con.execute(statement)
+        assert con.sql("SELECT current_setting('TimeZone')").fetchall() == [("UTC",)]
+    finally:
+        con.close()
+
+
 def test_spill_in_temp_scope(lakes, monkeypatch, tmp_path):
     """A sort bigger than DuckDB's memory spills, and only into the call's temp folder."""
     from debox_dataset.types.duckdb import engine
 
-    def small(allowed, temp):  # a test-only memory limit, after the sandbox's own SETs
-        return [*sandbox_statements(allowed, temp), "SET memory_limit = '32MB'", "SET threads = 1"]
+    def small(allowed, temp):  # a test-only memory limit, set before the sandbox's lock
+        *sets, lock = sandbox_statements(allowed, temp)
+        return [*sets, "SET memory_limit = '32MB'", "SET threads = 1", lock]
 
     monkeypatch.setattr(engine, "sandbox_statements", small)
     cwd = tmp_path / "cwd"
