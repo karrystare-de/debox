@@ -2837,7 +2837,9 @@ SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
   DuckDB's kind when that is on the allowlist (`the query failed (Conversion Error)`), else
   `OSError`, and keeps nothing after it. An unknown table (`CatalogException`, `BinderException`) gets the
   closest view in the hint (`Did you mean "sales"."orders"?`), else the views it can read; an
-  unknown column points to `debox dataset show`. A sandbox refusal is `SQL_SANDBOX_REFUSED`
+  unknown function (an extension's, as `delta_scan`, or a misspelt one) gets a hint that the
+  sandbox runs DuckDB's built-in functions only; an unknown column points to
+  `debox dataset show`. A sandbox refusal is `SQL_SANDBOX_REFUSED`
   (PERMISSION); anything but one `SELECT` is `READ_ONLY_SQL`.
 - **The report** is `versions`: each view's `alias.table` and the version it read. The rows
   stream from DuckDB's Arrow reader in batches of the module's `fetch_size`; `max_rows`,

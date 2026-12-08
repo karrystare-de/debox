@@ -294,6 +294,21 @@ def test_an_unknown_view_gets_close_names(lakes):
     assert '"crm"."customer", "sales"."orders"' in e.hint and "Did you mean" not in e.hint
 
 
+def test_a_missing_function_is_not_in_the_sandbox(lakes):
+    """An extension's function (delta_scan) or a misspelt one is not a missing column: the
+    hint says the sandbox runs DuckDB's built-in functions only."""
+    for query, name in (
+        ("SELECT * FROM delta_scan('x')", "delta_scan"),
+        ("SELECT lenght('abc') AS n", "lenght"),
+        ("SELECT bogus_sum(id) FROM sales.orders", "bogus_sum"),
+    ):
+        e = error(sql(lakes, query))
+        assert (e.code, e.category) == ("SQL_ERROR", ErrorCategory.INVALID_INPUT), query
+        assert name in e.message, query
+        assert "not available in the SQL sandbox" in e.hint and "built-in" in e.hint, e.hint
+        assert "columns" not in e.hint, query
+
+
 def test_broken_table_is_skipped(lakes):
     (lake_folder(lakes) / "broken" / "_delta_log").mkdir(parents=True)
     damaged = lake_folder(lakes) / "damaged"

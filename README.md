@@ -619,14 +619,16 @@ uv run debox dataset restore TRASH_ID         # back, every version, artifact ac
 **SQL over the lakes.** `fetch_*(sql=...)` runs one `SELECT` over every lake's tables at
 once. Each table is a view `"<alias>"."<table>"` (`sales.orders` for short), so one query can
 join tables of different lakes; each is read at its latest version, and the report's
-`versions` says which. The `SELECT` is the only statement allowed (anything else, or two
-statements joined by `;`, is `READ_ONLY_SQL`), and it runs in a DuckDB sandbox of its own:
-no files, extensions or attached databases (`SQL_SANDBOX_REFUSED`), spill files only in the
-call's temp folder, and timestamps in UTC. The result is as strict as the strictest lake the
-query can see, even for `SELECT 1` (fail-closed): when the tenant has a confidential lake,
-writing the result into an internal lake with `to=` needs `allow_classification`. An
-archived lake is not visible, and a table that cannot be read is left out with a
-`TABLE_SKIPPED` warning.
+`versions` says which. A name with a `-`, or one that starts with a digit, needs its double
+quotes: the lake `2026_q3`'s table `daily-totals` is `"2026_q3"."daily-totals"`. The
+`SELECT` is the only statement allowed (anything else, or two statements joined by `;`, is
+`READ_ONLY_SQL`), and it runs in a DuckDB sandbox of its own: no files, extensions or
+attached databases (`SQL_SANDBOX_REFUSED`), only DuckDB's built-in functions, spill files
+only in the call's temp folder, and timestamps in UTC. The result is as strict as the
+strictest lake the query can see, even for `SELECT 1` (fail-closed): when the tenant has a
+confidential lake, writing the result into an internal lake with `to=` needs
+`allow_classification`. An archived lake is not visible, and a table that cannot be read is
+left out with a `TABLE_SKIPPED` warning.
 
 ```python
 with debox.session() as s:

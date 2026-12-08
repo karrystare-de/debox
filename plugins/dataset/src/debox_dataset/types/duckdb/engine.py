@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 _MISSING_TABLE = re.compile(
     r'(?:Table with name|Referenced table) "?([^"!]+?)"? (?:does not exist|not found)'
 )
+# a function DuckDB does not have: `Scalar Function with name x does not exist!`, `Table
+# Function with name "delta_scan" is not in the catalog, but it exists in the delta extension`
+_MISSING_FUNCTION = re.compile(r'Function with name "?[^"\s!]+"? (?:does not exist|is not in)')
 _LISTED = 10  # the most views a hint lists
 
 
@@ -183,8 +186,14 @@ def _query_error(db: Any, exc: Exception, views: Sequence[TableRef]) -> DeboxErr
 
 
 def _names_hint(message: str, views: Sequence[TableRef]) -> str:
+    if _MISSING_FUNCTION.search(message):
+        return (
+            "The function is not available in the SQL sandbox: it loads no extension and "
+            "reads no file (delta_scan, read_csv and the like), so only DuckDB's built-in "
+            "functions run, over the lakes' views. The message may name a close built-in one."
+        )
     missing = _MISSING_TABLE.search(message)
-    if missing is None:  # a column, or a function: DuckDB's message names the candidates
+    if missing is None:  # a column: DuckDB's message names the candidates
         return (
             "Fix the query: the message says what DuckDB could not find. See a table's "
             "columns with: debox dataset show alias.table"
