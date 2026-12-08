@@ -446,6 +446,9 @@ class FeedParams(Params):
     table: str = field(metadata={"help": "The lake table to write."})
     fail: bool = field(default=False, metadata={"help": "Break the stream after a batch."})
     dry_run: bool = field(default=False, metadata={"help": "Write nothing; say what would be."})
+    check: bool = field(
+        default=False, metadata={"help": "A call that writes, whose child write is a dry run."}
+    )
 
 
 class Feed(Handler):
@@ -459,7 +462,7 @@ class Feed(Handler):
 
     @classmethod
     def plan(cls, params, planner):
-        planner.child("dataset.write", table=params.table, dry_run=params.dry_run)
+        planner.child("dataset.write", table=params.table, dry_run=params.dry_run or params.check)
 
     def on_handle(self, request: Request) -> Outcome:
         schema = orders(0).schema
@@ -474,7 +477,9 @@ class Feed(Handler):
 
         reader = pa.RecordBatchReader.from_batches(schema, batches())
         p = request.params
-        res = self.context.dispatch("dataset.write", value=reader, table=p.table, dry_run=p.dry_run)
+        res = self.context.dispatch(
+            "dataset.write", value=reader, table=p.table, dry_run=p.dry_run or p.check
+        )
         return Outcome(report=dict(res.report), metrics=dict(res.metrics))
 
 
@@ -618,3 +623,41 @@ def test_params_are_typed_and_the_write_value_is_described():
     assert names == ["table", "mode", "keys", "dry_run", "allow_classification"]
     assert d.handler_for("dataset.write").takes_value is True
     assert "RecordBatchReader" in d.handler_for("dataset.write").__doc__
+
+
+def explain(s, operation: str, **params) -> dict:
+    return dict(ok(s.dispatch("runtimes.explain", operation=operation, params=params)).report)
+
+
+def test_write_plans_path_and_register(s):
+    got = explain(s, "dataset.write", table="sales.orders")
+    assert (got["operation"], got["runs_in"], got["features"]) == (
+        "dataset.write",
+        "runtime",
+        ["dataset"],
+    )
+    assert got["reads"] == ["artifacts.find", "storage.list", "storage.path", "storage.show"]
+    assert got["writes"] == ["artifacts.register"]  # a new table: registered after the write
+    assert got["scopes"] == ["work/sales"] and got["children"] == []
+    assert not [r for r in got["reads"] if "contract" in r]  # contracts come with Task 21
+    # the path is asked as a read: explaining must not grant a write (C9)
+    handler = s.dispatcher.handler_for("dataset.write")
+    planner = Planner.for_explain(s.dispatcher._context_for("dataset"))
+    plan = planner.plan(handler, handler.params_cls(table="sales.orders"))
+    (path,) = [c for c in (a.call for a in plan.answers) if c.operation == "storage.path"]
+    assert path.params["write"] is False
+    assert lake_table_artifacts(s) == [] and not (lake_folder(s) / "orders").exists()
+
+    ok(write(s, "sales.orders", orders()))
+    assert explain(s, "dataset.write", table="sales.orders")["writes"] == []  # registered
+
+
+def test_a_child_write_that_is_a_dry_run_plans_no_register():
+    with inline_session(modules=(debox_dataset.MODULE, FEEDER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        assert explain(s, "feeder.feed", table="sales.fed")["writes"] == ["artifacts.register"]
+        got = explain(s, "feeder.feed", table="sales.fed", check=True)  # not a dry run itself
+        assert got["children"] == ["dataset.write"] and got["writes"] == []
+        assert explain(s, "feeder.feed", table="sales.fed", dry_run=True)["writes"] == []
+        assert ok(s.dispatch("feeder.feed", table="sales.fed", check=True)).report["dry_run"]
+        assert lake_table_artifacts(s) == [] and not (lake_folder(s) / "fed").exists()

@@ -19,6 +19,7 @@ from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import check_name, debox_home, resolve_tenant, tenant_statuses
 from debox.runtime import HandlerContext, InlineExecutor, ModuleSpec
+from debox.runtime.explain import Explain
 from debox.session import Session
 
 EXECUTOR_MODULE = "runtimes"
@@ -61,6 +62,16 @@ class MemorySecrets:
         return None  # memory always keeps
 
 
+class InlineExplain(Explain):
+    """Show what a call would do, without running it: the grants it would get, by name.
+
+    The stand-in for `runtimes explain`: calls run inline here, so it names no runtime and
+    nothing to install. Never values; nothing is made or fetched."""
+
+    name = f"{EXECUTOR_MODULE}.explain"
+    module = EXECUTOR_MODULE
+
+
 def inline_session(
     tenant: str = "t",
     *,
@@ -71,7 +82,8 @@ def inline_session(
 ) -> Session:
     """A session for `tenant` (created in DEBOX_HOME if missing) with every module
     `debox.modules` lists, `modules`, and a stand-in `runtimes` module whose executor runs
-    every runtime call inline. A module in both (a first-party plugin's MODULE) is
+    every runtime call inline (its `runtimes.explain` plans a call as `debox runtimes
+    explain` does, without the runtime part). A module in both (a first-party plugin's MODULE) is
     registered once; another module with a listed name is MODULE_EXISTS.
     `environment` is the session's, as `debox.session(environment=...)`. The vault
     keeps secrets in `secrets` (a `SecretStore`; default a new `MemorySecrets`) unless its
@@ -94,7 +106,7 @@ def inline_session(
     def executor(context: HandlerContext) -> InlineExecutor:
         return InlineExecutor(context, specs)
 
-    runtimes = ModuleSpec(EXECUTOR_MODULE, ModuleConfig, (), executor=executor)
+    runtimes = ModuleSpec(EXECUTOR_MODULE, ModuleConfig, (InlineExplain,), executor=executor)
     context = resolve_tenant(home, tenant)
     if environment is not None:
         context = dataclasses.replace(context, environment=environment)

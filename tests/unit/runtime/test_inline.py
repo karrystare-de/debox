@@ -751,3 +751,22 @@ def test_inline_session_refuses_another_module_with_a_registered_name():
     assert e.value.code == "MODULE_EXISTS" and "'storage'" in e.value.message
     assert "debox.modules" in e.value.hint and "storage=" in e.value.hint
     assert "refused" not in tenant_statuses(debox_home())  # refused before it made a tenant
+
+
+def test_inline_session_explains_a_call_without_running_it(s):
+    def explain(operation: str, **params):
+        return s.dispatch("runtimes.explain", operation=operation, params=params)
+
+    got = dict(explain("echo.register", name="planned").raise_for_error().report)
+    assert (got["operation"], got["runs_in"], got["features"]) == (
+        "echo.register",
+        "runtime",
+        ["echo"],
+    )
+    assert (got["writes"], got["children"], got["reads"]) == (["artifacts.register"], [], [])
+    assert "nothing was made" in got["note"] and "runtime" not in got  # no runtime inline
+    assert s.dispatch("artifacts.find", type="echo").report["artifacts"] == []  # nothing ran
+    main = explain("storage.list").raise_for_error().report
+    assert main["runs_in"] == "main" and "storage.list runs in main" in main["note"]
+    e = explain("echo.registr").errors[0]
+    assert e.code == "UNKNOWN_OPERATION" and "echo.register" in e.hint

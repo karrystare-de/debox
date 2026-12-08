@@ -74,7 +74,9 @@ class Write(_Dataset):
         ref = _target(params)
         # a dry run or explain gets a read path: nothing may be written (C9)
         refs.locate(planner.ask, ref, write=not (planner.dry_run or params.dry_run))
-        if refs.artifact_id(planner.ask, ref) is None:  # a new table: register it after
+        # a new table is registered after the write; a write that is a dry run itself (a
+        # child of a call that is not) registers nothing, so it plans no register either
+        if refs.artifact_id(planner.ask, ref) is None and not params.dry_run:
             planner.defer("artifacts.register", type=refs.ARTIFACT_TYPE, name=ref.name)
 
     def on_handle(self, request: Request) -> Outcome:
