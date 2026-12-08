@@ -456,13 +456,14 @@ debox code a module or plugin may import.
 
     `dataset.fetch_*(sql=...)`, the `sql` rule and the pipeline's `sql` step use all three.
   - **`debox.core.dsl`** (plan Task 20): the expression language, from the old
-    `src/debox/mapping/dsl.py` (see "Expressions"): `to_sql(expr, columns)` and
-    `ExpressionError`. `ast` in, DuckDB SQL text out.
+    `src/debox/mapping/dsl.py` (see "Expressions"): `parse(expr)`, `to_sql(expr, columns)`,
+    `predicate_to_sql(expr, columns)` and `ExpressionError`. `ast` in, DuckDB SQL text out.
   - **`debox.core.rules`** (plan Task 20): the rule engine, from the old
     `src/debox/lake/rules.py`. It holds the rule definitions, their validation and their
     compilation to SQL text over a named view (see "Quality rules"); `expect` compiles with
-    `debox.core.dsl`. It runs nothing: dataset and the pipeline's `check` step each run the
-    compiled SQL with their own DuckDB, under `types/duckdb/`.
+    `debox.core.dsl`. It imports no driver: it runs the compiled SQL on a connection its
+    caller opens (`evaluate`). Dataset and the pipeline's `check` step each open their own
+    sandboxed DuckDB under `types/duckdb/` and pass it in.
 - **`debox.core.classification`** (Task 18a): `LEVELS`, `strictest(*levels)` and
   `check_classification(value, target, allow, scope=)`, which refuses data stricter than its
   target with `CLASSIFICATION_BLOCKED` (hint: `--allow-classification`) or returns the
@@ -2520,7 +2521,8 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
 - **Lakes** are storage scopes of kind `lake`, owned by `dataset` (see "Lakes").
 - **Facade:** `debox.Datasets`.
 - **CLI.** `debox dataset profile|check|reconcile|annotate|contract ...`. Rules come inline as
-  JSON, or from a TOML file with the `[[rules]]` format (`rules_file`).
+  JSON (`--rules`), or from a TOML file with the `[[rules]]` format (`--rules-scope` and
+  `--rules-file`). A failed check exits 1 and prints its verdicts.
 
 ### In main
 
@@ -2531,6 +2533,9 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
   shown by `show`, and removed with `clear=True`. Rules are parsed and validated in main. The
   rule schema is plain Python. `annotate` and `contract` refuse a missing table with
   `TABLE_NOT_FOUND`.
+- `read_rules(scope, path)`: S0, hidden, child-only. It reads a TOML rules file (at most 1 MiB:
+  `RULES_TOO_LARGE`; `RULES_UNREADABLE` when it is missing or not UTF-8 text) through
+  `storage.path` and parses it with `core.rules`, and `check` plans it. *(Task 20b)*
 - `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for.
 - `drop(table, dry_run=False)`: `storage.trash(lake_table=True)` as owner, then tags the
   `lake_table` artifact `trash-<trash_id>` and archives it (Task 18b: not `artifacts.remove`,
@@ -2555,7 +2560,7 @@ All plan read paths with `ask storage.path(lake, name)` as dataset.
 | `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)`; for a new table, `defer artifacts.register(type=lake_table, name=table)` | |
 | `show(table)` | the note and the contract | `describe` |
 | `history(table)`, `profile(table)` | | |
-| `check(table, rules=None, rules_file=None, version=None)` | the rules (inline, or the file read in main) | |
+| `check(table, rules=None, rules_scope=None, rules_file=None)` | the rules (inline, or `ask dataset.read_rules`), and each relationship target's read path; `table="alias.table@N"` reads version N | |
 | `reconcile(left, right, keys, group_by=(), measures=(), exclude=(), float_tolerance=1e-9)` | both tables' read paths | |
 | `inspect_tables(lake)` | hidden; read paths | |
 
@@ -2576,7 +2581,9 @@ They return reports, not data.
   violating sample rows.
 - **`reconcile(left, right, keys)`:** compares two tables, or two versions of one
   (`"sales.orders@3"`). It reports rows only in left, rows only in right, and rows whose
-  non-key columns changed, with counts and samples.
+  non-key columns changed, with counts and samples; `group_by` and `measures` add exact
+  group sums. A difference, duplicate keys included, is `TABLES_DIFFER` (see "Settled when it
+  was built (Task 20c)").
 
 ### Quality rules
 
@@ -2585,11 +2592,13 @@ The rules are the old six (`not_null`, `unique`, `accepted_values`, `range`, `re
 `row_count`, `columns` (expected names and types) and `expect` (a boolean expression). Each has
 `level="error"|"warn"`, default `error`. Their semantics are the old code's.
 
-The engine is `debox.core.rules` *(owner)*: the rule definitions, their validation and their
-compilation to SQL text, with `debox.core.dsl` for `expect` (see "`debox.core`"). The `sql`
-rule is checked with `debox.core.sql`. Dataset runs the compiled SQL with its own DuckDB for
-`check` and contracts, and the pipeline's `check` step runs the same SQL with its own, so a
-rule means the same thing in both and no rule code is copied.
+The engine is `debox.core.rules` *(owner)*: the rule definitions, their validation, their
+compilation (`compile_rule`, to a `Query`) and `evaluate`, with `debox.core.dsl` for `expect`
+(see "`debox.core`"). It imports no driver: it runs the compiled SQL on a connection its
+caller opens. The `sql` rule is checked with `debox.core.sql`. Dataset calls `evaluate` with
+its own sandboxed DuckDB for `check` and contracts, and the pipeline's `check` step calls the
+same `evaluate` with its own, so a rule means the same thing in both and no rule code is
+copied. Each rule gives one `Verdict`.
 
 ### Contracts
 
@@ -2643,7 +2652,8 @@ docs.
   artifact_types=("lake_table",))`: storage gives lakes to `dataset` (`LAKE_OWNER`), and the
   module has no scope of its own. `DatasetConfig.write_batch_rows` is the most rows
   `dataset.write` passes to deltalake per batch; a bigger batch, or a reader's, is cut.
-  `sample_rows` comes with Task 20, `DatasetCatalog` with Task 21. Every operation runs in a
+  `sample_rows` (the violating rows a check keeps per rule, 0 to 1000) came with Task 20b,
+  `DatasetCatalog` comes with Task 21. Every operation runs in a
   runtime; deltalake is imported only in `types/delta/`.
 - **Table names.** `table="alias.table"`, split on the first dot (aliases have no dots).
   `alias.table@N` names version N, for every read and `show`: `version` is a reserved global
@@ -2871,6 +2881,105 @@ SQL over lake tables: `dataset.fetch_*(sql=...)`, with the SQL check in core.
   `duckdb>=2.0,<3`: DuckDB 1.1 has no `allowed_directories` setting, so every query would
   fail, and DuckDB 1 has no `to_arrow_reader`, the reader the engine streams from (DuckDB 2
   deprecates `fetch_arrow_reader` for it).
+
+### Settled when it was built (Task 20a)
+
+The expression language and the rule engine in `debox.core`.
+
+- **`ExpressionError`** is a `DeboxError` (`INVALID_INPUT`, `EXPRESSION_INVALID`) and always
+  has a hint: the allowed functions for an unknown one, the close names (else the available
+  columns) for an unknown column. Its messages speak of "the expression". `parse(expr)` checks
+  syntax only; column names are checked when it compiles.
+- **`predicate_to_sql(expr, columns)`** adds `== != < <= > >=`, `and`, `or` and `not` over
+  `to_sql` operands, and calls `to_sql` in one place, so Task 36 changes `to_sql` once.
+  `parse_predicate` is its syntax check, which `expect` rules use when they load.
+- **`compile_rule(rule, now, *, view, columns, views)`** returns a `Query(sql, binds, kind)` for
+  all ten types: `rows` (the SQL selects violating rows), `count` (`row_count`) or `schema`
+  (`columns`: no SQL). `view` is a view name, quoted by the compiler.
+- **`evaluate(con, view, rules, now, *, sample, views)`** returns `Verdict`s (`rule`, `type`,
+  `name`, `level`, `passed`, `violations`, `sample`; `to_dict()`), and an optional `detail`
+  (numbers only, left out of `to_dict()` when empty): a failed `row_count` counts as 1
+  violation with `detail` such as `3 rows, min 5`. `sample=0` still counts.
+  An error about the SQL text or schema is `INVALID_RULES` naming the rule; a sandbox refusal is
+  `SQL_SANDBOX_REFUSED`; any other driver error names its type only. Samples pass through
+  `json_safe` (Decimal as text, dates as ISO text, bytes as hex).
+- **`parse_rules_toml(text, *, source)`** reads `[[rules]]`; a TOML error names `source`
+  (a display name, never a host path) and the line. TOML dates become ISO text.
+  `load_rules(rules)` only validates (no I/O); a `relationship`'s `to` may not name a version.
+- **Ages take seconds** (`90s`), so an old `max_age = "90s"` still loads.
+- **Core imports only `debox.core.*`.** `scripts/architecture.py` refuses any other debox
+  import in a file under `src/debox/core/`.
+
+### Settled when it was built (Task 20b)
+
+`dataset.profile`, `dataset.check` and `dataset.read_rules`.
+
+- **Where it lives.** `quality.py` holds the two handlers and the verdict-to-outcome rules;
+  `types/duckdb/engine.py` gains `profile` and `check`, which open one sandboxed DuckDB
+  connection per call, register the table as view `data` and each relationship target as
+  `__to_N`, and close it on every path.
+- **A failed check is returned, not raised.** An error-level rule that fails gives
+  `Outcome(status=FAILED, report, errors=(RULE_FAILED,))`: the Dispatcher drops the report of a
+  raised error, and the verdicts are the point. `RULE_FAILED` (`CONFLICT`) names the rules'
+  labels and violation counts (never a value); the sample rows are in `report["verdicts"]`. A
+  failed `warn`-level rule is a `RULE_WARNING` and the call succeeds. The CLI prints a failed
+  call's report (stdout) beside its errors (stderr) and exits 1; `s.dataset.check(...)` raises
+  `OperationError` whose `.result.report["verdicts"]` holds them.
+- **Rules.** Neither `rules` nor the file pair is `RULES_REQUIRED` (Task 21 will make that
+  "the table's contract"); both is `INVALID_PARAMS`; one of `rules_scope`/`rules_file` is
+  `INVALID_PARAMS` naming the other. Inline rules are validated while planning, so a bad rule
+  starts no runtime. A relationship's `to` with `@N` is refused by `load_rules`
+  (`INVALID_RULES`, naming the rule) before the target is looked up.
+- **Classification** of a check is the strictest of the table's lake and its relationship
+  targets' lakes. A `sql` rule sees the table as view `data`, plus the
+  views of the relationship targets the same check reads (`__to_N`: it shares their
+  connection, and splitting it would reorder or repeat work); every target's level counts in
+  the result's classification. It never sees other lake tables. Profile's is the table's lake.
+  Metrics: `rules`, `failed` (error-level), `warned` (warn-level).
+- **Facade.** `Facade.as_rows(records, result)` (in `debox.api`) lets the dataset facade return
+  `Rows` over `columns` and `verdicts` without importing `debox.api`, which a plugin may not;
+  `table` and `version` stay on `rows.result.report`.
+
+### Settled when it was built (Task 20c)
+
+`dataset.reconcile`, ported from the old `datasets/reconcile.py` (#34) without its publishing.
+
+- **Where it lives.** The handler is in `quality.py` beside `Profile` and `Check`; the SQL is
+  `types/duckdb/reconcile.py` (the light part never imports duckdb) and `engine.reconcile`
+  registers the two sides and calls it. The result is a report, not a published dataset.
+- **The four fixes.** The sides are views `__left` and `__right`, so one table at two versions
+  works; the temp tables are `__debox_cl`, `__debox_cr` (and `__debox_cm`, `__debox_cg` for
+  the mismatches and groups), so no table or column of a user's clashes; a `float_tolerance`
+  that is not finite or is negative is `INVALID_PARAMS` while planning, so the SQL never sees
+  `inf` or `nan`; and `TABLES_DIFFER` replaces `RECONCILE_DIFFERENCES`.
+- **A difference is returned, not raised.** `Outcome(status=FAILED, report,
+  errors=(TABLES_DIFFER,))` (category `CONFLICT`), like a failed check, so the report
+  survives; from Python it is an `OperationError` whose `.result.report` holds it. The message
+  counts value, key-only and group differences and the duplicate keys of each side, numbers
+  only. Duplicate keys count as a difference; they are reported, then left out of the rest of
+  the comparison.
+- **The report.** `left`, `left_version`, `right`, `right_version`, `matched`, `summary`
+  (exact counts), `duplicate_keys` (`left`, `right`), `mismatches` (`key` as column to value,
+  `column`, `left_value`, `right_value`; a key one side lacks has column `<row>`) and `groups`
+  (`measure`, `group`, `left_value`, `right_value`, `difference`). Each list is capped at
+  `sample_rows` (the counts are not) and passes through `core.rules.json_safe`. The metrics are
+  the summary's integers.
+- **Errors.** `keys` must not be empty, and `group_by` and `measures` go together
+  (`INVALID_PARAMS`); a key, group or measure column missing from either table is
+  `UNKNOWN_COLUMNS` with did-you-mean over the columns both have; a measure must be an integer
+  or decimal column. A DuckDB failure while comparing (a decimal too wide for the common scale)
+  keeps only its type (`sql_error`), as it can hold values.
+- **`exclude`.** It skips a column's value comparison only. Excluding a key, group or measure
+  column is accepted: a key still matches rows, and a group or measure column still builds the
+  group sums (nothing refuses it, as a key such as a load id may be excluded by design in the
+  row hash). A name that is not a column of both tables is ignored, with an
+  `EXCLUDE_NOT_FOUND` warning that names it and suggests a close column; `summary` lists only
+  the columns it skipped.
+- **A group only one side has** is reported whatever its sum (even an all-NULL one).
+- **A failed comparison** (a decimal too wide for `DECIMAL(38, s)` at the wider scale, an
+  overflowing sum) is `SQL_ERROR` with the error's type only and a hint that names `exclude`.
+- **Classification** is the strictest of the two tables' lakes.
+- **Params** take lists from Python (`keys=["id"]`); the CLI repeats the flag.
 
 ## Files and fetchers
 

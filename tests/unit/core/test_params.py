@@ -276,3 +276,32 @@ def test_cli_mapping_refuses_other_words_with_both_forms_in_the_hint(words):
     assert e.value.code == "INVALID_PARAMS" and "`settings`" in e.value.message
     assert "--settings KEY=VALUE" in e.value.hint and "--settings '{" in e.value.hint
     assert "s3cret" not in e.value.message + e.value.hint  # values are never echoed
+
+
+def test_a_wrong_type_for_a_list_field_shows_the_list_form():
+    @dataclass(frozen=True, kw_only=True)
+    class Q(Params):
+        keys: typing.Sequence[str]
+        ids: tuple[int, ...] = ()
+
+    with pytest.raises(DeboxError) as e:
+        parse(Q, {"keys": "id"})
+    assert 'Set `keys` to a list, e.g. `keys=["id"]`' in e.value.hint
+    with pytest.raises(DeboxError) as e:
+        parse(Q, {"keys": ["id"], "ids": "7"})
+    assert "Set `ids` to a list, e.g. `ids=[1]`" in e.value.hint
+
+
+def test_a_list_field_of_mappings_or_other_things_does_not_show_a_string_example():
+    @dataclass(frozen=True, kw_only=True)
+    class Q(Params):
+        rules: list[dict[str, typing.Any]]
+        tags: list[typing.Any] = ()
+
+    with pytest.raises(DeboxError) as e:
+        parse(Q, {"rules": "id"})
+    assert 'Set `rules` to a list, e.g. `rules=[{"key": "value"}]`' in e.value.hint
+    assert '["id"]' not in e.value.hint
+    with pytest.raises(DeboxError) as e:
+        parse(Q, {"rules": [{"a": 1}], "tags": "x"})
+    assert e.value.hint.startswith("Set `tags` to a list of values.")

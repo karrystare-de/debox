@@ -103,6 +103,9 @@ def table_text(table: Any) -> str:
     return f"{header}\n(no rows)" if header else "(no rows)"
 
 
+_CURSOR_KEYS = ("cursor", "done")  # what the Dispatcher adds to a cursor call's report
+
+
 def render(
     result: DispatchResult, *, as_json: bool, fields: list[FieldInfo], value: Any = None
 ) -> int:
@@ -119,6 +122,14 @@ def render(
         print(table_text(value))
     elif result.ok and result.report:
         print(plain(result.report, result.executor_keys))
+    else:
+        # a failed call keeps what its handler reported (a quality check's verdicts), not the
+        # keys an executor adds to say how it ran, nor a cursor's bookkeeping (it means
+        # nothing once the call failed)
+        skip = {*result.executor_keys, *_CURSOR_KEYS}
+        own = {k: v for k, v in result.report.items() if k not in skip}
+        if own:
+            print(plain(own))
     return issues(result, fields)
 
 

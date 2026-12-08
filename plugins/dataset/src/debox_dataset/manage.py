@@ -9,19 +9,21 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from debox.contracts import Issue
+from debox.core import rules as core_rules
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Handler, HandlerContext, Outcome, Request
 from debox_dataset import refs
-from debox_dataset.params import DropParams, RestoreParams, TablesParams
+from debox_dataset.params import DropParams, ReadRulesParams, RestoreParams, TablesParams
 
 _TRASH_LIST = "debox storage trash_list"
 # the active lake_table artifacts `tables` reads in one ask; past it, it asks the tables the
 # list missed one by one, so a cut list never makes a table look unregistered
 FIND_LIMIT = 10_000
+MAX_RULES_BYTES = 1024 * 1024  # a rules file is a few lines; more is a mistake, not a rule set
 
 
 def _ask(context: HandlerContext) -> refs.Ask:
@@ -226,6 +228,90 @@ class Restore(_Main):
         return artifact, how, (left,)
 
 
+class ReadRules(_Main):
+    """Read and check a TOML rules file in a scope, for `dataset.check` to plan.
+
+    Main reads the file, so the runtime never does: its ticket carries the parsed rules."""
+
+    name = "dataset.read_rules"
+    params_cls = ReadRulesParams
+    safety_tier = "S0"
+    hidden = True
+    child_only = True
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: ReadRulesParams = request.params
+        if not PurePosixPath(p.path.strip().replace("\\", "/")).parts:  # "", "." and the like
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                "the rules file path is empty: it must name a file inside the scope",
+                "Pass the file's path inside the scope, as in: debox dataset check "
+                "sales.orders --rules-scope work --rules-file rules/orders.toml",
+            )
+        shown = f"{p.scope}:{p.path}"  # what messages say: never the host path
+        # storage refuses `..`, links and a scope that is not there
+        path = Path(
+            self.context.dispatch("storage.path", scope=p.scope, relative=p.path).report["path"]
+        )
+        text = _rules_text(path, shown)
+        rules = core_rules.load_rules(core_rules.parse_rules_toml(text, source=shown))
+        return Outcome(report={"rules": rules}, metrics={"rules": len(rules)})
+
+
+def _rules_text(path: Path, shown: str) -> str:
+    """The file's text: RULES_TOO_LARGE past 1 MiB (the size is checked before reading, and
+    the read is capped in case the file grows), RULES_UNREADABLE for what cannot be read."""
+    try:
+        size = path.stat().st_size if path.is_file() else None
+        if size is None:
+            raise FileNotFoundError(shown)
+        if size > MAX_RULES_BYTES:
+            raise _too_large(shown)
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_RULES_BYTES + 1)
+        if len(raw) > MAX_RULES_BYTES:
+            raise _too_large(shown)
+        return raw.decode("utf-8-sig")  # a BOM (Windows editors add one) is not TOML
+    except DeboxError:
+        raise
+    except UnicodeDecodeError:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "RULES_UNREADABLE",
+            f"the rules file {shown} is not UTF-8 text",
+            "Save the file as UTF-8 text (TOML files are).",
+        ) from None
+    except OSError as exc:
+        missing = isinstance(exc, FileNotFoundError)
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND if missing else ErrorCategory.EXTERNAL,
+            "RULES_UNREADABLE",
+            f"the rules file {shown} cannot be read",
+            _near_files(path)
+            + "Check the scope and the path (debox storage show SCOPE), and that it is a file.",
+        ) from None
+
+
+def _near_files(path: Path) -> str:
+    """`Did you mean `name`? ` from the files beside `path`: names only, never a path."""
+    try:
+        names = sorted(p.name for p in path.parent.iterdir() if p.is_file())
+    except OSError:
+        return ""
+    near = difflib.get_close_matches(path.name, names, n=1)
+    return f"Did you mean `{near[0]}`? " if near else ""
+
+
+def _too_large(shown: str) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "RULES_TOO_LARGE",
+        f"the rules file {shown} is over 1 MiB",
+        "A rules file is a list of [[rules]] tables; split a large one into several files.",
+    )
+
+
 def trash_tag(tid: str) -> str:
     """The tag that ties a dropped table's archived artifact to its trash item: one word,
     well within the 50 characters a tag may have."""
@@ -306,4 +392,4 @@ def _refused(problem: Issue, tid: str, table: str) -> DeboxError:
     return DeboxError(problem.category, problem.code, problem.message, hint)
 
 
-HANDLERS = (Tables, Drop, Restore)
+HANDLERS = (Tables, Drop, Restore, ReadRules)

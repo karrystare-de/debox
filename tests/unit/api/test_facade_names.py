@@ -73,3 +73,12 @@ def test_a_module_wraps_its_own_group_facade():
     facades["kw"]["x"]
     facades["kw"].list()  # the generic methods still answer
     assert calls == [("kw.show", {"key": "x"}), ("kw.list", {})]
+
+
+def test_a_facade_makes_rows_for_a_module_that_shapes_a_report_itself():
+    from debox.api import Rows
+
+    facade = facade_for(KW, lambda op, **k: None)["kw"]
+    rows = facade.as_rows([{"a": 1}, {"a": 2}], "the result")
+    assert isinstance(rows, Rows) and rows.result == "the result" and rows[1] == {"a": 2}
+    assert "as_rows" not in facade._names  # not an operation

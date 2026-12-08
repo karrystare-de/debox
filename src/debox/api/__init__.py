@@ -5,7 +5,7 @@ from __future__ import annotations
 import difflib
 import inspect
 import keyword
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from debox.api.cursor import Cursor
@@ -48,6 +48,14 @@ class Facade:
         self._group = group
         self.__dict__.update(methods)
         self._names = sorted(methods)
+
+    def as_rows(self, records: Sequence[Mapping[str, Any]], result: Any = None) -> Rows:
+        """`records` as `Rows` with `result` set, for a module's own facade that shapes a
+        report itself (a plugin may not import debox.api, so it asks its Facade)."""
+        return Rows(records, result)
+
+    def __dir__(self) -> list[str]:
+        return self._names  # operations only: `as_rows` is for module facades
 
     def __repr__(self) -> str:
         lines = [f"{self._group}:"]

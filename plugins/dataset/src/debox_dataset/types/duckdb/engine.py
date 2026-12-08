@@ -13,15 +13,19 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
+from debox.core import rules as core_rules
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.sql import sandbox_statements, single_select, sql_error
 from debox_dataset.refs import Lake, Located, TableRef, table_names
 from debox_dataset.types.delta import tables
+from debox_dataset.types.duckdb import reconcile as reconcile_sql
+from debox_dataset.types.duckdb.sqltext import ident
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -114,7 +118,7 @@ class Query:
             for name in table_names(lake.root)
         ]
         for lake in {f.ref.alias for f in found}:
-            con.execute(f"CREATE SCHEMA {_ident(lake)}")
+            con.execute(f"CREATE SCHEMA {ident(lake)}")
         for n, table in enumerate(found):
             try:
                 self.versions[table.ref.name] = _view(con, table, f"__lake_{n}")
@@ -125,13 +129,102 @@ class Query:
         return sorted(made, key=lambda ref: (ref.alias, ref.table))
 
 
+DATA = "data"  # the view a `sql` rule reads; the table checked or profiled is registered as it
+
+
+def _register(con: Any, found: Located, name: str) -> int:
+    """The table at its version (`@N`, else the latest) as view `name`; that version."""
+    table = tables.open_table(found)
+    con.register(name, table.to_pyarrow_dataset())
+    return table.version()
+
+
+def profile(found: Located, *, temp: Path) -> tuple[int, list[dict[str, Any]]]:
+    """DuckDB's SUMMARIZE over every row of the table, one dict per column, in JSON-safe
+    values: the table's version and its columns. The connection is closed on every path. A
+    failure while the data is read (a file gone, a value that cannot be read) comes through
+    `sql_error`: its type only, as DuckDB's message can hold a value."""
+    import pyarrow as pa
+
+    db = duckdb()
+    con = sandboxed(temp)
+    try:
+        version = _register(con, found, DATA)
+        try:
+            cursor = con.execute(f"SUMMARIZE SELECT * FROM {ident(DATA)}")
+            names = [d[0] for d in cursor.description]
+            columns = [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+        except (db.Error, pa.ArrowException, OSError) as exc:
+            raise sql_error(exc) from None
+        return version, core_rules.json_safe(columns)
+    finally:
+        con.close()
+
+
+def check(
+    found: Located,
+    rules: Sequence[Mapping[str, Any]],
+    targets: Mapping[str, Located],
+    *,
+    temp: Path,
+    now: datetime,
+    sample: int,
+) -> tuple[int, list[core_rules.Verdict]]:
+    """The rules over the table (view `data`), each relationship target a view of its own
+    (`targets` maps a rule's `to` to the table): the table's version and a verdict per
+    rule. A `sql` rule sees `data` (and the targets' view names), no other table of any
+    lake. The connection is closed on every path."""
+    con = sandboxed(temp)
+    try:
+        version = _register(con, found, DATA)
+        views: dict[str, str] = {}
+        for n, (to, target) in enumerate(targets.items()):
+            views[to] = f"__to_{n}"
+            _register(con, target, views[to])
+        return version, core_rules.evaluate(con, DATA, rules, now, sample=sample, views=views)
+    finally:
+        con.close()
+
+
+def reconcile(
+    left: Located,
+    right: Located,
+    *,
+    keys: Sequence[str],
+    group_by: Sequence[str],
+    measures: Sequence[str],
+    exclude: Sequence[str],
+    tolerance: float,
+    temp: Path,
+    sample: int,
+) -> tuple[int, int, reconcile_sql.Comparison]:
+    """The two tables, each at its version, as views `__left` and `__right` (so one table
+    at two versions works), compared: both versions and the comparison. The connection is
+    closed on every path."""
+    con = sandboxed(temp)
+    try:
+        left_version = _register(con, left, reconcile_sql.LEFT)
+        right_version = _register(con, right, reconcile_sql.RIGHT)
+        got = reconcile_sql.compare(
+            con,
+            keys=keys,
+            group_by=group_by,
+            measures=measures,
+            exclude=exclude,
+            tolerance=tolerance,
+            sample=sample,
+        )
+        return left_version, right_version, got
+    finally:
+        con.close()
+
+
 def _view(con: Any, found: Located, registered: str) -> int:
     """The table's latest version as view "<alias>"."<table>"; its version."""
-    table = tables.open_table(found)
-    con.register(registered, table.to_pyarrow_dataset())
-    view = f"{_ident(found.ref.alias)}.{_ident(found.ref.table)}"
-    con.execute(f"CREATE VIEW {view} AS SELECT * FROM {_ident(registered)}")
-    return table.version()
+    version = _register(con, found, registered)
+    view = f"{ident(found.ref.alias)}.{ident(found.ref.table)}"
+    con.execute(f"CREATE VIEW {view} AS SELECT * FROM {ident(registered)}")
+    return version
 
 
 def _unreadable() -> tuple[type[BaseException], ...]:
@@ -224,9 +317,4 @@ def _close(name: str, views: Sequence[TableRef]) -> TableRef | None:
 
 def _name(ref: TableRef) -> str:
     """A view's name as SQL: "alias"."table"."""
-    return f"{_ident(ref.alias)}.{_ident(ref.table)}"
-
-
-def _ident(name: str) -> str:
-    """A quoted SQL identifier: a `"` in it is doubled."""
-    return '"' + name.replace('"', '""') + '"'
+    return f"{ident(ref.alias)}.{ident(ref.table)}"

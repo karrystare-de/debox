@@ -954,3 +954,46 @@ def test_vault_export_and_import_ask_for_the_file_first(acme, monkeypatch, capsy
         ("input", "path"),
         ("getpass", "passphrase"),  # once: an import's passphrase is not confirmed
     ]
+
+
+def _failed(report, executor_keys=()):
+    from debox.contracts import DispatchResult, Issue, Status
+
+    return DispatchResult(
+        "R",
+        "x.y",
+        Status.FAILED,
+        report=report,
+        errors=(Issue("BOOM", "it failed", "fix it"),),
+        executor_keys=tuple(executor_keys),
+    )
+
+
+def test_a_failed_call_prints_its_own_report_not_the_executors(capsys):
+    from debox.cli.render import render
+
+    executor = {"runtime": "py", "installed": "dataset", "ticket_id": "T1"}
+    assert render(_failed(executor, executor), as_json=False, fields=[]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "BOOM" in err  # only metadata: nothing on stdout
+
+    report = {"verdicts": [{"rule": "r", "passed": False}], **executor}
+    render(_failed(report, executor), as_json=False, fields=[])
+    out, _ = capsys.readouterr()
+    assert "verdicts" in out or "rule" in out
+    assert "ticket_id" not in out and "installed" not in out
+
+
+def test_a_failed_call_leaves_a_cursors_bookkeeping_off_stdout(capsys):
+    from debox.cli.render import render
+
+    # a failed fetch-many: the Dispatcher added `cursor` and `done` to an empty report
+    render(_failed({"cursor": "C1", "done": True}), as_json=False, fields=[])
+    out, err = capsys.readouterr()
+    assert out == "" and "BOOM" in err
+
+    report = {"verdicts": [{"rule": "r", "passed": False}], "cursor": "C1", "done": True}
+    render(_failed(report), as_json=False, fields=[])
+    out, _ = capsys.readouterr()
+    assert "verdicts" in out or "rule" in out
+    assert "cursor" not in out and "done" not in out

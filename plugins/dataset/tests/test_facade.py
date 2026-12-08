@@ -61,6 +61,9 @@ def test_the_facades_signatures_are_the_operations_params(s):
 
     for facade in (s.dataset, debox.Datasets(session=s)):
         for handler in debox_dataset.MODULE.handlers:
+            if handler.hidden:  # module-only: no method on a facade
+                assert not hasattr(facade, handler.name.partition(".")[2]), handler.name
+                continue
             method = getattr(facade, handler.name.partition(".")[2])
             names = list(inspect.signature(method).parameters)
             want = [f.name for f in describe(handler.params_cls)]

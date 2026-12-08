@@ -57,11 +57,15 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
     d = Dispatcher(None, {}, NullRunStore())
     d.register(debox_dataset.MODULE)
     ops = {o.name: o for o in d.operations()}
-    in_main = {"dataset.tables", "dataset.drop", "dataset.restore"}  # folders and artifacts
+    # folders and artifacts, and the rules file `check` plans (hidden, child-only)
+    in_main = {"dataset.tables", "dataset.drop", "dataset.restore", "dataset.read_rules"}
     assert set(ops) == {
         "dataset.write",
         "dataset.show",
         "dataset.history",
+        "dataset.profile",
+        "dataset.check",
+        "dataset.reconcile",
         "dataset.fetch_one",
         "dataset.fetch_many",
         "dataset.fetch_all",
@@ -802,3 +806,8 @@ def test_a_write_without_rows_is_refused_before_it_is_planned(s, monkeypatch):
     assert (e.code, e.category) == ("VALUE_REQUIRED", ErrorCategory.INVALID_INPUT)
     assert "s.dataset.write(table='sales.orders', value=table)" in e.hint
     assert "debox dataset fetch-all sales.raw --to sales.orders" in e.hint
+
+
+def test_write_keys_take_a_list_from_python(s):
+    e = error(write(s, "sales.orders", orders(), mode="merge", keys=["id"]))
+    assert e.code == "MERGE_NOT_YET"  # past the params check

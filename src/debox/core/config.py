@@ -5,7 +5,7 @@ import difflib
 import functools
 import types
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
@@ -81,7 +81,39 @@ def _hint(value: Any, annotation: Any, field: str) -> str:
             if near:
                 hint += f" Did you mean `{near[0]}`?"
         return hint
+    if (shown := _list_form(annotation, field)) is not None:
+        return shown
     return f"Set `{field}` to a value of type {_name(annotation)}."
+
+
+def _list_form(annotation: Any, field: str) -> str | None:
+    """The hint for a field that takes several values (`Sequence[str]`, `tuple[int, ...]`):
+    a list, with an example, as a bare value is the usual mistake."""
+
+    union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
+    for candidate in typing.get_args(annotation) if union else (annotation,):
+        origin = typing.get_origin(candidate) or candidate
+        if (
+            isinstance(origin, type)
+            and origin not in (str, bytes)
+            and issubclass(origin, Sequence | Set)
+        ):
+            args = typing.get_args(candidate)
+            if (example := _list_example(args[0] if args else str)) is None:
+                return f"Set `{field}` to a list of values."
+            return f"Set `{field}` to a list, e.g. `{field}={example}`."
+    return None
+
+
+def _list_example(element: Any) -> str | None:
+    """A list literal for a list of `element`s; None where no example would be right."""
+    scalar = {str: '["id"]', int: "[1]", float: "[1.0]"}.get(element)
+    if scalar is not None:
+        return scalar
+    origin = typing.get_origin(element) or element
+    if isinstance(origin, type) and issubclass(origin, Mapping):
+        return '[{"key": "value"}]'
+    return None
 
 
 def _json_list_as_tuple(value: Any, annotation: Any) -> Any:
