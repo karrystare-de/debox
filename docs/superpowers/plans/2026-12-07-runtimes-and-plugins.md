@@ -1236,7 +1236,7 @@ Each new plugin from here on is:
   - **Facade `debox.Datasets`:** `ds.write`, `ds.fetch_all`, and `ds["alias.table"]` (the
     latest version).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - Ported cases: `test_write_append_overwrite_versions`, `test_write_batches`,
     `test_schema_mismatch_hint`, `test_classification_blocked`,
     `test_drop_and_restore_via_storage`, `test_non_owner_cannot_write_lake_folder`.
@@ -1246,7 +1246,7 @@ Each new plugin from here on is:
   - `test_dry_run_write_has_no_write_answer`.
   - `test_new_table_artifact_registered_via_effect`.
   - `test_fetch_all_table_version`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/dataset -q`, then commit
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest plugins/dataset -q`, then commit
   `Add the dataset plugin: lake tables`.
 
 ### Task 19: SQL over lake tables
@@ -1277,7 +1277,7 @@ Each new plugin from here on is:
   other.
 - **QoL:** an unknown table gets a "did you mean" hint.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_single_select_enforced` (the statement type is checked), including the
     multi-statement exploit from #104.
   - `test_result_classification_strictest`.
@@ -1286,10 +1286,10 @@ Each new plugin from here on is:
   - `test_table_and_sql_together_refused`.
   - In `tests/unit/core/test_sql.py`, `test_single_select_refuses_other_statements`, with a
     fake connection (no driver).
-- [ ] Steps 2–5: Fail, implement, pass (a core change: run what
+- [x] Steps 2–5: Fail, implement, pass (a core change: run what
   `uv run python scripts/affected_tests.py` selects), and commit
   `Add SQL fetches over lake tables, with the SQL check in core`.
-- [ ] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `sql`), and
+- [x] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `sql`), and
   commit `List the SQL check among the core packages`.
 - [ ] Step 7: Open **PR 6a**.
 
@@ -1571,6 +1571,10 @@ Test: `plugins/db/tests/` with fake drivers.
   - rows need `to_name` (a terminal prompts for it);
   - `sql` writes one `{object}.sql` per object.
 - **Classification** comes from the profile.
+- **An archived tenant (open question, from PR 6a):** the dispatcher refuses `vault.secret`
+  (S2) on an archived tenant, so a profile-backed fetch fails there with `TENANT_ARCHIVED`
+  even though `db.fetch_*` is S0. Decide whether reading a secret counts as changing the
+  tenant before this task's tests are written, and pin the answer with a test.
 
 - [ ] Step 1: Write the tests.
   - `test_fetch_all_returns_arrow_no_files_written`.
