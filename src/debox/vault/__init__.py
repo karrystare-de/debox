@@ -1,0 +1,12 @@
+"""Vault module: connection profiles per tenant, their secrets in the OS keyring, and the
+answers the planner and storage rely on (`vault.resolve`, `vault.secret`, `vault.secret_env`).
+
+Its light part (everything outside `types/`) imports with only `debox` installed: every runtime
+loads this module (its handlers become stand-ins there), and `keyring` loads only when a
+handler starts in main."""
+
+from debox.runtime import ModuleSpec
+from debox.vault.configs import VaultConfig
+from debox.vault.handlers import ARTIFACT_TYPE, HANDLERS
+
+MODULE = ModuleSpec("vault", VaultConfig, HANDLERS, artifact_types=(ARTIFACT_TYPE,))

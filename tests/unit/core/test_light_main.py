@@ -11,13 +11,17 @@ import pytest
 
 ROOT = Path(__file__).parents[3]
 DRIVERS = ("oracledb", "psycopg", "paramiko", "exchangelib", "keyring", "deltalake", "duckdb")
+MAIN_EXTRA = ("keyring", "cryptography", "requests", "duckdb", "defusedxml")  # pyproject `main`
 
 
 class _Refuse:
-    """A meta-path finder that makes every driver import fail, as on a light main."""
+    """A meta-path finder that makes every import of `blocked` fail, as where it is missing."""
+
+    def __init__(self, blocked: tuple[str, ...] = DRIVERS) -> None:
+        self.blocked = blocked
 
     def find_spec(self, name, path=None, target=None):
-        if name.split(".")[0] in DRIVERS:
+        if name.split(".")[0] in self.blocked:
             raise ModuleNotFoundError(f"No module named {name!r} (blocked by the test)", name=name)
         return None
 
@@ -76,3 +80,44 @@ def test_plugins_import_without_drivers(blocked_drivers, capsys):
         main(["--help"])
     assert helped.value.code == 0
     assert main(["completion", "bash"]) == 0
+
+
+@pytest.fixture
+def light_runtime():
+    """A runtime's environment: `debox` with no extra. debox itself is imported afresh."""
+    saved_modules = dict(sys.modules)
+    for name in list(sys.modules):
+        top = name.split(".")[0]
+        if top in MAIN_EXTRA or top == "debox" or top.startswith("debox_"):
+            del sys.modules[name]
+    finder = _Refuse(MAIN_EXTRA)
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        for name in set(sys.modules) - set(saved_modules):
+            del sys.modules[name]
+        sys.modules.update(saved_modules)
+
+
+def test_a_runtime_imports_the_modules_and_the_vault_without_mains_extra(light_runtime):
+    """Every runtime loads `debox.modules` (the vault's handlers become stand-ins there), and
+    a runtime installs debox with no extra: no keyring, cryptography, requests, duckdb or
+    defusedxml."""
+    from debox import modules
+
+    assert "vault" in {m.name for m in modules.MODULES}
+    folder = ROOT / "src" / "debox" / "vault"
+    names = [
+        ".".join(["debox", "vault", *f.relative_to(folder).with_suffix("").parts])
+        for f in sorted(folder.rglob("*.py"))
+        if "types" not in f.relative_to(folder).parts
+    ]
+    assert "debox.vault.handlers" in names and "debox.vault.store" in names
+    for name in names:
+        importlib.import_module(name.removesuffix(".__init__"))
+    for blocked in MAIN_EXTRA:
+        assert blocked not in sys.modules
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(blocked)

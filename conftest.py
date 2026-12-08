@@ -18,6 +18,10 @@ def _no_fsync() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _debox_env(tmp_path, monkeypatch):
-    """Every test gets its own DEBOX_HOME and no inherited tenant."""
+    """Every test gets its own DEBOX_HOME and no inherited tenant or environment. `keyring`
+    gets its fail backend, so a test that forgot to give the vault a store (debox.testing
+    does) fails loud instead of reaching this machine's keychain."""
     monkeypatch.setenv("DEBOX_HOME", str(tmp_path / "debox_home"))
     monkeypatch.delenv("DEBOX_TENANT", raising=False)
+    monkeypatch.delenv("DEBOX_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.fail.Keyring")

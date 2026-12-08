@@ -190,9 +190,9 @@ def test_inline_temp_left_behind_after_a_failure_is_a_warning(monkeypatch):
 
     with inline_session(modules=(debox_echo.MODULE,)) as s, monkeypatch.context() as m:
         m.setattr("debox.storage.temp.remove_tree", refuse)  # undone before the session closes
-        res = s.dispatch("echo.secret", profile="prod")  # planning fails: no vault module here
+        res = s.dispatch("echo.secret", profile="prod")  # planning fails: no such profile
     assert res.status is Status.FAILED
-    assert [e.code for e in res.errors] == ["UNKNOWN_OPERATION"]
+    assert [e.code for e in res.errors] == ["PROFILE_NOT_FOUND"]
     assert [w.code for w in res.warnings] == ["TEMP_NOT_REMOVED"] and res.warnings[0].hint
 
 

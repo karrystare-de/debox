@@ -3,31 +3,67 @@
 `inline_session` is how a plugin's unit tests run its operations: through the Dispatcher and
 the whole ticket path (planner, ticket, stand-ins, grants, effects, run history), in this
 process, with no runtime to build. See plugins/README.md, "Tests".
+
+Its vault keeps secrets in a `MemorySecrets`, never the OS keyring; `add_profile` adds a
+connection profile through `vault.add`, as a person would.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import dataclasses
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from debox import modules as registry
 from debox.core.config import ModuleConfig
-from debox.core.tenant import debox_home, resolve_tenant, tenant_statuses
+from debox.core.tenant import check_name, debox_home, resolve_tenant, tenant_statuses
 from debox.runtime import HandlerContext, InlineExecutor, ModuleSpec
 from debox.session import Session
 
 EXECUTOR_MODULE = "runtimes"
+VAULT_MODULE = "vault"
+
+
+class MemorySecrets:
+    """A vault `SecretStore` in memory: `entries` maps (service, key) to the secret, for a
+    test to look at. Share one between sessions to keep their secrets."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], str] = {}
+
+    def __repr__(self) -> str:  # never a value
+        return f"MemorySecrets({len(self.entries)} entries)"
+
+    def get(self, service: str, key: str) -> str | None:
+        return self.entries.get((service, key))
+
+    def set(self, service: str, key: str, value: str) -> None:
+        self.entries[(service, key)] = value
+
+    def delete(self, service: str, key: str) -> None:
+        self.entries.pop((service, key), None)
 
 
 def inline_session(
-    tenant: str = "t", *, modules: Sequence[ModuleSpec] = (), **configs: ModuleConfig
+    tenant: str = "t",
+    *,
+    modules: Sequence[ModuleSpec] = (),
+    environment: str | None = None,
+    secrets: Any = None,
+    **configs: ModuleConfig,
 ) -> Session:
     """A session for `tenant` (created in DEBOX_HOME if missing) with the managing modules,
     `modules`, and a stand-in `runtimes` module whose executor runs every runtime call
-    inline. `configs` are per-module configs, as for `debox.session()`.
+    inline. `environment` is the session's, as `debox.session(environment=...)`. The vault
+    keeps secrets in `secrets` (a `SecretStore`; default a new `MemorySecrets`) unless its
+    config in `configs` names a store. `configs` are per-module configs, as for
+    `debox.session()`.
 
         with inline_session(modules=(debox_echo.MODULE,)) as s:
             assert s.echo.say(text="hi")["text"] == "hi"
     """
+    if environment is not None:
+        check_name(environment, "environment")
     # the stand-in replaces the real runtimes module, which is never registered here
     managing = tuple(m for m in registry.MODULES if m.name != EXECUTOR_MODULE)
     home = debox_home()
@@ -40,4 +76,55 @@ def inline_session(
         return InlineExecutor(context, specs)
 
     runtimes = ModuleSpec(EXECUTOR_MODULE, ModuleConfig, (), executor=executor)
-    return Session(resolve_tenant(home, tenant), configs, _modules=(*specs, runtimes))
+    context = resolve_tenant(home, tenant)
+    if environment is not None:
+        context = dataclasses.replace(context, environment=environment)
+    configs = _with_secrets(dict(configs), specs, secrets)
+    return Session(context, configs, _modules=(*specs, runtimes))
+
+
+def _with_secrets(
+    configs: dict[str, ModuleConfig], specs: Sequence[ModuleSpec], secrets: Any
+) -> dict[str, ModuleConfig]:
+    """`configs`, with the vault's store set to `secrets` (or a new MemorySecrets) when its
+    config names none."""
+    vault = next((s for s in specs if s.name == VAULT_MODULE), None)
+    if vault is None:
+        return configs
+    config = configs.get(VAULT_MODULE) or vault.config_cls()
+    if getattr(config, "secret_store", None) is not None:
+        if secrets is not None:
+            raise TypeError("give the vault's store once: `secrets=` or its config's")
+        return configs
+    store = MemorySecrets() if secrets is None else secrets
+    configs[VAULT_MODULE] = dataclasses.replace(config, secret_store=store)
+    return configs
+
+
+def add_profile(
+    session: Session,
+    name: str,
+    platform: str,
+    *,
+    secret: str | None = None,
+    settings: Mapping[str, Any] | None = None,
+    connector: Mapping[str, Any] | None = None,
+    tag: str | None = None,
+    **params: Any,
+) -> Mapping[str, Any]:
+    """Add connection profile `name` on `platform` through `vault.add`; its report (never the
+    secret). A platform is owned by a registered module (`ModuleSpec.connector_configs`)."""
+    return (
+        session.dispatch(
+            "vault.add",
+            name=name,
+            platform=platform,
+            secret=secret,
+            settings=dict(settings or {}),
+            connector=dict(connector or {}),
+            tag=tag,
+            **params,
+        )
+        .raise_for_error()
+        .report
+    )
