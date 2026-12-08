@@ -53,10 +53,11 @@ def duckdb() -> Any:
 
 def sandboxed(temp: Path) -> Any:
     """A new in-memory DuckDB connection (no database file), locked in by debox.core.sql's
-    sandbox before anything else runs on it; closed again if a SET fails."""
+    sandbox before anything else runs on it; closed again if a SET fails. No folder is
+    allowed: DuckDB allows its own spill folder, `<temp>/duckdb`, and nothing else."""
     con = duckdb().connect()
     try:
-        for statement in sandbox_statements([temp], temp):
+        for statement in sandbox_statements([], temp):
             con.execute(statement)
     except BaseException:
         con.close()

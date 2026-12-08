@@ -192,6 +192,20 @@ def test_read_text_refused_by_sandbox(lakes):
     assert "lake tables" in e.hint and str(log) not in res.to_json()
 
 
+def test_the_calls_temp_folder_is_not_readable(lakes):
+    """DuckDB may write its spill files and nothing else: no folder is allowed, so a query
+    cannot list or read its call's temp folder (DuckDB allows only its own spill folder)."""
+    temp = "parse_dirpath(current_setting('temp_directory'))"  # <the call's temp>/duckdb
+    for query in (
+        f"SELECT * FROM glob({temp} || '/*')",
+        f"SELECT * FROM read_text({temp} || '/*')",
+    ):
+        res = sql(lakes, query)
+        e = error(res)
+        assert (e.code, e.category) == ("SQL_SANDBOX_REFUSED", ErrorCategory.PERMISSION), query
+        assert "tenants" not in res.to_json()  # no path of the tenant's: the hint names none
+
+
 def test_no_extension_or_file_access(lakes, tmp_path):
     """Lake tables are read through Arrow; DuckDB itself may not load extensions or touch
     files: reading one is the sandbox's refusal, anything but a SELECT the statement check's."""
