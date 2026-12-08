@@ -2279,7 +2279,9 @@ and the end-to-end secret path are Task 17b.
   is gone. `vault.secret_env(names)`: the report is `{"names": [...]}`, the variable names
   only; the value is `{VAR: text}` with `<PREFIX>_<SETTING>` (the setting's name in upper
   case; `true`/`false` for a boolean) and `<PREFIX>_SECRET` only for a profile with a secret.
-  The prefix is the project's, as approved. All three apply the environment rule, so a wrong
+  The prefix is the project's, as approved. A variable two prefixes would give (`API` +
+  `x_host` and `API_X` + `host`) is refused with `SECRET_ENV_CLASH`, naming the variable and
+  both profiles, never overwritten. All three apply the environment rule, so a wrong
   environment fails while a call is planned, before any worker starts, and `storage.run`
   fails before its task starts.
 - **Run history.** `vault.secret` and `vault.secret_env` keep no report key; the secret param
@@ -2290,6 +2292,8 @@ and the end-to-end secret path are Task 17b.
 - **Settings are never secrets.** Each setting is a name of letters, digits and `_` (it
   becomes `<PREFIX>_<SETTING>`) with one text, number or true/false; a key matching
   `SECRET_KEY` is refused with `SECRET_IN_SETTINGS`, which names the key, never the value.
+  Two names that differ only in case (`host`, `HOST`) would be one variable:
+  `SETTING_NAME_CLASH`.
 - **The secret store.** `SecretStore` (`get`, `set`, `delete`) in `debox.vault.store`; the OS
   keyring in `vault/types/keyring/store.py` imports `keyring` lazily. An entry is service
   `debox/<tenant>`, user the profile's id (stable across edits; an archived profile keeps its

@@ -79,6 +79,34 @@ def test_secret_env_gives_names_in_the_report_and_values_in_the_value():
         assert SECRET not in run_rows(s)
 
 
+def test_secret_env_refuses_a_variable_two_profiles_would_give():
+    with session() as s:
+        add_profile(s, "fx", "echo", settings={"x_secret": "VAL-ONE"})
+        add_profile(s, "wh", "echo", secret=SECRET)
+        res = ask(s, "vault.secret_env", names={"API": "fx", "API_X": "wh"})
+        e = failed(res, "SECRET_ENV_CLASH")
+        assert "API_X_SECRET" in e.message and "'fx'" in e.message and "'wh'" in e.message
+        assert "prefix" in e.hint
+        text = res.to_json() + repr(res)
+        assert SECRET not in text and "VAL-ONE" not in text
+        assert SECRET not in run_rows(s)
+
+
+def test_setting_names_that_differ_only_in_case_are_refused():
+    with session() as s:
+        res = s.dispatch(
+            "vault.add", name="x", platform="echo", settings={"host": "a", "HOST": "b"}
+        )
+        e = failed(res, "SETTING_NAME_CLASH")
+        assert "HOST" in e.message and "host" in e.message and "<PREFIX>_HOST" in e.hint
+        add_profile(s, "erp", "echo", settings={"host": "a"})
+        e = failed(
+            s.dispatch("vault.edit", name="erp", settings={"Host": "b"}), "SETTING_NAME_CLASH"
+        )
+        assert "--settings OLD=null" in e.hint
+        ok(s.dispatch("vault.edit", name="erp", settings={"Host": "b", "host": None}))  # a rename
+
+
 # the session's environment (columns) against the profile's tag (rows): resolves, or refused
 MATRIX = [
     (None, None, True),

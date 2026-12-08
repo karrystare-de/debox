@@ -463,9 +463,13 @@ class SecretEnv(_Answer):
 
     def run(self, cat, p):
         env: dict[str, str] = {}
+        given_by: dict[str, tuple[str, str]] = {}  # variable -> (prefix, profile)
         for prefix, name in sorted(p.names.items()):
             row = profiles.check_environment(profiles.find(cat, name), self.environment)
-            env.update(profiles.secret_env(prefix, row, self.secret_of(row)))
+            for var, value in profiles.secret_env(prefix, row, self.secret_of(row)).items():
+                if var in given_by:  # API + x_host and API_X + host: never overwrite one
+                    raise profiles.env_clash(var, given_by[var], (prefix, name))
+                env[var], given_by[var] = value, (prefix, name)
         # the value holds the secrets: the dispatcher never records a value
         return Outcome(report={"names": sorted(env)}, value=env)
 

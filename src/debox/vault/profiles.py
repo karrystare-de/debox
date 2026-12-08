@@ -60,6 +60,21 @@ def check_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
             "Give the secret with --secret - (typed hidden; in Python: secret=...), which the "
             "vault keeps in the OS keyring, and leave it out of the settings.",
         )
+    by_variable: dict[str, list[str]] = {}
+    for k in settings:
+        by_variable.setdefault(k.upper(), []).append(k)
+    twins = [sorted(names) for names in by_variable.values() if len(names) > 1]
+    if twins:
+        first = twins[0]
+        raise _invalid(
+            "SETTING_NAME_CLASH",
+            "settings "
+            + " and ".join(f"`{k}`" for k in first)
+            + " differ only in case, and would both be one variable",
+            f"Keep one: both become <PREFIX>_{first[0].upper()}. To rename a profile's "
+            "setting, remove the old name in the same edit: --settings OLD=null --settings "
+            "NEW=VALUE.",
+        )
     bad = sorted(k for k in settings if not SETTING_NAME.fullmatch(k))
     if bad:
         raise _invalid(
@@ -158,6 +173,18 @@ def env_text(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     return str(value)
+
+
+def env_clash(variable: str, first: tuple[str, str], second: tuple[str, str]) -> DeboxError:
+    """SECRET_ENV_CLASH: two (prefix, profile) pairs give the same variable; never a value."""
+    (p1, n1), (p2, n2) = first, second
+    return _invalid(
+        "SECRET_ENV_CLASH",
+        f"variable {variable} would come from both {p1} (profile {n1!r}) and {p2} (profile {n2!r})",
+        "Change a prefix in the project's [tool.debox.secrets] (then approve again: debox "
+        "storage approve_secrets SCOPE), or rename the setting, so each variable comes from "
+        "one profile.",
+    )
 
 
 def secret_env(prefix: str, row: ProfileRow, secret: str | None) -> dict[str, str]:
