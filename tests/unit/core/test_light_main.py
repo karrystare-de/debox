@@ -57,6 +57,10 @@ def blocked_drivers():
     for name in list(sys.modules):
         if name.split(".")[0] in DRIVERS or name.split(".")[0].startswith("debox_"):
             del sys.modules[name]
+    # debox.modules stays imported, and builds MODULES from the plugins on its first read:
+    # one made here would hold the fresh plugins' specs after the real ones are back
+    registry = saved_modules.get("debox.modules")
+    built = vars(registry).get("MODULES") if registry is not None else None
     finder = _Refuse()
     sys.meta_path.insert(0, finder)
     try:
@@ -67,6 +71,10 @@ def blocked_drivers():
         for name in set(sys.modules) - set(saved_modules):
             del sys.modules[name]
         sys.modules.update(saved_modules)
+        if registry is not None and built is None:
+            vars(registry).pop("MODULES", None)
+        elif registry is not None:
+            registry.MODULES = built
 
 
 def _light_submodules(package: str) -> list[str]:
