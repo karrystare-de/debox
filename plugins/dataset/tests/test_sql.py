@@ -175,9 +175,12 @@ def test_an_archived_lake_is_not_visible(lakes):
     assert ok(sql(lakes, "SELECT 1")).classification == "internal"  # only sales is left
 
 
-def test_timestamps_stay_utc(lakes, monkeypatch):
-    monkeypatch.setenv("TZ", "Asia/Ho_Chi_Minh")
-    out = ok(sql(lakes, "SELECT ts, now() AS at FROM sales.orders"))
+def test_timestamps_stay_utc(lakes):
+    """DuckDB's session time zone is the host's unless it is set (TZ in the process does not
+    reach it): the sandbox sets UTC, whatever the host's zone."""
+    query = "SELECT ts, now() AS at, current_setting('TimeZone') AS tz FROM sales.orders"
+    out = ok(sql(lakes, query))
+    assert out.value.column("tz").to_pylist() == ["UTC", "UTC"]
     assert out.value.schema.field("ts").type == pa.timestamp("us", "UTC")
     assert out.value.schema.field("at").type.tz == "UTC"
     assert out.value.column("ts").to_pylist() == orders(2).column("ts").to_pylist()
