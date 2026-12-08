@@ -122,6 +122,22 @@ uv run pytest -m e2e   # end to end, on its own: needs the network once and buil
 uv run ruff check . && uv run ruff format --check .
 ```
 
+CI runs the Windows unit tests in three parts on three runners at once. `--part I/N` keeps
+the whole test files dealt to part I of N by their stored times in `tests/durations.json`, so
+the parts together run every test exactly once. To run one part as CI does:
+
+```sh
+uv run pytest -m "not integration and not e2e" -n logical --dist worksteal --part 2/3
+```
+
+A test file missing from `tests/durations.json` counts as the mean time. It still runs in
+exactly one part, but the parts drift apart as files are added. To refresh the times, run the
+whole suite once with `--store-durations` and commit the file:
+
+```sh
+uv run pytest -m "not integration and not e2e" -n logical --dist worksteal --store-durations
+```
+
 Main's base dependencies are `pyarrow` (and `tzdata` on Windows). The `main` extra adds what
 main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and the first-party
 plugins (`debox-dataset`), and `notebook` adds JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
