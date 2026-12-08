@@ -47,9 +47,9 @@ debox files fetch-all raw 2026/orders.csv --to sales.orders     # every row into
 
 In Python: `s.files.fetch_all(scope="raw", dir="2026", name="orders.csv")`.
 
-- The rows take the level of the scope that holds the file. Reading a folder through its
-  parent scope counts every child scope under it: `raw` holding a restricted `raw/hr` reads
-  `hr/pay.csv` as restricted.
+- The rows take the level of the scope that holds the file: `raw` holding a restricted
+  `raw/hr` reads `hr/pay.csv` as restricted, and `2026/orders.csv` at `raw`'s level.
+- Without an extension, pass `--format`; a terminal asks for it (`FORMAT_REQUIRED`).
 - A lake's files are refused (`LAKE_FILES_REFUSED`): they are its tables' versions, deleted
   rows included. Read a table with `debox dataset fetch-all sales.orders`.
 - `--columns` picks and orders the columns; a wrong name is `COLUMN_NOT_FOUND` with the close
@@ -68,6 +68,9 @@ debox files fetch-all raw 'in/orders_*.csv' --add-file-column _file
   the links. Matching ignores case on Windows, as its file system does.
 - The files need the same columns, in any order (each is put in the first file's order);
   otherwise `SCHEMA_MISMATCH` names the first file that differs and the columns.
+- The rows take the level of the scope that holds the folder. A pattern never reads a child
+  scope's files (they are in a subfolder), so a restricted `raw/hr` leaves
+  `raw 'top_*.csv'` at `raw`'s level.
 - No match is `FILE_NOT_FOUND`, with close names from the folder. The plan lists the files,
   so `debox runtimes explain` fails the same way.
 - Without an extension in the pattern, the files' own extensions give the format
@@ -84,7 +87,9 @@ copy; the original is untouched. The rows are internal. A `READ_FROM_OUTSIDE` wa
 to read the file more than once: copy it in once with `debox storage copy-in SCOPE PATH`.
 `--outside` must name a file outside `DEBOX_HOME`: a folder (`OUTSIDE_NOT_A_FILE`), another
 tenant's folder (`OTHER_TENANT_PATH`), this tenant's scopes or debox's own state are refused
-while planning, explain included.
+while planning, explain included, before the format is looked at. A missing file is
+`FILE_NOT_FOUND`. `--outside` is always a path: `raw:a.csv` is the file `raw:a.csv` in the
+current folder, never `copy-in`'s `SCOPE:PATH`; read a scope's file by its scope and name.
 
 ### CSV (`--csv '{...}'`)
 
@@ -117,6 +122,10 @@ debox files fetch-all raw in/codes.csv --csv '{"delimiter": ";", "types": {"amou
 - A row with too many or too few fields is `CSV_BAD_ROW`; a value that does not fit a type
   from `types` is `CSV_CAST_FAILED`. Both name the file, the column and the row (rows count
   from 1 with the header and skipped lines; blank lines are not rows), never the value.
+- A quote that opens a value and never closes (a file cut short) is
+  `CSV_UNTERMINATED_QUOTE`, naming the row where it opened, rather than one value holding
+  the rest of the file. Quotes follow the usual rules: a quote opens a value only at its
+  start, `""` inside one is a quote, and any other quote (`5" pipe`) is a character.
 - An empty file is `CSV_EMPTY`; a header alone gives no rows, every column text. Repeated or
   empty header names become `a_2`, `column_3` (`COLUMNS_RENAMED`), and a file with one column
   whose header holds `;`, a tab or `|` warns `CSV_ONE_COLUMN` with the delimiter to pass.
@@ -128,11 +137,18 @@ path: `{"records": "data.items"}`); a `.jsonl` or `.ndjson` file holds one objec
 Numbers never pass through a float: whole numbers are `int64` or exact decimals, decimals
 `decimal128`.
 
-- `flatten`: `dotted` (default: nested objects become `who.name` columns, lists JSON text),
-  `struct` (Arrow structs) or `none` (one `json` text column).
+- `flatten`: `dotted` (default: nested objects become `who.name` columns, lists and empty
+  objects JSON text), `struct` (Arrow structs) or `none` (one `json` text column). A key
+  `a.b` next to a nested `{"a": {"b": ...}}` is `JSON_KEY_COLLISION`: read such a file with
+  `struct`.
 - The types come from the first `sample_rows` records (10,000); `types` sets a column's
   type, as for CSV. Mixed values widen, with `JSON_TYPE_WIDENED` naming the column; a key
-  first seen after the sample fails with `SCHEMA_DRIFT` rather than being dropped.
+  first seen after the sample fails with `SCHEMA_DRIFT` rather than being dropped, and so
+  does a value the column's type cannot hold exactly. Text is never cast into a column the
+  sample made a number: `"0012"` after `1` is `SCHEMA_DRIFT`, not `12` (set the column's
+  type with `types` to read it). Decimals keep up to 38 digits.
+- A pattern's files need the keys of the first file with records, each in some record
+  (`SCHEMA_MISMATCH` otherwise); a file with no records adds nothing.
 - A bad line is `JSON_BAD_LINE` with its number; a key twice in one object warns
   `JSON_DUPLICATE_KEY` (the last value is kept).
 

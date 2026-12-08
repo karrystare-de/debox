@@ -3312,12 +3312,19 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
   first file's order), else `SCHEMA_MISMATCH` names the file and the columns. A pattern's
   level is the level of the scope holding its folder (`scope_level`): it reads that folder's
   files only, and a child scope is a folder, so its files are never read.
-- **Outside.** `planner.stage` refuses, even on explain, another tenant's folder
+- **Outside.** `check_outside` (which `planner.stage` runs too, and the read runs before it
+  looks at the format) refuses, even on explain, another tenant's folder
   (`OTHER_TENANT_PATH`), this tenant's scopes (`INVALID_PARAMS`: read them by scope and name),
-  debox's own state (`DEBOX_STATE_PATH`) and a folder (`OUTSIDE_NOT_A_FILE`); it never checks
-  existence. The runtime reads `context.tenant.temp / staged_name(outside)` (the name
-  `copy_in` gives); a missing copy is `STAGED_FILE_MISSING`. Every outside read warns
-  `READ_FROM_OUTSIDE` with the hint to copy the file in once.
+  debox's own state (`DEBOX_STATE_PATH`) and a folder (`OUTSIDE_NOT_A_FILE`). Where a path
+  lies comes from `debox.core.paths.tenant_area`, which `copy_in` asks too, with one
+  `OTHER_TENANT_PATH` text. Explain and dry run never check existence; a run refuses a missing
+  file (`FILE_NOT_FOUND`; one written like `SCOPE:PATH` is told to use `scope=` and `name=`)
+  and hands `copy_in` the absolute path, so `outside=` can never be read as `copy_in`'s
+  `SCOPE:PATH` (a side door into a lake's Parquet). The runtime reads
+  `context.tenant.temp / staged_name(outside)` (the name `copy_in` gives); a missing copy is
+  `STAGED_FILE_MISSING`. Every outside read warns `READ_FROM_OUTSIDE` with the hint to copy the
+  file in once. A file whose format nothing says is `FORMAT_REQUIRED`, in a scope or outside,
+  and the CLI asks for it as for a pattern.
 - **CSV.** Every column is read as text (`pyarrow.csv`, rows numbered in order), then cast by
   a plan made from every value of every file read: a leading zero keeps numbers text; whole
   numbers are `int64` (`decimal128(38, 0)` past it); numbers with a point
@@ -3326,16 +3333,29 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
   `yes/no` are bool; ISO dates, timestamps (UTC when every value has an offset; mixed stays
   text) and times are typed only when every value is a real one. `types` sets a column's type
   instead. The bytes are decoded strictly first (`ENCODING_MISMATCH` with the byte's offset
-  and `cp1252` or `latin-1` when the whole file decodes as it); `CSV_EMPTY`, `CSV_BAD_ROW`,
+  and `cp1252` or `latin-1` when the whole file decodes as it). That pass also follows the
+  quotes as pyarrow does (a quote opens a value only at its start, `""` is a quote inside one,
+  the next quote closes it), one regex per stretch of whole values, and a quote still open at
+  the end is `CSV_UNTERMINATED_QUOTE` naming the row it opened on (the last row pyarrow
+  reads), rather than one value holding the rest of the file. `CSV_EMPTY`, `CSV_BAD_ROW`,
   `CSV_CAST_FAILED` name the file, the column and the row, never a value. Duplicate or empty
   header names become `a_2`, `column_3` (`COLUMNS_RENAMED`). Day-first dates (`02/01/2026`),
   which DuckDB guessed, stay text: the order cannot be told from the values.
 - **JSON.** The old reader, with `types` setting single columns (an unknown one is
   `COLUMN_NOT_FOUND`) rather than the whole schema, `JSON_TYPE_WIDENED` naming the column in
   its message (one code), `NaN` and `Infinity` kept as text, and no message quoting a value.
+  Text is cast only into a column `types` sets: in a column the sample made a number or a
+  bool it is `SCHEMA_DRIFT` naming its record, so `"0012"` never becomes 12. Decimals are
+  quantized at their column's precision (up to 38 digits); a value that does not fit is
+  `SCHEMA_DRIFT`. A pattern's columns are the keys of its first file with records; a later
+  file with another key, or without one in any record, is `SCHEMA_MISMATCH` (A3); a file of no
+  records adds nothing. `dotted` refuses a key `a.b` beside a nested `a: {b}`
+  (`JSON_KEY_COLLISION`); a column of lists or objects is JSON text without a warning;
+  `struct` takes its columns from every sampled record.
 - **Report and history.** The report has `inputs` (`{path, bytes}` in the scope, or
-  `{outside, bytes}`), `format` and the non-default `options`; `history_keys` are `format`,
-  `inputs` and `rows` (run history keeps short scalars only, so `inputs` stays in the report).
+  `{outside, bytes}`), `input_count`, `format` and the non-default `options`; `history_keys`
+  are `format` and `input_count` (run history keeps scalars only, so `inputs` stays in the
+  report), and the rows are a metric.
 - **Wiring.** `modules.FIRST_PARTY = ("dataset", "files")`; the light-main test blocks each
   plugin's non-`run` extras (openpyxl, defusedxml) while importing its light part.
 
