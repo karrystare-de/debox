@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import FetchConfig
+from debox.dispatch import FetchConfig
 from debox_dataset.configs import DatasetConfig
 from debox_dataset.refs import TableRef, find_lake, parse_table, table_names, table_not_found
 

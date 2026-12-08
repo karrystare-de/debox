@@ -18,9 +18,9 @@ from typing import Any
 from debox.core.config import ConnectorConfig, describe_config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime.handler import Handler, Outcome, Request
-from debox.runtime.module import ModuleSpec
-from debox.runtime.wire import to_json
+from debox.dispatch.handler import Handler, Outcome, Request
+from debox.dispatch.module import ModuleSpec
+from debox.dispatch.wire import to_json
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -12,7 +12,7 @@ from debox.cli import main
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.params import Params
-from debox.runtime import Handler, ModuleSpec, Outcome, Request
+from debox.dispatch import Handler, ModuleSpec, Outcome, Request
 
 
 @dataclass(frozen=True, kw_only=True)

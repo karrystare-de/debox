@@ -23,7 +23,7 @@ from debox.core.packages import check_packages
 from debox.core.params import Params
 from debox.core.shell import quoted, word
 from debox.core.tenant import TenantContext
-from debox.runtime import HandlerContext, Outcome
+from debox.dispatch import HandlerContext, Outcome
 from debox.runtimes import locks
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.common import (

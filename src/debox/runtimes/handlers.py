@@ -20,8 +20,8 @@ from debox.core.packages import check_packages
 from debox.core.params import Params
 from debox.core.shell import word
 from debox.core.tenant import TenantContext
-from debox.runtime import Handler, HandlerContext, Outcome, Request
-from debox.runtime.planner import debox_version
+from debox.dispatch import Handler, HandlerContext, Outcome, Request
+from debox.dispatch.planner import debox_version
 from debox.runtimes import locks
 from debox.runtimes.catalog import MadeBy, RuntimeCatalog, RuntimeRow
 from debox.runtimes.common import (

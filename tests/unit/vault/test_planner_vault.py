@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 from tests.unit.vault.vault_helpers import SECRET, failed, ok, run_rows, session
 
-from debox.runtime import Planner
+from debox.dispatch import Planner
 from debox.testing import MemorySecrets, add_profile
 
 
@@ -57,7 +57,7 @@ def test_a_profile_without_a_secret_is_planned_with_a_none_answer():
 @pytest.mark.parametrize("environment", [None, "dev"])
 def test_wrong_environment_refused_at_plan_time(environment, monkeypatch):
     started = []
-    monkeypatch.setattr("debox.runtime.inline.TicketRun", lambda *a, **k: started.append(a))
+    monkeypatch.setattr("debox.dispatch.inline.TicketRun", lambda *a, **k: started.append(a))
     secrets = MemorySecrets()
     with session(secrets=secrets) as admin:
         add_profile(admin, "erp", "echo", secret=SECRET, tag="prod")

@@ -8,7 +8,7 @@ import pyarrow as pa
 import pytest
 
 from debox.core.errors import DeboxError
-from debox.runtime.values import read_value, write_value
+from debox.dispatch.values import read_value, write_value
 
 
 def table(n: int = 3) -> pa.Table:
@@ -78,7 +78,7 @@ BAD_NAMES = ["../x.arrow", "/etc/x.arrow", "sub/x.arrow", "", ".", "..", "a" + c
 
 @pytest.mark.parametrize("bad", BAD_NAMES)
 def test_value_path_refuses_anything_but_a_plain_file_name(tmp_path, bad):
-    from debox.runtime.values import value_path
+    from debox.dispatch.values import value_path
 
     with pytest.raises(DeboxError) as e:
         value_path(tmp_path, bad)
@@ -88,7 +88,7 @@ def test_value_path_refuses_anything_but_a_plain_file_name(tmp_path, bad):
 def test_value_path_refuses_a_drive_name_and_a_link_out_of_temp(tmp_path):
     import os
 
-    from debox.runtime.values import value_path
+    from debox.dispatch.values import value_path
 
     with pytest.raises(DeboxError):
         value_path(tmp_path, "C:x.arrow")
@@ -105,7 +105,7 @@ def test_value_path_refuses_a_drive_name_and_a_link_out_of_temp(tmp_path):
 
 
 def test_value_path_refuses_a_nul_byte_before_it_resolves(tmp_path):
-    from debox.runtime.values import value_path
+    from debox.dispatch.values import value_path
 
     for bad in ("a" + chr(0) + "b.arrow", chr(0)):  # resolve() would raise ValueError on these
         with pytest.raises(DeboxError) as e:
@@ -114,7 +114,7 @@ def test_value_path_refuses_a_nul_byte_before_it_resolves(tmp_path):
 
 
 def test_value_path_resolves_a_plain_name_inside_temp(tmp_path):
-    from debox.runtime.values import value_path
+    from debox.dispatch.values import value_path
 
     name = write_value(table(), tmp_path)
     assert value_path(tmp_path, name) == (tmp_path / name).resolve()

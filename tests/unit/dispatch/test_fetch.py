@@ -15,7 +15,7 @@ from debox.contracts import Issue, Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime import FetchConfig, FetchHandler, Handler, ModuleSpec
+from debox.dispatch import FetchConfig, FetchHandler, Handler, ModuleSpec
 from debox.testing import inline_session
 
 
@@ -526,15 +526,15 @@ def test_source_warnings_reach_every_verb_and_the_cursor():
 def test_opens_cursor_is_a_handler_class_variable():
     from pathlib import Path
 
-    import debox.runtime.dispatcher
+    import debox.dispatch.dispatcher
 
     assert Handler.opens_cursor is False
     verbs = {v.name: v for v in Count.verbs()}
     assert verbs["plain.fetch_many"].opens_cursor is True
     assert not verbs["plain.fetch_one"].opens_cursor and not verbs["plain.fetch_all"].opens_cursor
     # the Dispatcher reads it from the handler: it never imports the fetch verbs
-    source = Path(debox.runtime.dispatcher.__file__).read_text(encoding="utf-8")
-    assert "debox.runtime.fetch" not in source
+    source = Path(debox.dispatch.dispatcher.__file__).read_text(encoding="utf-8")
+    assert "debox.dispatch.fetch" not in source
 
 
 def test_a_session_dropped_on_another_thread_closes_at_the_next_top_level_dispatch():

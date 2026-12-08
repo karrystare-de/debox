@@ -17,10 +17,10 @@ from typing import Any
 
 from debox.contracts import DispatchResult, Effect, Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime.files import download_report
-from debox.runtime.grants import Grants
-from debox.runtime.handler import HandlerContext, Outcome
-from debox.runtime.wire import FOLDER_WRITE, fields_from_json
+from debox.dispatch.files import download_report
+from debox.dispatch.grants import Grants
+from debox.dispatch.handler import HandlerContext, Outcome
+from debox.dispatch.wire import FOLDER_WRITE, fields_from_json
 
 
 def apply_result(context: HandlerContext, ticket: Ticket, result: RuntimeResult) -> Outcome:

@@ -30,7 +30,7 @@ Everything outside `types/` is the light part. It imports with only `debox` inst
 main imports every plugin's `MODULE`, `cli` and `facade` to build the CLI, completion and
 help. Never import a driver there.
 
-- A plugin imports only itself, `debox.core.*`, `debox.runtime` and `debox.contracts`. It
+- A plugin imports only itself, `debox.core.*`, `debox.dispatch` and `debox.contracts`. It
   reaches another module through `context.dispatch`.
 - Drivers (`oracledb`, `psycopg`, `paramiko`, `exchangelib`, `deltalake`, `duckdb`) are imported
   only in `types/<engine>/`, lazily. `scripts/architecture.py` enforces this:
@@ -132,7 +132,7 @@ An operation that reads a file takes `FileSource` params; one that writes files 
 ```python
 from dataclasses import dataclass
 
-from debox.runtime import FileSource, FileTarget, Handler, planned_name, planned_path
+from debox.dispatch import FileSource, FileTarget, Handler, planned_name, planned_path
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -218,7 +218,7 @@ a verb that makes no sense for it and never adds a synonym.
 
 | Operation | Runs in | Tier | Gives |
 |---|---|---|---|
-| `connector_schema(platform)` | main, hidden | S0 | the `ConnectorConfig` fields, so `vault.add` and `vault.edit` can check connector values without importing the plugin; a module gets it by listing `debox.runtime.connector_schema_handler("<module>")` in its handlers |
+| `connector_schema(platform)` | main, hidden | S0 | the `ConnectorConfig` fields, so `vault.add` and `vault.edit` can check connector values without importing the plugin; a module gets it by listing `debox.dispatch.connector_schema_handler("<module>")` in its handlers |
 | `probe(profile)` | runtime | S0 | logs in, runs one trivial call, and says what the login may do: `{ok, ...}`, never a secret. `debox vault test NAME` dispatches it for a profile on the plugin's platform; without it that is `PROBE_MISSING` |
 | `list(profile, ...)` | runtime | S0 | what exists at the source: tables, remote files, messages (a report) |
 | `show(profile, ...)` | runtime | S0 | one thing in detail: columns, DDL, a file's details (a report) |
@@ -231,7 +231,7 @@ A module that reads data writes one method and gets `fetch_one`, `fetch_many` an
 `fetch_all` from it. It never writes its own cursor. Copy `Rows` in `plugins/echo`:
 
 ```python
-from debox.runtime import FetchConfig, FetchHandler, ModuleSpec
+from debox.dispatch import FetchConfig, FetchHandler, ModuleSpec
 
 
 class Orders(FetchHandler):

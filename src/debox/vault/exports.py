@@ -25,7 +25,7 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
-from debox.runtime import Outcome, Request
+from debox.dispatch import Outcome, Request
 from debox.vault import portable, profiles
 from debox.vault.catalog import ProfileRow, VaultCatalog
 from debox.vault.handlers import VaultHandler, add_hint

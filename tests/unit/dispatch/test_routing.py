@@ -12,7 +12,7 @@ from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import TenantContext
-from debox.runtime import Dispatcher, FetchConfig, ModuleSpec, Outcome
+from debox.dispatch import Dispatcher, FetchConfig, ModuleSpec, Outcome
 from debox.testing import inline_session
 
 

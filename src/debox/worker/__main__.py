@@ -55,18 +55,18 @@ from debox.contracts import (
     Ticket,
 )
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import ModuleSpec, TicketRun, opens_cursor
-from debox.runtime.channel import (
+from debox.dispatch import ModuleSpec, TicketRun, opens_cursor
+from debox.dispatch.channel import (
     channel_corrupt,
     check_frame_size,
     check_hint,
     read_frame,
     write_frame,
 )
-from debox.runtime.dispatcher import debug_on, unexpected
-from debox.runtime.planner import debox_version
-from debox.runtime.ticketrun import fail_result
-from debox.runtime.values import read_value_in, write_value
+from debox.dispatch.dispatcher import debug_on, unexpected
+from debox.dispatch.planner import debox_version
+from debox.dispatch.ticketrun import fail_result
+from debox.dispatch.values import read_value_in, write_value
 
 EXIT_OK = 0
 EXIT_NOT_SENT = 1  # the result could not be sent: main sees RUNTIME_CRASHED

@@ -10,7 +10,7 @@ import debox_echo
 from debox.contracts import Status
 from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.runtime import ModuleSpec
+from debox.dispatch import ModuleSpec
 from debox.testing import MemorySecrets, add_profile, inline_session
 from debox.vault.catalog import VaultCatalog
 
@@ -166,5 +166,5 @@ def test_an_owner_without_connector_schema_is_named():
             s.dispatch("vault.add", name="x", platform="bareplat"), "CONNECTOR_SCHEMA_MISSING"
         )
         assert "bare.connector_schema" in e.message
-        assert "debox.runtime.connector_schema_handler('bare')" in e.hint
+        assert "debox.dispatch.connector_schema_handler('bare')" in e.hint
         assert ok(s.dispatch("vault.list"))["profiles"] == []

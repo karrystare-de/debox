@@ -11,8 +11,8 @@ from debox.contracts import Status
 from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import TenantContext
-from debox.runtime import Dispatcher, ModuleSpec, NullRunStore, operation_info
-from debox.runtime.connectors import connector_schema_handler, platform_owners
+from debox.dispatch import Dispatcher, ModuleSpec, NullRunStore, operation_info
+from debox.dispatch.connectors import connector_schema_handler, platform_owners
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -9,7 +9,7 @@ import pytest
 
 from debox.api import facade_for
 from debox.core.config import ModuleConfig
-from debox.runtime import Handler, ModuleSpec, Outcome, Request
+from debox.dispatch import Handler, ModuleSpec, Outcome, Request
 
 
 def _op(op: str) -> type[Handler]:

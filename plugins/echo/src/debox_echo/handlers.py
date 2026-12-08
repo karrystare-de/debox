@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from debox.core.errors import ErrorCategory
-from debox.runtime import (
+from debox.dispatch import (
     FetchHandler,
     Handler,
     HandlerContext,

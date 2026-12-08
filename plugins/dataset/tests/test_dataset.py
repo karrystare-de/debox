@@ -29,7 +29,7 @@ from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import ErrorCategory
 from debox.core.params import Params
-from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Planner, Request
+from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Planner, Request
 from debox.testing import inline_session
 from debox_dataset import handlers, refs
 from debox_dataset.configs import DatasetConfig

@@ -8,11 +8,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from debox.core.config import ConnectorConfig, ModuleConfig
-from debox.runtime.handler import Handler
+from debox.dispatch.handler import Handler
 
 if TYPE_CHECKING:
-    from debox.runtime.executor import Executor
-    from debox.runtime.handler import HandlerContext
+    from debox.dispatch.executor import Executor
+    from debox.dispatch.handler import HandlerContext
 
 
 @dataclass(frozen=True)

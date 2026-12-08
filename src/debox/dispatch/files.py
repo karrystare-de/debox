@@ -28,11 +28,11 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.runtime.wire import folder_grantable
+from debox.dispatch.wire import folder_grantable
 
 if TYPE_CHECKING:
-    from debox.runtime.handler import Outcome, Planned, Request
-    from debox.runtime.planner import Planner
+    from debox.dispatch.handler import Outcome, Planned, Request
+    from debox.dispatch.planner import Planner
 
 FileFormat = Literal["csv", "json", "jsonl", "parquet", "xlsx", "xml"]
 IfExists = Literal["fail", "overwrite", "skip"]

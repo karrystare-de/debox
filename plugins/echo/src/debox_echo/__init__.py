@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from debox.runtime import FetchConfig, ModuleSpec
+from debox.dispatch import FetchConfig, ModuleSpec
 from debox_echo.configs import EchoConnector
 from debox_echo.handlers import HANDLERS
 

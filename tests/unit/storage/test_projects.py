@@ -17,7 +17,7 @@ from tests.unit.storage.storage_helpers import d_fixture, err, files, make_d_fix
 from debox.core.config import ModuleConfig
 from debox.core.params import Params
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.runtime import Handler, ModuleSpec, Outcome, Request
+from debox.dispatch import Handler, ModuleSpec, Outcome, Request
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import ENV_ALLOW, ProjectConfig
@@ -469,7 +469,7 @@ class RecordingStore:
 
 @GIT
 def test_secret_values_never_reach_the_run_store(spawned):
-    from debox.runtime import Dispatcher
+    from debox.dispatch import Dispatcher
     from debox.storage import MODULE
     from debox.tenants import service
 

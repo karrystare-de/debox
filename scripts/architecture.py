@@ -6,7 +6,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-CORE = {"core", "runtime", "contracts"}
+CORE = {"core", "dispatch", "contracts"}
 ROOTS = {
     "cli",
     "api",
@@ -122,7 +122,7 @@ def _bypasses(tree: ast.AST, where: str, mod: str) -> list[str]:
                 f"{where}:{n.lineno}: uses files_root "
                 "(fix: get a path with context.dispatch('storage.path', ...))"
             )
-        elif (n.attr == "_child" and mod != "runtime") or (
+        elif (n.attr == "_child" and mod != "dispatch") or (
             n.attr == "dispatch"
             and isinstance(n.value, ast.Attribute)
             and n.value.attr == "dispatcher"

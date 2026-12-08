@@ -39,13 +39,13 @@ from debox.contracts import (
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import TenantContext
-from debox.runtime.dispatcher import Dispatcher, unexpected
-from debox.runtime.fetch import SourceCursor, opens_cursor
-from debox.runtime.grants import BufferedRunStore, Grants, not_granted
-from debox.runtime.handler import Handler, Outcome, Request
-from debox.runtime.module import ModuleSpec
-from debox.runtime.planner import call_of
-from debox.runtime.wire import fields_from_json, to_json
+from debox.dispatch.dispatcher import Dispatcher, unexpected
+from debox.dispatch.fetch import SourceCursor, opens_cursor
+from debox.dispatch.grants import BufferedRunStore, Grants, not_granted
+from debox.dispatch.handler import Handler, Outcome, Request
+from debox.dispatch.module import ModuleSpec
+from debox.dispatch.planner import call_of
+from debox.dispatch.wire import fields_from_json, to_json
 
 
 class StandIn(Handler):

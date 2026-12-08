@@ -30,7 +30,7 @@ from debox.core import locks
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
+from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.storage import MODULE, envdef, envgc, envs, projects, scopes, wheels
 from debox.storage import uv as uvmod
 from debox.storage.configs import StorageConfig

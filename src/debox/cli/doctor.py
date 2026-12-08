@@ -10,7 +10,7 @@ from debox.cli.render import EXIT_PARTIAL, issue_lines, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError
 from debox.core.ids import new_id
-from debox.runtime import OperationInfo
+from debox.dispatch import OperationInfo
 from debox.session import session
 
 

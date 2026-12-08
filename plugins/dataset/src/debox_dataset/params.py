@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from debox.core.config import Classification
 from debox.core.params import Params
-from debox.runtime.fetch import WriteMode
+from debox.dispatch.fetch import WriteMode
 
 _TABLE = "A lake table: alias.table (e.g. sales.orders)"
 

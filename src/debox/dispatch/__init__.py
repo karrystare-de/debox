@@ -1,8 +1,8 @@
-"""debox.runtime: handlers, the Dispatcher, ModuleSpec, and the ticket path to runtimes."""
+"""debox.dispatch: handlers, the Dispatcher, ModuleSpec, and the ticket path to runtimes."""
 
-from debox.runtime.apply import apply_result
-from debox.runtime.connectors import ConnectorSchema, connector_schema_handler, platform_owners
-from debox.runtime.dispatcher import (
+from debox.dispatch.apply import apply_result
+from debox.dispatch.connectors import ConnectorSchema, connector_schema_handler, platform_owners
+from debox.dispatch.dispatcher import (
     EXECUTOR_HISTORY_KEYS,
     HISTORY_TEXT_MAX,
     MAX_DEPTH,
@@ -17,9 +17,9 @@ from debox.runtime.dispatcher import (
     missing_value,
     operation_info,
 )
-from debox.runtime.executor import Executor, RuntimeCall, cursor_not_found
-from debox.runtime.fetch import FetchConfig, FetchHandler, SourceCursor, opens_cursor
-from debox.runtime.files import (
+from debox.dispatch.executor import Executor, RuntimeCall, cursor_not_found
+from debox.dispatch.fetch import FetchConfig, FetchHandler, SourceCursor, opens_cursor
+from debox.dispatch.files import (
     CsvOptions,
     ExcelOptions,
     FileSource,
@@ -35,8 +35,8 @@ from debox.runtime.files import (
     planned_path,
     safe_name,
 )
-from debox.runtime.grants import BufferedRunStore, Grants, not_granted
-from debox.runtime.handler import (
+from debox.dispatch.grants import BufferedRunStore, Grants, not_granted
+from debox.dispatch.handler import (
     Handler,
     HandlerContext,
     HandlerError,
@@ -48,10 +48,10 @@ from debox.runtime.handler import (
     RunsIn,
     SafetyTier,
 )
-from debox.runtime.inline import InlineExecutor
-from debox.runtime.module import ModuleSpec
-from debox.runtime.planner import Plan, Planner, call_of
-from debox.runtime.ticketrun import TicketRun
+from debox.dispatch.inline import InlineExecutor
+from debox.dispatch.module import ModuleSpec
+from debox.dispatch.planner import Plan, Planner, call_of
+from debox.dispatch.ticketrun import TicketRun
 
 __all__ = [
     "EXECUTOR_HISTORY_KEYS",

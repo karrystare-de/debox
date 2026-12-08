@@ -15,7 +15,7 @@ from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
-from debox.runtime import (
+from debox.dispatch import (
     Dispatcher,
     Handler,
     HandlerContext,
@@ -24,7 +24,7 @@ from debox.runtime import (
     Outcome,
     Request,
 )
-from debox.runtime.files import (
+from debox.dispatch.files import (
     CsvOptions,
     ExcelOptions,
     FileSource,
@@ -40,8 +40,8 @@ from debox.runtime.files import (
     planned_path,
     safe_name,
 )
-from debox.runtime.planner import Plan, Planner, call_of
-from debox.runtime.wire import fields_from_json, fields_to_json
+from debox.dispatch.planner import Plan, Planner, call_of
+from debox.dispatch.wire import fields_from_json, fields_to_json
 
 NOW = datetime(2026, 12, 7, 9, 5, 3)
 SEEN: list[tuple[str, str | None, dict]] = []  # (operation, caller, params)
@@ -302,7 +302,7 @@ def planner(*specs: ModuleSpec, **kw) -> Planner:
 @pytest.fixture
 def plan_clock(monkeypatch):
     """Main's clock when a plan starts: every plan made in the test is planned at NOW."""
-    from debox.runtime import planner as planner_module
+    from debox.dispatch import planner as planner_module
 
     monkeypatch.setattr(planner_module, "_local_now", lambda: NOW)
 
@@ -326,7 +326,7 @@ def test_download_targets_grant_folder_and_classification(plan_clock):
     assert under == to_dir
     assert params["scope"] == "raw" and params["if_exists"] == "overwrite"
     # the grant matches what a runtime later writes inside the folder
-    from debox.runtime.grants import Grants
+    from debox.dispatch.grants import Grants
 
     grants = Grants(
         operation="fake.dl", run_id="R1", temp="", deferred=plan.deferred, named=frozenset()
@@ -554,7 +554,7 @@ def test_ask_refuses_a_report_json_cannot_carry(scope, kind):
 
 
 def test_to_json_refuses_unknown_types_and_keeps_json_ones():
-    from debox.runtime.wire import to_json
+    from debox.dispatch.wire import to_json
 
     assert to_json({"a": (1, 2.5, None, True, "x"), "p": Path("a"), "s": {2, 1}}) == {
         "a": [1, 2.5, None, True, "x"],
@@ -753,7 +753,7 @@ def test_download_write_must_carry_the_planned_classification(s):
 
 
 def test_a_date_folder_planned_before_midnight_is_granted_after_it(s, monkeypatch):
-    from debox.runtime import planner as planner_module
+    from debox.dispatch import planner as planner_module
 
     # main plans at 23:59:59 on 1 January, five hours behind UTC (already 2 January there)
     planned = datetime(2020, 1, 1, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5)))
@@ -793,7 +793,7 @@ def test_a_hostile_source_name_stays_in_temp_and_lands_under_its_safe_name(s, ho
 
 
 def test_planned_path_joins_the_folder_and_the_name_with_one_slash():
-    from debox.runtime.handler import Planned
+    from debox.dispatch.handler import Planned
 
     at = datetime(2020, 1, 1, 9, 5, 3, tzinfo=UTC)
 
@@ -820,7 +820,7 @@ def test_planned_dir_needs_a_planned_call():
 
 
 def test_planned_name_defaults_to_the_source_name_made_safe():
-    from debox.runtime.handler import Planned
+    from debox.dispatch.handler import Planned
 
     at = datetime(2020, 1, 1, 9, 5, 3, tzinfo=UTC)
     request = Request("child", "dlx.download", GetParams(to_scope="pub"), planned=Planned("R0", at))

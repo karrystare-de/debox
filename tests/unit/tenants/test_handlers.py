@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from debox.contracts import Status
 from debox.core.tenant import TenantContext, debox_home
-from debox.runtime import Dispatcher, NullRunStore
+from debox.dispatch import Dispatcher, NullRunStore
 from debox.tenants import MODULE
 
 

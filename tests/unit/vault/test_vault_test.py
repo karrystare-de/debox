@@ -13,7 +13,7 @@ import debox_echo
 from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.core.errors import ErrorCategory
 from debox.core.params import Params
-from debox.runtime import (
+from debox.dispatch import (
     Handler,
     HandlerError,
     ModuleSpec,

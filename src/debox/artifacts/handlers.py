@@ -19,7 +19,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
-from debox.runtime import Handler, Outcome, Request
+from debox.dispatch import Handler, Outcome, Request
 
 Level = Literal["public", "internal", "confidential", "restricted"]
 ArtifactStatus = Literal["active", "archived", "superseded"]

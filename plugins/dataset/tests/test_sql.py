@@ -28,7 +28,7 @@ from debox.contracts import Status
 from debox.core.errors import ErrorCategory
 from debox.core.params import describe
 from debox.core.sql import sandbox_statements
-from debox.runtime import Planner
+from debox.dispatch import Planner
 from debox_dataset import handlers
 
 SENTINEL = "ROW-SENTINEL-7d3f"

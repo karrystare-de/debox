@@ -26,10 +26,10 @@ from debox.contracts import Status
 from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.core.params import Params
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.dispatch import Dispatcher, Handler, ModuleSpec, Outcome, Request
+from debox.dispatch.planner import debox_version
 from debox.runs import MODULE as RUNS
 from debox.runs.catalog import RunCatalog
-from debox.runtime import Dispatcher, Handler, ModuleSpec, Outcome, Request
-from debox.runtime.planner import debox_version
 from debox.runtimes import MODULE as RUNTIMES
 from debox.runtimes.catalog import RuntimeCatalog, RuntimeRow
 from debox.runtimes.configs import RuntimesConfig

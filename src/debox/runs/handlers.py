@@ -13,8 +13,8 @@ from debox.contracts import Issue
 from debox.core.ages import parse_age
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
+from debox.dispatch import Handler, Outcome, Request
 from debox.runs.catalog import RunCatalog, iso, running_long, status_of
-from debox.runtime import Handler, Outcome, Request
 
 RunStatus = Literal["running", "interrupted", "success", "partial", "failed", "cancelled"]
 LIVE = ("running", "interrupted")  # both stored as `running`; told apart by the pid

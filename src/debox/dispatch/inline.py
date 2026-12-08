@@ -9,7 +9,7 @@ call that works inline also travels to a real runtime (`VALUE_NOT_ARROW` shows h
 
 Each call gets a temp scope from storage and gives it back when the fetch is done: when the
 call's value is released (the table read from its file), when its cursor closes, or when the
-call ends without a value. Holding and giving back is `debox.runtime.calls.TempScopes`,
+call ends without a value. Holding and giving back is `debox.dispatch.calls.TempScopes`,
 shared with the runtimes module's executor.
 
 A cursor's effects are applied when it closes, through `close_cursor`; `close()` only
@@ -31,14 +31,14 @@ from typing import Any
 
 from debox.contracts import BatchMessage, BatchRequest, Issue, RuntimeResult, Status, Ticket
 from debox.core.errors import DeboxError
-from debox.runtime.apply import apply_result
-from debox.runtime.calls import Temp, TempScopes, logged, plan_call, ticket_for, wire, with_issue
-from debox.runtime.executor import RuntimeCall, cursor_not_found
-from debox.runtime.fetch import opens_cursor
-from debox.runtime.handler import HandlerContext, Outcome
-from debox.runtime.module import ModuleSpec
-from debox.runtime.ticketrun import TicketRun, fail_result
-from debox.runtime.values import read_value_in, write_value
+from debox.dispatch.apply import apply_result
+from debox.dispatch.calls import Temp, TempScopes, logged, plan_call, ticket_for, wire, with_issue
+from debox.dispatch.executor import RuntimeCall, cursor_not_found
+from debox.dispatch.fetch import opens_cursor
+from debox.dispatch.handler import HandlerContext, Outcome
+from debox.dispatch.module import ModuleSpec
+from debox.dispatch.ticketrun import TicketRun, fail_result
+from debox.dispatch.values import read_value_in, write_value
 
 log = logging.getLogger("debox.inline")
 

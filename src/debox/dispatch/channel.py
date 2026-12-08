@@ -8,7 +8,7 @@ A frame is an 8-byte header, then the payload:
 - the payload's length, 4 bytes, big-endian, at most `MAX_FRAME`;
 - the payload: the kind's contract as JSON bytes (`Ticket`, `BatchRequest`, `BatchMessage`,
   `RuntimeResult`). Values never travel here: they are Arrow IPC files in the call's temp
-  folder (`debox.runtime.values`).
+  folder (`debox.dispatch.values`).
 
 Main sends one ticket, then (for a cursor) requests; the worker answers with batches, then
 one final result and exits. A cursor ticket's first message may be its result: the worker

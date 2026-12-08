@@ -40,9 +40,9 @@ from debox.cli.render import plain, render
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import debox_home, resolve_tenant
+from debox.dispatch import Dispatcher, InlineExecutor, ModuleSpec, Outcome
+from debox.dispatch import channel as channel_module
 from debox.runs import MODULE as RUNS
-from debox.runtime import Dispatcher, InlineExecutor, ModuleSpec, Outcome
-from debox.runtime import channel as channel_module
 from debox.runtimes import executor as executor_module
 from debox.runtimes.executor import installed_text
 from debox.storage import procs

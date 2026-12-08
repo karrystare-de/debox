@@ -5,7 +5,7 @@ from pathlib import Path
 
 import debox_echo
 from debox.contracts import Status
-from debox.runtime import Dispatcher, FetchConfig, NullRunStore, Planner
+from debox.dispatch import Dispatcher, FetchConfig, NullRunStore, Planner
 from debox.testing import add_profile, inline_session
 
 ROOT = Path(__file__).parents[3]  # the checkout: plugins/echo/tests/ is three levels down

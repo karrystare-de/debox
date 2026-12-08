@@ -12,7 +12,7 @@ from typing import Any
 from debox.contracts import Issue
 from debox.core.errors import DeboxError
 from debox.core.params import Params
-from debox.runtime import Outcome, platform_owners
+from debox.dispatch import Outcome, platform_owners
 from debox.vault.catalog import ProfileRow, VaultCatalog
 from debox.vault.handlers import VaultHandler
 

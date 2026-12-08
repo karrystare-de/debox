@@ -12,8 +12,8 @@ from debox.contracts import DispatchResult, Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
+from debox.dispatch import Handler, ModuleSpec, Outcome, Request
 from debox.runs.catalog import RunCatalog
-from debox.runtime import Handler, ModuleSpec, Outcome, Request
 from debox.session import Session
 from debox.testing import MemorySecrets, add_profile, inline_session
 

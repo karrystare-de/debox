@@ -87,7 +87,7 @@ likewise). Task numbers here are this plan's own.
   - Extras that can't be installed together are declared in `[tool.uv] conflicts`.
   - CI installs them in groups instead of `--all-extras`.
 - **Import boundary:**
-  - A module or plugin imports only itself, `debox.core.*`, `debox.runtime` and
+  - A module or plugin imports only itself, `debox.core.*`, `debox.dispatch` and
     `debox.contracts`. It reaches another module through child dispatch, never by import.
   - Drivers (`oracledb psycopg paramiko exchangelib keyring deltalake duckdb`) are imported
     only under `<module>/types/<engine>/` (in a plugin, `debox_<name>/types/<engine>/`), and
@@ -164,7 +164,7 @@ likewise). Task numbers here are this plan's own.
   - ruff: `src` adds `plugins/*/src`;
   - run `uv lock`.
 - Modify `run.sh`, `run.bat` (`uv sync --extra main --extra notebook`).
-- Modify `src/debox/runtime/handler.py` (`runs_in`) and `src/debox/runtime/dispatcher.py`
+- Modify `src/debox/dispatch/handler.py` (`runs_in`) and `src/debox/dispatch/dispatcher.py`
   (validate it in `register`).
 - Create:
   - `plugins/README.md`: the authoring guide (layout, light part, features, `runs_in`,
@@ -174,7 +174,7 @@ likewise). Task numbers here are this plan's own.
     `tests/test_echo.py`.
 - Modify `AGENTS.md` (architecture, plugins, import boundary, main's environment, checks) and
   `README.md` (layout).
-- Test: `tests/unit/core/test_workspace.py`, `tests/unit/runtime/test_dispatcher.py`.
+- Test: `tests/unit/core/test_workspace.py`, `tests/unit/dispatch/test_dispatcher.py`.
 
 **Interfaces:**
 - **Produces:**
@@ -193,7 +193,7 @@ likewise). Task numbers here are this plan's own.
   - `test_echo_plugin_registers`: `Dispatcher.register(debox_echo.MODULE)`, and
     `echo.say` is listed with runs_in `runtime`.
 - [x] Steps 2–5: Run `uv run pytest tests/unit/core/test_workspace.py
-  tests/unit/runtime plugins/echo -q` (FAIL), implement, run again (PASS) and ruff, then
+  tests/unit/dispatch plugins/echo -q` (FAIL), implement, run again (PASS) and ruff, then
   commit `Make the repo a uv workspace: light main, runs_in, echo test plugin`.
 
 ### Task 2: Architecture checker, affected tests, plugin READMEs, CI
@@ -289,8 +289,8 @@ to run a ticket in-process.
 
 ### Task 4: The planner and the `plan()` hook
 
-**Files:** Create `src/debox/runtime/planner.py`; Modify `src/debox/runtime/handler.py`
-(`plan`, `HandlerContext.dispatch_for`); Test: `tests/unit/runtime/test_planner.py` (with a
+**Files:** Create `src/debox/dispatch/planner.py`; Modify `src/debox/dispatch/handler.py`
+(`plan`, `HandlerContext.dispatch_for`); Test: `tests/unit/dispatch/test_planner.py` (with a
 fake `vault` and a fake `storage` module).
 
 **Interfaces:**
@@ -348,11 +348,11 @@ fake `vault` and a fake `storage` module).
 
 **Files:**
 - Create:
-  - `src/debox/runtime/executor.py` (`Executor`, `RuntimeCall`);
-  - `src/debox/runtime/grants.py` (`Grants`, `BufferedRunStore`);
-  - `src/debox/runtime/ticketrun.py` (`TicketRun`);
-  - `src/debox/runtime/apply.py` (`apply_result`);
-  - `src/debox/runtime/inline.py` (`InlineExecutor`);
+  - `src/debox/dispatch/executor.py` (`Executor`, `RuntimeCall`);
+  - `src/debox/dispatch/grants.py` (`Grants`, `BufferedRunStore`);
+  - `src/debox/dispatch/ticketrun.py` (`TicketRun`);
+  - `src/debox/dispatch/apply.py` (`apply_result`);
+  - `src/debox/dispatch/inline.py` (`InlineExecutor`);
   - `src/debox/testing.py` (`inline_session`).
 - Modify:
   - `dispatcher.py` (routing, `grants=`, `session_id`);
@@ -361,7 +361,7 @@ fake `vault` and a fake `storage` module).
   - `src/debox/runs/catalog.py` (`RunStore.imported`);
   - `session.py`;
   - `plugins/echo` (operations below).
-- Test: `tests/unit/runtime/test_routing.py`, `test_grants.py`, `test_inline.py`.
+- Test: `tests/unit/dispatch/test_routing.py`, `test_grants.py`, `test_inline.py`.
 
 **Interfaces:**
 - **Consumes:** Tasks 3 and 4.
@@ -437,14 +437,14 @@ fake `vault` and a fake `storage` module).
 ### Task 6: Fetch verbs and cursors
 
 **Files:**
-- Create `src/debox/runtime/fetch.py` (`FetchConfig`, `FetchHandler`) and
+- Create `src/debox/dispatch/fetch.py` (`FetchConfig`, `FetchHandler`) and
   `src/debox/api/cursor.py` (`Cursor`).
 - Modify:
-  - `src/debox/runtime/{dispatcher,ticketrun,inline}.py`;
+  - `src/debox/dispatch/{dispatcher,ticketrun,inline}.py`;
   - `src/debox/session.py` (fetch results, cursor bookkeeping);
   - `src/debox/cli/main.py` (`fetch-many` paging);
   - `plugins/echo` (`echo.rows`).
-- Test: `tests/unit/runtime/test_fetch.py`, `tests/unit/api/test_cursor.py`,
+- Test: `tests/unit/dispatch/test_fetch.py`, `tests/unit/api/test_cursor.py`,
   `tests/unit/cli/test_cli.py`.
 
 **Interfaces:**
@@ -497,8 +497,8 @@ fake `vault` and a fake `storage` module).
 
 ### Task 7: `FileSource`, `FileTarget`, format options and the planner's file helpers
 
-**Files:** Create `src/debox/runtime/files.py`; Modify `src/debox/runtime/planner.py` and
-`src/debox/cli/main.py` (the `DIR/NAME` split); Test: `tests/unit/runtime/test_files.py`.
+**Files:** Create `src/debox/dispatch/files.py`; Modify `src/debox/dispatch/planner.py` and
+`src/debox/cli/main.py` (the `DIR/NAME` split); Test: `tests/unit/dispatch/test_files.py`.
 
 **Interfaces:**
 - **Produces:**
@@ -573,8 +573,8 @@ fake `vault` and a fake `storage` module).
 
 **Files:**
 - Create:
-  - `src/debox/runtime/channel.py`;
-  - `src/debox/runtime/values.py`;
+  - `src/debox/dispatch/channel.py`;
+  - `src/debox/dispatch/values.py`;
   - `src/debox/worker/{__init__,__main__}.py`.
 - Modify `plugins/echo`: `echo.say(shout=True)` prints to stdout; `echo.env()` reports the
   names of its environment variables; `echo.stdin()` reports what `input()` and
@@ -620,12 +620,12 @@ fake `vault` and a fake `storage` module).
   - `test_ticket_never_written_to_disk`: after a run, no file under `tmp_path` contains the
     ticket's secret marker.
   - The carried fix: `test_a_date_folder_planned_before_midnight_is_granted_after_it`.
-- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/worker tests/unit/runtime -q`,
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/worker tests/unit/dispatch -q`,
   then commit `Add the worker process and its channel`.
 
 ### Task 9: Worker cursors
 
-**Files:** Modify `src/debox/worker/__main__.py` and `src/debox/runtime/channel.py`; Test:
+**Files:** Modify `src/debox/worker/__main__.py` and `src/debox/dispatch/channel.py`; Test:
 `tests/unit/worker/test_worker_cursor.py`.
 
 **Interfaces:**
@@ -683,7 +683,7 @@ fake `vault` and a fake `storage` module).
 
 **Files:**
 - Create `src/debox/storage/temp.py` and `src/debox/cli/doctor.py`.
-- Modify the storage handlers, `src/debox/session.py` and `src/debox/runtime/inline.py`.
+- Modify the storage handlers, `src/debox/session.py` and `src/debox/dispatch/inline.py`.
 - Test: `tests/unit/storage/test_temp.py`, `tests/unit/cli/test_doctor.py`.
 
 **Interfaces:**
@@ -723,7 +723,7 @@ fake `vault` and a fake `storage` module).
   - `test_doctor_lists_failed_discards`.
   - `test_debox_doctor_aggregates`.
 - [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage tests/unit/cli
-  tests/unit/runtime -q`, then commit `Add temp scopes, the session sweep and debox doctor`.
+  tests/unit/dispatch -q`, then commit `Add temp scopes, the session sweep and debox doctor`.
 
 ### Task 12: `storage.write_file` takes staged files, plus `if_exists`
 
@@ -984,7 +984,7 @@ that runs `TicketRun` on a thread over OS pipes.
   - `test_abandoned_cursor_frees_runtime` (Review Focus 3).
   - `test_history_has_runtime_and_ticket_id_not_ticket`.
   - `test_expiry_set_after_a_failed_create`.
-- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/runtime
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/runtimes tests/unit/dispatch
   -q`, then commit `Select, build and run in runtimes through storage`.
 
 **Built in three parts.** *15a landed* (commit `Select and build runtimes through storage`):
@@ -1000,7 +1000,7 @@ processes). Its decisions are in the design, "Settled when it was built (Task 15
 `executor.py` (`RuntimeExecutor(context)`, wired as the runtimes module's `executor=`) runs a
 call that opens no cursor: the temp scope, the plan, `ensure_runtime`, `env_spawn` of the
 worker, one ticket and one result over the channel, `apply_result`, then the value, which
-holds its temp scope (`debox.runtime.calls.TempScopes`, shared with the inline executor).
+holds its temp scope (`debox.dispatch.calls.TempScopes`, shared with the inline executor).
 `Ready.lock` is released in a `finally`. The report gains `runtime`, `installed` and
 `ticket_id`, and history keeps them for every executed call (`EXECUTOR_HISTORY_KEYS`). A
 crashed worker is `RUNTIME_CRASHED`; Ctrl-C kills the worker and cancels the run. Its tests
@@ -1110,7 +1110,7 @@ KEY=true|false`, and the shared `runtimes/common.py` and `storage/envgc.py`. Fix
 row marked `REMOVING` is refused by calls, `check`, `test`, changes and `create`
 (`RUNTIME_BEING_REMOVED`), gc finishes it ("a remove that did not finish"), and the remove
 note's commands keep the runtime's expiry (`--expires-after`).
-*16b landed*: `runtimes.explain` (`explain.py`: `explain_plan` in `debox.runtime.calls`, the
+*16b landed*: `runtimes.explain` (`explain.py`: `explain_plan` in `debox.dispatch.calls`, the
 explain planner's `Plan.would_ask`, `would_defer` and `profiles`, and `ensure.foresee`, which
 works the runtime out by `ensure_runtime`'s rules without taking a step; the CLI takes
 OPERATION's own flags (fix round 1), `--params JSON` the fallback; operation names complete), `runtimes.doctor` (`doctor.py`, run by `debox doctor`; gc's rules
@@ -1185,7 +1185,7 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
     `probe`.
   - `test_planner_profile_with_real_vault_feature_and_answers`.
   - `test_wrong_environment_refused_at_plan_time`.
-- [x] Steps 2–5: Fail, implement, pass (`modules.py`, `debox.runtime` and `debox.testing` are
+- [x] Steps 2–5: Fail, implement, pass (`modules.py`, `debox.dispatch` and `debox.testing` are
   core and root files: run what `uv run python scripts/affected_tests.py` selects), then
   commit `Add the vault with connector schemas and planner answers`. Task 17a (profiles,
   secrets, the planner's answers) and Task 17b (`vault.test`, export and import, the end-to-end
@@ -1533,7 +1533,7 @@ Test: `plugins/db/tests/` with fake drivers.
     in the profile's settings, not here.
 - **Operations:**
   - `db.connector_schema(platform)` (main, hidden, S0): list
-    `debox.runtime.connector_schema_handler("db")` in the handlers;
+    `debox.dispatch.connector_schema_handler("db")` in the handlers;
   - `db.probe(profile)`, `db.list(profile, schema=None, pattern=None)` and
     `db.show(profile, object)` (runtime, S0, reports).
 - **Precedence:** class default < the profile's `connector` < per call (`oracle={}`,
@@ -1757,7 +1757,7 @@ PRs: 8a covers Task 32, 8b Task 33, 8c Task 34, and 8d Task 35.
 - Create `scripts/gen_kit_extras.py` (`--check` in CI). Declare conflicting kit extras in the
   root `[tool.uv] conflicts`.
 - Core change: `Handler.load_params()`, and `OperationInfo.dry_run` computed lazily.
-- Test: `plugins/toolkit/tests/`, `tests/unit/runtime/test_lazy_params.py`.
+- Test: `plugins/toolkit/tests/`, `tests/unit/dispatch/test_lazy_params.py`.
 
 **Interfaces:**
 - **Core:**

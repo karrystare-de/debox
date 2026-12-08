@@ -10,7 +10,7 @@ from debox.core.config import ConnectorConfig, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
-from debox.runtime import (
+from debox.dispatch import (
     Dispatcher,
     Handler,
     HandlerContext,
@@ -19,8 +19,8 @@ from debox.runtime import (
     Outcome,
     Request,
 )
-from debox.runtime.calls import explain_plan
-from debox.runtime.planner import Plan, Planner, call_of
+from debox.dispatch.calls import explain_plan
+from debox.dispatch.planner import Plan, Planner, call_of
 
 SEEN: list[tuple[str, str | None]] = []  # (operation, caller)
 SECRET = "s3cr3t-value-xyz"
@@ -641,7 +641,7 @@ def test_defer_refuses_an_allocate_name_that_is_not_a_free_param():
 def test_plan_time_fixed_once_and_carried_by_the_ticket(monkeypatch):
     from datetime import datetime, timedelta, timezone
 
-    from debox.runtime import planner as planner_module
+    from debox.dispatch import planner as planner_module
 
     zone = timezone(timedelta(hours=-5))
     start = datetime(2020, 1, 1, 23, 59, 58, tzinfo=zone)

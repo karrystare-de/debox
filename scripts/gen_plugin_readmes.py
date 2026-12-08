@@ -43,7 +43,7 @@ def _cell(text: object) -> str:
 
 def operation_rows(name: str) -> list[str]:
     """Table rows (operation, runs in, tier, help) for the plugin's MODULE, hidden ones too."""
-    from debox.runtime.dispatcher import operation_info  # noqa: PLC0415
+    from debox.dispatch.dispatcher import operation_info  # noqa: PLC0415
 
     module = importlib.import_module(f"debox_{name}").MODULE
     infos = sorted((operation_info(h) for h in module.handlers), key=lambda i: i.name)

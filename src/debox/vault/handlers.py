@@ -26,7 +26,7 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
-from debox.runtime import Handler, HandlerContext, Outcome, Request, platform_owners
+from debox.dispatch import Handler, HandlerContext, Outcome, Request, platform_owners
 from debox.vault import profiles
 from debox.vault.catalog import ProfileRow, VaultCatalog
 from debox.vault.configs import VaultConfig
@@ -198,7 +198,7 @@ class VaultHandler(Handler):
                     "CONNECTOR_SCHEMA_MISSING",
                     f"module {spec.name!r} provides platform {platform!r}, but no {op}",
                     "A module with connector configs lists "
-                    f"debox.runtime.connector_schema_handler({spec.name!r}) in its handlers; "
+                    f"debox.dispatch.connector_schema_handler({spec.name!r}) in its handlers; "
                     "report it to the plugin's author.",
                 )
             self.context.dispatch(op, platform=platform, values=dict(values))

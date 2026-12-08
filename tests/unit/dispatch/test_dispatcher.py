@@ -10,7 +10,7 @@ from debox.core.config import Config, ModuleConfig
 from debox.core.errors import DeboxError
 from debox.core.params import Params
 from debox.core.tenant import TenantContext
-from debox.runtime import (
+from debox.dispatch import (
     Dispatcher,
     Handler,
     HandlerError,
@@ -802,7 +802,7 @@ def test_a_top_level_call_without_the_value_it_needs_is_refused_first():
 
 
 def test_in_call_only_while_a_call_runs():
-    from debox.runtime.dispatcher import in_call
+    from debox.dispatch.dispatcher import in_call
 
     seen: list = []
 

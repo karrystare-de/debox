@@ -17,8 +17,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params
 from debox.core.tenant import debox_home, tenant_statuses
-from debox.runs.catalog import RunCatalog
-from debox.runtime import (
+from debox.dispatch import (
     Grants,
     Handler,
     ModuleSpec,
@@ -30,7 +29,8 @@ from debox.runtime import (
     call_of,
     connector_schema_handler,
 )
-from debox.runtime.wire import fields_to_json
+from debox.dispatch.wire import fields_to_json
+from debox.runs.catalog import RunCatalog
 from debox.storage.handlers import WriteFileParams
 from debox.testing import add_profile, inline_session
 

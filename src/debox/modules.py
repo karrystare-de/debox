@@ -12,9 +12,9 @@ from typing import Any
 
 from debox.artifacts import MODULE as ARTIFACTS
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.dispatch import ModuleSpec
 from debox.notebook import MODULE as NOTEBOOK
 from debox.runs import MODULE as RUNS
-from debox.runtime import ModuleSpec
 from debox.runtimes import MODULE as RUNTIMES
 from debox.storage import MODULE as STORAGE
 from debox.tenants import MODULE as TENANTS

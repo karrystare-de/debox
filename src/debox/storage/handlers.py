@@ -20,8 +20,8 @@ from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.tenant import path_in_other_tenant
-from debox.runtime import SESSION_CALLER, Handler, Outcome, Request
-from debox.runtime.files import IfExists
+from debox.dispatch import SESSION_CALLER, Handler, Outcome, Request
+from debox.dispatch.files import IfExists
 from debox.storage import envgc, envs, projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig

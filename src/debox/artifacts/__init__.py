@@ -2,6 +2,6 @@
 
 from debox.artifacts.handlers import HANDLERS
 from debox.core.config import ModuleConfig
-from debox.runtime import ModuleSpec
+from debox.dispatch import ModuleSpec
 
 MODULE = ModuleSpec("artifacts", ModuleConfig, HANDLERS)

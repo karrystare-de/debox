@@ -329,7 +329,7 @@ def test_plain_cells_escape_control_characters():
 
 
 def test_cli_builds_one_session(dummy, acme, monkeypatch, capsys):
-    from debox.runtime import Dispatcher
+    from debox.dispatch import Dispatcher
 
     made = []
     orig = Dispatcher.__init__
@@ -502,8 +502,8 @@ def file_plugin(acme, monkeypatch):
 
     from debox import modules
     from debox.core.config import ModuleConfig
-    from debox.runtime import Handler, ModuleSpec, Outcome
-    from debox.runtime.files import FileSource
+    from debox.dispatch import Handler, ModuleSpec, Outcome
+    from debox.dispatch.files import FileSource
     from debox.testing import inline_session
 
     @dataclass(frozen=True, kw_only=True)
@@ -713,7 +713,7 @@ def pairs_plugin(monkeypatch):
 
     from debox import modules
     from debox.core.config import ModuleConfig
-    from debox.runtime import Handler, ModuleSpec, Outcome
+    from debox.dispatch import Handler, ModuleSpec, Outcome
 
     @dataclass(frozen=True, kw_only=True)
     class SetP(Params):
@@ -758,7 +758,7 @@ def asks_plugin(acme, monkeypatch):
 
     from debox import modules
     from debox.core.config import ModuleConfig
-    from debox.runtime import Handler, ModuleSpec, Outcome
+    from debox.dispatch import Handler, ModuleSpec, Outcome
 
     @dataclass(frozen=True, kw_only=True)
     class AddP(Params):
@@ -817,7 +817,7 @@ def confirms_plugin(acme, monkeypatch):
 
     from debox import modules
     from debox.core.config import ModuleConfig
-    from debox.runtime import Handler, ModuleSpec, Outcome
+    from debox.dispatch import Handler, ModuleSpec, Outcome
 
     @dataclass(frozen=True, kw_only=True)
     class SealP(Params):

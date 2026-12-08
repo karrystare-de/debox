@@ -1,6 +1,6 @@
 """`runtimes explain`: what a call would do, planned without running it.
 
-The shared handler (`debox.runtime.explain`) plans the call as the executor would and names
+The shared handler (`debox.dispatch.explain`) plans the call as the executor would and names
 what it would be granted; this one adds the runtime the call would use, worked out by
 `ensure_runtime`'s rules (`foresee`). It changes nothing: no runtime is made, installed or
 locked, no secret is fetched and no write is granted. It reports names only, never a value:
@@ -13,8 +13,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from debox.contracts import Issue
-from debox.runtime.explain import Explain as _Explain
-from debox.runtime.planner import Plan
+from debox.dispatch.explain import Explain as _Explain
+from debox.dispatch.planner import Plan
 from debox.runtimes.common import MODULE_NAME
 from debox.runtimes.ensure import Foreseen, foresee
 
