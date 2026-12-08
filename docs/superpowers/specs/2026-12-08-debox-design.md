@@ -365,7 +365,8 @@ DEBOX_HOME/
 ```
 - Tenant names match `^[a-z0-9][a-z0-9_-]{0,99}$`.
 - Catalog files are created at mode 0600 in folders at mode 0700.
-- Keyring entries are namespaced `debox/<tenant>/<profile>`.
+- A keyring entry is service `debox/<tenant>`, user the profile's id (see "Settled when it
+  was built (Task 17a)").
 - Git holds fresh source only. State lives under `DEBOX_HOME`, never in the repository.
 
 ### The repository *(call)*
@@ -2228,7 +2229,8 @@ also be called on its own.
 ## Vault and connectors (module `vault`, main)
 
 - **`VaultCatalog` per tenant.** A profile holds name, platform, non-secret settings, secret
-  references (keyring, namespaced `debox/<tenant>/<profile>`), `environment` (optional),
+  references (one keyring entry: service `debox/<tenant>`, user the profile's id),
+  `environment` (optional; the param is `tag`),
   connector config values (validated against the engine's `ConnectorConfig` class),
   classification and archived_at.
 - **Resolution in a session with environment E** returns profiles tagged E or untagged, and

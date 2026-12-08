@@ -1140,9 +1140,10 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
 - **`VaultConfig(ModuleConfig)`:**
   `classification_by_environment={"prod":"confidential","uat":"internal","dev":"internal"}`.
 - **Profiles:**
-  - `vault.add(name, platform, settings={}, secret=None, environment=None, connector={},
-    classification=None)`; a missing `secret` is prompted for in a terminal;
-  - `vault.edit`, `vault.show` (never secrets), `vault.list(environment=None)` and
+  - `vault.add(name, platform, settings={}, secret=None, tag=None, connector={},
+    classification=None)`; a missing `secret` is prompted for in a terminal (`tag`, not
+    `environment`: that is a global flag; reports keep the key `environment`);
+  - `vault.edit`, `vault.show` (never secrets), `vault.list(tag=None)` and
     `vault.archive`;
   - `vault.test(name)` child-dispatches `<module>.probe(profile=name)`, which runs in a
     runtime.
@@ -1163,8 +1164,11 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
     `--environment <tag>`;
   - it applies at plan time: a wrong environment fails the call before any worker starts.
 - **`vault.secret_env(names: Mapping[str, str])`:** child-only, for `storage.run`.
-- **Portable:** `vault.export(path, passphrase)` and `vault.import_(path, passphrase)`. Port
-  the encryption format from `main`.
+- **Portable:** `vault.export(passphrase, path=None)` and `vault.import_(path=None,
+  passphrase=None, on_conflict=None, dry_run=False)`. Main's export had no encryption (plain
+  JSON, no secrets): the export is a new envelope, scrypt and AES-256-GCM around main's
+  document shape at schema 2 (the design, "Settled when it was built (Task 17b)"); main's
+  old export still imports.
 
 - [x] Step 1: Write the tests.
   - Profiles, environments and portability:
@@ -1511,6 +1515,12 @@ Test: `plugins/db/tests/` with fake drivers.
     `db.show(profile, object)` (runtime, S0, reports).
 - **Precedence:** class default < the profile's `connector` < per call (`oracle={}`,
   `postgres={}`).
+- **Offline installs (noted in PR 5's final review):** a call with a profile plans the
+  feature `<plugin>[<platform>]` (`db[oracle]`, as `echo[echo]` in Task 17b). An extra with
+  real drivers (`oracledb`, `psycopg[binary]`) is in the wheel store only once `debox
+  runtimes fetch db[oracle]` (or `db[postgres]`) has run with the network; until then an
+  offline runtime can't install it (`PACKAGES_UNAVAILABLE`, whose hint names `runtimes
+  fetch`). The plugin's README says to fetch each platform's extra before working offline.
 
 - [ ] Step 1: Write the tests. Port them, then add:
   - `test_connector_schema_lists_fields`;
@@ -1635,6 +1645,11 @@ sftp): `transfer` covers http, and `transfer[sftp]` adds paramiko. Test:
     `download`, then `files.fetch_*` with a pattern.
 - **The `local` platform is gone:** a `local` profile gives `PLATFORM_REMOVED`, with the hint
   `debox storage copy-in`.
+- **Key material (noted in PR 5's final review):** an SFTP private key in PEM is several
+  lines, and often longer than Windows' credential limit (2560 bytes as UTF-16, 1280
+  characters: the vault refuses a longer secret with `SECRET_TOO_LONG` and never splits
+  one), and `--secret -` reads one line from a pipe. This task decides how key material is
+  given: a key file named in the profile's settings, or a multi-line secret read.
 
 - [ ] Step 1: Write the tests.
   - `test_download_goes_through_storage_path_under`.
