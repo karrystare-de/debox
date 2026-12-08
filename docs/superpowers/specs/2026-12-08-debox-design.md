@@ -2759,7 +2759,9 @@ explain in `inline_session`.
   through the applied register. `table=` and `to=` complete as `lake_table` (the active
   artifacts' names); `lake=` completes the lake aliases (`storage.list(kind="lake")`) and
   offers no `@last`: an alias is no artifact's name (storage's `lake` artifact is named by its
-  scope), so `@last` there is `NOT_AVAILABLE`.
+  scope), so `@last` there is `NOT_AVAILABLE`. `restore`'s `trash_id` completes as
+  `dropped_table`: the trash items restore takes (kind `table`, and a stranded item from a
+  lake), never a file's or another scope's, and no `@last`.
 - **The facade hook.** `ModuleSpec.facade` wraps the module's own group facade: the session
   calls it once with the generic facade. The dataset plugin's `DatasetFacade` (its `facade.py`)
   delegates every operation and adds `s.dataset["alias.table"]` (`@N` too), the value of

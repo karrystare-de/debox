@@ -347,3 +347,32 @@ def test_run_history_keeps_every_key_each_main_operation_names(s):
     kept = ok(s.dispatch("runs.show", run_id=listed.run_id)).report
     assert kept["params"] == {"lake": "sales"} and kept["result"]["metrics"] == {"tables": 1}
     assert "orders" not in str(kept["result"])  # the list itself is never stored
+
+
+def test_restore_completes_only_the_trash_items_it_takes(s):
+    """`debox dataset restore <TAB>` offers dropped tables, a stranded one from a lake too, and
+    nothing restore refuses: a file's trash item, a stranded item from another scope."""
+    from debox.cli.complete import candidates
+    from debox.session import operations
+
+    def complete(*words: str) -> list[str]:
+        return candidates(["--tenant", "t", *words], operations())
+
+    ok(write(s, "sales.orders", orders()))
+    ok(write(s, "sales.lines", orders()))
+    table = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
+    stranded = ok(s.dispatch("dataset.drop", table="sales.lines")).report["trash_id"]
+    strand(stranded)
+    ok(s.dispatch("storage.create", scope="work/docs"))
+    for name in ("a.txt", "b.txt"):
+        ok(s.dispatch("storage.write_file", b"x", scope="work/docs", path=name))
+    plain = ok(s.dispatch("storage.trash", scope="work/docs", path="a.txt")).report["trash_id"]
+    elsewhere = ok(s.dispatch("storage.trash", scope="work/docs", path="b.txt")).report["trash_id"]
+    strand(elsewhere)
+
+    offered = complete("dataset", "restore", "")
+    assert sorted(offered) == sorted([table, stranded])  # no @last: a trash id is no artifact
+    for tid in (plain, elsewhere):
+        assert error(s.dispatch("dataset.restore", trash_id=tid)).code == "NOT_A_LAKE_TABLE"
+    for tid in offered:
+        ok(s.dispatch("dataset.restore", trash_id=tid))

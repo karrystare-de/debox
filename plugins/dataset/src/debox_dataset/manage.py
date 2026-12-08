@@ -243,7 +243,8 @@ def _dropped(
 ) -> Mapping[str, Any]:
     """The trash item `tid`, which must be a dropped lake table: TRASH_NOT_FOUND (with the
     closest dropped table's id) or NOT_A_LAKE_TABLE otherwise. A stranded item (moved, never
-    recorded) from a lake counts: only the dataset module trashes inside a lake."""
+    recorded) from a lake counts: only the dataset module trashes inside a lake. The
+    `dropped_table` completion (debox.session) offers the same items."""
     item = next((i for i in items if i["trash_id"] == tid), None)
     if item is None:
         dropped = [str(i["trash_id"]) for i in items if i["kind"] == "table"]

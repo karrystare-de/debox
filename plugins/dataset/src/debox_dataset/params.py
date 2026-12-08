@@ -97,7 +97,7 @@ class RestoreParams(Params):
         metadata={
             "help": "The trash id dataset drop gave (debox storage trash_list lists them).",
             "positional": True,
-            "complete": "trash",
+            "complete": "dropped_table",
         }
     )
     allow_classification: Classification | None = field(

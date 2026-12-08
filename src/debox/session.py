@@ -108,6 +108,7 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
     "lake": lambda values, prefix: sorted(
         r["alias"] for r in _report("storage.list", values, kind="lake").get("scopes", [])
     ),
+    "dropped_table": lambda values, prefix: _dropped_tables(values),
     "lake_table": lambda values, prefix: sorted(
         r["name"]
         for r in _report("artifacts.find", values, type="lake_table", limit=500).get(
@@ -115,6 +116,18 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         )
     ),
 }
+
+
+def _dropped_tables(values: Mapping[str, str]) -> list[str]:
+    """The trash items `dataset.restore` takes: dropped lake tables (kind `table`), and a
+    stranded item from a lake, which only a drop can have put in the trash. The rule is
+    `debox_dataset.manage._dropped`'s; its tests check the two agree."""
+    lakes = {r["name"] for r in _report("storage.list", values, kind="lake").get("scopes", [])}
+    return [
+        r["trash_id"]
+        for r in _report("storage.trash_list", values).get("trash", [])
+        if r["kind"] == "table" or (r["kind"] == "stranded" and r["scope"] in lakes and r["path"])
+    ]
 
 
 def _last_run(s: Session, complete: str | None) -> str:
