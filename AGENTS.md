@@ -144,7 +144,9 @@ suggestions), optional things have defaults, missing params are prompted for in 
 
   `uv run python scripts/affected_tests.py` prints this selection from `git diff` against the
   branch's base; pass it to pytest. Don't re-run the whole suite after every edit. CI runs
-  the full suite on every pull request, so nothing is skipped before a merge.
+  the full suite on every pull request, so nothing is skipped before a merge. On Windows it
+  splits that run over three runners (`--part I/N`, see `README.md`), each test file in
+  exactly one part.
 - Larger runs go in parallel with pytest-xdist: `-n logical --dist worksteal` (one worker
   per CPU thread; not `-n auto`, which counts only physical cores). Leave it out, or pass
   `-n0`, for one file or to debug with `pdb`. Each test has its own `tmp_path` and
