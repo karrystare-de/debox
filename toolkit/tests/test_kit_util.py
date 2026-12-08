@@ -218,3 +218,28 @@ def test_need_returns_an_imported_module_without_walking_sys_path(monkeypatch):
     assert ku.need("json") is json
     with pytest.raises(AssertionError):  # a new import still skips the script's folder
         ku.need("kit_need_probe_not_imported")
+
+
+def test_need_waits_for_a_module_another_thread_is_still_importing(tmp_path, monkeypatch):
+    """The module is in sys.modules while its code runs; need() must not hand it out then."""
+    gate = type(sys)("kit_need_gate")
+    gate.started, gate.release = threading.Event(), threading.Event()
+    monkeypatch.setitem(sys.modules, "kit_need_gate", gate)
+    (tmp_path / "kit_need_slow.py").write_text(
+        "import kit_need_gate\nkit_need_gate.started.set()\nkit_need_gate.release.wait(5)\n"
+        "READY = True\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "kit_need_slow", raising=False)
+    importer = threading.Thread(target=ku.importlib.import_module, args=("kit_need_slow",))
+    importer.start()
+    assert gate.started.wait(5)
+    seen = []
+    caller = threading.Thread(target=lambda: seen.append(ku.need("kit_need_slow").__dict__.copy()))
+    caller.start()
+    caller.join(0.3)  # a need() that does not wait returns the half-imported module by now
+    gate.release.set()
+    importer.join(5)
+    caller.join(5)
+    assert seen and seen[0].get("READY") is True

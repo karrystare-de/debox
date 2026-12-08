@@ -275,7 +275,10 @@ def need(module: str) -> Any:
     """Import a dependency, never this script (a script named like its module would import
     itself, because Python puts the script's folder first on sys.path)."""
     loaded = sys.modules.get(module)
-    if loaded is not None:  # what import_module returns; rebuilding sys.path costs ms a call
+    spec = getattr(loaded, "__spec__", None)
+    # import_module's own shortcut, without rebuilding sys.path (ms a call). A module another
+    # thread is still importing takes the long way, where import_module waits for it.
+    if loaded is not None and not getattr(spec, "_initializing", False):
         return loaded
     saved = sys.path[:]
     sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != SCRIPT_DIR]
