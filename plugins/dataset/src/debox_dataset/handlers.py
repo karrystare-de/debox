@@ -86,7 +86,8 @@ class Write(_Dataset):
         ref = _target(p)
         ask = _asker(self.context)
         found = refs.locate(ask, ref, write=not p.dry_run)
-        created = refs.artifact_id(ask, ref) is None
+        artifact = refs.artifact_id(ask, ref)
+        created = artifact is None
         delta = _delta()
         data = delta.arrow_value(request.value)
         level = p.classification or VALUE_LEVEL
@@ -113,7 +114,14 @@ class Write(_Dataset):
         }
         if override is not None:
             report["classification_override"] = override
-        return Outcome(report=report, metrics={"rows": done.rows, "batches": done.batches})
+        # the table's artifact, touched by a real write (`@last`); a new table's joins the
+        # call when main applies its deferred register
+        touched = (artifact,) if artifact is not None and not p.dry_run else ()
+        return Outcome(
+            report=report,
+            metrics={"rows": done.rows, "batches": done.batches},
+            artifacts=touched,
+        )
 
 
 def _target(params: WriteParams) -> refs.TableRef:

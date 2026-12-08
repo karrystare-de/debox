@@ -948,3 +948,35 @@ def test_restore_when_the_table_was_made_again(s):
     e = error(s.dispatch("dataset.restore", trash_id=tid))
     assert (e.code, e.category) == ("RESTORE_CONFLICT", ErrorCategory.CONFLICT)
     assert "debox dataset drop sales.orders" in e.hint and "--as" not in e.hint
+
+
+def test_tables_and_lakes_complete_and_last_finds_the_table_written(s):
+    from debox.cli.complete import candidates
+    from debox.session import operations
+
+    def complete(*words: str) -> list[str]:
+        return candidates(["--tenant", "t", *words], operations())
+
+    ok(s.dispatch("storage.create", scope="work/hr", kind="lake"))
+    ok(write(s, "sales.orders", orders()))
+    ok(write(s, "hr.staff", orders()))
+    assert complete("dataset", "show", "") == ["hr.staff", "sales.orders", "@last"]
+    assert complete("dataset", "show", "sa") == ["sales.orders"]
+    assert complete("dataset", "drop", "") == ["hr.staff", "sales.orders", "@last"]
+    assert complete("dataset", "fetch-all", "sales.orders", "--to", "") == [
+        "hr.staff",
+        "sales.orders",
+        "@last",
+    ]
+    assert complete("dataset", "tables", "--lake", "") == ["hr", "sales"]  # aliases, no @last
+
+    # a write to a table that exists touches its artifact: @last names it
+    assert ok(s.dispatch("dataset.show", table="@last")).report["table"] == "hr.staff"
+    again = ok(write(s, "sales.orders", orders()))
+    assert again.artifacts == (artifact_ids(s)["sales.orders"],)
+    assert ok(s.dispatch("dataset.show", table="@last")).report["table"] == "sales.orders"
+    assert s.dataset.history(table="@last")["table"] == "sales.orders"
+    assert not ok(write(s, "sales.orders", orders(), dry_run=True)).artifacts  # wrote nothing
+    e = error(s.dispatch("dataset.tables", lake="@last"))
+    assert (e.code, e.category) == ("NOT_AVAILABLE", ErrorCategory.NOT_FOUND)
+    assert "debox storage list --kind lake" in e.hint

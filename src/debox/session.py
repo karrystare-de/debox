@@ -104,6 +104,16 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
         for r in _report("storage.trash_list", values).get("trash", [])
         if r["kind"] != "stranded"
     ],
+    # a lake by its alias (storage's `lake` artifacts are named by scope, so not from them)
+    "lake": lambda values, prefix: sorted(
+        r["alias"] for r in _report("storage.list", values, kind="lake").get("scopes", [])
+    ),
+    "lake_table": lambda values, prefix: sorted(
+        r["name"]
+        for r in _report("artifacts.find", values, type="lake_table", limit=500).get(
+            "artifacts", []
+        )
+    ),
 }
 
 
@@ -137,6 +147,14 @@ def _artifact_types() -> list[str]:
 def _last(s: Session, complete: str | None) -> str:
     """`@last`: the newest active artifact a run touched, of the argument's type. Scope
     arguments take any storage type; `artifact` arguments any type (and get the id)."""
+    if complete == "lake":  # an alias, which no artifact holds: a lake's is its scope name
+        raise DeboxError(
+            ErrorCategory.NOT_FOUND,
+            "NOT_AVAILABLE",
+            "@last is not available for a lake: it is named by its alias",
+            "Pass the lake's alias; list the lakes and their aliases: "
+            "debox storage list --kind lake",
+        )
     if complete == "scope":
         types = ",".join(next(m.artifact_types for m in modules.MODULES if m.name == "storage"))
     elif complete == "artifact":

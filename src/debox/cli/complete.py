@@ -22,6 +22,7 @@ NOT_ARTIFACTS = {
     "run",
     "operation",
     "platform",
+    "lake",  # an alias, not an artifact's name
 }  # `complete` types that @last does not apply to
 SHELLS = ("bash", "zsh", "powershell")
 
