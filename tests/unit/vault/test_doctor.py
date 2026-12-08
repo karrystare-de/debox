@@ -56,6 +56,31 @@ def test_a_clean_vault_finds_nothing():
         three_profiles(s)
         report, found = doctor(s)
         assert (report["profiles"], report["found"], found) == (2, 0, {})
+        assert report["secret_store"] == {"usable": True, "code": None, "why": None, "fix": None}
+
+
+@pytest.mark.parametrize("plain", [0, 2])
+def test_an_unusable_store_with_no_secret_to_keep_is_a_note_not_a_finding(plain):
+    """A fresh headless machine (keyring's fail backend) whose profiles hold no secret: the
+    report says so, and no warning makes `debox doctor` exit 5."""
+    with session(secrets=BrokenSecrets()) as s:
+        for i in range(plain):
+            add_profile(s, f"plain{i}", "echo")
+        res = s.dispatch("vault.doctor")
+        assert res.status is Status.SUCCESS and res.warnings == ()
+        assert res.report["found"] == 0
+        store = res.report["secret_store"]
+        assert (store["usable"], store["code"]) == (False, "SECRET_STORE_UNUSABLE")
+        assert "keeps nothing" in store["why"] and "PYTHON_KEYRING_BACKEND" in store["fix"]
+
+
+def test_a_keyring_that_does_not_load_is_a_note_too(monkeypatch):
+    monkeypatch.setattr(keyring.core, "_keyring_backend", None)
+    monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "no_such_module.Keyring")
+    with session(secrets=KeyringStore()) as s:
+        res = s.dispatch("vault.doctor")  # no crash
+        assert res.status is Status.SUCCESS and res.warnings == ()
+        assert res.report["secret_store"]["usable"] is False
 
 
 def test_an_unusable_store_is_one_finding():
@@ -67,8 +92,10 @@ def test_an_unusable_store_is_one_finding():
         report, found = doctor(s)
         (f,) = found["SECRET_STORE_UNUSABLE"]
         assert f["profile"] is None and "keeps nothing" in f["why"]
+        assert "2 profile(s) have a secret" in f["why"]
         assert "PYTHON_KEYRING_BACKEND" in f["fix"]
         assert report["found"] == 1  # not one per profile
+        assert report["secret_store"]["usable"] is False
 
 
 @pytest.mark.parametrize("backend", [keyring.backends.fail.Keyring, keyring.backends.null.Keyring])

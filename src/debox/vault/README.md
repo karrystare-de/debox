@@ -9,6 +9,10 @@ A call that takes a profile (`--profile erp`) gets it through the planner: in ma
 planner asks the vault for the profile and its secret and puts both in the call's ticket, so
 the runtime that runs the call has neither a vault nor a keyring.
 
+The examples use `oracle`, which comes with the db plugin, a later phase: until then no
+installed plugin provides it, and `vault add` refuses it with `PROFILE_PLATFORM_UNOWNED`,
+which lists the platforms there are.
+
 ```sh
 uv run debox vault add erp --platform oracle --settings host=db1 --settings service=ERP \
     --tag prod --secret -          # - types the secret hidden; a terminal asks for it anyway
@@ -74,7 +78,9 @@ profile with a new id, so an old entry never answers for it.
 - Linux without a desktop needs a Secret Service (for example `gnome-keyring` with a D-Bus
   session) or another backend (`keyring --list-backends`; set `PYTHON_KEYRING_BACKEND`).
   Without one, keyring uses its fail backend: `vault add --secret` fails with
-  `KEYRING_UNAVAILABLE`, and `vault doctor` reports `SECRET_STORE_UNUSABLE`.
+  `KEYRING_UNAVAILABLE`, and `vault doctor` notes the store as unusable in its report. That is
+  a finding (`SECRET_STORE_UNUSABLE`, and `debox doctor` exits 5) only once a profile has a
+  secret the store should keep, so a machine whose profiles hold no secret stays clean.
 - Tests never touch the real keychain: `debox.testing.inline_session` gives the vault a
   `MemorySecrets`.
 
@@ -153,13 +159,15 @@ only when a file is sealed or opened.
 
 | Code | What | Fix |
 |---|---|---|
-| `SECRET_STORE_UNUSABLE` | The keyring's backend is keyring's fail or null one: no secret can be kept. | Install or choose a backend (`keyring --list-backends`, `PYTHON_KEYRING_BACKEND`). |
+| `SECRET_STORE_UNUSABLE` | A profile has a secret, and the keyring can keep none: its backend is keyring's fail or null one, or the one `PYTHON_KEYRING_BACKEND` names does not load. | Install or choose a backend (`keyring --list-backends`, `PYTHON_KEYRING_BACKEND`). |
 | `SECRET_UNAVAILABLE` | A profile has a secret, and the keyring has no entry for it. | `debox vault edit NAME --secret -` |
 | `PROFILE_PLATFORM_UNOWNED` | No installed plugin provides the profile's platform. | Install the plugin, or `debox vault archive NAME`. |
 | `PROFILE_CONNECTOR_INVALID` | The plugin refuses the profile's connector values now (an upgrade). | `debox vault edit NAME --connector KEY=VALUE` (`KEY=null` removes one). |
 | `PROFILE_ARTIFACT_MISSING` | The profile has no artifact, so `@last` and completion miss it. | `debox artifacts doctor` |
 
 A keyring that fails to answer (locked) is one finding with its code, not one per profile.
+The report's `secret_store` (`usable`, and when it is not, `code`, `why` and `fix`) always
+says how the store is, also when no profile has a secret and that is no finding.
 
 ## Files
 

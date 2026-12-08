@@ -2405,8 +2405,14 @@ person using it.
   secret whose entry is gone; `debox vault edit NAME --secret -`), `PROFILE_PLATFORM_UNOWNED`,
   `PROFILE_CONNECTOR_INVALID` (the plugin's `connector_schema` refuses the values now) and
   `PROFILE_ARTIFACT_MISSING` (`debox artifacts doctor`). An unusable store, or one that fails
-  to answer, is one finding, not one per profile. The report is `{profiles, findings, found}`,
-  as `runtimes.doctor`'s.
+  to answer, is one finding, not one per profile. The report is `{profiles, secret_store,
+  findings, found}`, as `runtimes.doctor`'s plus `secret_store` (`usable`, `code`, `why`,
+  `fix`). *(Ruled in fix round 1:)* an unusable store is a finding (a warning, with its fix)
+  only when an active profile has a secret; otherwise only `secret_store` says so, so `debox
+  doctor` on a fresh headless machine whose profiles hold no secret exits 0 (it exits 5 on any
+  warning). `KeyringStore.unusable()` also names a `PYTHON_KEYRING_BACKEND` that does not load
+  (keyring raises `ImportError`, `AttributeError`, `ValueError` or `RuntimeError`: its
+  `load_env` catches only `KeyError`), by the variable, never its value.
 - **The facade keyword rule.** An operation whose suffix is a Python keyword gets a trailing
   underscore as its facade method, for every module: `s.vault.import_(...)`. The CLI and the
   operation name keep `import`.

@@ -5,11 +5,13 @@ from __future__ import annotations
 import gc
 import json
 
+import keyring
+import keyring.backends.fail
 import pytest
 
 import debox_echo
 from debox.cli import main
-from debox.testing import inline_session
+from debox.testing import add_profile, inline_session
 
 
 def run(capsys, *argv):
@@ -123,10 +125,29 @@ def test_debox_doctor_includes_the_runtimes_findings(acme, capsys):
     assert "5 checks, 1 with findings" in out
 
 
-def test_doctor_finds_a_keyring_that_keeps_no_secret(capsys):
-    """The root conftest's fail backend, as on a system without a keyring: the vault's
-    finding, with the fix."""
+def test_a_keyring_that_keeps_no_secret_is_found_once_a_profile_has_one(
+    capsys, monkeypatch, os_keyring
+):
+    """keyring's fail backend, as on a machine without a keyring. With no profile holding a
+    secret it is a note in the vault's report, and `debox doctor` exits 0; once one holds a
+    secret, it is the vault's finding, with the fix."""
+    from debox import modules
+    from debox.session import session
+
+    monkeypatch.setattr(modules, "MODULES", (*modules.MODULES, debox_echo.MODULE))
     assert run(capsys, "tenant", "create", "acme")[0] == 0
+    with session("acme") as s:  # the real KeyringStore, on the in-memory backend
+        add_profile(s, "plain", "echo")
+    keyring.set_keyring(keyring.backends.fail.Keyring())  # os_keyring puts its own back
+    code, out, _ = run(capsys, "doctor")
+    assert code == 0 and "vault.doctor: ok" in out, out
+    code, out, _ = run(capsys, "--json", "doctor")
+    (vault,) = [d for d in json.loads(out)["doctors"] if d["operation"] == "vault.doctor"]
+    assert vault["report"]["secret_store"]["usable"] is False and vault["warnings"] == []
+    keyring.set_keyring(os_keyring)
+    with session("acme") as s:
+        add_profile(s, "erp", "echo", secret="a-secret")
+    keyring.set_keyring(keyring.backends.fail.Keyring())
     code, out, _ = run(capsys, "doctor")
     assert code == 5 and "vault.doctor: found" in out and "SECRET_STORE_UNUSABLE" in out
     assert "keyring.backends.fail.Keyring" in out and "PYTHON_KEYRING_BACKEND" in out

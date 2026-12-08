@@ -6,7 +6,7 @@ each profile's artifact is there."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from debox.contracts import Issue
@@ -42,8 +42,13 @@ class Doctor(VaultHandler):
 
     def run(self, cat: VaultCatalog, p: Any) -> Outcome:
         rows = cat.all()
-        found = self.store_findings()
-        ask_store = not found  # an unusable store is one finding, not one per profile
+        store = self.store_state()
+        holders = sum(r.has_secret for r in rows)
+        found: list[Finding] = []
+        if store is not None and holders:  # a store with no secret to keep is a note only
+            why = f"{store.why}, and {holders} profile(s) have a secret it should keep"
+            found.append(replace(store, why=why))
+        ask_store = store is None  # an unusable store is one finding, not one per profile
         for row in rows:
             found += self.findings(row)
             if ask_store and row.has_secret:
@@ -52,26 +57,34 @@ class Doctor(VaultHandler):
                 ask_store = all(f.profile is not None for f in got)
         report: dict[str, Any] = {
             "profiles": len(rows),
+            "secret_store": {
+                "usable": store is None,
+                "code": None if store is None else store.code,
+                "why": None if store is None else store.why,
+                "fix": None if store is None else store.fix,
+            },
             "findings": [asdict(f) for f in found],
             "found": len(found),
         }
         return Outcome(report=report, warnings=tuple(f.issue() for f in found))
 
-    def store_findings(self) -> list[Finding]:
-        """SECRET_STORE_UNUSABLE: the store can keep no secret (keyring's fail or null
-        backend), so no profile with a secret can be added or used."""
+    def store_state(self) -> Finding | None:
+        """Why the store can keep no secret (keyring's fail or null backend, one that does
+        not load, or no keyring at all), or None when it can. It is a finding only when a
+        profile has a secret to keep: a fresh machine without a keyring and without such a
+        profile is not "something found" (`debox doctor` exits 5 on any warning)."""
         try:
             why = self.store.unusable()
         except DeboxError as exc:  # keyring is not installed
-            return [Finding(None, exc.code, exc.message, exc.hint or "")]
+            return Finding(None, exc.code, exc.message, exc.hint or "")
         if why is None:
-            return []
+            return None
         fix = (
             "Use a keyring this system has (see: keyring --list-backends), e.g. set "
             "PYTHON_KEYRING_BACKEND to one; a server without a desktop needs a backend such as "
             "keyrings.alt."
         )
-        return [Finding(None, "SECRET_STORE_UNUSABLE", why, fix)]
+        return Finding(None, "SECRET_STORE_UNUSABLE", why, fix)
 
     def secret_findings(self, row: ProfileRow) -> list[Finding]:
         """SECRET_UNAVAILABLE: the profile has a secret, and the store has no entry for it.
