@@ -4,9 +4,11 @@ test_exports.py."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import sys
+import unicodedata
 
 import pytest
 from tests.unit.vault.vault_helpers import SECRET
@@ -70,13 +72,62 @@ def test_a_tampered_body_fails_like_a_wrong_passphrase(fast_kdf):
     assert (tampered.message, tampered.hint) == (wrong.message, wrong.hint)
 
 
-@pytest.mark.parametrize("where", [12, 20, 30], ids=["log2_n", "salt", "nonce"])
+@pytest.mark.parametrize("where", [9, 20, 30], ids=["log2_n", "salt", "nonce"])
 def test_a_tampered_header_fails_like_a_tampered_body(fast_kdf, where):
-    """The header is the AEAD's associated data: a changed byte there (still a header debox
-    reads: log2 N 14 becomes 15) fails like a changed body."""
+    """A changed key setting, salt or nonce (still a header debox reads: log2 N 14 becomes
+    15) fails like a changed body. Each changes the key or the nonce: that the header is the
+    associated data is `test_the_header_is_the_associated_data`'s."""
     blob = bytearray(portable.seal(PLAINTEXT, PASSPHRASE))
     blob[where] ^= 1
     refused("EXPORT_NOT_DECRYPTED", portable.unseal, bytes(blob), PASSPHRASE)
+
+
+# -- the format, pinned: backups (Task 35) keep these bytes, so a change must fail here --------
+
+SALT, NONCE = bytes(range(16)), bytes(range(100, 112))
+KAT_NFD = "Passé-word"  # e + a combining acute: NFC makes it one character
+KAT_NFC = unicodedata.normalize("NFC", KAT_NFD)
+KAT_PLAINTEXT = b'{"format": "debox.vault.profiles", "schema_version": 2}'
+# DBXVAULT | 1 | log2 N 14, r 8, p 1 | salt | nonce | AES-256-GCM(scrypt(NFC, UTF-8)), header
+# as associated data; computed outside debox from the design's description
+KAT = (
+    "4442585641554c54010e0801"
+    "000102030405060708090a0b0c0d0e0f"
+    "6465666768696a6b6c6d6e6f"
+    "a8644b9b3f01f7f3925addffd4bf7f6505a211fa9353552801642c21529d851dd153d7c3c5da25fc61f5"
+    "95993d4a552138c9241d98826d78201cb64907ccf5a338074970c78314"
+)
+
+
+@pytest.fixture
+def fixed_random(monkeypatch, fast_kdf):
+    """`os.urandom` gives the known salt, then the known nonce (log2 N 14, from fast_kdf)."""
+    given = iter((SALT, NONCE))
+    monkeypatch.setattr(portable.os, "urandom", lambda n: next(given))
+
+
+def test_the_export_format_is_pinned_by_a_known_answer(fixed_random):
+    assert KAT_NFC != KAT_NFD
+    blob = portable.seal(KAT_PLAINTEXT, KAT_NFD)
+    assert blob.hex() == KAT
+    for passphrase in (KAT_NFC, KAT_NFD):  # either form of the same text opens it
+        assert portable.unseal(bytes.fromhex(KAT), passphrase) == KAT_PLAINTEXT
+
+
+def test_the_header_is_the_associated_data(fast_kdf):
+    """The right key and nonce, but sealed without the header as associated data: refused.
+    (Every header byte that changes neither the key nor the nonce is checked before
+    decryption, so this is the way to reach AES-GCM with only the AAD wrong.)"""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    header = bytes.fromhex(KAT)[:40]
+    nfc = KAT_NFC.encode("utf-8")
+    key = hashlib.scrypt(nfc, salt=SALT, n=2**14, r=8, p=1, maxmem=2**26, dklen=32)
+    right = header + AESGCM(key).encrypt(NONCE, KAT_PLAINTEXT, header)
+    assert portable.unseal(right, KAT_NFC) == KAT_PLAINTEXT  # the key is right
+    for aad in (None, b"", header[:-1]):
+        wrong = header + AESGCM(key).encrypt(NONCE, KAT_PLAINTEXT, aad)
+        refused("EXPORT_NOT_DECRYPTED", portable.unseal, wrong, KAT_NFC)
 
 
 @pytest.mark.parametrize(
