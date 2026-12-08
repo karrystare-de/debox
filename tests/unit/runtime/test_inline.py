@@ -732,3 +732,20 @@ def test_values_travel_as_arrow_files_inline():
         del res
         gc.collect()
         assert temp_scopes(s) == []
+
+
+def test_inline_session_registers_a_module_it_already_has_once():
+    """A module debox.modules lists (a first-party plugin's MODULE, a managing module) is
+    the same module when a test passes it too: registered once, and the call works."""
+    with inline_session(modules=(modules.STORAGE, debox_echo.MODULE, debox_echo.MODULE)) as s:
+        names = [m.name for m in s.dispatcher.modules()]
+        assert names.count("storage") == 1 and names.count("echo") == 1
+        assert s.echo.say(text="hi")["text"] == "hi"
+
+
+def test_inline_session_refuses_another_module_with_a_registered_name():
+    other = ModuleSpec("storage", ModuleConfig, ())
+    with pytest.raises(DeboxError) as e:
+        inline_session(modules=(other,))
+    assert e.value.code == "MODULE_EXISTS" and "'storage'" in e.value.message
+    assert "debox.modules" in e.value.hint and "storage=" in e.value.hint

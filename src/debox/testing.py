@@ -16,6 +16,7 @@ from typing import Any, Protocol
 
 from debox import modules as registry
 from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import check_name, debox_home, resolve_tenant, tenant_statuses
 from debox.runtime import HandlerContext, InlineExecutor, ModuleSpec
 from debox.session import Session
@@ -68,9 +69,11 @@ def inline_session(
     secrets: Secrets | None = None,
     **configs: ModuleConfig,
 ) -> Session:
-    """A session for `tenant` (created in DEBOX_HOME if missing) with the managing modules,
-    `modules`, and a stand-in `runtimes` module whose executor runs every runtime call
-    inline. `environment` is the session's, as `debox.session(environment=...)`. The vault
+    """A session for `tenant` (created in DEBOX_HOME if missing) with every module
+    `debox.modules` lists, `modules`, and a stand-in `runtimes` module whose executor runs
+    every runtime call inline. A module in both (a first-party plugin's MODULE) is
+    registered once; another module with a listed name is MODULE_EXISTS.
+    `environment` is the session's, as `debox.session(environment=...)`. The vault
     keeps secrets in `secrets` (a `SecretStore`; default a new `MemorySecrets`) unless its
     config in `configs` names a store. `configs` are per-module configs, as for
     `debox.session()`.
@@ -86,7 +89,7 @@ def inline_session(
     if tenant not in tenant_statuses(home):
         with Session(None, record=False, _modules=managing) as admin:
             admin.dispatch("tenant.create", name=tenant).raise_for_error()
-    specs = (*managing, *modules)
+    specs = _with_modules(managing, modules)
 
     def executor(context: HandlerContext) -> InlineExecutor:
         return InlineExecutor(context, specs)
@@ -97,6 +100,29 @@ def inline_session(
         context = dataclasses.replace(context, environment=environment)
     configs = _with_secrets(dict(configs), specs, secrets)
     return Session(context, configs, _modules=(*specs, runtimes))
+
+
+def _with_modules(
+    listed: Sequence[ModuleSpec], modules: Sequence[ModuleSpec]
+) -> tuple[ModuleSpec, ...]:
+    """`listed`, then each of `modules` not in it yet. The same spec again is skipped (a
+    plugin's tests pass its MODULE, which debox.modules lists too); a different spec with a
+    name already taken would replace a real module, so it is refused."""
+    specs = list(listed)
+    for spec in modules:
+        taken = next((s for s in specs if s.name == spec.name), None)
+        if taken is None:
+            specs.append(spec)
+        elif taken is not spec:
+            raise DeboxError(
+                ErrorCategory.INTERNAL,
+                "MODULE_EXISTS",
+                f"inline_session already has a module {spec.name!r}, and this is another one",
+                f"debox.modules lists {spec.name!r}: pass its own MODULE or leave it out, "
+                f"and set its config with inline_session({spec.name}=...). A test module "
+                "needs a name of its own.",
+            )
+    return tuple(specs)
 
 
 def _with_secrets(
