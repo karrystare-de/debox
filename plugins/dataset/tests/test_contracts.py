@@ -307,9 +307,26 @@ def test_a_new_table_of_a_dropped_ones_name_warns_when_it_replaces_its_entry(t):
     assert ok(annotate(t, note="")).warnings == ()  # clearing replaces nothing
     res = ok(annotate(t, note="the new one"))
     (w,) = res.warnings
-    assert w.code == "DROPPED_ENTRY_REPLACED" and tid in w.message and tid in w.hint
+    assert w.code == "DROPPED_ENTRY_REPLACED" and tid in w.message
+    assert f"debox dataset restore {tid}" in w.hint  # its trash item is there
     assert ok(contract(t, rules=[NOT_NULL])).warnings == ()  # now its own entry
     assert [r["type"] for r in contract_rules(t)] == ["not_null"]
+
+
+def test_a_replaced_dropped_entry_whose_trash_item_is_gone_names_no_restore(t):
+    """Once the trash is emptied the dropped table cannot come back: the warning says its
+    trash item is gone, and names no restore that would fail."""
+    ok(contract(t, rules=UNIQUE))
+    tid = ok(t.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
+    ok(t.dispatch("storage.gc", older_than="0m"))
+    ok(write(t, "sales.orders", orders(1)))
+    (w,) = ok(contract(t, rules=[NOT_NULL])).warnings
+    assert w.code == "DROPPED_ENTRY_REPLACED"
+    assert w.message == (
+        f"a dropped table named sales.orders (trash id {tid}) had a note or contract, which "
+        "this one replaced; its trash item is gone, so that table cannot come back"
+    )
+    assert "debox dataset restore" not in w.hint and w.hint
 
 
 def test_contract_survives_alias_change(t):

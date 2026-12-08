@@ -51,7 +51,7 @@ class Annotate(InMain):
             change = cat.set_note(key_of(found), note, now)
         return Outcome(
             report={"table": found.ref.name, "note": note, "updated_at": now},
-            warnings=_replaced(found, change),
+            warnings=_replaced(self.context, found, change),
             artifacts=touched(artifact),
         )
 
@@ -96,7 +96,9 @@ class Contract(InMain):
             "cleared": p.clear,
         }
         return Outcome(
-            report=report, warnings=_replaced(found, change), artifacts=touched(artifact)
+            report=report,
+            warnings=_replaced(self.context, found, change),
+            artifacts=touched(artifact),
         )
 
     def _rules(self, p: ContractParams) -> list[dict[str, Any]]:
@@ -180,17 +182,28 @@ def _key(context: HandlerContext, text: str) -> tuple[Key, str]:
     return Key(str(lake["id"]), ref.table), ref.name
 
 
-def _replaced(found: refs.Located, change: Change) -> tuple[Issue, ...]:
+def _replaced(context: HandlerContext, found: refs.Located, change: Change) -> tuple[Issue, ...]:
     """DROPPED_ENTRY_REPLACED when the change took the place of a dropped table's note and
-    contract: restoring that table now brings it back without them."""
+    contract: restoring that table now brings it back without them. Once its trash item is
+    gone (`storage.trash_list`), no restore is named: it cannot come back."""
     tid = change.replaced_dropped
     if tid is None:
         return ()
+    head = f"a dropped table named {found.ref.name} (trash id {tid}) had a note or contract, "
+    trash = asker(context)("storage.trash_list")["trash"]
+    if not any(str(item["trash_id"]) == tid for item in trash):
+        return (
+            Issue(
+                "DROPPED_ENTRY_REPLACED",
+                f"{head}which this one replaced; its trash item is gone, so that table cannot "
+                "come back",
+                "Nothing to do: the note and contract are this table's own now.",
+            ),
+        )
     return (
         Issue(
             "DROPPED_ENTRY_REPLACED",
-            f"a dropped table named {found.ref.name} (trash id {tid}) had a note or contract, "
-            "which this one replaced: restoring it brings it back without them",
+            f"{head}which this one replaced: restoring it brings it back without them",
             f"If you restore it (debox dataset restore {tid}), set its contract and note "
             "again: debox dataset contract, debox dataset annotate.",
         ),
