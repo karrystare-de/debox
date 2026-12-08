@@ -971,7 +971,7 @@ class CopyIn(_Storage):
     params_cls = CopyInParams
 
     def run(self, cat, files, p, r):
-        report, kept = reading.copy_in(
+        done = reading.copy_in(
             cat,
             self.context.tenant,
             files,
@@ -987,8 +987,11 @@ class CopyIn(_Storage):
             confirm=p.confirm,
             dry_run=p.dry_run,
         )
-        if kept is not None:  # the copy is in place, its original could not go
-            report[PARTIAL] = [kept]
+        report = done.report
+        if done.kept is not None:  # the copy is in place, its original could not go
+            report[PARTIAL] = [done.kept]
+        if done.warnings:
+            report[WARNINGS] = list(done.warnings)
         return report
 
 

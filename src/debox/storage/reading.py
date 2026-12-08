@@ -11,6 +11,7 @@ import os
 import re
 import stat
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -587,22 +588,40 @@ def _move_listing(src: Path, source: str) -> tuple[list[tuple[Path, Path]], list
         return [(src, Path(src.name))], [], _alone(src)
     pairs: list[tuple[Path, Path]] = []
     dirs: list[Path] = []
-    alone, todo = _alone(src), [src]
+    alone, todo = True, [src]
     while todo:
-        with os.scandir(todo.pop()) as entries:
-            for entry in entries:
-                p = Path(entry.path)
-                if entry.is_symlink() or entry.is_junction():
-                    raise _links_in(source)
-                if entry.is_dir(follow_symlinks=False):
-                    todo.append(p)
-                    dirs.append(p.relative_to(src))
-                elif entry.is_file(follow_symlinks=False):
-                    pairs.append((p, p.relative_to(src)))
-                else:
-                    raise _not_a_file(str(p))
-                alone = alone and _alone(p)
+        here = todo.pop()
+        try:
+            alone = alone and _alone(here)
+            with os.scandir(here) as entries:
+                for entry in entries:
+                    p = Path(entry.path)
+                    if entry.is_symlink() or entry.is_junction():
+                        raise _links_in(source)
+                    if entry.is_dir(follow_symlinks=False):
+                        todo.append(p)
+                        dirs.append(p.relative_to(src))
+                    elif entry.is_file(follow_symlinks=False):
+                        pairs.append((p, p.relative_to(src)))
+                        alone = alone and _alone(p)
+                    else:
+                        raise _not_a_file(str(p))
+        except PermissionError as exc:
+            raise _unreadable(source, here.relative_to(src)) from exc
     return sorted(pairs), sorted(dirs), alone
+
+
+def _unreadable(source: str, rel: Path) -> DeboxError:
+    """A folder of a move's source that can't be listed (or a file in it looked at)."""
+    named = source if rel == Path(".") else f"{rel.as_posix()} (in {source})"
+    return _err(
+        ErrorCategory.PERMISSION,
+        "MOVE_NOT_PERMITTED",
+        f"{source} can't be moved: no permission to read the folder "
+        + ("itself" if rel == Path(".") else rel.as_posix()),
+        f"Nothing was moved. Make the folder {named} readable to you, then move it again; or "
+        "move it as a user who can read it.",
+    )
 
 
 def _no_group_write(path: Path) -> None:
@@ -638,8 +657,25 @@ def _renamed(root: Path, src: Path, dest: Path) -> bool:
                 "move it as a user who may change that folder.",
             ) from exc
         raise
-    _no_group_write(dest)
     return True
+
+
+def _write_bits_cleared(dest: Path, where: str) -> tuple[Issue, ...]:
+    """Clear group and other write on what a rename brought in. A failure only warns: the
+    original name is gone by now, so the move must not report FAILED."""
+    try:
+        _no_group_write(dest)
+    except OSError:
+        return (
+            Issue(
+                "MODE_NOT_CHANGED",
+                f"{where} moved in, but its group and other write permission could not be cleared",
+                f"The file moved; clear group and other write yourself: chmod "
+                f"{'-R ' if dest.is_dir() else ''}go-w {_shown(dest)}",
+                ErrorCategory.PERMISSION,
+            ),
+        )
+    return ()
 
 
 def _stamp(path: Path) -> tuple[int, int] | None:
@@ -743,6 +779,16 @@ def _same_disk(src: Path, dest: Path) -> bool:
     return os.stat(src).st_dev == os.stat(there).st_dev
 
 
+@dataclass(frozen=True)
+class Copied:
+    """What copy_in did: its report; ORIGINAL_KEPT when a moved original (or part of it)
+    could not go, which makes the run PARTIAL; and warnings about a copy that is in place."""
+
+    report: dict[str, Any]
+    kept: Issue | None = None
+    warnings: tuple[Issue, ...] = ()
+
+
 def copy_in(
     cat: Cat,
     tenant: TenantContext,
@@ -759,12 +805,11 @@ def copy_in(
     mode: str = "copy",
     confirm: bool = False,
     dry_run: bool = False,
-) -> tuple[dict[str, Any], Issue | None]:
+) -> Copied:
     """Copy `source` into `scope` at `path`, or move it (`mode="move"`): a rename on one
     disk, else a copy whose hash is checked before the original is deleted. A copy above
     `warn_bytes` asks first in a terminal (unless `confirm`); `dry_run` checks everything
-    and reports the size. Returns the report, and ORIGINAL_KEPT when a moved original could
-    not be deleted."""
+    and reports the size."""
     src, level, area = _source(cat, tenant, files, source)
     move = mode == "move"
     renamable = False
@@ -817,11 +862,11 @@ def copy_in(
         if copies and total > max_bytes:
             raise _too_large(source, total, max_bytes)
         asks = copies and _asks(total, warn_bytes, confirm)
-        return {**report, "dry_run": True, "size": human_size(total), "would_prompt": asks}, None
+        return Copied({**report, "dry_run": True, "size": human_size(total), "would_prompt": asks})
     if exists and if_exists == "skip" and not pairs:
-        return report, None  # every file is there already, and stays
+        return Copied(report)  # every file is there already, and stays
     if move and renamable and _renamed(root, src, dest):
-        return report, None
+        return Copied(report, warnings=_write_bits_cleared(dest, f"{scope}:{report['path']}"))
     if total > max_bytes:
         raise _too_large(source, total, max_bytes)
     if _asks(total, warn_bytes, confirm):
@@ -839,7 +884,7 @@ def copy_in(
 
         if write_atomic(root, dest, if_exists, write) == "skipped":  # it appeared meanwhile
             report.update(files=0, bytes=0, skipped=[report["path"]])
-            return report, None  # nothing was copied: the original stays, whatever the mode
+            return Copied(report)  # nothing was copied: the original stays, whatever the mode
     else:
 
         def check(staged: Path) -> None:
@@ -856,10 +901,10 @@ def copy_in(
         progress.finish()
     report["bytes"] = copier.copied
     if not move:
-        return report, None
+        return Copied(report)
     if not src.is_dir():
         report["sha256"] = copier.digests[src]
     kept_issue = _delete_moved(src, pairs, source, f"{scope}:{report['path']}")
     if kept_issue is not None:
         report["original_kept"] = _shown(src)
-    return report, kept_issue
+    return Copied(report, kept_issue)

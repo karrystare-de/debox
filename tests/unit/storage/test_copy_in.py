@@ -866,6 +866,82 @@ def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch):
     assert src.read_bytes() == b"a,b\n1,2\n" and not (files() / "proj/a.csv").exists()
 
 
+def test_move_unreadable_folder_not_permitted(d, tmp_path, monkeypatch):
+    """A folder that can't be read, listed first or again before the original goes, stops
+    the move with nothing moved and names the folder."""
+    from debox.storage import reading
+
+    real, calls = reading._alone, []
+
+    def unreadable(after: int):
+        def alone(p):  # lstat of a file in a folder the user can't search
+            if Path(p).name == "secret":
+                calls.append(p)
+                if len(calls) > after:
+                    raise PermissionError(errno.EACCES, "Permission denied")
+            return real(p)
+
+        return alone
+
+    folder = tmp_path / "drop" / "f"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    (folder / "sub/secret").write_bytes(b"2")
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    args = {"scope": "proj", "source": str(folder), "mode": "move"}
+    monkeypatch.setattr(reading, "_alone", unreadable(0))
+    e = err(d.dispatch("storage.copy_in", **args), "MOVE_NOT_PERMITTED")
+    assert e.category.value == "PERMISSION" and "sub" in e.message and "sub" in e.hint
+    assert "Nothing was moved" in e.hint
+    _across_disks(monkeypatch)  # copied, so the folder is listed again before it goes
+    calls.clear()
+    monkeypatch.setattr(reading, "_alone", unreadable(1))
+    err(d.dispatch("storage.copy_in", **args), "MOVE_NOT_PERMITTED")
+    assert len(calls) == 2 and _tree(folder) == {"x": b"1", "sub/secret": b"2"}
+    assert not (files() / "proj/f").exists()
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
+
+
+@POSIX_MODES
+def test_move_unreadable_folder_for_real(d, tmp_path):
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root reads every folder")
+    folder = tmp_path / "drop" / "f"
+    (folder / "sub").mkdir(parents=True)
+    (folder / "sub/y").write_bytes(b"2")
+    os.chmod(folder / "sub", 0)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    try:
+        e = err(
+            d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move"),
+            "MOVE_NOT_PERMITTED",
+        )
+    finally:
+        os.chmod(folder / "sub", 0o700)
+    assert "sub" in e.hint and _tree(folder) == {"sub/y": b"2"}
+    assert not (files() / "proj/f").exists()
+
+
+def test_move_mode_not_changed_is_a_warning(d, tmp_path, monkeypatch):
+    """Once renamed, the original name is gone: a mode that can't be cleared only warns."""
+    from debox.storage import reading
+
+    def refused(path):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(reading, "_no_group_write", refused)
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move")
+    rep = ok(res)
+    (w,) = res.warnings
+    assert w.code == "MODE_NOT_CHANGED" and "chmod go-w" in w.hint and "moved" in w.hint
+    assert not src.exists() and (files() / "proj/a.csv").read_bytes() == b"a,b\n1,2\n"
+    assert rep["files"] == 1
+
+
 @POSIX_MODES
 def test_move_clears_group_write_bits(d, tmp_path):
     import os
