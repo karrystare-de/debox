@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import typing
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -90,10 +91,78 @@ def test_literal_choices_in_describe():
     assert list(info)[0] == "table"
 
 
+def test_an_optional_literal_has_its_choices_in_describe():
+    """`Literal[...] | None` (an optional choice, e.g. vault import's on_conflict) lists its
+    choices as a bare Literal does; a union with another type has none to list."""
+
+    @dataclass(frozen=True, kw_only=True)
+    class Optional(Params):
+        when: Literal["skip", "rename"] | None = None
+        level: typing.Optional[Literal["low", "high"]] = None  # noqa: UP045 (the old spelling)
+        mixed: Literal["x"] | int | None = None
+
+    info = {f.name: f for f in describe(Optional)}
+    assert info["when"].choices == ("skip", "rename")
+    assert info["level"].choices == ("low", "high")
+    assert info["mixed"].choices is None
+
+
 def test_sanitize_drops_secret_and_binds():
     out = sanitize(parse(P, {"table": "t", "token": "pw", "binds": (1, 2)}))
     assert out["token"] == "<redacted>" and out["binds"] == "<redacted>"
     assert out["table"] == "t" and "pw" not in str(out)
+
+
+def test_sanitize_redacts_secret_looking_keys_of_a_mapping():
+    """Run history keeps no value under a key that looks like a secret, even one an operation
+    refuses (the vault's SECRET_IN_SETTINGS): the call is recorded before it fails."""
+    raw = {"settings": {"host": "db1", "Password": "pw1", "secret_key": "pw2", "pwd": "pw3"}}
+    out = sanitize(parse(Pairs, raw))
+    assert out["settings"] == {
+        "host": "db1",
+        "Password": "<redacted>",
+        "secret_key": "<redacted>",
+        "pwd": "<redacted>",
+    }
+    assert sanitize(parse(Pairs, {})) == {"settings": {}, "anything": None}
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["passphrase", "Token", "access_token", "api_key", "APIKEY", "private_key", "credentials"],
+)
+def test_sanitize_redacts_every_secret_name(key):
+    out = sanitize(parse(Pairs, {"anything": {"deep": [{key: "pw9", "token_url": "u"}]}}))
+    assert out["anything"] == {"deep": [{key: "<redacted>", "token_url": "u"}]}
+
+
+@pytest.mark.parametrize("key", ["token_url", "keyspace", "tokens", "monkey", "api", "credit"])
+def test_sanitize_keeps_names_that_only_look_like_a_secret(key):
+    assert sanitize(parse(Pairs, {"settings": {key: "v"}}))["settings"] == {key: "v"}
+
+
+def test_sanitize_redacts_secret_keys_in_nested_mappings_and_lists():
+    raw = {
+        "anything": {
+            "settings": {"host": "db1", "password": "pw1"},
+            "logins": [{"user": "a", "pwd": "pw2"}, ({"Secret": "pw3"},), "plain"],
+        }
+    }
+    out = sanitize(parse(Pairs, raw))
+    assert out["anything"] == {
+        "settings": {"host": "db1", "password": "<redacted>"},
+        "logins": [{"user": "a", "pwd": "<redacted>"}, ({"Secret": "<redacted>"},), "plain"],
+    }
+    assert all(v not in str(out) for v in ("pw1", "pw2", "pw3"))
+    pair = NamedPair("a", {"pwd": "pw4"})  # a NamedTuple too: walked, never rebuilt as one
+    assert sanitize(parse(Pairs, {"anything": {"p": pair}}))["anything"] == {
+        "p": ("a", {"pwd": "<redacted>"})
+    }
+
+
+class NamedPair(typing.NamedTuple):
+    name: str
+    extra: dict
 
 
 def test_internal_field_refused_at_top_level_allowed_for_child():
@@ -142,3 +211,68 @@ def test_optional_str_keeps_none_word():
         n: int | None = 1
 
     assert parse(Q, {"s": "none", "n": "null"}, from_cli=True) == Q(s="none", n=None)
+
+
+@dataclass(frozen=True, kw_only=True)
+class Pairs(Params):
+    settings: Mapping[str, str | int | float | bool] = field(default_factory=dict)
+    anything: Mapping[str, Any] | None = None
+
+
+def test_cli_mapping_takes_key_value_words():
+    """A mapping with text keys takes KEY=VALUE words (a repeated flag), as cmd.exe and
+    PowerShell 5.1 can't pass JSON: each VALUE is read as JSON when it is JSON, else as
+    text. One JSON object still works."""
+    words = ["host=db1", "port=1521", "ssl=true", 'code="01"', "path=a=b", "empty="]
+    got = parse(Pairs, {"settings": words}, from_cli=True).settings
+    assert got == {
+        "host": "db1", "port": 1521, "ssl": True, "code": "01", "path": "a=b", "empty": ""
+    }  # fmt: skip
+    assert parse(Pairs, {"settings": ['{"host": "db2"}']}, from_cli=True).settings == {
+        "host": "db2"
+    }
+    assert parse(Pairs, {"settings": "port=1"}, from_cli=True).settings == {"port": 1}  # a prompt
+    assert parse(Pairs, {"anything": ["keys=[1, 2]"]}, from_cli=True).anything == {"keys": [1, 2]}
+    assert parse(Pairs, {"anything": ["none"]}, from_cli=True).anything is None
+    assert parse(Pairs, {"settings": ["x=NaN"]}, from_cli=True).settings == {"x": "NaN"}
+    assert parse(Pairs, {"settings": [" host =db3"]}, from_cli=True).settings == {"host": "db3"}
+
+
+def test_cli_mapping_keeps_the_text_of_a_value_json_would_change():
+    """A VALUE is read as JSON only when it reads back the same: `3.10` (a version), `1e3`,
+    `01`, `-0` and `True` stay text, so nothing is changed without a word."""
+    words = ["python=3.10", "v=1e3", "zero=01", "neg=-0", "flag=True", "big=1e400", "f=2.5"]
+    words += ["ok=true", "n=1521", "neg1=-1"]
+    got = parse(Pairs, {"settings": words}, from_cli=True).settings
+    assert got == {
+        "python": "3.10", "v": "1e3", "zero": "01", "neg": "-0", "flag": "True",
+        "big": "1e400", "f": 2.5, "ok": True, "n": 1521, "neg1": -1,
+    }  # fmt: skip
+    anything = ["xs=[3.10, 1]", "ys=[1,2]", 'obj={"v": 1.50}', 'o2={"v":1.5}', "nil=null"]
+    assert parse(Pairs, {"anything": anything}, from_cli=True).anything == {
+        "xs": "[3.10, 1]",
+        "ys": [1, 2],
+        "obj": '{"v": 1.50}',
+        "o2": {"v": 1.5},
+        "nil": None,
+    }
+
+
+def test_cli_mapping_keeps_json_nested_too_deep_to_read_as_text():
+    """JSON nested past Python's recursion limit raises RecursionError, no ValueError: it is
+    kept as the text, as any value JSON can't read, never a crash."""
+    deep = "[" * 100_000 + "]" * 100_000
+    got = parse(Pairs, {"anything": [f"deep={deep}", "n=1"]}, from_cli=True).anything
+    assert got == {"deep": deep, "n": 1}
+    with pytest.raises(DeboxError) as e:  # one word: read as the whole mapping, then refused
+        parse(Pairs, {"anything": deep}, from_cli=True)
+    assert e.value.code == "INVALID_PARAMS"
+
+
+@pytest.mark.parametrize("words", [["host"], ["=s3cret"], ["host=s3cret", "port"], ["ok=[1]"]])
+def test_cli_mapping_refuses_other_words_with_both_forms_in_the_hint(words):
+    with pytest.raises(DeboxError) as e:
+        parse(Pairs, {"settings": words}, from_cli=True)
+    assert e.value.code == "INVALID_PARAMS" and "`settings`" in e.value.message
+    assert "--settings KEY=VALUE" in e.value.hint and "--settings '{" in e.value.hint
+    assert "s3cret" not in e.value.message + e.value.hint  # values are never echoed

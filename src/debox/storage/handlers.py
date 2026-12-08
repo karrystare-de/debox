@@ -1140,10 +1140,11 @@ class _Project(_Storage):
                 raise DeboxError(
                     ErrorCategory.UNSUPPORTED,
                     "NOT_AVAILABLE",
-                    "secrets need the vault module, which is not available yet",
-                    "Remove [tool.debox.secrets] from pyproject.toml to run without them.",
+                    "secrets need the vault module, which this session has not registered",
+                    "Run it in a session with the vault (debox.session() has it), or remove "
+                    "[tool.debox.secrets] from pyproject.toml to run without them.",
                 )
-            # Contract (vault, Task 14): report = names only; value = {VAR: secret}, which the
+            # Contract (vault, Task 17a): report = names only; value = {VAR: text}, which the
             # dispatcher never records.
             got = self.context.dispatch("vault.secret_env", names=dict(secrets)).value
             env.update(projects.check_secret_env(got or {}, secrets))

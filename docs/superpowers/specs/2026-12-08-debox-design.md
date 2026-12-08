@@ -365,7 +365,8 @@ DEBOX_HOME/
 ```
 - Tenant names match `^[a-z0-9][a-z0-9_-]{0,99}$`.
 - Catalog files are created at mode 0600 in folders at mode 0700.
-- Keyring entries are namespaced `debox/<tenant>/<profile>`.
+- A keyring entry is service `debox/<tenant>`, user the profile's id (see "Settled when it
+  was built (Task 17a)").
 - Git holds fresh source only. State lives under `DEBOX_HOME`, never in the repository.
 
 ### The repository *(call)*
@@ -582,7 +583,11 @@ A plugin's light part (everything outside `types/`) imports with only `debox` in
   generated from `params_cls`. `--json` prints the result contract. An operation's dashed name
   works as well as its own (`fetch-many`, `fetch_many`).
 - **Several values.** Any tuple or list param takes several values (see "Settled when it was
-  built (Task 14)").
+  built (Task 14)"). A mapping param with text keys takes a repeated `--settings KEY=VALUE`
+  (each VALUE read as JSON when it is JSON and reads back the same, else as text) or one JSON
+  object (see "Settled when it was built (Task 17a)").
+- **Asked for in a terminal.** A required param left out is asked for; so is an optional one
+  whose field is marked `ask` (Enter leaves it out; a secret one is typed hidden).
 - **Files** can be given as one `dir/name` argument (see "Files: scope, folder and name").
 - **Run scripts.** `run.sh TENANT` / `run.bat TENANT` set `DEBOX_HOME` to the current folder,
   `DEBOX_TENANT`, and `TEMP`/`TMP`/`TMPDIR` to the tenant's `temp/`, then start the main
@@ -1875,9 +1880,10 @@ Maintenance operations, list size, recent runs, completion.
   `ALL_PROXY`, both cases, `NO_PROXY` removed) pointing at a closed port, which uv obeys, so
   any download fails. `echo.register`, `echo.env` and `echo.token` then run through the real
   executor, storage, uv and worker. The secret marker travels as `echo.token`'s secret param
-  (a fixture added for it): a profile's secret (`echo.secret`) cannot reach a real runtime
-  yet, as there is no vault module, and the worker refuses a ticket whose answers name a
-  module it does not have (`PLUGIN_NOT_INSTALLED`); revisit with the vault (Phase 5). It takes
+  (a fixture added for it). Since Task 17b a profile's secret travels too: the profile is
+  added in main through `vault.add` with a `MemorySecrets` store, and `echo.secret` and
+  `echo.probe` run in the real runtime, which reads the vault's answers from the ticket (see
+  "Settled when it was built (Task 17b)"). It takes
   about 20 s on the Windows machine it was built on: the fetch about 9 s (9 wheels, about 30
   MB), the first call about 6 s (it builds the venv). CI's e2e job no longer accepts "nothing
   collected" (exit 5). Locally, the full and affected runs are `-m "not integration and not
@@ -2223,7 +2229,8 @@ also be called on its own.
 ## Vault and connectors (module `vault`, main)
 
 - **`VaultCatalog` per tenant.** A profile holds name, platform, non-secret settings, secret
-  references (keyring, namespaced `debox/<tenant>/<profile>`), `environment` (optional),
+  references (one keyring entry: service `debox/<tenant>`, user the profile's id),
+  `environment` (optional; the param is `tag`),
   connector config values (validated against the engine's `ConnectorConfig` class),
   classification and archived_at.
 - **Resolution in a session with environment E** returns profiles tagged E or untagged, and
@@ -2245,9 +2252,235 @@ also be called on its own.
 - **Connector configs layer** class defaults < the profile's `connector` values < per call
   (`oracle={...}`, `postgres={...}`).
 - **Artifacts.** Profiles are artifacts of type `profile`.
-- Until the vault is built (Phase 5), runtime tests use a fake vault module, and a profile's
-  secret cannot reach a real runtime (see "Settled when it was built (Task 16b)", the
-  end-to-end test).
+- The vault is built (Task 17a: profiles, secrets and the planner's answers; Task 17b:
+  `vault.test`, encrypted export and import, `vault.doctor`). Runtime unit tests use the real
+  vault with a memory store (`debox.testing`), and the end-to-end test takes a profile's
+  secret through a real runtime (see "Settled when it was built (Task 16b)", the end-to-end
+  test).
+
+#### Settled when it was built (Task 17a)
+
+Profiles, secrets and the planner contract. `vault.test`, export and import, `vault.doctor`
+and the end-to-end secret path are Task 17b.
+
+- **The tag field.** A profile's environment is the param **`tag`** (`--tag prod`), in
+  `vault.add`, `vault.edit` and `vault.list`: `environment` is a global flag
+  (`PARAM_NAME_RESERVED`). Reports keep the key `environment`. A tag follows the tenant name
+  rule; `vault.edit --tag ''` makes a profile untagged. A new tag never lowers the
+  classification: it becomes the stricter of the old one and the new tag's default (pass
+  `--classification` to lower it).
+- **Operations and tiers.** S0: `show`, `list`, `resolve`, `secret`, `secret_env`. S1: `add`,
+  `edit`, `archive`. `resolve`, `secret` and `secret_env` are child-only and hidden.
+  `add(name, platform, settings={}, secret=None, tag=None, connector={},
+  classification=None)`; `edit(name, settings=None, secret=None, connector=None, tag=None,
+  classification=None)`: `None` keeps a value; `settings` and `connector` are merged into the
+  profile's, and `KEY=null` removes a key. Names are unique among active profiles; an archived
+  profile's name can be added again, as a new profile with a new id (`PROFILE_ARCHIVED` says
+  so).
+- **The answers.** `vault.resolve(name) -> {platform, settings, connector, classification,
+  environment}`. `vault.secret(name) -> {secret}`: `{"secret": None}` for a profile that never
+  had one; `SECRET_UNAVAILABLE` (hint `debox vault edit NAME --secret -`) when its store entry
+  is gone. `vault.secret_env(names)`: the report is `{"names": [...]}`, the variable names
+  only; the value is `{VAR: text}` with `<PREFIX>_<SETTING>` (the setting's name in upper
+  case; `true`/`false` for a boolean) and `<PREFIX>_SECRET` only for a profile with a secret.
+  The prefix is the project's, as approved. A variable two prefixes would give (`API` +
+  `x_host` and `API_X` + `host`) is refused with `SECRET_ENV_CLASH`, naming the variable and
+  both profiles, never overwritten. All three apply the environment rule, so a wrong
+  environment fails while a call is planned, before any worker starts, and `storage.run`
+  fails before its task starts.
+- **Run history.** `vault.secret` and `vault.secret_env` keep no report key; the secret param
+  of `add` and `edit` is a secret field. A value under a key that names a secret
+  (`password`, `passwd`, `pwd`, `secret*`, any case; *widened in the final review:*
+  `passphrase`, `token` and `*_token`, `api_key`/`apikey`, `private_key`/`privatekey`,
+  `credential`/`credentials`, while `token_url` or `keyspace` are no secret's name) in a
+  param's mappings, at any depth (through nested mappings, lists and tuples), is redacted in
+  every operation's run history (`debox.core.params.SECRET_KEY`), so a refused setting is
+  never kept either.
+- **Settings are never secrets.** Each setting is a name of letters, digits and `_` (it
+  becomes `<PREFIX>_<SETTING>`) with one text, number or true/false; a key matching
+  `SECRET_KEY` is refused with `SECRET_IN_SETTINGS`, which names the key, never the value.
+  Two names that differ only in case (`host`, `HOST`) would be one variable:
+  `SETTING_NAME_CLASH`.
+- **The secret store.** `SecretStore` (`get`, `set`, `delete`) in `debox.vault.store`; the
+  OS keyring in `vault/types/keyring/store.py` imports `keyring` lazily. An entry is service
+  `debox/<tenant>`, user the profile's id (stable across edits; a re-added name gets a new
+  id, so an old entry never answers for it). *(Ruled in the final review, reversing ruling
+  A7's "archive keeps the entry":)* `vault.archive` deletes the profile's entry, since
+  nothing reads an archived profile's secret (there is no unarchive, and backup's restore
+  puts secrets back from its export); a delete the keyring refuses is the warning
+  `SECRET_NOT_DELETED` (naming the service and user to remove by hand), never a lost
+  archive, and a profile without a secret never asks the store. `vault.import`'s `replace`
+  deletes the old profile's entry the same way, after the new profile is in. A keyring
+  failure is `KEYRING_UNAVAILABLE`, naming the failure's type only. *(Ruled in the final
+  review:)* that is any exception a backend call raises, not only keyring's own
+  `KeyringError` (Windows' backend lets win32's error through): the store is a reporting
+  boundary around a driver. On Windows' backend (`WinVaultKeyring`, by class name) a secret
+  over 2560 bytes as UTF-16 (Credential Manager's limit, 1280 characters) is refused before
+  it is kept, `SECRET_TOO_LONG`, also when keyring's `ChainerBackend` passes calls on to it;
+  a secret is never split across entries. A secret that is not text (a lone surrogate, from
+  a broken paste or bytes that are not UTF-8) is refused on every backend, `SECRET_NOT_TEXT`:
+  Credential Manager would keep it but never give it back, and keyring re-reads the
+  tenant's entry on every later write. If an export's stage can't be removed after a failed
+  write, `EXPORT_NOT_WRITTEN`'s hint names it. Tests give the
+  store in `VaultConfig.secret_store` (a Python-only field): `debox.testing.inline_session`
+  uses a `MemorySecrets`, and the root `conftest.py` sets `PYTHON_KEYRING_BACKEND` to
+  keyring's fail backend, so a missed injection fails loud.
+- **A failed add leaves nothing.** `vault.add` writes the row, keeps the secret, then
+  registers the artifact (child dispatch). If keeping or registering fails, the row and the
+  secret are undone. `vault.edit --secret` keeps the new secret first (a refused store
+  changes nothing), then updates the row; *(ruled in the final review:)* if the update
+  fails, the old secret is put back, or the new entry deleted when there was none. `archive`
+  sets the artifact's status to `archived`; a classification change is passed to the
+  artifact. Either failing is a warning, never a lost change.
+- **Connector values: one core operation.** A module that lists `connector_configs` adds
+  `debox.runtime.connector_schema_handler(<module>)` to its handlers and gets
+  `<module>.connector_schema(platform, values=None)` (S0, hidden): `{platform, fields: [{name,
+  type, default, help}]}`, or with `values` the class's own `from_dict` check
+  (`INVALID_CONFIG` with the close name). `vault.add` and `vault.edit` child-dispatch it to
+  every owner of the platform, found by `debox.runtime.platform_owners`, the one lookup the
+  planner uses too. An unowned platform is `PROFILE_PLATFORM_UNOWNED`, with the close name and
+  the platforms there are. The internal `echo` plugin owns platform `echo`
+  (`EchoConnector`), for tests.
+- **Connector fields are tuning knobs, so each has a default.** A profile may leave every
+  connector value out (`from_dict` refuses a missing field without a default); connection
+  details (dsn, host, service, user) go in the profile's settings. `Dispatcher.register`
+  refuses a `ConnectorConfig` field without a default (`CONNECTOR_FIELD_WITHOUT_DEFAULT`,
+  naming the module, platform and fields).
+- **Generic CLI.** *(Added in the final review:)* a field marked `confirm`
+  (`metadata={"confirm": True}`) is typed twice in a terminal, at the prompt and for `--NAME
+  -` read from a terminal (a pipe gives one line, read once); a mismatch asks again, three
+  times at most, then fails `CONFIRM_MISMATCH` (nothing was done). Fields are asked in their
+  declaration order. An optional choice (`Literal[...] | None`, e.g. `--on-conflict`,
+  `--classification`) lists its choices in help and completes them on Tab, as a bare
+  `Literal` does. A field marked `ask` (`metadata={"ask": True}`) is asked for in a terminal
+  when it is optional and left out; Enter leaves it out, and a secret field is typed hidden.
+  `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no
+  secret, and the report's `note` says how to give one (`debox vault edit NAME --secret -`).
+  A mapping param with text keys (`settings`, `connector`) takes a repeated `--settings
+  KEY=VALUE`, as `runs.list --where` does; each VALUE is JSON when it is JSON and every
+  number in it reads back the same (`1521`, `2.5`, `true`, `null`, `[1,2]`), else the text
+  as typed: `3.10` (a version), `1e3`, `-0`, `01` and `True` stay text, never silently
+  changed, and so does JSON nested too deep for Python to read. One JSON object still works.
+- **Completion and `@last`.** Profile names complete from `artifacts.find type=profile` (as
+  runtimes do) and take `@last`; `--platform` completes from the registered
+  `connector_configs` keys.
+
+#### Settled when it was built (Task 17b)
+
+`vault.test`, export and import, `vault.doctor`, the facade keyword rule and the end-to-end
+profile secret. The vault's own README (`src/debox/vault/README.md`) says the same for the
+person using it.
+
+- **`vault.test(name)`**, S0: it finds the platform's owners (`platform_owners`) and
+  child-dispatches the first one's `<module>.probe(profile=name)`, a runtime operation, so
+  planning it applies the environment rule and puts the secret in the ticket. The report is
+  `{name, platform, ok, ...}` plus the probe's other keys; a probe's failure is the probe's
+  own code and hint. An owner without a probe is `PROBE_MISSING` (UNSUPPORTED; the hint: the
+  plugin does not support `vault test` yet, use the profile in a call). The `echo` plugin's
+  `echo.probe(profile)` reports `{platform, ok: true, has_secret}`, never the secret, and its
+  `echo` extra (empty) is the feature a profile on the `echo` platform plans (`echo[echo]`).
+  `echo.secret` on a profile without a secret is `NO_SECRET` (hint `debox vault edit NAME
+  --secret -`).
+- **The export envelope** (`vault/portable.py`): `DBXVAULT` | version 1 | scrypt log2 N, r, p
+  (a byte each) | salt (16) | nonce (12) | AES-256-GCM ciphertext and its 16-byte tag. scrypt
+  is `hashlib`'s, N = 2^17, r = 8, p = 1, with `maxmem` set from them (128·r·(N+p+2)); the
+  passphrase is NFC-normalized and UTF-8 encoded. The whole 40-byte header is the AEAD's
+  associated data. A reader checks the magic, then the version, r, p and log2 N (14–20)
+  before it derives a key: a crafted header can't ask for gigabytes (`EXPORT_UNSUPPORTED`). A
+  wrong passphrase and a changed header or body are one error, `EXPORT_NOT_DECRYPTED` (hint:
+  check the passphrase; the file may be damaged). `cryptography` (main's extra) is imported
+  only when an export is sealed or opened (`NOT_INSTALLED` with `uv sync --extra main`).
+- **The document** is main's shape at schema version 2: `format = "debox.vault.profiles"`,
+  `schema_version`, `exported_at`, `profiles` (each `id`, `name`, `platform`, `environment`
+  (the tag), `settings`, `connector`, `classification`, `secret` or null, `needs_secret`).
+  *(Added in the final review:)* `id` is the profile's id where it was exported, an additive
+  field (readers ignore unknown fields, so schema 2 stays); `vault.import` ignores it.
+  Readers ignore unknown fields and refuse other versions (`EXPORT_UNSUPPORTED`, with how to
+  get one this debox reads). Schema 2 is always encrypted; plain JSON at schema 2, a
+  non-export, a file over main's `MAX_IMPORT_BYTES` (10 MiB, refused before it is read) and
+  duplicate names are `EXPORT_INVALID`. Main's old metadata-only export (plain JSON, schema
+  1) is read without a passphrase: `params` become settings, `environment` the tag, an
+  archived profile is refused (`PROFILE_ARCHIVED`), and *(ruled in the final review)* a
+  profile with `rebind_required: true` (it had a secret) needs it set again, while `false`
+  or no flag has none.
+- **`vault.export(passphrase, path=None)`**, S1: the passphrase is a required secret param
+  (asked hidden in a terminal; empty is `INVALID_PARAMS`). *(Ruled in the final review:)* it
+  is marked `confirm`, so a terminal asks for it twice (a typo would seal the export with a
+  passphrase nobody knows), and `path` is declared before it and marked `ask`, so a terminal
+  asks for the file first; the handler's path checks still run after both prompts. With
+  `path` it writes a new file: staged beside it (`0o600`), then `os.replace`; an existing
+  file is `FILE_EXISTS`, a path in a git worktree (a folder with `.git` above it)
+  `PATH_IN_SOURCE_TREE`, a missing folder `FOLDER_NOT_FOUND`, each before any secret is
+  read; a folder that refuses the stage or the move is `EXPORT_NOT_WRITTEN` (RESOURCE,
+  naming the file and the error's type; the stage is removed). Without `path` a top-level
+  call is `EXPORT_PATH_REQUIRED`; a child gets the encrypted bytes as the call's value,
+  which the Dispatcher never records (for backup, Task 35). Active profiles only. A profile
+  whose keyring entry is gone is exported without a secret, `needs_secret: true`, and listed
+  with a `NEEDS_SECRET` warning. Run history keeps `path` and the count.
+- **`vault.import(path=None, passphrase=None, on_conflict=None, dry_run=False)`**, S1, plus
+  `data` (bytes; internal and secret, so only a module passes it and no run keeps it).
+  Exactly one of `path` and `data` (`INVALID_PARAMS` with the hint `--path FILE`); a missing
+  file is `FILE_NOT_FOUND`, one that can't be read `IMPORT_NOT_READ` (RESOURCE, naming the
+  file and the error's type). `path` is `ask` and asked first. `passphrase` is optional,
+  secret and `ask`: a terminal asks for it (Enter for none), and an encrypted file without
+  one is `PASSPHRASE_REQUIRED`. Every entry is checked before any is written, with
+  `vault.add`'s rules (name, tag, settings, classification, the platform's owners and
+  `connector_schema`); `local` is `PLATFORM_REMOVED` (hint `debox storage copy-in`). A
+  refused entry is a warning with its code and fix, listed in `refused`, and the call is
+  PARTIAL; the rest import. A name an active profile has is a conflict: without
+  `on_conflict` the call writes nothing and fails `PROFILE_EXISTS`, listing the names (hint
+  `--on-conflict skip|rename|replace`). `skip` keeps the one here; `rename` takes the first
+  `<name>-N` (N from 2) that no profile here, no entry of the file and no other rename has;
+  `replace` archives the one here and its artifact first (the new artifact takes its name),
+  then adds the new one; if that fails, the old profile and its artifact are active again.
+  *(Ruled in the final review:)* when the incoming entry needs a secret it lacks
+  (`needs_secret`) and the profile it replaces has one, that secret is carried over to the
+  new profile's id (read before anything changes; a dry run counts on it, and only an entry
+  that turns out gone leaves it in `needs_secret`); an entry without a secret on purpose
+  replaces it with none. Then the old profile's entry is deleted. Each entry goes in through
+  `vault.add`'s own path (`VaultHandler.insert`: row, secret, artifact, undone together), so
+  a failed entry is refused and leaves nothing. *(Ruled in the final review:)* an entry that
+  needs a secret (`needs_secret`, no `secret`) is added with `has_secret` and no keyring
+  entry, so `vault.secret` gives `SECRET_UNAVAILABLE` with the edit hint and `vault doctor`
+  lists it until it is set; an entry with a secret stores it, and one with neither has none.
+  `dry_run` reports `added`, `renamed` (`{from, to}`), `replaced`, `skipped`, `refused`
+  (`{name, code}`), `needs_secret` and `conflicts`, and writes nothing; without
+  `on_conflict` its conflicts are a `PROFILE_EXISTS` warning and the call is PARTIAL. The
+  report also says `path`, `schema_version` and `encrypted`; the call's artifacts are the
+  new profiles'.
+- **`vault.doctor`**, S0, reads only and never shows a secret. Findings, each with its fix:
+  `SECRET_STORE_UNUSABLE` (the store's new `SecretStore.unusable()`: `KeyringStore` names
+  keyring's fail or null backend, `MemorySecrets` is always usable), `SECRET_UNAVAILABLE` (a
+  secret whose entry is gone; `debox vault edit NAME --secret -`), `PROFILE_PLATFORM_UNOWNED`,
+  `PROFILE_CONNECTOR_INVALID` (the plugin's `connector_schema` refuses the values now) and
+  `PROFILE_ARTIFACT_MISSING` (`debox artifacts doctor`). An unusable store, or one that fails
+  to answer, is one finding, not one per profile. The report is `{profiles, secret_store,
+  findings, found}`, as `runtimes.doctor`'s plus `secret_store` (`usable`, `code`, `why`,
+  `fix`). *(Ruled in fix round 1:)* an unusable store is a finding (a warning, with its fix)
+  only when an active profile has a secret; otherwise only `secret_store` says so, so `debox
+  doctor` on a fresh headless machine whose profiles hold no secret exits 0 (it exits 5 on any
+  warning). A `PYTHON_KEYRING_BACKEND` that does not load (keyring raises `ImportError`,
+  `AttributeError`, `ValueError` or `RuntimeError`: its `load_env` catches only `KeyError`) is
+  a reason in `KeyringStore.unusable()` and `KEYRING_UNAVAILABLE` from `get`, `set` and
+  `delete` (one loader, `_backend()`), naming the variable and the error's type, never the
+  variable's value; a `vault add --secret` that meets it leaves nothing.
+- **The restore path** *(ruled in the final review, for Task 35)*. `vault.import` is for
+  moving profiles to another tenant or machine: it adds new profiles with new ids, so it
+  can't restore a backup, whose catalogs already hold every profile (every name would be a
+  conflict). Backup's restore copies the catalogs back (`vault.sqlite` and `artifacts.sqlite`
+  with the rest, so each profile's row and artifact return with its id), then passes the
+  export's bytes and passphrase to a child-only vault operation, built in Task 35. It writes
+  each entry's secret under the entry's `id` when an active profile has that id, and reports
+  the rest: an entry whose id no active profile has, and a profile that needs a secret no
+  entry gives.
+- **The facade keyword rule.** An operation whose suffix is a Python keyword gets a trailing
+  underscore as its facade method, for every module: `s.vault.import_(...)`. The CLI and the
+  operation name keep `import`.
+- **The end-to-end profile secret.** `tests/e2e/test_runtime_e2e.py` adds a profile on the
+  `echo` platform in main (`vault.add`, with a `MemorySecrets` store: never a keychain), runs
+  `echo.secret` and `echo.probe` in the real runtime (which installs `echo[echo]` from the
+  store, offline), and checks that the secret reached the worker (its length), that no file
+  under DEBOX_HOME holds its bytes and that no run holds it.
 
 ## Dataset (`debox-dataset`)
 
@@ -2966,7 +3199,9 @@ runtime.
   `prune`, which keeps `keep_last`.
 - **What a backup holds.** One tenant folder:
   - catalogs are copied with SQLite's backup API, which is safe while they are open;
-  - keyring entries are exported encrypted through `vault.export` (child);
+  - keyring entries are exported encrypted through `vault.export` (child); restore copies
+    the catalogs back, then puts each secret back under its profile's id (see "Settled when
+    it was built (Task 17b)", the restore path);
   - runtime scopes, the package store, temp scopes and `temp/` are skipped. They are
     rebuildable or throwaway, and each `runtime.toml` is kept *(call)*.
 - The old backup operations are the reference for the rest

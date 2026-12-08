@@ -27,10 +27,11 @@ from debox.runtime import (
     TicketRun,
     apply_result,
     call_of,
+    connector_schema_handler,
 )
 from debox.runtime.wire import fields_to_json
 from debox.storage.handlers import WriteFileParams
-from debox.testing import inline_session
+from debox.testing import add_profile, inline_session
 
 LOG: list[str] = []
 SECRET = "S3CRET-MARKER-7f1e"
@@ -286,38 +287,6 @@ DL = ModuleSpec("dl", ModuleConfig, (Download,))
 
 
 @dataclass(frozen=True, kw_only=True)
-class NameParams(Params):
-    name: str
-
-
-class Resolve(Handler):
-    """Resolve a profile (a fake vault)."""
-
-    name = "vault.resolve"
-    module = "vault"
-    params_cls = NameParams
-    safety_tier = "S0"
-
-    def on_handle(self, request: Request) -> Outcome:
-        return Outcome(report={"platform": "fakeplat", "settings": {"host": "h"}})
-
-
-class VaultSecret(Handler):
-    """Return a profile's secret (a fake vault)."""
-
-    name = "vault.secret"
-    module = "vault"
-    params_cls = NameParams
-    safety_tier = "S2"
-
-    def on_handle(self, request: Request) -> Outcome:
-        return Outcome(report={"secret": SECRET})
-
-
-VAULT = ModuleSpec("vault", ModuleConfig, (Resolve, VaultSecret))
-
-
-@dataclass(frozen=True, kw_only=True)
 class ProfileParams(Params):
     profile: str = field(metadata={"complete": "profile"})
 
@@ -378,7 +347,10 @@ class FakeConnection(ConnectorConfig):
 
 
 FAKEDB = ModuleSpec(
-    "fakedb", ModuleConfig, (Leak, Inner, Outer), connector_configs={"fakeplat": FakeConnection}
+    "fakedb",
+    ModuleConfig,
+    (Leak, Inner, Outer, connector_schema_handler("fakedb")),
+    connector_configs={"fakeplat": FakeConnection},
 )
 
 
@@ -533,7 +505,8 @@ def test_child_runs_recorded_under_parent(s):
 
 
 def test_no_secret_in_result_runs_or_errors():
-    with inline_session(modules=(debox_echo.MODULE, VAULT, FAKEDB)) as s:
+    with inline_session(modules=(debox_echo.MODULE, FAKEDB)) as s:  # the real vault
+        add_profile(s, "prod", "fakeplat", secret=SECRET, settings={"host": "h"})
         ok = s.dispatch("echo.secret", profile="prod")
         assert ok.status is Status.SUCCESS, ok.errors
         assert dict(ok.report) == {"length": len(SECRET)}
@@ -570,7 +543,7 @@ def test_no_secret_in_result_runs_or_errors():
                 operation="fakedb.outer", params=fields_to_json(params), configs={}, value_in=None
             )
         )
-        sent = TicketRun(ticket, (*modules.MODULES, VAULT, FAKEDB)).result()
+        sent = TicketRun(ticket, (*modules.MODULES, FAKEDB)).result()
         assert sent.outcome["status"] == "success"
         assert {r["operation"] for r in sent.child_runs} == {"fakedb.inner", "fakedb.leak"}
         assert SECRET not in sent.to_bytes().decode("utf-8")

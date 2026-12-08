@@ -31,6 +31,7 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import Params, parse
+from debox.runtime.connectors import platform_owners
 from debox.runtime.files import (
     FileTarget,
     LakeTarget,
@@ -274,20 +275,8 @@ class Planner:
         report = self.ask("vault.resolve", name=name)
         if name in self._state.profiles:
             return report
-        platform = report.get("platform")
-        owners = [s for s in self.context.dispatcher.modules() if platform in s.connector_configs]
-        if not owners:
-            owned = sorted(
-                {p for s in self.context.dispatcher.modules() for p in s.connector_configs}
-            )
-            raise DeboxError(
-                ErrorCategory.INVALID_INPUT,
-                "PROFILE_PLATFORM_UNOWNED",
-                f"profile {name!r} has platform {platform!r}, which no installed plugin provides",
-                "Install or enable the plugin that provides this platform, or fix the "
-                "profile's platform."
-                + (f" Platforms available: {', '.join(owned)}." if owned else ""),
-            )
+        owners = platform_owners(self.context.dispatcher.modules(), report.get("platform"), name)
+        platform = report["platform"]
         for spec in owners:
             self.feature(f"{spec.name}[{platform}]")
         _, parsed = self._parse("vault.secret", {"name": name}, main_side="ask")

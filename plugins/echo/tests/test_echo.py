@@ -4,8 +4,11 @@ import os
 from pathlib import Path
 
 import debox_echo
-from debox.runtime import Dispatcher, FetchConfig, NullRunStore
-from debox.testing import inline_session
+from debox.contracts import Status
+from debox.runtime import Dispatcher, FetchConfig, NullRunStore, Planner
+from debox.testing import add_profile, inline_session
+
+ROOT = Path(__file__).parents[3]  # the checkout: plugins/echo/tests/ is three levels down
 
 
 def test_echo_plugin_registers():
@@ -15,7 +18,8 @@ def test_echo_plugin_registers():
     assert {"echo.say", "echo.ask_path", "echo.register", "echo.sneak", "echo.nested"} <= set(ops)
     assert "echo.env" in ops
     assert {"echo.fetch_one", "echo.fetch_many", "echo.fetch_all"} <= set(ops)
-    assert all(o.runs_in == "runtime" for o in ops.values())
+    assert all(o.runs_in == "runtime" for n, o in ops.items() if n != "echo.connector_schema")
+    assert ops["echo.connector_schema"].runs_in == "main"  # the core handler, hidden
     assert ops["echo.say"].module == "echo"
     assert debox_echo.MODULE.config_cls is FetchConfig  # echo fetches rows (echo.fetch_*)
     assert debox_echo.MODULE.artifact_types == ("echo",)
@@ -27,6 +31,18 @@ def test_every_operation_has_a_whole_sentence_of_help():
     d.register(debox_echo.MODULE)
     cut = [o.name for o in d.operations() if not o.help.endswith(".")]
     assert cut == []
+
+
+def test_echo_owns_an_internal_platform_checked_by_the_core_schema_operation():
+    """A profile's platform needs an owner: echo's `echo` platform gives tests a real one."""
+    assert set(debox_echo.MODULE.connector_configs) == {"echo"}
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        res = s.dispatch("echo.connector_schema", platform="echo", values={"retries": 2})
+        assert res.status is Status.SUCCESS, res.errors
+        assert [f["name"] for f in res.report["fields"]] == ["greeting", "retries"]
+        bad = s.dispatch("echo.connector_schema", platform="echo", values={"greting": "x"})
+        (e,) = bad.errors
+        assert e.code == "INVALID_CONFIG" and "Did you mean `greeting`?" in e.hint
 
 
 def test_echo_runs_through_the_ticket_path():
@@ -80,3 +96,51 @@ def test_token_reports_its_length_and_no_run_keeps_the_token():
     assert marker not in repr(shown) and marker not in repr(run)
     home = Path(os.environ["DEBOX_HOME"])
     assert not [p for p in home.rglob("*") if p.is_file() and marker.encode() in p.read_bytes()]
+
+
+PROFILE_MARKER = "ECHO-PR0FILE-MARKER-8"
+
+
+def _runs(s) -> str:
+    return repr([s.runs.show(run_id=r["run_id"]) for r in s.runs.list(all=True)])
+
+
+def test_probe_reports_the_platform_and_whether_a_secret_came_never_the_secret():
+    """echo.probe is the plugin side of `vault test`: it plans the profile, reads the vault's
+    answers in the runtime and says whether a secret came, never the secret."""
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        add_profile(s, "erp", "echo", secret=PROFILE_MARKER)
+        add_profile(s, "plain", "echo")
+        res = s.dispatch("echo.probe", profile="erp")
+        assert res.status is Status.SUCCESS, res.errors
+        assert {k: res.report[k] for k in ("platform", "ok", "has_secret")} == {
+            "platform": "echo",
+            "ok": True,
+            "has_secret": True,
+        }
+        assert s.echo.probe(profile="plain")["has_secret"] is False
+        assert PROFILE_MARKER not in res.to_json() + repr(res) + _runs(s)
+
+
+def test_secret_on_a_profile_without_one_says_how_to_give_it():
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        add_profile(s, "plain", "echo")
+        res = s.dispatch("echo.secret", profile="plain")
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "NO_SECRET" and "debox vault edit plain --secret -" in e.hint
+
+
+def test_an_echo_profile_asks_for_the_echo_extra_and_storage_knows_it():
+    """Planning a call with an echo-platform profile adds the feature `echo[echo]` (one extra
+    per engine, named after its platform): echo declares it, empty, so a runtime installs it."""
+    from debox.storage.envdef import features_of
+
+    with inline_session(modules=(debox_echo.MODULE,)) as s:
+        add_profile(s, "erp", "echo")
+        planner = Planner(s.dispatcher._context_for("echo"), run_id="R", temp_scope="tmp")
+        handler = s.dispatcher.handler_for("echo.probe")
+        plan = planner.plan(handler, handler.params_cls(profile="erp"))
+    assert plan.features == ("echo", "echo[echo]")
+    feature = features_of(ROOT, plan.features)["echo"]
+    assert feature.extras == ("echo",) and feature.requirement == "debox-echo[run,echo]"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import inspect
+import keyword
 from collections.abc import Callable
 from typing import Any
 
@@ -70,13 +71,20 @@ def _returns(handler: type) -> Any:
     return Cursor if opens_cursor(handler) else "pyarrow.Table"
 
 
+def method_name(operation: str) -> str:
+    """The facade method of `operation`: its suffix, with a trailing underscore when that is
+    a Python keyword (`vault.import` is `s.vault.import_`). The CLI keeps the op's name."""
+    suffix = operation.split(".", 1)[1]
+    return suffix + "_" if keyword.iskeyword(suffix) else suffix
+
+
 def _method(operation: str, handler: type, run: Callable[..., Any]) -> Callable[..., Any]:
     fields = describe(handler.params_cls)
 
     def method(**params: Any) -> Any:
         return run(operation, **params)
 
-    method.__name__ = method.__qualname__ = operation.split(".", 1)[1]
+    method.__name__ = method.__qualname__ = method_name(operation)
     method.__signature__ = inspect.Signature(
         [
             inspect.Parameter(
@@ -112,6 +120,6 @@ def facade_for(spec: ModuleSpec, run: Callable[..., Any]) -> dict[str, Facade]:
     """`{group: Facade}` for a module; `run(operation, **params)` executes a call."""
     groups: dict[str, dict[str, Callable[..., Any]]] = {}
     for h in (h for h in spec.handlers if not h.hidden):
-        group, _, op = h.name.partition(".")
-        groups.setdefault(group, {})[op] = _method(h.name, h, run)
+        group = h.name.partition(".")[0]
+        groups.setdefault(group, {})[method_name(h.name)] = _method(h.name, h, run)
     return {g: Facade(g, m) for g, m in groups.items()}

@@ -14,7 +14,7 @@ import re
 import signal
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,7 +33,7 @@ from debox.cli.render import EXIT, exit_code, flag, issue_lines, issues, render
 from debox.contracts import DispatchResult, Issue, Status
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.params import FieldInfo, check_cli, describe, list_type, parse
+from debox.core.params import FieldInfo, check_cli, describe, list_type, pairs_type, parse
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.runtime import OperationInfo
 from debox.runtime.files import split_dir_name
@@ -147,16 +147,25 @@ def _field_help(f: FieldInfo) -> str:
         text += f" (default: {f.default})"
     if list_type(f.type) is not None:
         text += " (several: " + ("one word each)" if f.positional else "repeat the flag)")
+    elif _takes_pairs(f):
+        text += " (KEY=VALUE, repeat the flag; or one JSON object)"
     return text.strip()
+
+
+def _takes_pairs(f: FieldInfo) -> bool:
+    """A mapping field that takes KEY=VALUE flags (not explain's `params`: its operation's
+    own flags follow it, or one JSON value)."""
+    return pairs_type(f.type) is not None and not f.params_of and not f.positional
 
 
 def _add_field(p: argparse.ArgumentParser, f: FieldInfo, *, nested: bool = True) -> None:
     """One argument per field. A list field takes several values: positional words
     (`nargs="*"`) or a repeated flag (`append`); `params.cli_value` reads them, a single JSON
     list included. A `params_of` field (explain's `params`) is a flag that takes JSON, and
-    the words after its operation are kept for that operation's own parser (`_nested`)."""
+    the words after its operation are kept for that operation's own parser (`_nested`). A
+    mapping field is a repeated flag too: one KEY=VALUE each, or one JSON object."""
     dest, help_ = PREFIX + f.name, _field_help(f)
-    many = list_type(f.type) is not None
+    many = list_type(f.type) is not None or _takes_pairs(f)
     if f.positional:
         nargs = "*" if many else "?"
         p.add_argument(dest, nargs=nargs, default=argparse.SUPPRESS, metavar=flag(f), help=help_)
@@ -172,6 +181,7 @@ def _add_field(p: argparse.ArgumentParser, f: FieldInfo, *, nested: bool = True)
         meta = (
             "{" + ",".join(map(str, f.choices)) + "}" if f.choices else f.name.rstrip("_").upper()
         )
+        meta = "KEY=VALUE" if _takes_pairs(f) else meta
         action = "append" if many else "store"
         p.add_argument(
             flag(f), dest=dest, action=action, default=argparse.SUPPRESS, metavar=meta, help=help_
@@ -223,29 +233,66 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+CONFIRM_TRIES = 3  # pairs a `confirm` field may be typed in before the command gives up
+
+
 def _prompt(f: FieldInfo) -> str | None:
-    """Ask for one missing value until it fits; choices and known names are numbered.
-    Enter (or end of input) skips, and the operation then reports what is missing."""
+    """Ask for one missing value until it fits (twice for a `confirm` field); choices and
+    known names are numbered. Enter (or end of input) skips: the operation then reports a
+    required value missing, and an optional one (`ask`) is left out."""
     options = values(f)
     for i, o in enumerate(options, 1):
         print(f"  {i}) {o}")
-    label = f.name + (f" ({f.help.rstrip('.')})" if f.help else "") + ": "
-    while True:
-        try:
-            answer = getpass.getpass(label) if f.secret else input(label).strip()
-        except EOFError:
-            return None
-        if not answer:
-            return None
-        if options and answer.isdigit() and 1 <= int(answer) <= len(options):
-            return options[int(answer) - 1]
-        if f.choices and answer not in options:
-            print(f"  pick 1-{len(options)} or one of: {', '.join(options)}")
-            continue
-        problem = None if f.secret else check_cli(answer, f.type)
-        if problem is None:
+    label = f.name + (f" ({f.help.rstrip('.')})" if f.help else "")
+    label += ("" if f.required else " [Enter for none]") + ": "
+
+    def ask() -> str | None:
+        while True:
+            try:
+                answer = _read(f, label)
+            except EOFError:
+                return None
+            if not answer:
+                return None
+            if options and answer.isdigit() and 1 <= int(answer) <= len(options):
+                return options[int(answer) - 1]
+            if f.choices and answer not in options:
+                print(f"  pick 1-{len(options)} or one of: {', '.join(options)}")
+                continue
+            problem = None if f.secret else check_cli(answer, f.type)
+            if problem is None:
+                return answer
+            print(f"  {problem}, got {answer!r}; try again")  # never for secrets
+
+    return _confirmed(f, ask)
+
+
+def _read(f: FieldInfo, label: str) -> str:
+    """One answer from the terminal: hidden for a secret."""
+    return getpass.getpass(label) if f.secret else input(label).strip()
+
+
+def _confirmed(f: FieldInfo, ask: Callable[[], str | None]) -> str | None:
+    """`ask()`'s answer; for a `confirm` field, typed again and compared (a typo in a
+    passphrase that seals an export can't be undone). A mismatch asks for both again, at
+    most CONFIRM_TRIES times, then CONFIRM_MISMATCH. No answer (Enter) needs no second."""
+    for _ in range(CONFIRM_TRIES):
+        answer = ask()
+        if not f.confirm or not answer:
             return answer
-        print(f"  {problem}, got {answer!r}; try again")  # never for secrets
+        try:
+            again = _read(f, f"{f.name} (again): ")
+        except EOFError:
+            again = None
+        if again == answer:
+            return answer
+        print(f"  the two {f.name}s did not match; type it again")  # never the values
+    raise DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "CONFIRM_MISMATCH",
+        f"`{f.name}` and its second typing differed {CONFIRM_TRIES} times",
+        f"Run the command again and type the same {f.name} twice; nothing was done.",
+    )
 
 
 def _read_secrets(raw: dict, fields: list[FieldInfo]) -> dict:
@@ -254,8 +301,8 @@ def _read_secrets(raw: dict, fields: list[FieldInfo]) -> dict:
     for f in fields:
         if not (f.secret and raw.get(f.name) == "-"):
             continue
-        if sys.stdin.isatty():
-            raw[f.name] = getpass.getpass(f"{f.name}: ")
+        if sys.stdin.isatty():  # a pipe gives one line: only a terminal is asked twice
+            raw[f.name] = _confirmed(f, lambda f=f: getpass.getpass(f"{f.name}: "))
             continue
         if used:
             raise DeboxError(
@@ -376,8 +423,9 @@ def _take_flag(words: list[str], name: str, raw: dict, key: str) -> list[str]:
 
 
 def _ask_missing(raw: dict, fields: list[FieldInfo]) -> None:
+    """Ask for each required field not given, and each optional one marked `ask`."""
     for f in fields:
-        if f.required and f.name not in raw and (answer := _prompt(f)) is not None:
+        if (f.required or f.ask) and f.name not in raw and (answer := _prompt(f)) is not None:
             raw[f.name] = answer
 
 
@@ -524,9 +572,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except DeboxError as exc:
             return render(_failed(info.name, exc), as_json=args.json, fields=fields)
         ask, had = not args.json and _interactive(), set(raw)
-        if ask:
-            _ask_missing(raw, fields)
         try:
+            if ask:
+                _ask_missing(raw, fields)
             if nested is None and set(raw) != had:  # OPERATION was typed in just now
                 nested = _nested(args, raw, fields, ops)
             if nested is not None:

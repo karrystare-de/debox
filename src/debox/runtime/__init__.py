@@ -1,6 +1,7 @@
 """debox.runtime: handlers, the Dispatcher, ModuleSpec, and the ticket path to runtimes."""
 
 from debox.runtime.apply import apply_result
+from debox.runtime.connectors import ConnectorSchema, connector_schema_handler, platform_owners
 from debox.runtime.dispatcher import (
     EXECUTOR_HISTORY_KEYS,
     HISTORY_TEXT_MAX,
@@ -57,6 +58,7 @@ __all__ = [
     "MAX_DEPTH",
     "SESSION_CALLER",
     "BufferedRunStore",
+    "ConnectorSchema",
     "CsvOptions",
     "Dispatcher",
     "ExcelOptions",
@@ -92,6 +94,7 @@ __all__ = [
     "apply_result",
     "call_of",
     "close_dropped",
+    "connector_schema_handler",
     "cursor_not_found",
     "debugging",
     "download_report",
@@ -104,5 +107,6 @@ __all__ = [
     "planned_dir",
     "planned_name",
     "planned_path",
+    "platform_owners",
     "safe_name",
 ]

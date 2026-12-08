@@ -8,7 +8,15 @@ from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, Any
 
 from debox.core.errors import ErrorCategory
-from debox.runtime import FetchHandler, Handler, HandlerContext, HandlerError, Outcome, Request
+from debox.runtime import (
+    FetchHandler,
+    Handler,
+    HandlerContext,
+    HandlerError,
+    Outcome,
+    Request,
+    connector_schema_handler,
+)
 from debox_echo.params import (
     NameParams,
     OperationParams,
@@ -137,8 +145,34 @@ class Secret(_Echo):
     params_cls = ProfileParams
 
     def on_handle(self, request: Request) -> Outcome:
-        found = self.context.dispatch("vault.secret", name=request.params.profile)
-        return Outcome(report={"length": len(found.report["secret"])})
+        name = request.params.profile
+        secret = self.context.dispatch("vault.secret", name=name).report["secret"]
+        if secret is None:
+            raise HandlerError(
+                ErrorCategory.INVALID_INPUT,
+                "NO_SECRET",
+                f"profile {name!r} has no secret to measure",
+                f"Give it one: debox vault edit {name} --secret -",
+            )
+        return Outcome(report={"length": len(secret)})
+
+
+class Probe(_Echo):
+    """Check a profile on the echo platform: whether its secret came, never the secret.
+
+    The plugin side of `debox vault test` (a fixture for it): the profile is planned like any
+    profile field, and the runtime reads the vault's answers from its ticket.
+    """
+
+    name = "echo.probe"
+    params_cls = ProfileParams
+    history_keys = ("platform", "ok", "has_secret")
+
+    def on_handle(self, request: Request) -> Outcome:
+        name = request.params.profile
+        platform = self.context.dispatch("vault.resolve", name=name).report["platform"]
+        secret = self.context.dispatch("vault.secret", name=name).report["secret"]
+        return Outcome(report={"platform": platform, "ok": True, "has_secret": secret is not None})
 
 
 class Token(_Echo):
@@ -205,4 +239,17 @@ class Rows(FetchHandler):
         return {"opened": self.opened, "closed": self.closed, "yielded": self.yielded}
 
 
-HANDLERS = (Say, Env, Stdin, AskPath, Register, Sneak, Nested, Secret, Token, *Rows.verbs())
+HANDLERS = (
+    Say,
+    Env,
+    Stdin,
+    AskPath,
+    Register,
+    Sneak,
+    Nested,
+    Secret,
+    Probe,
+    Token,
+    *Rows.verbs(),
+    connector_schema_handler("echo"),
+)

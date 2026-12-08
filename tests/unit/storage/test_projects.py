@@ -46,7 +46,7 @@ def state(scope: str) -> dict | None:
         return cat.one("SELECT * FROM project_state WHERE scope = ?", (scope,))
 
 
-# -- a fake vault (Task 14 brings the real one) ----------------------------------------
+# -- a fake vault: these tests run a dispatcher without the real one, on purpose ------------
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -267,7 +267,7 @@ def test_project_env_is_clean(make_d, spawned, monkeypatch):
 
 
 @GIT
-def test_task_without_secrets_runs_before_vault_exists(d, spawned):
+def test_task_without_secrets_runs_without_the_vault(d, spawned):
     ok(d.dispatch("storage.create", scope="p", kind="project", project={"tasks": {"t": "x"}}))
     ok(d.dispatch("storage.run", scope="p", task="t"))
     assert spawned[0]["argv"][-1] == "x"
@@ -281,7 +281,8 @@ def test_run_refusals(d, spawned, monkeypatch):
     e = err(d.dispatch("storage.run", scope="p", task="show"), "SECRET_NOT_APPROVED")
     assert "approve_secrets p" in e.hint
     ok(d.dispatch("storage.approve_secrets", scope="p", confirm=True))
-    e = err(d.dispatch("storage.run", scope="p", task="show"), "NOT_AVAILABLE")  # no vault yet
+    # this dispatcher has no vault on purpose: a task that needs secrets can't get them
+    e = err(d.dispatch("storage.run", scope="p", task="show"), "NOT_AVAILABLE")
     assert not spawned
     ok(d.dispatch("storage.create", scope="f"))
     err(d.dispatch("storage.run", scope="f", task="show"), "NOT_A_PROJECT")

@@ -127,3 +127,19 @@ def test_from_dict_takes_a_json_list_for_a_tuple_field():
     with pytest.raises(DeboxError) as e:  # the items are still checked
         Outer.from_dict({"tags": ["a", 1]})
     assert e.value.code == "INVALID_CONFIG"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Needs(Config):
+    service: str
+    port: int = 1521
+
+
+def test_from_dict_names_a_missing_required_field():
+    """A connector config may have fields without a default: a mapping without them is
+    INVALID_CONFIG naming each, not a bare TypeError."""
+    assert Needs.from_dict({"service": "ERP"}).port == 1521
+    with pytest.raises(DeboxError) as e:
+        Needs.from_dict({"port": 1})
+    assert e.value.code == "INVALID_CONFIG" and "`service`" in e.value.message
+    assert "service" in e.value.hint and "str" in e.value.hint

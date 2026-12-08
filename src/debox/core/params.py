@@ -4,6 +4,7 @@ import dataclasses
 import difflib
 import json
 import math
+import re
 import types
 import typing
 from collections.abc import Mapping, Sequence
@@ -16,6 +17,12 @@ from debox.core.errors import DeboxError, ErrorCategory
 _TRUE = {"true", "yes", "1"}
 _FALSE = {"false", "no", "0"}
 _REDACTED = "<redacted>"
+# A key that names a secret. Run history redacts its value in a mapping param, and the vault
+# refuses it in a profile's settings (SECRET_IN_SETTINGS): secrets go to the vault's store.
+SECRET_KEY = re.compile(
+    r"^(password|passwd|pwd|passphrase|secret.*|(.*_)?token|api_?key|private_?key|credentials?)$",
+    re.IGNORECASE,
+)
 
 # The CLI's global flags (--json, --tenant, ...). A public field may share one of these names
 # only if it is an option block: the CLI spells it --<name>-opts (FileSource.json).
@@ -27,7 +34,9 @@ class Params:
     """Frozen base for operation params. Field metadata keys: help, secret, complete,
     internal (child dispatch only), positional, params_of (the field holds the params of the
     operation another field names: the CLI parses the words after it with that operation's
-    own parser)."""
+    own parser), ask (the CLI asks for the optional field in a terminal when it is not
+    given, hidden when it is secret; Enter leaves it out), confirm (a terminal asks for the
+    value twice and compares, as for a passphrase whose typo can't be undone)."""
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,8 @@ class FieldInfo:
     complete: str | None
     positional: bool = False
     params_of: str | None = None
+    ask: bool = False  # asked for in a terminal even though it is optional
+    confirm: bool = False  # typed twice in a terminal, and the two must match
 
 
 def _required(f: dataclasses.Field) -> bool:
@@ -66,14 +77,25 @@ def describe(cls: type[Params]) -> list[FieldInfo]:
                 required=_required(f),
                 default=default,
                 help=f.metadata.get("help", ""),
-                choices=typing.get_args(ann) if typing.get_origin(ann) is Literal else None,
+                choices=_choices(ann),
                 secret=bool(f.metadata.get("secret")),
                 complete=f.metadata.get("complete"),
                 positional=bool(f.metadata.get("positional")),
                 params_of=f.metadata.get("params_of"),
+                ask=bool(f.metadata.get("ask")),
+                confirm=bool(f.metadata.get("confirm")),
             )
         )
     return out
+
+
+def _choices(annotation: Any) -> tuple | None:
+    """A Literal's values, also when it is optional (`Literal[...] | None`), so the CLI lists
+    and completes them; None for any other type."""
+    kept = [a for a in _candidates(annotation) if a is not type(None)]
+    if len(kept) == 1 and typing.get_origin(kept[0]) is Literal:
+        return typing.get_args(kept[0])
+    return None
 
 
 def is_option_block(annotation: Any) -> bool:
@@ -126,7 +148,7 @@ def _coerce(value: str, annotation: Any) -> Any:
                 if origin in (tuple, set, frozenset) and isinstance(parsed, list):
                     parsed = origin(parsed)
                 return parsed
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: JSON nested too deep to read
             continue
     return value
 
@@ -145,6 +167,77 @@ def list_type(annotation: Any) -> Any | None:
     return None
 
 
+def pairs_type(annotation: Any) -> Any | None:
+    """The mapping type a field takes as KEY=VALUE words (`Mapping[str, int]`), or None: a
+    mapping with text keys, in a field that is no option block (that one takes JSON)."""
+    if is_option_block(annotation):
+        return None
+    for a in _candidates(annotation):
+        origin, args = typing.get_origin(a) or a, typing.get_args(a)
+        mapping = isinstance(origin, type) and issubclass(origin, Mapping)
+        if mapping and (not args or args[0] in (str, Any)):
+            return a
+    return None
+
+
+class _Changed(ValueError):
+    """A number JSON would write back differently (3.10 -> 3.1): the VALUE stays text."""
+
+
+def _same_int(literal: str) -> int:
+    value = int(literal)
+    if str(value) != literal:  # -0
+        raise _Changed(literal)
+    return value
+
+
+def _same_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value) or json.dumps(value) != literal:  # 3.10, 1e3, 1e400
+        raise _Changed(literal)
+    return value
+
+
+def _no_constant(literal: str) -> Any:
+    raise _Changed(literal)  # NaN, Infinity: no setting is a number that isn't one
+
+
+def _json_word(text: str) -> Any:
+    """A KEY=VALUE word's VALUE: JSON when it is JSON and every number in it reads back the
+    same (1521, 2.5, true, null, "01", [1, 2]), else the text itself: `3.10` (a version),
+    `1e3`, `-0`, `01` and `True` stay as typed, never silently changed."""
+    try:
+        return json.loads(
+            text, parse_int=_same_int, parse_float=_same_float, parse_constant=_no_constant
+        )
+    except (ValueError, RecursionError):  # not JSON, _Changed, or nested too deep to read
+        return text
+
+
+def _pairs(words: list[str]) -> dict[str, Any] | None:
+    """KEY=VALUE words as a mapping (the last of a repeated key wins), or None when a word
+    is not KEY=VALUE with a key."""
+    out: dict[str, Any] = {}
+    for word in words:
+        key, eq, text = word.partition("=")
+        if not eq or not key.strip():
+            return None
+        out[key.strip()] = _json_word(text)
+    return out
+
+
+def _mapping(value: str | list[str], annotation: Any) -> Any:
+    """CLI words -> a mapping: one JSON object (or `none`), else KEY=VALUE words; anything
+    else as it is, for the type check to report."""
+    words = [value] if isinstance(value, str) else list(value)
+    if len(words) == 1 and check_type(one := _coerce(words[0], annotation), annotation):
+        return one
+    pairs = _pairs(words)
+    if pairs is not None:
+        return pairs
+    return words[0] if len(words) == 1 else words
+
+
 def _item_type(many: Any) -> Any | None:
     """What each value of list type `many` is (`tuple[int, ...]` -> int); None: anything."""
     origin, args = typing.get_origin(many) or many, typing.get_args(many)
@@ -157,9 +250,12 @@ def cli_value(value: str | list[str], annotation: Any) -> Any:
     """CLI words -> the annotated type. A list field gets one word per value (a repeated
     flag, several positional words), each read as its item type. One word is first read as
     before (a JSON list, `none`, or the text a `str | list` field parses itself), and else
-    taken as the one item."""
+    taken as the one item. A mapping field (`pairs_type`) takes KEY=VALUE words, or one JSON
+    object."""
     many = list_type(annotation)
     if many is None:
+        if pairs_type(annotation) is not None:
+            return _mapping(value, annotation)
         return _coerce(value, annotation) if isinstance(value, str) else value
     words = [value] if isinstance(value, str) else list(value)
     if len(words) == 1 and check_type(one := _coerce(words[0], annotation), annotation):
@@ -184,6 +280,12 @@ def _cli_hint(key: str, annotation: Any) -> str:
         item = _item_type(many)
         each = f" (each {_name(item)})" if item is not None else ""
         return f"Give `{key}` once per value{each}: repeat the flag, or list the words."
+    if pairs_type(annotation) is not None:
+        flag = "--" + key.replace("_", "-")
+        return (
+            f"Give `{key}` once per key: {flag} KEY=VALUE (repeat the flag), e.g. {flag} "
+            f'host=db1; or as one JSON object, e.g. {flag} \'{{"host": "db1"}}\'.'
+        )
     if any(
         isinstance(typing.get_origin(a) or a, type)
         and issubclass(typing.get_origin(a) or a, Mapping)
@@ -246,10 +348,27 @@ def parse[P: Params](
 
 
 def sanitize(params: Params) -> dict[str, Any]:
-    """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>'."""
+    """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>', and
+    the value of each key that names a secret (`SECRET_KEY`) in a mapping param, at any depth
+    of its mappings, lists and tuples."""
     return {
         f.name: _REDACTED
         if f.metadata.get("secret") or f.name in ("binds", "values")
-        else getattr(params, f.name)
+        else _without_secret_keys(getattr(params, f.name))
         for f in dataclasses.fields(params)
     }
+
+
+def _without_secret_keys(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {
+            k: _REDACTED
+            if isinstance(k, str) and SECRET_KEY.fullmatch(k)
+            else _without_secret_keys(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, tuple):  # a plain tuple: a NamedTuple's own class takes no iterable
+        return tuple(_without_secret_keys(v) for v in value)
+    if isinstance(value, list):
+        return [_without_secret_keys(v) for v in value]
+    return value
