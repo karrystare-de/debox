@@ -3,17 +3,57 @@ never the real keychain), its names, and that a missed injection fails loud."""
 
 from __future__ import annotations
 
+import sys
+
+import keyring
+import keyring.backend
 import keyring.backends.fail
 import keyring.core
-from tests.unit.vault.vault_helpers import SECRET, failed, ok, os_keyring_fixture, session  # noqa: F401 (fixture)
+import keyring.errors
+import pytest
+from tests.unit.vault.vault_helpers import SECRET, failed, ok, session
 
 import debox_echo
 from debox import modules
+from debox.core.errors import DeboxError
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.session import Session
 from debox.testing import MemorySecrets, add_profile, inline_session
 from debox.vault.store import SecretStore, default_store, service_for
 from debox.vault.types.keyring.store import KeyringStore
+
+
+class MemoryKeyring(keyring.backend.KeyringBackend):
+    """An OS keyring stand-in: the real KeyringStore talks to it through `keyring`."""
+
+    priority = 1  # type: ignore[assignment]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entries: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, username: str) -> str | None:
+        return self.entries.get((service, username))
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self.entries[(service, username)] = password
+
+    def delete_password(self, service: str, username: str) -> None:
+        if self.entries.pop((service, username), None) is None:
+            raise keyring.errors.PasswordDeleteError("no such entry")
+
+
+@pytest.fixture
+def os_keyring():
+    """The process's keyring backend, for this test: a MemoryKeyring (never the real one),
+    set through keyring's own API and put back after."""
+    before = keyring.get_keyring()  # the fail backend (root conftest), or one set before
+    backend = MemoryKeyring()
+    keyring.set_keyring(backend)
+    try:
+        yield backend
+    finally:
+        keyring.set_keyring(before)
 
 
 def test_keyring_namespace_per_tenant(os_keyring):
@@ -83,3 +123,17 @@ def test_a_keyring_failure_is_a_safe_error(os_keyring, monkeypatch):
         assert "KeyringLocked" in e.message and "Unlock" in e.hint
         assert SECRET not in res.to_json()
         assert ok(s.dispatch("vault.list"))["profiles"] == []  # nothing half-made
+
+
+def test_a_missing_keyring_says_how_to_install_it(monkeypatch):
+    monkeypatch.setitem(sys.modules, "keyring", None)  # `import keyring` fails, as on a runtime
+    for call in (
+        lambda s: s.get("debox/t", "k"),
+        lambda s: s.set("debox/t", "k", SECRET),
+        lambda s: s.delete("debox/t", "k"),
+    ):
+        with pytest.raises(DeboxError) as refused:
+            call(KeyringStore())
+        assert refused.value.code == "NOT_INSTALLED"
+        assert refused.value.hint == "Run: uv sync --extra main"
+        assert SECRET not in str(refused.value)

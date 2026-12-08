@@ -6,14 +6,10 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-import keyring.backend
-import keyring.core
-import keyring.errors
-import pytest
-
 import debox_echo
 from debox.contracts import DispatchResult, Status
 from debox.core.config import ModuleConfig
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.runs.catalog import RunCatalog
 from debox.runtime import Handler, ModuleSpec, Outcome, Request
@@ -79,29 +75,26 @@ def run_rows(s: Session) -> str:
         return json.dumps(cat.rows("SELECT * FROM runs"), default=str)
 
 
-class MemoryKeyring(keyring.backend.KeyringBackend):
-    """An OS keyring stand-in: the real KeyringStore talks to it through `keyring`."""
+class RefusingSecrets(MemorySecrets):
+    """A store that refuses the methods named in `refuse`, as a locked keyring does."""
 
-    priority = 1  # type: ignore[assignment]
-
-    def __init__(self) -> None:
+    def __init__(self, *refuse: str) -> None:
         super().__init__()
-        self.entries: dict[tuple[str, str], str] = {}
+        self.refuse = set(refuse)
 
-    def get_password(self, service: str, username: str) -> str | None:
-        return self.entries.get((service, username))
+    def _check(self, what: str) -> None:
+        if what in self.refuse:
+            raise DeboxError(
+                ErrorCategory.RESOURCE,
+                "KEYRING_UNAVAILABLE",
+                f"the store refused to {what} the secret",
+                "Unlock the keyring and retry.",
+            )
 
-    def set_password(self, service: str, username: str, password: str) -> None:
-        self.entries[(service, username)] = password
+    def set(self, service: str, key: str, value: str) -> None:
+        self._check("set")
+        super().set(service, key, value)
 
-    def delete_password(self, service: str, username: str) -> None:
-        if self.entries.pop((service, username), None) is None:
-            raise keyring.errors.PasswordDeleteError("no such entry")
-
-
-@pytest.fixture(name="os_keyring")
-def os_keyring_fixture(monkeypatch) -> MemoryKeyring:
-    """The process's keyring backend, for this test: a MemoryKeyring (never the real one)."""
-    backend = MemoryKeyring()
-    monkeypatch.setattr(keyring.core, "_keyring_backend", backend)
-    return backend
+    def delete(self, service: str, key: str) -> None:
+        self._check("delete")
+        super().delete(service, key)
