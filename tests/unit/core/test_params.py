@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import typing
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -123,6 +124,15 @@ def test_sanitize_redacts_secret_keys_in_nested_mappings_and_lists():
         "logins": [{"user": "a", "pwd": "<redacted>"}, ({"Secret": "<redacted>"},), "plain"],
     }
     assert all(v not in str(out) for v in ("pw1", "pw2", "pw3"))
+    pair = NamedPair("a", {"pwd": "pw4"})  # a NamedTuple too: walked, never rebuilt as one
+    assert sanitize(parse(Pairs, {"anything": {"p": pair}}))["anything"] == {
+        "p": ("a", {"pwd": "<redacted>"})
+    }
+
+
+class NamedPair(typing.NamedTuple):
+    name: str
+    extra: dict
 
 
 def test_internal_field_refused_at_top_level_allowed_for_child():

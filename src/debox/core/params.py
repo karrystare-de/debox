@@ -352,6 +352,8 @@ def _without_secret_keys(value: Any) -> Any:
             else _without_secret_keys(v)
             for k, v in value.items()
         }
-    if isinstance(value, list | tuple):
-        return type(value)(_without_secret_keys(v) for v in value) if value else value
+    if isinstance(value, tuple):  # a plain tuple: a NamedTuple's own class takes no iterable
+        return tuple(_without_secret_keys(v) for v in value)
+    if isinstance(value, list):
+        return [_without_secret_keys(v) for v in value]
     return value
