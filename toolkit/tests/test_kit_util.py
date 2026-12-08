@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 
@@ -192,3 +193,28 @@ def test_non_utf8_stdout_still_prints_vietnamese(monkeypatch, tmp_path):
     ku.sys.stdout.flush()
     text = raw.getvalue().decode("utf-8")
     assert "mặc định đồng" in text and "Một triệu đồng" in text
+
+
+def test_need_imports_a_module_but_never_the_scripts_own_file(monkeypatch, tmp_path):
+    script_dir, lib = tmp_path / "script", tmp_path / "lib"
+    for folder, value in ((script_dir, "the script"), (lib, "the library")):
+        folder.mkdir()
+        (folder / "kit_need_probe.py").write_text(f"WHO = {value!r}\n", encoding="utf-8")
+    monkeypatch.setattr(ku, "SCRIPT_DIR", script_dir.resolve())
+    monkeypatch.setattr(sys, "path", [str(script_dir), str(lib), *sys.path])
+    monkeypatch.delitem(sys.modules, "kit_need_probe", raising=False)
+    assert ku.need("kit_need_probe").WHO == "the library"
+
+
+def test_need_returns_an_imported_module_without_walking_sys_path(monkeypatch):
+    """Rebuilding sys.path costs about 0.5 ms an entry on Windows, and procwatch calls need()
+    for every running process."""
+
+    class Unresolvable(type(ku.SCRIPT_DIR)):
+        def resolve(self, strict=False):
+            raise AssertionError("need() walked sys.path for a module already imported")
+
+    monkeypatch.setattr(ku, "Path", Unresolvable)
+    assert ku.need("json") is json
+    with pytest.raises(AssertionError):  # a new import still skips the script's folder
+        ku.need("kit_need_probe_not_imported")
