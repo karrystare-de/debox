@@ -174,3 +174,10 @@ def test_a_stricter_level_the_calling_operation_passes_is_kept():
     outside = SourceParams(outside="/drop/a.csv", classification="confidential")
     assert Read.planned_classification(outside, ask) == "confidential"
     assert Read.classification_origin(outside, ask) == "outside"
+
+
+def test_a_file_without_an_extension_needs_format(s):
+    put(s, "x/export", "id\n1\n")
+    e = error(fetch(s, "x/export"))
+    assert e.code == "FORMAT_REQUIRED" and "format='csv'" in e.hint
+    assert ok(fetch(s, "x/export", format="csv")).value.num_rows == 1

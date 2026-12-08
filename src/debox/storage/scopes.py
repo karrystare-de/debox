@@ -19,7 +19,7 @@ from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
-from debox.core.paths import LAKE_TOML, OS_LITTER
+from debox.core.paths import LAKE_TOML, OS_LITTER, other_tenant_error
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
@@ -431,12 +431,7 @@ def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[P
     base = folder(files, scope)
     target = base / rel if rel else base
     if path_in_other_tenant(tenant.root.parent.parent, tenant, target):
-        raise _err(
-            ErrorCategory.PERMISSION,
-            "OTHER_TENANT_PATH",
-            f"{rel!r} is in another tenant's folder",
-            f"Open a session for that tenant; this one is {tenant.name!r}.",
-        )
+        raise other_tenant_error(repr(rel), tenant.name)
     # shortcut: links are checked here, not when the file is written, so a link swapped in
     # between can still redirect the write; upgrade to O_NOFOLLOW opens or a re-check
     # after writing if anything but the user can change links under files/.

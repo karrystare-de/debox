@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from debox.contracts import Issue
 from debox.core.config import Classification, Config
 from debox.dispatch import FetchHandler, HandlerContext
+from debox.dispatch.files import check_outside
 from debox.dispatch.wire import to_json
 from debox_files import reading, sources
 from debox_files.params import SourceParams
@@ -68,6 +69,7 @@ class Read(FetchHandler):
     def plan(cls, params: SourceParams, planner: Planner) -> None:
         sources.check(params)
         if params.outside is not None:
+            check_outside(planner.context.tenant, params.outside)  # where, then what
             sources.readable(params.source_format())  # before anything is copied
             planner.stage(params.outside)
         else:

@@ -6,7 +6,8 @@ import errno
 
 import pytest
 
-from debox.core.paths import LONG_PATHS_HINT, locate, path_too_long
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.paths import LONG_PATHS_HINT, locate, path_too_long, tenant_area
 from debox.core.tenant import case_insensitive, debox_home
 from debox.tenants import service
 
@@ -34,6 +35,19 @@ def test_areas(home, tmp_path):
     assert locate(home, "acme", t / "acme/temp/trash/x").area == "temp"
     p = locate(home, "acme", t / "acme/files/raw/new.csv")
     assert (p.area, p.rest) == ("files", "raw/new.csv")
+
+
+def test_tenant_area_is_what_copy_in_and_outside_reads_ask(home, tmp_path):
+    t = home / "tenants"
+    assert tenant_area(home, "acme", tmp_path / "a.csv", "a.csv") == ("outside", "")
+    assert tenant_area(home, "acme", t / "acme/files/raw/a.csv", "x") == ("files", "raw/a.csv")
+    for state in (home, tmp_path, t, t / "acme", t / "acme/catalogs", t / "acme/temp/x"):
+        assert tenant_area(home, "acme", state, "x")[0] == "state", state
+    with pytest.raises(DeboxError) as e:
+        tenant_area(home, "acme", t / "bee/files/x.csv", "their/x.csv")
+    assert (e.value.code, e.value.category) == ("OTHER_TENANT_PATH", ErrorCategory.PERMISSION)
+    assert e.value.message == "their/x.csv is in another tenant's folder"
+    assert "'acme'" in e.value.hint
 
 
 def test_links_followed(home, tmp_path):

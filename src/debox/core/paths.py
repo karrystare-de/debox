@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from debox.core.errors import DeboxError, ErrorCategory
+
 Area = Literal[
     "outside", "above", "home", "tenants", "tenant", "own", "catalogs", "files", "temp"
 ]  # fmt: skip
@@ -117,6 +119,35 @@ def locate(home: Path, own: str, path: Path, cache: Listing | None = None) -> Pl
                 d = d / names[-1]
             return _interpret([*names, *tail], own, insensitive)
     return Place("outside")
+
+
+Reach = Literal["outside", "files", "state"]
+
+
+def other_tenant_error(label: str, own: str) -> DeboxError:
+    """OTHER_TENANT_PATH: `label` (the path as the caller gave it) is in another tenant's
+    folder; one text wherever a path is checked."""
+    return DeboxError(
+        ErrorCategory.PERMISSION,
+        "OTHER_TENANT_PATH",
+        f"{label} is in another tenant's folder",
+        f"Open a session for that tenant; this one is {own!r}.",
+    )
+
+
+def tenant_area(
+    home: Path, own: str, path: Path, label: str, cache: Listing | None = None
+) -> tuple[Reach, str]:
+    """Where `path` (links followed) lies for the tenant `own`, and the rest below that
+    area: `outside` DEBOX_HOME, this tenant's `files`, or debox's own `state` (catalogs,
+    temp, the home and tenants folders, anything holding them). Another tenant's folder is
+    refused (OTHER_TENANT_PATH, naming `label`). copy_in and `outside=` reads both ask it."""
+    place = locate(home, own, path, cache)
+    if place.area == "tenant":
+        raise other_tenant_error(label, own)
+    if place.area in ("outside", "files"):
+        return place.area, place.rest
+    return "state", place.rest
 
 
 def _interpret(names: list[str], own: str, insensitive: bool) -> Place:

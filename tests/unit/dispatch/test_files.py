@@ -96,7 +96,8 @@ def test_format_from_extension():
     assert FileSource(scope="s", name="a.txt", format="csv").source_format() == "csv"
     with pytest.raises(DeboxError) as e:
         FileSource(scope="s", name="a.txt").source_format()
-    assert e.value.code == "INVALID_PARAMS" and "format=" in e.value.hint
+    assert e.value.code == "FORMAT_REQUIRED" and "format='csv'" in e.value.hint
+    assert e.value.category is ErrorCategory.INVALID_INPUT
 
 
 def test_options_defaults_and_blocks():

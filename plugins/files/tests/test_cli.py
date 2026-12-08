@@ -44,3 +44,13 @@ def test_a_pattern_s_format_is_not_asked_for_outside_a_terminal(s, cli, monkeypa
     tty(monkeypatch)
     code, out, _ = cli("--json", "files", "fetch-all", "raw", "x/data_*")
     assert json.loads(out)["errors"][0]["code"] == "FORMAT_REQUIRED"
+
+
+def test_a_single_file_s_format_is_asked_for_in_a_terminal(s, cli, monkeypatch):
+    put(s, "x/export", "id\n1\n")
+    tty(monkeypatch)
+    asked = []
+    monkeypatch.setattr(builtins, "input", lambda p="": asked.append(p) or "csv")
+    code, out, err = cli("files", "fetch-all", "raw", "x/export")
+    assert code == 0, err
+    assert len(asked) == 1 and asked[0].startswith("format")

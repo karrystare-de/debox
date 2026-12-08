@@ -33,6 +33,12 @@ def test_outside_staged_into_temp_and_classified_internal(s, tmp_path):
     assert "classified internal" in warning.message
     assert "debox storage copy-in" in warning.hint
     assert source.read_bytes() == b"id,amount\n001,1.50\n002,2\n"  # the original is untouched
+    # main copied it in with storage.copy_in, a child of the call, and the runtime read the
+    # copy, which the call's temp scope keeps while the table lives
+    (copy,) = s.dispatch("runs.list", operation="storage.copy_in", all=True).report["runs"]
+    assert (copy["parent"], copy["status"]) == (res.run_id, "success")
+    (staged,) = temp_files("orders.csv")
+    assert staged.read_bytes() == source.read_bytes() and staged != source
     del res  # the table's file keeps the call's temp scope; then the copy goes with it
     gc.collect()
     assert temp_files("orders.csv") == []
@@ -88,7 +94,7 @@ def test_outside_format_is_checked_before_copying(s, tmp_path):
     )
     source = tmp_path / "notes.txt"
     source.write_text("x", encoding="utf-8")
-    assert error(s.dispatch("files.fetch_all", outside=str(source))).code == "INVALID_PARAMS"
+    assert error(s.dispatch("files.fetch_all", outside=str(source))).code == "FORMAT_REQUIRED"
     copies = s.dispatch("runs.list", operation="storage.copy_in", all=True).report["runs"]
     assert copies == []
 
@@ -124,3 +130,17 @@ def test_an_outside_file_named_like_scope_colon_path_is_read(s, tmp_path, monkey
     res = ok(s.dispatch("files.fetch_all", outside="raw:x.csv"))
     assert res.value.column("id").to_pylist() == [7]
     assert res.report["inputs"][0]["outside"] == "raw:x.csv"
+
+
+def test_outside_place_is_checked_before_its_format(s, tmp_path):
+    (tmp_path / "drop").mkdir()
+    for res in (
+        s.dispatch("files.fetch_all", outside=str(tmp_path / "drop")),
+        explain(s, outside=str(tmp_path / "drop")),
+    ):
+        assert error(res).code == "OUTSIDE_NOT_A_FILE"
+    (tmp_path / "export").write_bytes(b"id\n1\n")
+    e = error(s.dispatch("files.fetch_all", outside=str(tmp_path / "export")))
+    assert e.code == "FORMAT_REQUIRED" and "format='csv'" in e.hint
+    res = ok(s.dispatch("files.fetch_all", outside=str(tmp_path / "export"), format="csv"))
+    assert res.value.num_rows == 1

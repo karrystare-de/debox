@@ -17,15 +17,17 @@ DRIVERS = ("oracledb", "psycopg", "paramiko", "exchangelib", "keyring", "deltala
 IMPORT_NAMES: dict[str, str] = {}
 
 
+def _import_name(requirement: str) -> str:
+    """The import name of a requirement (`debox-files>=0.1,<1` -> debox_files)."""
+    dist = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower().replace("-", "_")
+    return IMPORT_NAMES.get(dist, dist)
+
+
 def _main_extra() -> tuple[str, ...]:
     """The import names of the root pyproject's `main` extra (what main needs and a runtime
     never has), read from it, so a package added there is blocked here too."""
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    names = []
-    for requirement in meta["project"]["optional-dependencies"]["main"]:
-        dist = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower().replace("-", "_")
-        names.append(IMPORT_NAMES.get(dist, dist))
-    return tuple(names)
+    return tuple(_import_name(r) for r in meta["project"]["optional-dependencies"]["main"])
 
 
 MAIN_EXTRA = _main_extra()
@@ -49,11 +51,6 @@ def _plugin_packages() -> list[str]:
         names.append("debox_" + toml.parent.name)
         assert tomllib.loads(toml.read_text(encoding="utf-8"))["project"]["name"]
     return names
-
-
-def _import_name(requirement: str) -> str:
-    dist = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower().replace("-", "_")
-    return IMPORT_NAMES.get(dist, dist)
 
 
 def _feature_packages(package: str) -> tuple[str, ...]:

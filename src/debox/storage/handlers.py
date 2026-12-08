@@ -19,7 +19,7 @@ from debox.contracts import Status as ResultStatus
 from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.core.paths import LAKE_TOML
+from debox.core.paths import LAKE_TOML, other_tenant_error
 from debox.core.tenant import path_in_other_tenant
 from debox.dispatch import SESSION_CALLER, Handler, Outcome, Request
 from debox.dispatch.files import IfExists
@@ -734,12 +734,7 @@ class WriteFile(_Write):
             src = Path(p.from_file).expanduser()
             t = self.context.tenant
             if path_in_other_tenant(t.root.parent.parent, t, src):
-                raise DeboxError(
-                    ErrorCategory.PERMISSION,
-                    "OTHER_TENANT_PATH",
-                    f"{p.from_file} is in another tenant's folder",
-                    f"Open a session for that tenant; this one is {t.name!r}.",
-                )
+                raise other_tenant_error(p.from_file, t.name)
             if not src.is_file():
                 raise DeboxError(
                     ErrorCategory.NOT_FOUND,

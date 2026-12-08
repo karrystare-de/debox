@@ -26,12 +26,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.core.paths import locate
+from debox.core.paths import tenant_area
 from debox.dispatch.wire import folder_grantable
 
 if TYPE_CHECKING:
@@ -326,13 +326,14 @@ class FileSource(Params):
     )
 
     def source_format(self) -> str:
-        """The format: `format`, or else the file name's extension."""
+        """The format: `format`, or else the file name's extension (FORMAT_REQUIRED without
+        one; the CLI asks for it in a terminal)."""
         found = self._format()
         if found is None:
             raise _invalid(
                 "cannot tell the file's format",
-                "Pass format= (csv, json, jsonl, parquet, xlsx or xml), or name a file with "
-                "one of those extensions.",
+                f"Pass format= one of: {', '.join(get_args(FileFormat))} (e.g. format='csv').",
+                "FORMAT_REQUIRED",
             )
         return found
 
@@ -683,7 +684,7 @@ def plan_stage(planner: Planner, path: str) -> str:
     explain and dry run copy nothing. copy_in is handed the absolute path, so a path that
     reads like its SCOPE:PATH form (raw:a.csv) is never taken for a scope's file."""
     full = _absolute(path)
-    _check_outside(planner.context.tenant, path)
+    check_outside(planner.context.tenant, path)
     inside = full.name
     if planner.dry_run:
         return inside
@@ -725,25 +726,20 @@ def _outside_not_found(path: str) -> DeboxError:
     return DeboxError(ErrorCategory.NOT_FOUND, "FILE_NOT_FOUND", f"no file {path}", hint)
 
 
-def _check_outside(tenant: TenantContext, path: str) -> None:
+def check_outside(tenant: TenantContext, path: str) -> None:
     """Refuse what `outside=` may not name: another tenant's folder, this tenant's scopes
-    (they are read by scope and name, at their level) or state, DEBOX_HOME, and a folder."""
-    full = Path(os.path.abspath(Path(path).expanduser()))
-    place = locate(tenant.root.parent.parent, tenant.name, full)
-    if place.area == "tenant":
-        raise DeboxError(
-            ErrorCategory.PERMISSION,
-            "OTHER_TENANT_PATH",
-            f"{path} is in another tenant's folder",
-            f"Open a session for that tenant; this one is {tenant.name!r}.",
-        )
-    if place.area == "files":
+    (they are read by scope and name, at their level) or state, DEBOX_HOME, and a folder.
+    `plan_stage` checks it; a reader checks it first itself to refuse a bad place before a
+    bad format."""
+    full = _absolute(path)
+    area, _ = tenant_area(tenant.root.parent.parent, tenant.name, full, path)
+    if area == "files":
         raise _invalid(
             f"{path} is in this tenant's scopes",
             "Name a scope's file by its scope and name (scope=, dir=, name=), so it is read "
             "at its scope's level; outside= is for files outside debox.",
         )
-    if place.area != "outside":
+    if area == "state":
         raise DeboxError(
             ErrorCategory.PERMISSION,
             "DEBOX_STATE_PATH",
@@ -811,6 +807,7 @@ __all__ = [
     "ParquetOptions",
     "XmlOptions",
     "arrow_type",
+    "check_outside",
     "download_report",
     "fill_dir_template",
     "fill_name_template",

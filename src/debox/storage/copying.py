@@ -19,7 +19,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.locks import try_lock
-from debox.core.paths import locate
+from debox.core.paths import tenant_area
 from debox.core.sizes import Progress, human_size
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.dispatch.files import IfExists
@@ -72,17 +72,10 @@ def _where(
     """Refuse a path (links followed, compared by identity) that is not in the `allowed`
     area (`outside`, or `files` of this tenant; "" for either); returns its area and its
     rest below files/."""
-    place = locate(tenant.root.parent.parent, tenant.name, path, cache)
-    if place.area == "tenant":
-        raise _err(
-            ErrorCategory.PERMISSION,
-            "OTHER_TENANT_PATH",
-            f"{source} is in another tenant's folder",
-            f"Open a session for that tenant; this one is {tenant.name!r}.",
-        )
-    if place.area not in ("outside", "files") or (allowed and place.area != allowed):
+    area, rest = tenant_area(tenant.root.parent.parent, tenant.name, path, source, cache)
+    if area == "state" or (allowed and area != allowed):
         raise _state_error(source)
-    return place.area, place.rest
+    return area, rest
 
 
 def _not_a_file(source: str) -> DeboxError:
