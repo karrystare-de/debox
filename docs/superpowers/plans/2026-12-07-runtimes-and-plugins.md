@@ -56,8 +56,8 @@ likewise). Task numbers here are this plan's own.
   - TDD: write the failing test first.
   - Tests live in `tests/unit/<module>/`, and a plugin's in `plugins/<name>/tests/`.
   - Locally, run only the affected tests: `uv run pytest -m "not integration and not e2e"
-    $(uv run python scripts/affected_tests.py)`, and `uv run pytest -m e2e` on its own. CI
-    runs the full suite.
+    -n logical --dist worksteal $(uv run python scripts/affected_tests.py)`, and
+    `uv run pytest -m e2e` on its own. CI runs the full suite, in parallel too.
   - Never loosen a test.
 - **Lint:** `uv run ruff check . && uv run ruff format --check .`, which also covers README
   code blocks.

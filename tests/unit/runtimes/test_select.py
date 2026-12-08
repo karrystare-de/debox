@@ -568,8 +568,9 @@ def test_waits_are_said_before_the_change(make_d, storage, capsys):
 
 
 def test_a_killed_builder_is_recovered(make_d, storage, capsys, tmp_path):
-    """A process killed while it changed default (its row still building): the OS dropped
-    its lock, so the next call takes over at once and rebuilds it (Review Focus 2)."""
+    """A process killed while it changed default (its row still building): once the OS has
+    freed its lock, the next call takes over without waiting out busy_wait_s and rebuilds it
+    (Review Focus 2)."""
     d = make_d(runtimes=RuntimesConfig(busy_wait_s=10))
     ensure(d, "db")
     where = locks.folder(tenant(), "default")
