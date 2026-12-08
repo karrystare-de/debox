@@ -250,9 +250,11 @@ class Add(_Vault):
         return Outcome(report=report, artifacts=(artifact_id,))
 
     def keep(self, cat: VaultCatalog, row: ProfileRow, secret: str | None) -> str:
-        """The new profile's secret, then its artifact; when either fails, the row (and the
-        secret) are undone, so a failed add leaves nothing."""
+        """The new profile's secret, its artifact, then the artifact's id on the row; when
+        any step fails, what was done is undone (row, secret, artifact), so a failed add
+        leaves nothing."""
         stored = False
+        artifact_id: str | None = None
         try:
             if secret is not None:
                 self.store.set(self.service, row.id, secret)
@@ -264,12 +266,14 @@ class Add(_Vault):
                 description=f"{row.platform} connection profile",
                 classification=row.classification,
             ).report["id"]
+            cat.update(row.id, artifact_id=artifact_id)
         except BaseException as exc:  # Ctrl-C too: no half-made profile stays
             cat.delete(row.id)
             if stored:
                 self.forget(row, exc)
+            if artifact_id is not None:
+                self.unregister(artifact_id, exc)
             raise
-        cat.update(row.id, artifact_id=artifact_id)
         return artifact_id
 
     def forget(self, row: ProfileRow, exc: BaseException) -> None:
@@ -277,11 +281,27 @@ class Add(_Vault):
         try:
             self.store.delete(self.service, row.id)
         except DeboxError:
-            if isinstance(exc, DeboxError):
-                exc.hint = (
-                    f"{exc.hint or ''} The new secret may be left in the OS keyring under "
-                    f"{self.service}, key {row.id}; remove it with your keyring's tool."
-                ).strip()
+            _add_hint(
+                exc,
+                f"The new secret may be left in the OS keyring under {self.service}, key "
+                f"{row.id}; remove it with your keyring's tool.",
+            )
+
+    def unregister(self, artifact_id: str, exc: BaseException) -> None:
+        """Undo a registered artifact; when that fails too, the error says which is left."""
+        got = self.context.dispatch("artifacts.remove", check=False, id=artifact_id)
+        if not got.ok:
+            _add_hint(
+                exc,
+                f"Its artifact {artifact_id} may be left; archive it: debox artifacts "
+                f"set_status {artifact_id} archived",
+            )
+
+
+def _add_hint(exc: BaseException, more: str) -> None:
+    """Tell what an undo left behind, in the hint of the error that is raised."""
+    if isinstance(exc, DeboxError):
+        exc.hint = f"{exc.hint or ''} {more}".strip()
 
 
 def _exists(name: str) -> DeboxError:

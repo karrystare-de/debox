@@ -1,0 +1,107 @@
+"""The vault's failure paths: what a failed step undoes or keeps, and what it says."""
+
+from __future__ import annotations
+
+import sqlite3
+
+from tests.unit.vault.vault_helpers import ASKER, SECRET, RefusingSecrets, failed, ok, session
+
+import debox_echo
+from debox.contracts import Status
+from debox.core.config import ConnectorConfig, ModuleConfig
+from debox.runtime import ModuleSpec
+from debox.testing import MemorySecrets, add_profile, inline_session
+from debox.vault.catalog import VaultCatalog
+
+
+def _profiles_artifacts(s) -> list[dict]:
+    return ok(s.dispatch("artifacts.find", type="profile", status="all"))["artifacts"]
+
+
+def _taken_artifact_name(s, name: str) -> None:
+    """Leave an active `profile` artifact named `name` with no profile: the next register of
+    that name is refused."""
+    add_profile(s, name, "echo")
+    ok(s.dispatch("vault.archive", name=name))
+    (art,) = [a for a in _profiles_artifacts(s) if a["name"] == name]
+    ok(s.dispatch("artifacts.set_status", id=art["id"], status="active"))
+
+
+def test_a_failed_write_of_the_artifact_id_undoes_the_row_secret_and_artifact(monkeypatch):
+    real = VaultCatalog.update
+
+    def broken(self, profile_id, **changes):
+        if "artifact_id" in changes:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(self, profile_id, **changes)
+
+    monkeypatch.setattr(VaultCatalog, "update", broken)
+    secrets = MemorySecrets()
+    with session(secrets=secrets) as s:
+        res = s.dispatch("vault.add", name="erp", platform="echo", secret=SECRET)
+        assert res.status is Status.FAILED
+        assert ok(s.dispatch("vault.list"))["profiles"] == []
+        assert secrets.entries == {}
+        assert _profiles_artifacts(s) == []  # the registered artifact was removed again
+        assert SECRET not in res.to_json()
+
+
+def test_an_undo_that_fails_says_where_the_secret_was_left():
+    secrets = RefusingSecrets("delete")
+    with session(secrets=secrets) as s:
+        _taken_artifact_name(s, "taken")
+        res = s.dispatch("vault.add", name="taken", platform="echo", secret=SECRET)
+        assert res.status is Status.FAILED
+        ((service, key),) = secrets.entries  # the undo could not delete it
+        hint = res.errors[0].hint
+        assert f"may be left in the OS keyring under {service}, key {key}" in hint
+        assert SECRET not in res.to_json()
+
+
+def test_a_refused_store_leaves_an_edit_undone():
+    secrets = RefusingSecrets()
+    with session(secrets=secrets) as s:
+        before = add_profile(s, "erp", "echo", settings={"host": "db1"})
+        secrets.refuse.add("set")
+        res = s.dispatch("vault.edit", name="erp", settings={"host": "db2"}, secret=SECRET)
+        failed(res, "KEYRING_UNAVAILABLE")
+        after = ok(s.dispatch("vault.show", name="erp"))
+        assert after == {k: v for k, v in before.items() if k != "note"}  # nothing changed
+        assert secrets.entries == {}
+
+
+def _lose_the_artifact(s, name: str) -> None:
+    profile = ok(s.dispatch("vault.show", name=name))
+    with VaultCatalog.for_tenant(s.context) as cat:
+        cat.update(profile["id"], artifact_id="01NOSUCHARTIFACT000000000")
+
+
+def test_a_lost_artifact_keeps_the_edit_and_the_archive_with_a_warning():
+    with session() as s:
+        add_profile(s, "erp", "echo")
+        _lose_the_artifact(s, "erp")
+        res = s.dispatch("vault.edit", name="erp", tag="prod")
+        assert res.status is not Status.FAILED, res.errors
+        (warn,) = [w for w in res.warnings if w.code == "ARTIFACT_NOT_UPDATED"]
+        assert "old classification" in warn.message and warn.hint
+        shown = ok(s.dispatch("vault.show", name="erp"))
+        assert (shown["environment"], shown["classification"]) == ("prod", "confidential")
+
+        res = s.dispatch("vault.archive", name="erp")
+        assert res.status is not Status.FAILED, res.errors
+        (warn,) = [w for w in res.warnings if w.code == "ARTIFACT_NOT_ARCHIVED"]
+        assert "debox artifacts set_status 01NOSUCHARTIFACT000000000 archived" in warn.hint
+        failed(s.dispatch("vault.show", name="erp"), "PROFILE_ARCHIVED")  # archived anyway
+
+
+BARE = ModuleSpec("bare", ModuleConfig, (), connector_configs={"bareplat": ConnectorConfig})
+
+
+def test_an_owner_without_connector_schema_is_named():
+    with inline_session(modules=(debox_echo.MODULE, ASKER, BARE)) as s:
+        e = failed(
+            s.dispatch("vault.add", name="x", platform="bareplat"), "CONNECTOR_SCHEMA_MISSING"
+        )
+        assert "bare.connector_schema" in e.message
+        assert "debox.runtime.connector_schema_handler('bare')" in e.hint
+        assert ok(s.dispatch("vault.list"))["profiles"] == []
