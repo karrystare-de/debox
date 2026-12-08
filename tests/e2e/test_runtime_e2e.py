@@ -23,10 +23,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.e2e.e2e_helpers import offline, ok
 
 import debox_echo
 from debox import modules
-from debox.contracts import DispatchResult, Status
+from debox.contracts import DispatchResult
 from debox.session import session
 from debox.testing import MemorySecrets, add_profile
 from debox.vault.configs import VaultConfig
@@ -35,8 +36,6 @@ pytestmark = pytest.mark.e2e
 
 MARKER = "E2E-T0KEN-MARKER-5"
 PROFILE_MARKER = "E2E-PROFILE-SECRET-MARKER-7"  # a profile's secret, from the vault
-DEAD = "http://127.0.0.1:9"  # the discard port: nothing listens, so a download fails at once
-PROXIES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
 
 
 @dataclass
@@ -53,21 +52,6 @@ class World:
     seconds: dict[str, float]
 
 
-def _offline(mp: pytest.MonkeyPatch) -> None:
-    """No network from here on: uv is told to stay offline, and every proxy is a dead one."""
-    mp.setenv("UV_OFFLINE", "1")
-    for name in PROXIES:
-        for spelled in (name, name.lower()):  # uv reads both on Linux
-            mp.setenv(spelled, DEAD)
-    for spelled in ("NO_PROXY", "no_proxy"):
-        mp.delenv(spelled, raising=False)
-
-
-def _ok(res: DispatchResult) -> DispatchResult:
-    assert res.status is Status.SUCCESS, (res.operation, res.errors)
-    return res
-
-
 @pytest.fixture(scope="module")
 def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
     home = tmp_path_factory.mktemp("e2e") / "debox_home"
@@ -77,13 +61,13 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
         mp.delenv("DEBOX_TENANT", raising=False)
         mp.setattr(modules, "MODULES", (*modules.MODULES, debox_echo.MODULE))
         with session() as admin:
-            _ok(admin.dispatch("tenant.create", name="acme"))
+            ok(admin.dispatch("tenant.create", name="acme"))
         vault = VaultConfig(secret_store=MemorySecrets())  # never the real keychain
         with session("acme", vault=vault) as s:
             start = time.perf_counter()
-            fetched = _ok(s.dispatch("runtimes.fetch", features=["echo"])).report
+            fetched = ok(s.dispatch("runtimes.fetch", features=["echo"])).report
             seconds["fetch"] = time.perf_counter() - start
-            _offline(mp)
+            offline(mp)
             start = time.perf_counter()
             registered = s.dispatch("echo.register", name="e2e")  # makes default, installs echo
             seconds["first call"] = time.perf_counter() - start
@@ -111,15 +95,15 @@ def test_fetch_fills_the_store(world: World) -> None:
 
 
 def test_a_call_runs_in_a_real_runtime(world: World) -> None:
-    report = _ok(world.registered).report
+    report = ok(world.registered).report
     assert (report["runtime"], report["installed"]) == ("default", "echo")  # its first use
     assert report["deferred"] is True and len(report["ticket_id"]) == 26
     # the effect main applied once the call ended: the deferred registration
-    found = _ok(world.artifact).report
+    found = ok(world.artifact).report
     assert (found["name"], found["type"], found["module"]) == ("e2e", "echo", "echo")
     # the next calls run in the same runtime, with nothing more to install
     for res in (world.env, world.token):
-        assert (_ok(res).report["runtime"], res.report["installed"]) == ("default", "")
+        assert (ok(res).report["runtime"], res.report["installed"]) == ("default", "")
 
 
 def test_run_history_says_where_it_ran_never_the_ticket(world: World) -> None:
@@ -139,20 +123,20 @@ def test_run_history_says_where_it_ran_never_the_ticket(world: World) -> None:
 
 
 def test_the_worker_sees_no_debox_variables(world: World) -> None:
-    names = _ok(world.env).report["names"]
+    names = ok(world.env).report["names"]
     assert names and not [n for n in names if n.upper().startswith("DEBOX_")]
 
 
 def test_no_file_keeps_the_tickets_secret(world: World) -> None:
-    assert _ok(world.token).report["length"] == len(MARKER)  # it reached the runtime
+    assert ok(world.token).report["length"] == len(MARKER)  # it reached the runtime
     assert _kept(world.home, MARKER) == []
 
 
 def test_a_profiles_secret_reaches_the_runtime_and_nothing_keeps_it(world: World) -> None:
-    secret = _ok(world.secret).report
+    secret = ok(world.secret).report
     assert secret["length"] == len(PROFILE_MARKER)  # the worker had it, from the ticket
     assert secret["runtime"] == "default"
-    probe = _ok(world.probe).report
+    probe = ok(world.probe).report
     assert (probe["platform"], probe["ok"], probe["has_secret"]) == ("echo", True, True)
     assert _kept(world.home, PROFILE_MARKER) == []  # no catalog, ticket file or log
     for op in ("echo.secret", "echo.probe"):

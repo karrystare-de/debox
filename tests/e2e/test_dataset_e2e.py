@@ -1,0 +1,93 @@
+"""End to end (Task 18b): the dataset plugin in a real runtime, with no fake anywhere.
+
+`runtimes fetch dataset` fills the package store (debox, the dataset plugin and its `run`
+extra: deltalake and duckdb); it is the only step that may use the network. Then, offline,
+the first dataset call makes the `default` runtime and installs the `dataset` feature into
+it, and the worker loads `debox_dataset` by name. A table goes in from a value made here
+(it travels to the runtime as an Arrow file), comes back, and `fetch_all(to=)` copies it
+into a second table inside the runtime (a `dataset.write` child fed a RecordBatchReader)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import pyarrow as pa
+import pytest
+from tests.e2e.e2e_helpers import offline, ok
+
+from debox.contracts import DispatchResult
+from debox.session import session
+from debox.testing import MemorySecrets
+from debox.vault.configs import VaultConfig
+
+pytestmark = pytest.mark.e2e
+
+ROWS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "name": ["a", "b", "c"]})
+
+
+@dataclass
+class World:
+    fetched: dict[str, Any]
+    written: DispatchResult
+    back: DispatchResult
+    copied: DispatchResult
+    copy: DispatchResult
+    tables: list[dict[str, Any]]
+    copied_run: dict[str, Any]
+
+
+@pytest.fixture(scope="module")
+def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
+    home = tmp_path_factory.mktemp("e2e-dataset") / "debox_home"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("DEBOX_HOME", str(home))
+        mp.delenv("DEBOX_TENANT", raising=False)
+        with session() as admin:
+            ok(admin.dispatch("tenant.create", name="acme"))
+        vault = VaultConfig(secret_store=MemorySecrets())  # never the real keychain
+        with session("acme", vault=vault) as s:
+            fetched = ok(s.dispatch("runtimes.fetch", features=["dataset"])).report
+            offline(mp)
+            ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+            written = s.dispatch("dataset.write", ROWS, table="sales.orders")
+            back = s.dispatch("dataset.fetch_all", table="sales.orders")
+            copied = s.dispatch("dataset.fetch_all", table="sales.orders", to="sales.copy")
+            copy = s.dispatch("dataset.fetch_all", table="sales.copy")
+            tables = [dict(t) for t in ok(s.dispatch("dataset.tables")).report["tables"]]
+            copied_run = dict(s.dispatch("runs.show", run_id=copied.run_id).report)
+            yield World(dict(fetched), written, back, copied, copy, tables, copied_run)
+
+
+def _sorted(table: pa.Table) -> pa.Table:
+    return table.sort_by("id")  # a table's files come back in any order
+
+
+def test_a_table_is_written_from_a_value_in_a_real_runtime(world: World) -> None:
+    assert world.fetched["features"] == ["dataset"]
+    report = ok(world.written).report
+    assert (report["runtime"], report["installed"]) == ("default", "dataset")  # first use
+    assert (report["table"], report["rows"], report["created"]) == ("sales.orders", 3, True)
+    (effect,) = report["effects"]  # main registered the new table once the call ended
+    assert (effect["type"], effect["name"]) == ("lake_table", "sales.orders")
+
+
+def test_the_table_reads_back_from_the_runtime(world: World) -> None:
+    back = ok(world.back)
+    assert _sorted(back.value).equals(ROWS)
+    assert back.report["runtime"] == "default" and back.report["installed"] == ""
+    assert back.classification == "internal"  # the lake's level
+
+
+def test_fetch_all_to_writes_one_more_table_inside_the_runtime(world: World) -> None:
+    copied = ok(world.copied)
+    assert copied.value is None and copied.report["written"]["rows"] == 3
+    assert copied.report["written"]["created"] is True
+    children = [c["operation"].strip() for c in world.copied_run["children"]]
+    assert "dataset.write" in children  # the write ran in the runtime, as a child
+    assert _sorted(ok(world.copy).value).equals(ROWS)
+    assert [(t["table"], t["registered"]) for t in world.tables] == [
+        ("sales.copy", True),
+        ("sales.orders", True),
+    ]
