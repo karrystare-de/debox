@@ -24,7 +24,7 @@ import dataclasses
 import inspect
 import logging
 from abc import abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -200,7 +200,7 @@ class SourceCursor:
         problem = self._reader.close()
         return Outcome(
             report=dict(self._handler.source_report()),
-            warnings=(problem,) if problem else (),
+            warnings=(*((problem,) if problem else ()), *self._handler.source_warnings()),
             metrics={"rows": self.rows, "batches": self.batches},
         )
 
@@ -224,6 +224,12 @@ class FetchHandler(Handler):
     def source_report(self) -> Mapping[str, Any]:
         """Optional: what the call's report says about the source, asked once it is closed."""
         return {}
+
+    def source_warnings(self) -> Sequence[Issue]:
+        """Optional: problems the source met without stopping (a part it could not read and
+        skipped), asked once it is closed, as `source_report`; the call's warnings. Name
+        what was skipped and the error's type, never its message: it can hold values."""
+        return ()
 
     def source_classification(self, params: Params) -> Classification | None:
         """Optional: the level of the data the source gives (the scope's or the lake's, the
@@ -285,7 +291,7 @@ class _Verb(FetchHandler):
         return Outcome(
             Status.FAILED,
             dict(self.source_report()),
-            warnings=(problem,) if problem else (),
+            warnings=(*((problem,) if problem else ()), *self.source_warnings()),
             errors=(Issue.from_error(exc),),
             classification=classification,
         )
@@ -307,7 +313,7 @@ class _Verb(FetchHandler):
         return Outcome(
             status,
             dict(self.source_report()),
-            tuple(warnings),
+            (*warnings, *self.source_warnings()),
             metrics={"rows": table.num_rows},
             value=table,
             classification=self.source_classification(params),
@@ -475,7 +481,11 @@ class FetchAll(_Verb):
         problem = reader.close()
         return Outcome(
             report={**self.source_report(), "written": dict(written.report)},
-            warnings=(*written.warnings, *((problem,) if problem else ())),
+            warnings=(
+                *written.warnings,
+                *((problem,) if problem else ()),
+                *self.source_warnings(),
+            ),
             metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
             classification=level,
         )

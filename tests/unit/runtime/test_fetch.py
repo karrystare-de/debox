@@ -11,7 +11,7 @@ import pytest
 
 import debox_echo
 from debox.api import Cursor, OperationError
-from debox.contracts import Status
+from debox.contracts import Issue, Status
 from debox.core.config import ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
@@ -455,6 +455,48 @@ def test_a_planned_level_stricter_than_the_sources_writes_at_the_planned_level()
         assert res.status is Status.SUCCESS, res.errors
         assert res.report["written"]["classification_override"]["value"] == "confidential"
         assert res.classification == "confidential"
+
+
+class Skippy(Count):
+    """Count to n, skipping a part of the source it cannot read; n below 0 fails."""
+
+    module = "skippy"
+
+    def batches(self, params, context):
+        if params.n < 0:
+            raise DeboxError(ErrorCategory.EXTERNAL, "SKIPPY_FAILED", "failed", "Retry.")
+        yield pa.record_batch({"i": pa.array(range(params.n))})
+
+    def source_warnings(self):
+        return (Issue("PART_SKIPPED", "part 2 cannot be read and is skipped", "Fix part 2."),)
+
+
+def test_source_warnings_reach_every_verb_and_the_cursor():
+    """A source that met a problem without stopping (dataset's SQL fetch skips a table it
+    cannot read) says so through `source_warnings`, asked once it is closed, as
+    `source_report`: on every verb's result, a failed one's too, and on a cursor's close."""
+
+    def codes(res) -> list[str]:
+        return [w.code for w in res.warnings]
+
+    spec = ModuleSpec("skippy", FetchConfig, Skippy.verbs())
+    with inline_session(modules=(spec,)) as s:
+        assert codes(s.dispatch("skippy.fetch_one", n=3)) == ["PART_SKIPPED"]
+        assert codes(s.dispatch("skippy.fetch_all", n=3)) == ["PART_SKIPPED"]
+        partial = s.dispatch("skippy.fetch_all", n=3, max_rows=1)
+        assert partial.status is Status.PARTIAL
+        assert codes(partial) == ["TRUNCATED", "PART_SKIPPED"]
+        failed = s.dispatch("skippy.fetch_all", n=-1)
+        assert failed.errors[0].code == "SKIPPY_FAILED" and codes(failed) == ["PART_SKIPPED"]
+        opened = s.dispatch("skippy.fetch_many", n=3, size=2)
+        assert opened.report["done"] is False
+        assert codes(s.dispatcher.close_cursor(opened.run_id)) == ["PART_SKIPPED"]
+        assert s.dispatch("storage.create", scope="work/pub", kind="lake").ok
+        written = s.dispatch("skippy.fetch_all", n=3, to="pub.t")
+        assert written.status is Status.SUCCESS, written.errors
+        assert codes(written) == ["PART_SKIPPED"]
+    with inline_session(modules=(debox_echo.MODULE,)) as s:  # by default a source has none
+        assert s.dispatch("echo.fetch_all", n=2).warnings == ()
 
 
 def test_opens_cursor_is_a_handler_class_variable():
