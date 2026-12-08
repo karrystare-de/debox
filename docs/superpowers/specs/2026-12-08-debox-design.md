@@ -3091,8 +3091,8 @@ The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap 
   known. A folder with a Delta log is a table and is never listed; another folder is listed
   only up to its first name that is neither the lock nor litter. `LAKE_FOLDER_MISSING`: the
   lake's folder is gone (never repaired; the hint says put it back or trash the lake), and
-  while it is, the lake's `CONTRACT_ORPHAN`, `ENTRY_TRASH_GONE` and `ALIAS_ORPHAN` are listed
-  without a repair: a folder moved away may come back with its tables. The catalog
+  while it is, every finding of that lake is listed without its repair: a folder moved away
+  may come back with its tables. The catalog
   (`DatasetCatalog.entries`, one SELECT; a row whose rules are not JSON is listed with no
   entry): `CONTRACT_ORPHAN` (a live entry
   whose lake or folder is gone), `ENTRY_TRASH_GONE` (a marked entry whose trash id

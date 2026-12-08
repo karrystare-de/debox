@@ -190,21 +190,26 @@ def test_lake_folder_missing_blocks_its_repairs(s, tmp_path):
     nothing of that lake until it is back."""
     ok(write(s, "sales.orders", orders()))
     ok(s.dispatch("dataset.annotate", table="sales.orders", note="kept"))
+    ok(write(s, "sales.lines", orders()))
+    ok(s.dispatch("dataset.drop", table="sales.lines"))
+    ok(s.dispatch("storage.gc", older_than="0m"))  # its archived artifact's trash is gone
+    lines = artifact_ids(s, "archived")["sales.lines"]
     lake, away = lake_folder(s), tmp_path / "away"
     lake.rename(away)
     res = doctor(s)
-    assert codes(res) == ["CONTRACT_ORPHAN", "LAKE_FOLDER_MISSING"]
+    assert codes(res) == ["ARTIFACT_TRASH_GONE", "CONTRACT_ORPHAN", "LAKE_FOLDER_MISSING"]
     (w,) = found(res, "LAKE_FOLDER_MISSING")
     assert w.message == "the folder of lake sales (work/sales) is missing"
     assert "debox storage show work/sales" in w.hint and "debox storage trash work/sales" in w.hint
     (orphan,) = found(res, "CONTRACT_ORPHAN")
     assert "LAKE_FOLDER_MISSING" in orphan.hint and REPAIR not in orphan.hint
-    assert res.report["lakes"][0]["issues"] == 2
-    fixed = doctor(s, repair=True)
+    assert res.report["lakes"][0]["issues"] == 3
+    fixed = doctor(s, repair=True)  # nothing of that lake: not even what its folder can't change
     assert codes(fixed) == codes(res) and fixed.report["repaired"] == []
     assert stored(s) == [(lake_id(s), "orders", None)]
+    assert artifact_ids(s, "archived") == {"sales.lines": lines}
     away.rename(lake)
-    assert doctor(s).warnings == () and note_of(s) == "kept"
+    assert codes(doctor(s)) == ["ARTIFACT_TRASH_GONE"] and note_of(s) == "kept"
 
 
 def test_cli_doctor(s, cli):

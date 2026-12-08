@@ -52,8 +52,6 @@ _LOCK_LEFT = frozenset({refs.WRITE_LOCK, *OS_LITTER})
 # a runtime call that failed with one of these never ran its worker: no worker could start
 # in the runtime (storage.env_spawn's and the runtimes executor's codes)
 _NO_WORKER = frozenset({"SPAWN_FAILED", "RUNTIME_NOT_BUILT", "PATH_TOO_LONG"})
-# findings that say a table is gone: while its lake's folder is missing, that is not known
-_FOLDER_BOUND = frozenset({"CONTRACT_ORPHAN", "ENTRY_TRASH_GONE", "ALIAS_ORPHAN"})
 
 
 @dataclass(frozen=True)
@@ -495,10 +493,11 @@ def _unreadable(lake: _Lake, row: Stored, why: str) -> _Finding:
 
 
 def _blocked(f: _Finding, missing: Mapping[str, _Lake]) -> _Finding:
-    """The finding without its repair when it says a table is gone and its lake's folder is
-    missing: moved away, the folder may come back with the table in it."""
+    """The finding without its repair when it is of a lake whose folder is missing: moved
+    away, the folder may come back with its tables, so nothing of that lake is changed
+    until it does."""
     gone = sorted(missing[i].alias for i in (f.lakes or ()) if i in missing)
-    if f.fix is None or not gone or f.issue.code not in _FOLDER_BOUND:
+    if f.fix is None or not gone:
         return f
     hint = (
         f"The folder of lake {', '.join(gone)} is missing (LAKE_FOLDER_MISSING): put it back "
