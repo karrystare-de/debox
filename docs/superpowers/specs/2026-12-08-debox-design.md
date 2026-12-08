@@ -2897,7 +2897,9 @@ The expression language and the rule engine in `debox.core`.
   all ten types: `rows` (the SQL selects violating rows), `count` (`row_count`) or `schema`
   (`columns`: no SQL). `view` is a view name, quoted by the compiler.
 - **`evaluate(con, view, rules, now, *, sample, views)`** returns `Verdict`s (`rule`, `type`,
-  `name`, `level`, `passed`, `violations`, `sample`; `to_dict()`). `sample=0` still counts.
+  `name`, `level`, `passed`, `violations`, `sample`; `to_dict()`), and an optional `detail`
+  (numbers only, left out of `to_dict()` when empty): a failed `row_count` counts as 1
+  violation with `detail` such as `3 rows, min 5`. `sample=0` still counts.
   An error about the SQL text or schema is `INVALID_RULES` naming the rule; a sandbox refusal is
   `SQL_SANDBOX_REFUSED`; any other driver error names its type only. Samples pass through
   `json_safe` (Decimal as text, dates as ISO text, bytes as hex).
