@@ -678,6 +678,9 @@ succeeds.
 ```sh
 uv run debox dataset profile sales.orders
 uv run debox dataset check sales.orders --rules '[{"type": "not_null", "column": "id"}]'
+# put a rules file into a scope first (orders.toml holds [[rules]] tables):
+uv run debox storage create work
+uv run debox storage write_file work rules/orders.toml --from-file orders.toml
 uv run debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml
 uv run debox dataset check sales.orders@0 --rules-scope work --rules-file rules/orders.toml --json
 ```
@@ -839,7 +842,8 @@ returns the newest identical, intact version instead of extracting again. When i
 `report.cache.reason` says why (for example `PARAMS_CHANGED:run_date` or `SCHEMA_CHANGED:AMOUNT`).
 
 `debox dataset profile sales.orders` summarizes every column of a lake table version;
-`debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml` runs
+`debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml` (the file
+is in the scope: `debox storage write_file work rules/orders.toml --from-file orders.toml`) runs
 quality rules (`not_null`, `unique`, `accepted_values`, `range`, `relationship`, `freshness`,
 `sql`, `row_count`, `columns`, `expect`) and exits 1 when an error-level rule fails; a `sql`
 rule sees the checked table as `data` and the relationship targets the same check reads

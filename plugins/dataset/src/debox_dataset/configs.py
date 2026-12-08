@@ -18,7 +18,8 @@ class DatasetConfig(FetchConfig):
     # is cut into pieces of this size, so one write never needs a whole table in one piece
     write_batch_rows: int = 100_000
     # the most violating rows `check` (and `reconcile`) keep per rule in a report; 0 keeps
-    # none, and the counts stay. Rows in a report are stored with the run, so the cap is small.
+    # none, and the counts stay. The cap is small because a report holds the rows (run history
+    # keeps only a handler's `history_keys` and metrics, not these).
     sample_rows: int = 20
 
     def __post_init__(self) -> None:

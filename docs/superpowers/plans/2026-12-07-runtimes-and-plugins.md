@@ -1305,7 +1305,7 @@ Each new plugin from here on is:
   merged in #104, with `evaluate` over a connection `Protocol` (Task 20a).
 - Dataset opens its own sandboxed DuckDB under `types/duckdb/` and passes it to
   `core.rules.evaluate`.
-- Test: `plugins/dataset/tests/test_rules.py`, `test_reconcile.py`;
+- Test: `plugins/dataset/tests/test_quality.py`, `test_reconcile.py`;
   `tests/unit/core/test_dsl.py`, `test_rules.py`.
 
 **Interfaces:**

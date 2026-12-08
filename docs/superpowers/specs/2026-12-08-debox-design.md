@@ -2937,6 +2937,7 @@ The expression language and the rule engine in `debox.core`.
 - **Facade.** `Facade.as_rows(records, result)` (in `debox.api`) lets the dataset facade return
   `Rows` over `columns` and `verdicts` without importing `debox.api`, which a plugin may not;
   `table` and `version` stay on `rows.result.report`.
+
 ### Settled when it was built (Task 20c)
 
 `dataset.reconcile`, ported from the old `datasets/reconcile.py` (#34) without its publishing.
