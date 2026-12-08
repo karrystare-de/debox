@@ -1193,7 +1193,7 @@ The decisions are in the design, "Settled when it was built (Task 16b)".
   "Settled when it was built (Task 17a)" and "(Task 17b)": the export is
   `vault.export(passphrase, path=None)` and the import `vault.import(path=None,
   passphrase=None, on_conflict=None, dry_run=False)` (the facade's `s.vault.import_`).
-- [ ] Step 6: Open **PR 5**.
+- [x] Step 6: Open **PR 5**.
 
 ---
 
