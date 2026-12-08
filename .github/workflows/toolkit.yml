@@ -154,15 +154,15 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      # One cache per part, so the parts never race to save one key; a part with no cache of
-      # its own yet starts from any cache of its system.
+      # The parts of a system share one cache (1.6-2 GB when full): the first part to finish
+      # saves it and the others skip with a warning. A cache per part would multiply that size
+      # past the repository's 10 GB limit. The wheels a part adds but does not save are kept by
+      # item, so a later run downloads only those again.
       - uses: actions/cache@v4
         with:
           path: .kit-cache
-          key: kit-${{ matrix.target }}-${{ matrix.part.part }}of${{ matrix.part.of }}-${{ hashFiles('toolkit/tools/*/pyproject.toml', 'toolkit/utils/*/pyproject.toml', 'toolkit/src/debox_kit/runtimes.py') }}
-          restore-keys: |
-            kit-${{ matrix.target }}-${{ matrix.part.part }}of${{ matrix.part.of }}-
-            kit-${{ matrix.target }}-
+          key: kit-${{ matrix.target }}-${{ hashFiles('toolkit/tools/*/pyproject.toml', 'toolkit/utils/*/pyproject.toml', 'toolkit/src/debox_kit/runtimes.py') }}
+          restore-keys: kit-${{ matrix.target }}-
       - name: Install the kit
         run: uv sync --locked --project toolkit
       - name: Build a package bundle for each item of this part
@@ -170,16 +170,18 @@ jobs:
           mkdir -p "$RUNNER_TEMP/log"
           build() {
             uv run --no-sync --project toolkit kit fetch "$1" --mode package --target "$TARGET" \
-              --out "$RUNNER_TEMP/kit" > "$RUNNER_TEMP/log/build-$1.txt" 2>&1 \
-              || echo "$1" >> "$RUNNER_TEMP/build-failed.txt"
+              --out "$RUNNER_TEMP/kit" > "$RUNNER_TEMP/log/build-$1.txt" 2>&1 && return
+            echo "$1" >> "$RUNNER_TEMP/build-failed.txt"
+            return 1
           }
           export -f build
           set -- $NAMES
-          # The first build fills the cache with uv and Python, which the kit writes without a
-          # lock; the others only read them, four at a time.
-          build "$1"
-          shift
-          printf '%s\n' "$@" | xargs -r -P 4 -I {} bash -c 'build "$1"' _ {}
+          # The kit writes uv and Python into its cache without a lock, so build one item at a
+          # time until one succeeds (it has them both then); the rest only read them, four at a
+          # time. A failure is collected in build-failed.txt and reported below.
+          while [ $# -gt 0 ] && ! build "$1"; do shift; done
+          if [ $# -gt 0 ]; then shift; fi
+          printf '%s\n' "$@" | xargs -r -P 4 -I {} bash -c 'build "$1" || true' _ {}
           for tool in $NAMES; do
             echo "::group::$tool"; cat "$RUNNER_TEMP/log/build-$tool.txt"; echo "::endgroup::"
           done
@@ -259,4 +261,7 @@ jobs:
           foreach ($result in $results | Sort-Object Tool) {
             if ($result.Problems.Count -gt 0) { $result.Problems; $failed = 1 } else { "$($result.Tool): ok" }
           }
+          # A runspace stopped by an error returns nothing, so an item without a result fails.
+          $missing = -split $env:NAMES | Where-Object { $_ -notin $results.Tool }
+          if ($missing) { "::error::no result for: $missing"; $failed = 1 }
           exit $failed
