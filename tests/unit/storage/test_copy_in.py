@@ -636,6 +636,55 @@ def test_move_original_delete_fails_partial(d, tmp_path, monkeypatch):
     assert _tree(folder) == {"y": b"2"} and _tree(files() / "proj/f") == {"x": b"1", "y": b"2"}
 
 
+def _write_to(path: Path, data: bytes) -> None:
+    """Append to `path` and move its change time on, as a program writing to it would."""
+    import os
+
+    with open(path, "ab") as fh:
+        fh.write(data)
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+
+
+def test_move_keeps_a_file_changed_after_its_check(d, tmp_path, monkeypatch):
+    """A file written to after its copy was checked, before its delete, is kept (PARTIAL)."""
+    from debox.contracts import Status
+    from debox.storage import reading
+
+    _across_disks(monkeypatch)
+    src = _drop(tmp_path)
+    real_write = reading.write_atomic
+
+    def then_written(root, dest, if_exists, write):
+        action = real_write(root, dest, if_exists, write)
+        _write_to(src, b"3,4\n")
+        return action
+
+    monkeypatch.setattr(reading, "write_atomic", then_written)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), mode="move")
+    assert res.status is Status.PARTIAL and res.errors[0].code == "ORIGINAL_KEPT"
+    assert "changed after it was copied" in res.errors[0].message
+    assert src.read_bytes() == b"a,b\n1,2\n3,4\n"  # its new bytes stay
+    assert (files() / "proj/a.csv").read_bytes() == b"a,b\n1,2\n"
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir()
+    (folder / "x").write_bytes(b"1")
+    (folder / "y").write_bytes(b"2")
+    real_folder = reading._copy_folder
+
+    def then_y_written(*args):
+        real_folder(*args)
+        _write_to(folder / "y", b"more")
+
+    monkeypatch.setattr(reading, "_copy_folder", then_y_written)
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move")
+    assert res.status is Status.PARTIAL and res.errors[0].code == "ORIGINAL_KEPT"
+    assert "y changed after it was copied" in res.errors[0].message
+    assert _tree(folder) == {"y": b"2more"}  # x went, y stays with its change
+    assert _tree(files() / "proj/f") == {"x": b"1", "y": b"2"}
+
+
 def test_original_kept_without_a_home_folder(d, tmp_path, monkeypatch):
     from debox.contracts import Status
     from debox.storage import reading

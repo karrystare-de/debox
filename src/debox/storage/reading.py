@@ -745,34 +745,55 @@ def _shown(path: Path) -> str:
 
 
 def _delete_moved(
-    src: Path, pairs: list[tuple[Path, Path]], source: str, where: str
+    src: Path,
+    pairs: list[tuple[Path, Path]],
+    stamps: dict[Path, tuple[int, int] | None],
+    source: str,
+    where: str,
 ) -> Issue | None:
-    """Delete a moved original once its checked copy is in place: every file, then the
-    emptied folders. What can't go stays as it is (never chmod-ed): ORIGINAL_KEPT."""
-    left = 0
-    for s, _ in pairs:
+    """Delete a moved original once its checked copy is in place: every file still as it
+    was when the copy began (looked at again just before it goes), then the emptied folders.
+    What changed, or can't go, stays as it is (never chmod-ed): ORIGINAL_KEPT."""
+    is_dir = src.is_dir()
+    left, changed = 0, []
+    for s, r in pairs:
+        if _stamp(s) != stamps[s]:  # written to after its copy was checked: its change stays
+            changed.append(r.as_posix())
+            continue
         try:
             _delete_original(s)
         except OSError:
             left += 1
-    if src.is_dir():
+    if is_dir:
         for d, _, _ in os.walk(src, topdown=False):
             with contextlib.suppress(OSError):
                 os.rmdir(d)
     if not (src.exists() or src.is_symlink()):
         return None
-    what = (
-        (f"{left} of its {len(pairs)} files" if left else "its emptied folders")
-        if src.is_dir()
-        else "the original"
-    )
-    return Issue(
-        "ORIGINAL_KEPT",
-        f"{source} is copied in, but {what} could not be deleted (in use, or read-only)",
-        f"The original is still at {_shown(src)}. The copy in {where} is complete and "
-        "verified; delete the original yourself once it is free.",
-        ErrorCategory.CONFLICT,
-    )
+    if changed:
+        named = ", ".join(changed[:3]) + (f" and {len(changed) - 3} more" if changed[3:] else "")
+        message = f"{source} is copied in, but {named if is_dir else 'it'} changed after " + (
+            "it was copied, so it stays" if len(changed) == 1 else "they were copied, so they stay"
+        )
+        if left:
+            message += f"; {left} other file(s) could not be deleted (in use, or read-only)"
+        hint = (
+            f"The original is still at {_shown(src)}, with the change; the copy in {where} is "
+            "as it was before. Copy the original in again with --if-exists overwrite to bring "
+            "the change in, then delete it."
+        )
+    else:
+        what = (
+            (f"{left} of its {len(pairs)} files" if left else "its emptied folders")
+            if is_dir
+            else "the original"
+        )
+        message = f"{source} is copied in, but {what} could not be deleted (in use, or read-only)"
+        hint = (
+            f"The original is still at {_shown(src)}. The copy in {where} is complete and "
+            "verified; delete the original yourself once it is free."
+        )
+    return Issue("ORIGINAL_KEPT", message, hint, ErrorCategory.CONFLICT)
 
 
 def _asks(count: int, warn_bytes: int, confirm: bool) -> bool:
@@ -931,7 +952,7 @@ def copy_in(
         return Copied(report)
     if not src.is_dir():
         report["sha256"] = copier.digests[src]
-    kept_issue = _delete_moved(src, pairs, source, f"{scope}:{report['path']}")
+    kept_issue = _delete_moved(src, pairs, stamps, source, f"{scope}:{report['path']}")
     if kept_issue is not None:
         report["original_kept"] = _shown(src)
     return Copied(report, kept_issue)
