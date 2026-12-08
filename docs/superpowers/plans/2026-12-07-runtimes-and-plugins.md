@@ -1510,15 +1510,18 @@ Test: `tests/unit/storage/test_copy_in.py`, `tests/unit/core/test_sizes.py`,
 ### Task 23: The files plugin: reading files into Arrow
 
 **Files:** Create `plugins/files/`:
-- `pyproject.toml`: `run` = pyarrow; `excel` = openpyxl; `xml` = defusedxml;
-- `src/debox_files/...`, with readers ported from main's old `file.ingest`.
+- `pyproject.toml`: `run` = nothing (pyarrow is debox's own); `excel` = openpyxl and
+  defusedxml; `xml` = defusedxml;
+- `src/debox_files/...`, with readers ported from main's old `file.ingest` (CSV rewritten on
+  pyarrow: the old one was DuckDB).
 
 Test: `plugins/files/tests/test_fetch.py`.
 
 **Interfaces:**
 - **Consumes:** `FetchHandler`, `FileSource`, `planner.stage`, `planner.fetch_targets`.
 - **Produces:**
-  - **`FilesConfig(FetchConfig)`:** `max_unpack_bytes = 10 * 2**30`.
+  - **`FilesConfig(FetchConfig)`:** no field of its own; unpacking (Task 24) adds
+    `max_unpack_bytes = 10 * 2**30`.
   - **`files.fetch_*(+FileSource)`,** run in a runtime. The plan:
     - `ask storage.path(scope, dir/name)`, or the folder for a pattern;
     - for `outside`, `stage(outside)`;
@@ -1543,6 +1546,17 @@ Test: `plugins/files/tests/test_fetch.py`.
   - `test_other_tenant_path_refused`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files -q`, then commit
   `Add the files plugin: reading files into Arrow`.
+- [x] Task 23a (the pre-flight's split; scope in `task-23a-scope.md`): the plugin and its
+  wiring (`modules.FIRST_PARTY`, the light-main test blocking each plugin's feature extras),
+  `storage.path`'s `scope`, `kind` and `level`, the option classes' `types`, `flatten`,
+  `sample_rows` and `skip_rows`, the CSV, JSON, JSON Lines and Parquet readers, patterns,
+  outside reads (with `planner.stage`'s location checks) and `to=`. Every Step 1 test but
+  `test_xlsx_plans_excel_feature`, plus the pre-flight's. Commits: `Say a path's scope, kind
+  and level in storage.path`, `Give the file options what the readers need`, `Add the files
+  plugin and wire it into main`, `Read CSV, JSON and JSON Lines files into Arrow`, `Read
+  outside files and patterns, and write them to the lake`, `Document the files plugin's
+  readers`.
+- [ ] Task 23b: the Excel and XML readers, and `test_xlsx_plans_excel_feature`.
 
 ### Task 24: files `show`, `write`, `pack`, `unpack`; retire `storage.write_parquet`
 

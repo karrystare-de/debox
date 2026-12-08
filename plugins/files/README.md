@@ -33,5 +33,115 @@ Plugin `debox-files` (import `debox_files`), module `files`.
 ## Notes
 
 <!-- notes: begin (hand-written; kept when the README is regenerated) -->
-- (none yet)
+### Reading a file
+
+Name the scope, then the file as `DIR/NAME`; the extension gives the format (`--format`
+when it does not):
+
+```sh
+debox files fetch-all raw 2026/orders.csv
+debox files fetch-many raw 2026/orders.parquet --size 1000
+debox files fetch-all raw 2026/orders.csv --columns id --columns amount --add-file-column _file
+debox files fetch-all raw 2026/orders.csv --to sales.orders     # every row into a lake table
+```
+
+In Python: `s.files.fetch_all(scope="raw", dir="2026", name="orders.csv")`.
+
+- The rows take the level of the scope that holds the file. Reading a folder through its
+  parent scope counts every child scope under it: `raw` holding a restricted `raw/hr` reads
+  `hr/pay.csv` as restricted.
+- A lake's files are refused (`LAKE_FILES_REFUSED`): they are its tables' versions, deleted
+  rows included. Read a table with `debox dataset fetch-all sales.orders`.
+- `--columns` picks and orders the columns; a wrong name is `COLUMN_NOT_FOUND` with the close
+  one. `--add-file-column NAME` adds a text column with each row's file (`dir/name`).
+
+### Patterns
+
+A `NAME` with `*`, `?` or `[` reads every regular file it matches in one folder (never its
+subfolders), sorted by name, as one table:
+
+```sh
+debox files fetch-all raw 'in/orders_*.csv' --add-file-column _file
+```
+
+- Dotfiles, `*.part` files, folders and links are left out; a `LINKS_SKIPPED` warning counts
+  the links. Matching ignores case on Windows, as its file system does.
+- The files need the same columns, in any order (each is put in the first file's order);
+  otherwise `SCHEMA_MISMATCH` names the first file that differs and the columns.
+- No match is `FILE_NOT_FOUND`, with close names from the folder. The plan lists the files,
+  so `debox runtimes explain` fails the same way.
+- Without an extension in the pattern, the files' own extensions give the format
+  (`FORMAT_MIXED` when they differ); with none, pass `--format`. A terminal asks for it.
+
+### Files outside debox
+
+```sh
+debox files fetch-all --outside D:/drop/orders.csv
+```
+
+Main copies the file into the call's temp scope (`storage.copy_in`), and the runtime reads the
+copy; the original is untouched. The rows are internal. A `READ_FROM_OUTSIDE` warning says how
+to read the file more than once: copy it in once with `debox storage copy-in SCOPE PATH`.
+`--outside` must name a file outside `DEBOX_HOME`: a folder (`OUTSIDE_NOT_A_FILE`), another
+tenant's folder (`OTHER_TENANT_PATH`), this tenant's scopes or debox's own state are refused
+while planning, explain included.
+
+### CSV (`--csv '{...}'`)
+
+Every column is read as text, then typed from all of its values (in every file a pattern
+reads), so nothing is lost on the way:
+
+| Values | Type |
+|---|---|
+| numbers with a leading zero (`007`) | text, as written |
+| whole numbers | `int64` (`decimal128(38, 0)` past it) |
+| numbers with a decimal point | `decimal128(38, widest scale)`: exact, never a double |
+| more than 38 digits, an exponent, `NaN`, `inf` | text, with a `CSV_KEPT_AS_TEXT` warning |
+| `true`/`false`, `t`/`f`, `yes`/`no` (any case) | `bool` |
+| `2026-01-02` | `date32` (`2026-02-30` keeps the column text) |
+| `2026-01-02 03:04:05`, with or without `T` and fractions | `timestamp[us]` |
+| the same with `Z` or an offset on every value | `timestamp[us, tz=UTC]` |
+| `03:04:05` | `time64[us]` |
+
+Values are trimmed before they are typed. Options: `delimiter` (`,`), `quote` (`"`),
+`header` (true; false names the columns `column_1`, ...), `encoding` (`utf-8`), `skip_rows`
+(lines before the header), `null_values` (`[""]`) and `types`, which sets a column's type:
+
+```sh
+debox files fetch-all raw in/codes.csv --csv '{"delimiter": ";", "types": {"amount": "decimal128(10, 2)", "zip": "string"}}'
+```
+
+- The bytes are decoded strictly: a file that is not in `encoding` fails with
+  `ENCODING_MISMATCH`, the offset of the first bad byte and an encoding that works
+  (`{"encoding": "cp1252"}`). A UTF-8 byte order mark is fine.
+- A row with too many or too few fields is `CSV_BAD_ROW`; a value that does not fit a type
+  from `types` is `CSV_CAST_FAILED`. Both name the file, the column and the row (rows count
+  from 1 with the header and skipped lines; blank lines are not rows), never the value.
+- An empty file is `CSV_EMPTY`; a header alone gives no rows, every column text. Repeated or
+  empty header names become `a_2`, `column_3` (`COLUMNS_RENAMED`), and a file with one column
+  whose header holds `;`, a tab or `|` warns `CSV_ONE_COLUMN` with the delimiter to pass.
+
+### JSON and JSON Lines (`--json-opts '{...}'`)
+
+A `.json` file holds a list of objects, or an object with one inside (`records`, a dotted
+path: `{"records": "data.items"}`); a `.jsonl` or `.ndjson` file holds one object per line.
+Numbers never pass through a float: whole numbers are `int64` or exact decimals, decimals
+`decimal128`.
+
+- `flatten`: `dotted` (default: nested objects become `who.name` columns, lists JSON text),
+  `struct` (Arrow structs) or `none` (one `json` text column).
+- The types come from the first `sample_rows` records (10,000); `types` sets a column's
+  type, as for CSV. Mixed values widen, with `JSON_TYPE_WIDENED` naming the column; a key
+  first seen after the sample fails with `SCHEMA_DRIFT` rather than being dropped.
+- A bad line is `JSON_BAD_LINE` with its number; a key twice in one object warns
+  `JSON_DUPLICATE_KEY` (the last value is kept).
+
+### Parquet
+
+Read as written, a batch at a time. A pattern's files need the same columns and types.
+
+### Excel and XML
+
+`.xlsx` and `.xml` need the `files[excel]` and `files[xml]` features; their readers come with
+the next task. Until then, reading one is `FORMAT_NOT_SUPPORTED`.
 <!-- notes: end -->

@@ -385,7 +385,7 @@ toolkit/                the instant toolkit, a separate project (`debox-kit`)
   and a runtime gets a plugin only through a call's features. `debox/modules.py` keeps the
   managing modules in `MANAGING`, which the worker reads, and `MODULES` adds the first-party
   plugins' `MODULE`s, imported when main first reads it (see "Settled when it was built (Task
-  18a)").
+  18a)"); `FIRST_PARTY` names those plugins (`dataset`, `files`).
 - **Main's dependencies.** The base dependencies are `pyarrow` and `tzdata` (Windows only).
   The `main` extra adds what main itself uses (duckdb, keyring, requests, cryptography,
   defusedxml, the first-party plugins), and `notebook` adds JupyterLab. Runtimes install
@@ -3258,12 +3258,16 @@ The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap 
 ### files (`debox-files`)
 
 Ported from `git show dc3289409f21:src/debox/modules/files/`.
-- **Config.** `FilesConfig(FetchConfig)`: `max_unpack_bytes=10 * 2**30`, the files module's
-  own guard for unpacking *(call)*. `storage.copy_in`'s cap is `StorageConfig.max_copy_bytes`
-  (renamed from `max_unpack_bytes` in Task 22), so the two never share a name.
+- **Config.** `FilesConfig(FetchConfig)`. Unpacking adds `max_unpack_bytes=10 * 2**30`, the
+  files module's own guard, where it is built *(call)*. `storage.copy_in`'s cap is
+  `StorageConfig.max_copy_bytes` (renamed from `max_unpack_bytes` in Task 22), so the two never
+  share a name.
 - **In a runtime:** `fetch_*(+FileSource)`. Internal or outside file → Arrow.
   - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` with `files[excel]`; XML
-    with `files[xml]`. The readers are main's old `file.ingest` readers.
+    with `files[xml]`. JSON, JSON Lines and Parquet are main's old `file.ingest` readers; the
+    old CSV reader was DuckDB, which files may not import, so CSV is rewritten on
+    `pyarrow.csv` with the old reader's guarantees (see "Settled when it was built (Task
+    23a)").
   - It plans the read path as `FileSource` says. Inside a shortcut, the file is in the call's
     own temp scope, which the ticket already holds.
   - Why a runtime, even for CSV *(call)*: one route for every format (Excel and XML need
@@ -3283,6 +3287,55 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
     refuses lakes.
 - **Large files.** `storage.write_file` accepts a staged file as well as bytes, so large files
   are never held in memory.
+
+#### Settled when it was built (Task 23a)
+
+`files.fetch_one`, `fetch_many` and `fetch_all` over `SourceParams(FileSource)`, which adds
+`classification`, a level only a calling operation sets. CSV, JSON, JSON Lines and Parquet;
+`.xlsx` and `.xml` are `FORMAT_NOT_SUPPORTED` until their readers land (Task 23b).
+
+- **Where.** `storage.path`'s read answer says `scope` (the deepest scope holding the path),
+  its `kind` and `level`: the strictest of that scope and every child scope under the path
+  (`scopes.level_under`, which `copy_in` uses too). A file's rows take that level; an outside
+  file's are `internal`; a level the caller passes (`classification`) is kept when stricter, so
+  a shortcut reading its own download in its temp scope keeps its source's level. The origin
+  passed to a `to=` write is `scope:<deepest scope>` or `outside`. A lake's files are refused
+  in the plan (`LAKE_FILES_REFUSED`), and a missing file is `FILE_NOT_FOUND` with up to three
+  close names and the `debox storage search` that lists the folder.
+- **Patterns.** `name` with `*`, `?` or `[` is one folder's regular files, matched with
+  `fnmatch` (case follows the platform), sorted by code point; dotfiles, `*.part`, folders and
+  links are left out (`LINKS_SKIPPED` counts links). The plan lists them, so explain fails as
+  the run would. The format is `format`, the pattern's extension or the files' own
+  (`FORMAT_MIXED`, `FORMAT_REQUIRED`; the CLI asks for the format in a terminal and runs the
+  call again). The files must share their column names (order may differ: each is put in the
+  first file's order), else `SCHEMA_MISMATCH` names the file and the columns. A pattern's
+  level is its folder's, child scopes under it included: over-classified, never under.
+- **Outside.** `planner.stage` refuses, even on explain, another tenant's folder
+  (`OTHER_TENANT_PATH`), this tenant's scopes (`INVALID_PARAMS`: read them by scope and name),
+  debox's own state (`DEBOX_STATE_PATH`) and a folder (`OUTSIDE_NOT_A_FILE`); it never checks
+  existence. The runtime reads `context.tenant.temp / staged_name(outside)` (the name
+  `copy_in` gives); a missing copy is `STAGED_FILE_MISSING`. Every outside read warns
+  `READ_FROM_OUTSIDE` with the hint to copy the file in once.
+- **CSV.** Every column is read as text (`pyarrow.csv`, rows numbered in order), then cast by
+  a plan made from every value of every file read: a leading zero keeps numbers text; whole
+  numbers are `int64` (`decimal128(38, 0)` past it); numbers with a point
+  `decimal128(38, widest scale)`; what no exact type holds (39 digits or more, an exponent,
+  NaN, infinity) stays text with `CSV_KEPT_AS_TEXT`, never a double; `true/false`, `t/f`,
+  `yes/no` are bool; ISO dates, timestamps (UTC when every value has an offset; mixed stays
+  text) and times are typed only when every value is a real one. `types` sets a column's type
+  instead. The bytes are decoded strictly first (`ENCODING_MISMATCH` with the byte's offset
+  and `cp1252` or `latin-1` when the whole file decodes as it); `CSV_EMPTY`, `CSV_BAD_ROW`,
+  `CSV_CAST_FAILED` name the file, the column and the row, never a value. Duplicate or empty
+  header names become `a_2`, `column_3` (`COLUMNS_RENAMED`). Day-first dates (`02/01/2026`),
+  which DuckDB guessed, stay text: the order cannot be told from the values.
+- **JSON.** The old reader, with `types` setting single columns (an unknown one is
+  `COLUMN_NOT_FOUND`) rather than the whole schema, `JSON_TYPE_WIDENED` naming the column in
+  its message (one code), `NaN` and `Infinity` kept as text, and no message quoting a value.
+- **Report and history.** The report has `inputs` (`{path, bytes}` in the scope, or
+  `{outside, bytes}`), `format` and the non-default `options`; `history_keys` are `format`,
+  `inputs` and `rows` (run history keeps short scalars only, so `inputs` stays in the report).
+- **Wiring.** `modules.FIRST_PARTY = ("dataset", "files")`; the light-main test blocks each
+  plugin's non-`run` extras (openpyxl, defusedxml) while importing its light part.
 
 ### db (`debox-db`)
 

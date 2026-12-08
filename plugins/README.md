@@ -45,8 +45,15 @@ help. Never import a driver there.
 - The README is generated above its notes markers. After you change `pyproject.toml` or an
   operation, run `uv run python scripts/gen_plugin_readmes.py`. CI runs it with `--check` and
   fails when a README differs.
+- The packages of a plugin's extras other than `run` (its features: `files[excel]` installs
+  openpyxl) are imported only in `types/`, lazily, like drivers: main may not have them.
+  `tests/unit/core/test_light_main.py` imports every plugin's light part with them blocked,
+  reading them from the plugin's `pyproject.toml`.
 - A plugin that exists only for tests sets `[tool.debox] internal = true`. Main does not
   depend on it and `debox.modules` does not list it; tests register it.
+- A first-party plugin (main installs it) is named in three places: the root
+  `pyproject.toml`'s `main` extra, its `[tool.uv.sources]` (`{ workspace = true }`), and
+  `debox.modules.FIRST_PARTY`, which imports `debox_<name>` when `MODULES` is first read.
 
 ## Features
 
