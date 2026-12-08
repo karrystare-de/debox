@@ -39,7 +39,8 @@ class Tables(_Main):
     name = "dataset.tables"
     params_cls = TablesParams
     safety_tier = "S0"
-    history_keys = ("lake",)
+    # no history_keys: the report is the list, never stored; history keeps the params (the
+    # lake) and the count (the `tables` metric)
 
     def on_handle(self, request: Request) -> Outcome:
         p: TablesParams = request.params

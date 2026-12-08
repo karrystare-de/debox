@@ -329,3 +329,21 @@ def test_restore_takes_a_stranded_table_from_a_lake_and_refuses_one_from_elsewhe
     assert (e.code, e.category) == ("NOT_A_LAKE_TABLE", ErrorCategory.INVALID_INPUT)
     assert "a stranded item from work/docs" in e.message
     assert f"debox storage restore {plain}" in e.hint
+
+
+def test_run_history_keeps_every_key_each_main_operation_names(s):
+    """history_keys pick report keys for run history: each one a main-side operation names is
+    in its report, so history keeps it. `tables` names none (its report is the list); its
+    params (the lake) and its count (a metric) are kept anyway."""
+    from debox_dataset import manage
+
+    ok(write(s, "sales.orders", orders()))
+    listed = ok(s.dispatch("dataset.tables", lake="sales"))
+    dropped = ok(s.dispatch("dataset.drop", table="sales.orders"))
+    back = ok(s.dispatch("dataset.restore", trash_id=dropped.report["trash_id"]))
+    for handler, res in ((manage.Tables, listed), (manage.Drop, dropped), (manage.Restore, back)):
+        kept = ok(s.dispatch("runs.show", run_id=res.run_id)).report
+        assert set(kept["result"]["summary"]) == set(handler.history_keys), handler.name
+    kept = ok(s.dispatch("runs.show", run_id=listed.run_id)).report
+    assert kept["params"] == {"lake": "sales"} and kept["result"]["metrics"] == {"tables": 1}
+    assert "orders" not in str(kept["result"])  # the list itself is never stored
