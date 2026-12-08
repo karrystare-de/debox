@@ -689,6 +689,29 @@ with debox.session() as s:
     # a failed rule raises OperationError; its .result.report["verdicts"] has them all
 ```
 
+**Reconcile.** `reconcile` compares two lake tables, or two versions of one
+(`sales.orders@3` against `sales.orders`), and reports what differs. Rows match by `keys`
+(column names compare without regard to case). Values compare in a canonical form: NULL is not
+`''`, decimals compare at the wider scale, timestamps as UTC (so `+01:00` equals the same
+instant in UTC), text in NFC, and floats within `float_tolerance` (a finite number, 0 or more;
+default 1e-9). `group_by` with `measures` also compares each measure's exact sum per group;
+`exclude` skips columns that differ by design. The report holds `summary` (exact counts),
+`duplicate_keys`, `mismatches` and `groups`, each list capped at `sample_rows`. Any
+difference, duplicate keys included, fails the call with `TABLES_DIFFER` (exit 1; the message
+holds counts only) and the report stays; a key, group or measure column that is not in both
+tables is `UNKNOWN_COLUMNS`. The result is as strict as the stricter of the two lakes.
+
+```sh
+uv run debox dataset reconcile sales.orders@0 sales.orders --keys id        # exit 1 if they differ
+uv run debox dataset reconcile sales.a sales.b --keys account_id --group-by branch --measures balance --json
+```
+
+```python
+with debox.session() as s:
+    s.dataset.reconcile(left="sales.orders@0", right="sales.orders", keys=["id"])
+    # a difference raises OperationError; its .result.report has the details
+```
+
 A write appends (or `mode="overwrite"` replaces the table, columns too; older versions stay
 readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
 the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
@@ -722,7 +745,7 @@ DuckDB scratch file: an SQL fetch's DuckDB lives in memory for one call.
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
 as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
 SQL over every lake table at once among them. Planned in the plan's Phase 6, and not built
-yet: `dataset.reconcile` (Task 20c), and notes, contracts and `dataset.doctor` (Task 21). The design,
+yet: notes, contracts and `dataset.doctor` (Task 21). The design,
 `docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a
@@ -821,9 +844,9 @@ quality rules (`not_null`, `unique`, `accepted_values`, `range`, `relationship`,
 `sql`, `row_count`, `columns`, `expect`) and exits 1 when an error-level rule fails; a `sql`
 rule sees the checked table as `data` and the relationship targets the same check reads
 (`__to_N`), never other lake tables.
-`debox dataset reconcile A B --key id [--group-by branch,currency --measure balance]`
-compares two versions (for example the same table from two engines) after normalizing
-types, and reports each differing key, column and group.
+`debox dataset reconcile A B --keys id [--group-by branch --group-by currency --measures balance]`
+compares two lake tables, or two versions of one, after normalizing types, and reports each
+differing key, column and group (see "Reconcile" in the dataset section above).
 
 `debox query save NAME query.sql --engine postgres` keeps revisioned SQL in
 `$DEBOX_HOME/queries/`; `debox query run NAME --profile P --bind k=v` extracts it, refusing

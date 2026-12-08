@@ -1296,9 +1296,10 @@ Each new plugin from here on is:
 ### Task 20: Rules, profile, check, reconcile, and the core DSL and rule engine
 
 **Files:**
-- `plugins/dataset/src/debox_dataset/reconcile.py`, ported from
-  `main:src/debox/lake/reconcile.py` as merged in #104, with the fixes from the stashed
-  `lake.reconcile` branch (view names, temp names, finite tolerance, `TABLES_DIFFER`).
+- `plugins/dataset/src/debox_dataset/types/duckdb/reconcile.py`, ported from
+  `git show dc3289409f21:src/debox/datasets/reconcile.py` (the old code; no stash exists),
+  with the fixes (view names, temp names, finite tolerance, `TABLES_DIFFER`). The handler is
+  in `quality.py`.
 - Create `src/debox/core/dsl.py`, ported from `main:src/debox/mapping/dsl.py`, and
   `src/debox/core/rules.py`, the rule engine, ported from `main:src/debox/lake/rules.py` as
   merged in #104, with `evaluate` over a connection `Protocol` (Task 20a).
@@ -1318,7 +1319,7 @@ Each new plugin from here on is:
   They return reports, not data.
 - **Rules from a file:** `dataset.read_rules(scope, path)` is hidden, child-only and runs in
   main. `check`'s plan asks it for the rules file's parsed rules. *Built in Task 20b, with
-  `profile` and `check`; `reconcile` is Task 20c.*
+  `profile` and `check`; `reconcile` was built in Task 20c.*
 - **The rule types:** the ten (`not_null unique accepted_values range relationship freshness
   sql row_count columns expect`), each with a `level`. Duplicate keys count as a difference
   for `TABLES_DIFFER`.
@@ -1343,7 +1344,7 @@ Each new plugin from here on is:
   pipeline's `check` step in Task 42, each open their own DuckDB under `types/duckdb/` and
   call `core.rules.evaluate` (Task 20a).
 
-- [ ] Step 1: Write the tests. Port them from `main` and the stash, then add:
+- [x] Step 1: Write the tests. Port them from the old code, then add:
   - `test_duplicate_keys_differ`;
   - `test_rules_file_read_in_main_and_answered`;
   - in `tests/unit/core/test_dsl.py`, the SQL cases of `main:tests/unit/test_mapping_dsl.py`;
@@ -1351,10 +1352,10 @@ Each new plugin from here on is:
     `test_same_rules_compile_to_same_sql_for_both_users`: the same rules compiled for a
     dataset table's view and for a pipeline step's view give the same SQL, apart from the
     view name.
-- [ ] Steps 2–5: Fail, implement, pass (a core change: run what
+- [x] Steps 2–5: Fail, implement, pass (a core change: run what
   `uv run python scripts/affected_tests.py` selects), and commit
   `Add profile, check and reconcile, with the DSL and rule engine in core`.
-- [ ] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `dsl` and
+- [x] Step 6: Update `AGENTS.md`'s list of core packages (`debox.core` gains `dsl` and
   `rules`), and commit `List the DSL and the rule engine among the core packages`.
 
 ### Task 21: Notes, contracts, doctor

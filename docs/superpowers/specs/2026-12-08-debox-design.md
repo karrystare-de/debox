@@ -2581,7 +2581,9 @@ They return reports, not data.
   violating sample rows.
 - **`reconcile(left, right, keys)`:** compares two tables, or two versions of one
   (`"sales.orders@3"`). It reports rows only in left, rows only in right, and rows whose
-  non-key columns changed, with counts and samples.
+  non-key columns changed, with counts and samples; `group_by` and `measures` add exact
+  group sums. A difference, duplicate keys included, is `TABLES_DIFFER` (see "Settled when it
+  was built (Task 20c)").
 
 ### Quality rules
 
@@ -2935,6 +2937,37 @@ The expression language and the rule engine in `debox.core`.
 - **Facade.** `Facade.as_rows(records, result)` (in `debox.api`) lets the dataset facade return
   `Rows` over `columns` and `verdicts` without importing `debox.api`, which a plugin may not;
   `table` and `version` stay on `rows.result.report`.
+### Settled when it was built (Task 20c)
+
+`dataset.reconcile`, ported from the old `datasets/reconcile.py` (#34) without its publishing.
+
+- **Where it lives.** The handler is in `quality.py` beside `Profile` and `Check`; the SQL is
+  `types/duckdb/reconcile.py` (the light part never imports duckdb) and `engine.reconcile`
+  registers the two sides and calls it. The result is a report, not a published dataset.
+- **The four fixes.** The sides are views `__left` and `__right`, so one table at two versions
+  works; the temp tables are `__debox_cl`, `__debox_cr` (and `__debox_cm`, `__debox_cg` for
+  the mismatches and groups), so no table or column of a user's clashes; a `float_tolerance`
+  that is not finite or is negative is `INVALID_PARAMS` while planning, so the SQL never sees
+  `inf` or `nan`; and `TABLES_DIFFER` replaces `RECONCILE_DIFFERENCES`.
+- **A difference is returned, not raised.** `Outcome(status=FAILED, report,
+  errors=(TABLES_DIFFER,))` (category `CONFLICT`), like a failed check, so the report
+  survives; from Python it is an `OperationError` whose `.result.report` holds it. The message
+  counts value, key-only and group differences and the duplicate keys of each side, numbers
+  only. Duplicate keys count as a difference; they are reported, then left out of the rest of
+  the comparison.
+- **The report.** `left`, `left_version`, `right`, `right_version`, `matched`, `summary`
+  (exact counts), `duplicate_keys` (`left`, `right`), `mismatches` (`key` as column to value,
+  `column`, `left_value`, `right_value`; a key one side lacks has column `<row>`) and `groups`
+  (`measure`, `group`, `left_value`, `right_value`, `difference`). Each list is capped at
+  `sample_rows` (the counts are not) and passes through `core.rules.json_safe`. The metrics are
+  the summary's integers.
+- **Errors.** `keys` must not be empty, and `group_by` and `measures` go together
+  (`INVALID_PARAMS`); a key, group or measure column missing from either table is
+  `UNKNOWN_COLUMNS` with did-you-mean over the columns both have; a measure must be an integer
+  or decimal column. A DuckDB failure while comparing (a decimal too wide for the common scale)
+  keeps only its type (`sql_error`), as it can hold values.
+- **Classification** is the strictest of the two tables' lakes.
+- **Params** take lists from Python (`keys=["id"]`); the CLI repeats the flag.
 
 ## Files and fetchers
 

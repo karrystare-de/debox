@@ -373,5 +373,7 @@ def test_cli_reconcile_exits_1_on_a_difference_and_prints_the_report(s, cli):
     data = json.loads(out)
     assert code == 1 and data["errors"][0]["code"] == "TABLES_DIFFER"
     assert data["report"]["summary"]["mismatched_values"] == 1
+    code, out, err = cli(*args, "--group-by", "branch", "--measures", "balance", "--json")
+    assert code == 1 and json.loads(out)["report"]["summary"]["group_differences"] == 1
     code, out, err = cli("dataset", "reconcile", "sales.a", "sales.a", "--keys", "account_id")
     assert code == 0, err
