@@ -376,15 +376,28 @@ def _staging_lost(staged: Path) -> DeboxError:
     )
 
 
-def _stage(pairs: list[tuple[Path, Path]], staged: Path, copy: Any, copied: Any) -> None:
-    """Copy every file under `staged`, which must exist throughout (it is never created
-    again here), then check that it holds exactly what was copied."""
+def _stage(
+    pairs: list[tuple[Path, Path]],
+    staged: Path,
+    copy: Any,
+    copied: Any,
+    dirs: list[Path] | None = None,
+) -> None:
+    """Make every folder in `dirs` (a move keeps empty ones) and copy every file under
+    `staged`, which must exist throughout (it is never created again here), then check that
+    it holds exactly what was copied."""
+
+    def make(rel: Path) -> None:
+        folder_ = staged
+        for part in rel.parts:  # not parents=True: that would recreate staged
+            folder_ = folder_ / part
+            folder_.mkdir(mode=0o700, exist_ok=True)
+
     try:
+        for d in dirs or ():
+            make(d)
         for s, r in pairs:
-            folder_ = staged
-            for part in r.parent.parts:  # not parents=True: that would recreate staged
-                folder_ = folder_ / part
-                folder_.mkdir(mode=0o700, exist_ok=True)
+            make(r.parent)
             copy(s, staged / r)
     except OSError:
         if staged.is_dir():
@@ -471,9 +484,11 @@ def _copy_folder(
     exists: bool,
     copier: _Copier,
     check: Callable[[Path], None],
+    dirs: list[Path] | None = None,
 ) -> None:
-    """Stage every file in a private folder, `check` the staged copy, then put it in place
-    (one rename for a new folder, a merge with rollback into an existing one)."""
+    """Stage every file (and every folder in `dirs`) in a private folder, `check` the staged
+    copy, then put it in place (one rename for a new folder, a merge with rollback into an
+    existing one)."""
     made = _mkdirs(root, dest.parent)
     work = _work_dir(tenant, dest.parent)
     staged, backup = work / "s", work / "b"
@@ -481,7 +496,7 @@ def _copy_folder(
     keep = False
     try:
         staged.mkdir(mode=0o700)
-        _stage(pairs, staged, copier, lambda: copier.copied)
+        _stage(pairs, staged, copier, lambda: copier.copied, dirs)
         check(staged)
         _merge_or_rename(root, staged, dest, [r for _, r in pairs], backup, exists)
     except DeboxError as exc:
@@ -561,15 +576,17 @@ def _alone(path: Path) -> bool:
     return not shared and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
 
 
-def _move_listing(src: Path, source: str) -> tuple[list[tuple[Path, Path]], bool]:
-    """Every file a move takes (the file, its path relative to `src`), nothing skipped, and
-    whether a rename may take them all. A link or junction anywhere, and a pipe or device,
-    is refused before anything is moved."""
+def _move_listing(src: Path, source: str) -> tuple[list[tuple[Path, Path]], list[Path], bool]:
+    """Every file a move takes (the file, its path relative to `src`), nothing skipped,
+    every folder under `src` (relative to it: empty ones move too), and whether a rename may
+    take them all. A link or junction anywhere, and a pipe or device, is refused before
+    anything is moved."""
     if src.is_symlink() or src.is_junction():
         raise _links_in(source)
     if not src.is_dir():
-        return [(src, Path(src.name))], _alone(src)
+        return [(src, Path(src.name))], [], _alone(src)
     pairs: list[tuple[Path, Path]] = []
+    dirs: list[Path] = []
     alone, todo = _alone(src), [src]
     while todo:
         with os.scandir(todo.pop()) as entries:
@@ -579,12 +596,13 @@ def _move_listing(src: Path, source: str) -> tuple[list[tuple[Path, Path]], bool
                     raise _links_in(source)
                 if entry.is_dir(follow_symlinks=False):
                     todo.append(p)
+                    dirs.append(p.relative_to(src))
                 elif entry.is_file(follow_symlinks=False):
                     pairs.append((p, p.relative_to(src)))
                 else:
                     raise _not_a_file(str(p))
                 alone = alone and _alone(p)
-    return sorted(pairs), alone
+    return sorted(pairs), sorted(dirs), alone
 
 
 def _no_group_write(path: Path) -> None:
@@ -750,9 +768,10 @@ def copy_in(
     src, level, area = _source(cat, tenant, files, source)
     move = mode == "move"
     renamable = False
+    dirs: list[Path] = []  # a move's folders: empty ones are kept
     if move:
         _check_move(get(cat, scope), src, source, area, if_exists)
-        pairs, renamable = _move_listing(src, source)
+        pairs, dirs, renamable = _move_listing(src, source)
     rel = path or src.name
     dest, name = gate(cat, tenant, files, scope, rel, caller, temp_ok=True)
     root = root_of(tenant, files, get(cat, scope))  # a temp scope's folder is under temp/
@@ -828,10 +847,11 @@ def copy_in(
                 return
             for s, r in pairs:
                 _check_copy(staged / r, copier.digests[s], s, stamps[s], str(s))
-            if [r for _, r in _move_listing(src, source)[0]] != [r for _, r in pairs]:
-                raise _changed(source)  # a file came or went meanwhile
+            now, now_dirs, _ = _move_listing(src, source)
+            if [r for _, r in now] != [r for _, r in pairs] or now_dirs != dirs:
+                raise _changed(source)  # a file or folder came or went meanwhile
 
-        _copy_folder(tenant, root, pairs, dest, exists, copier, check)
+        _copy_folder(tenant, root, pairs, dest, exists, copier, check, dirs)
     if progress is not None:
         progress.finish()
     report["bytes"] = copier.copied

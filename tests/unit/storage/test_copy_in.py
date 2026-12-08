@@ -564,6 +564,35 @@ def test_move_across_disks_verifies_then_deletes(d, tmp_path, monkeypatch):
     assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
 
 
+def _with_empty_folders(folder: Path) -> Path:
+    """A folder holding a file, an empty folder and an empty folder inside a folder."""
+    (folder / "empty").mkdir(parents=True)
+    (folder / "deep/er").mkdir(parents=True)
+    (folder / "x").write_bytes(b"1")
+    return folder
+
+
+def _layout(root: Path) -> list[str]:
+    return sorted(
+        p.relative_to(root).as_posix() + ("/" if p.is_dir() else "") for p in root.rglob("*")
+    )
+
+
+def test_move_keeps_empty_folders(d, tmp_path, monkeypatch):
+    """A folder arrives whole, empty folders and all, renamed or copied across disks."""
+    whole = ["deep/", "deep/er/", "empty/", "x"]
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    near = _with_empty_folders(tmp_path / "drop" / "near")
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(near), mode="move"))
+    assert _layout(files() / "proj/near") == whole and not near.exists()
+    _across_disks(monkeypatch)
+    far = _with_empty_folders(tmp_path / "drop" / "far")
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(far), mode="move"))
+    assert _layout(files() / "proj/far") == whole and not far.exists()
+    assert (rep["files"], rep["bytes"]) == (1, 1)
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
+
+
 def test_move_original_delete_fails_partial(d, tmp_path, monkeypatch):
     import os
 
