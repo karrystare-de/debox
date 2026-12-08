@@ -183,6 +183,26 @@ def test_cli_mapping_takes_key_value_words():
     assert parse(Pairs, {"settings": [" host =db3"]}, from_cli=True).settings == {"host": "db3"}
 
 
+def test_cli_mapping_keeps_the_text_of_a_value_json_would_change():
+    """A VALUE is read as JSON only when it reads back the same: `3.10` (a version), `1e3`,
+    `01`, `-0` and `True` stay text, so nothing is changed without a word."""
+    words = ["python=3.10", "v=1e3", "zero=01", "neg=-0", "flag=True", "big=1e400", "f=2.5"]
+    words += ["ok=true", "n=1521", "neg1=-1"]
+    got = parse(Pairs, {"settings": words}, from_cli=True).settings
+    assert got == {
+        "python": "3.10", "v": "1e3", "zero": "01", "neg": "-0", "flag": "True",
+        "big": "1e400", "f": 2.5, "ok": True, "n": 1521, "neg1": -1,
+    }  # fmt: skip
+    anything = ["xs=[3.10, 1]", "ys=[1,2]", 'obj={"v": 1.50}', 'o2={"v":1.5}', "nil=null"]
+    assert parse(Pairs, {"anything": anything}, from_cli=True).anything == {
+        "xs": "[3.10, 1]",
+        "ys": [1, 2],
+        "obj": '{"v": 1.50}',
+        "o2": {"v": 1.5},
+        "nil": None,
+    }
+
+
 @pytest.mark.parametrize("words", [["host"], ["=s3cret"], ["host=s3cret", "port"], ["ok=[1]"]])
 def test_cli_mapping_refuses_other_words_with_both_forms_in_the_hint(words):
     with pytest.raises(DeboxError) as e:

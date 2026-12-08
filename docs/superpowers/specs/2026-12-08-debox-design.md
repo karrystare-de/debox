@@ -583,8 +583,8 @@ A plugin's light part (everything outside `types/`) imports with only `debox` in
   works as well as its own (`fetch-many`, `fetch_many`).
 - **Several values.** Any tuple or list param takes several values (see "Settled when it was
   built (Task 14)"). A mapping param with text keys takes a repeated `--settings KEY=VALUE`
-  (each VALUE read as JSON when it is JSON, else as text) or one JSON object (see "Settled when
-  it was built (Task 17a)").
+  (each VALUE read as JSON when it is JSON and reads back the same, else as text) or one JSON
+  object (see "Settled when it was built (Task 17a)").
 - **Asked for in a terminal.** A required param left out is asked for; so is an optional one
   whose field is marked `ask` (Enter leaves it out; a secret one is typed hidden).
 - **Files** can be given as one `dir/name` argument (see "Files: scope, folder and name").
@@ -2315,8 +2315,10 @@ and the end-to-end secret path are Task 17b.
   hidden. `vault.add`'s `secret` is one: outside a terminal, or with Enter, the profile has no
   secret, and the report's `note` says how to give one (`debox vault edit NAME --secret -`). A
   mapping param with text keys (`settings`, `connector`) takes a repeated `--settings
-  KEY=VALUE`, as `runs.list --where` does; each VALUE is JSON when it is JSON (`1521`, `true`,
-  `null`), else text; one JSON object still works.
+  KEY=VALUE`, as `runs.list --where` does; each VALUE is JSON when it is JSON and every number
+  in it reads back the same (`1521`, `2.5`, `true`, `null`, `[1,2]`), else the text as typed:
+  `3.10` (a version), `1e3`, `-0`, `01` and `True` stay text, never silently changed. One JSON
+  object still works.
 - **Completion and `@last`.** Profile names complete from `artifacts.find type=profile` (as
   runtimes do) and take `@last`; `--platform` completes from the registered
   `connector_configs` keys.

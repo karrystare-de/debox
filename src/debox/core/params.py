@@ -165,14 +165,38 @@ def pairs_type(annotation: Any) -> Any | None:
     return None
 
 
+class _Changed(ValueError):
+    """A number JSON would write back differently (3.10 -> 3.1): the VALUE stays text."""
+
+
+def _same_int(literal: str) -> int:
+    value = int(literal)
+    if str(value) != literal:  # -0
+        raise _Changed(literal)
+    return value
+
+
+def _same_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value) or json.dumps(value) != literal:  # 3.10, 1e3, 1e400
+        raise _Changed(literal)
+    return value
+
+
+def _no_constant(literal: str) -> Any:
+    raise _Changed(literal)  # NaN, Infinity: no setting is a number that isn't one
+
+
 def _json_word(text: str) -> Any:
-    """A KEY=VALUE word's VALUE: JSON when it is JSON (1521, true, "01", [1, 2]), else the
-    text itself. NaN and Infinity stay text: no setting is a number that isn't one."""
+    """A KEY=VALUE word's VALUE: JSON when it is JSON and every number in it reads back the
+    same (1521, 2.5, true, null, "01", [1, 2]), else the text itself: `3.10` (a version),
+    `1e3`, `-0`, `01` and `True` stay as typed, never silently changed."""
     try:
-        value = json.loads(text)
-    except ValueError:
+        return json.loads(
+            text, parse_int=_same_int, parse_float=_same_float, parse_constant=_no_constant
+        )
+    except ValueError:  # not JSON, or _Changed
         return text
-    return text if isinstance(value, float) and not math.isfinite(value) else value
 
 
 def _pairs(words: list[str]) -> dict[str, Any] | None:
