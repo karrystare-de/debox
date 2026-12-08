@@ -4,6 +4,7 @@ import socket
 
 import pytest
 
+from ports import PORT_TAKEN_ERRNOS
 from tool_harness import load_util, run_util
 
 fp = load_util("freeport")
@@ -24,11 +25,20 @@ def held():
 
 
 def test_picks_a_free_port(capsys):
-    code, data, _ = run_util(fp, [], {}, capsys)
-    port = data["result"]["port"]
-    assert code == 0 and 0 < port < 65536
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", port))
+    # freeport lets go of the port it found, so another test may take it before this one
+    # binds it: then ask again.
+    for _ in range(5):
+        code, data, _ = run_util(fp, [], {}, capsys)
+        port = data["result"]["port"]
+        assert code == 0 and 0 < port < 65536
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return
+            except OSError as exc:
+                if exc.errno not in PORT_TAKEN_ERRNOS:
+                    raise
+    pytest.fail("every port freeport picked was taken before the test could bind it")
 
 
 def test_check_reports_taken(held, capsys):
