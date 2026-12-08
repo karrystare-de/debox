@@ -276,8 +276,12 @@ class CopyInParams(Params):
     allow_classification: Classification | None = field(
         default=None, metadata={"help": "Copy data up to this level into a laxer scope, once."}
     )
-    overwrite: bool = field(
-        default=False, metadata={"help": "Replace existing files (a folder is merged)."}
+    if_exists: IfExists = field(
+        default="fail",
+        metadata={
+            "help": "What to do with a file that exists: fail, overwrite (a folder is merged) "
+            "or skip (a folder's existing files are kept)."
+        },
     )
 
 
@@ -950,8 +954,8 @@ class CopyIn(_Storage):
             p.path,
             p.allow_classification,
             caller=r.caller,
-            max_bytes=self.context.config.max_unpack_bytes,
-            overwrite=p.overwrite,
+            max_bytes=self.context.config.max_copy_bytes,
+            if_exists=p.if_exists,
         )
 
 

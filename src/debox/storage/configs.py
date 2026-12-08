@@ -36,7 +36,7 @@ RESERVED_PREFIXES = ("DEBOX_", "UV_", "PYTHON", "LD_", "DYLD_")
 class StorageConfig(ModuleConfig):
     trash_days: int = 7
     open_warn_days: int = 14
-    max_unpack_bytes: int = 10 * 2**30
+    max_copy_bytes: int = 10 * 2**30  # storage.copy_in copies at most this many bytes
     # How the environment operations run uv: None finds uv on PATH. Set from Python only
     # (a test's fake): JSON and the CLI can't give an object with a `run` method.
     uv: UvRunner | None = field(default=None, compare=False, repr=False)

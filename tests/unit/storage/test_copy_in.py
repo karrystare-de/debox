@@ -80,14 +80,14 @@ def test_reads_from_a_lake(d):
 
 
 def test_size_guard(make_d, tmp_path):
-    d = make_d(storage=StorageConfig(max_unpack_bytes=10))
+    d = make_d(storage=StorageConfig(max_copy_bytes=10))
     src = tmp_path / "big"
     src.mkdir()
     (src / "a").write_bytes(b"x" * 6)
     (src / "b").write_bytes(b"x" * 6)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     e = err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_TOO_LARGE")
-    assert "max_unpack_bytes" in e.hint
+    assert "max_copy_bytes" in e.hint
     assert not (files() / "proj/big").exists()
 
 
@@ -169,7 +169,7 @@ def test_single_source_must_be_a_regular_file(d, tmp_path):
 def test_size_cap_while_copying(make_d, tmp_path, monkeypatch):
     from debox.storage import reading
 
-    d = make_d(storage=StorageConfig(max_unpack_bytes=10))
+    d = make_d(storage=StorageConfig(max_copy_bytes=10))
     src = tmp_path / "grow"
     src.mkdir()
     (src / "a").write_bytes(b"x" * 6)
@@ -181,15 +181,18 @@ def test_size_cap_while_copying(make_d, tmp_path, monkeypatch):
     assert not [p for p in (files() / "proj").rglob("*") if p.name.endswith(".tmp")]
 
 
-def test_overwrite(d, tmp_path):
+def test_if_exists(d, tmp_path):
     src = tmp_path / "data.csv"
     src.write_bytes(b"v1")
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(src)))
     src.write_bytes(b"v2")
     e = err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "FILE_EXISTS")
-    assert "--overwrite" in e.hint
-    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True))
+    assert "--if-exists overwrite" in e.hint and "--if-exists skip" in e.hint
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), if_exists="skip"))
+    assert (rep["files"], rep["bytes"], rep["skipped"]) == (0, 0, ["data.csv"])
+    assert (files() / "proj/data.csv").read_bytes() == b"v1"
+    ok(d.dispatch("storage.copy_in", scope="proj", source=str(src), if_exists="overwrite"))
     assert (files() / "proj/data.csv").read_bytes() == b"v2"
     folder = tmp_path / "f"
     folder.mkdir()
@@ -197,8 +200,13 @@ def test_overwrite(d, tmp_path):
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder)))
     (folder / "a").write_bytes(b"2")
     (folder / "b").write_bytes(b"3")
-    ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), overwrite=True))
-    assert (files() / "proj/f/a").read_bytes() == b"2" and (files() / "proj/f/b").exists()
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), if_exists="skip"))
+    assert (rep["files"], rep["bytes"], rep["skipped"]) == (1, 1, ["f/a"])
+    assert (files() / "proj/f/a").read_bytes() == b"1" and (files() / "proj/f/b").exists()
+    (folder / "a").write_bytes(b"4")
+    rep = ok(d.dispatch("storage.copy_in", scope="proj", source=str(folder), if_exists="overwrite"))
+    assert rep["files"] == 2 and "skipped" not in rep
+    assert (files() / "proj/f/a").read_bytes() == b"4" and (files() / "proj/f/b").exists()
 
 
 # -- review round 2 -------------------------------------------------------------------
@@ -268,7 +276,7 @@ def test_overwrite_into_folder_rolls_back_on_failure(d, tmp_path, monkeypatch):
         return real(a, b, *args, **kw)
 
     monkeypatch.setattr(os, "replace", replace)
-    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True)
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), if_exists="overwrite")
     assert not res.ok
     monkeypatch.setattr(os, "replace", real)  # not undo(): that also drops DEBOX_HOME
     dest = files() / "proj/f"
@@ -304,7 +312,7 @@ def test_failed_put_back_keeps_the_backup(d, tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "replace", replace)
     e = err(
-        d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True),
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), if_exists="overwrite"),
         "COPY_ROLLBACK_INCOMPLETE",
     )
     monkeypatch.setattr(os, "replace", real)
@@ -436,7 +444,7 @@ def test_gc_during_a_merge_keeps_the_originals(d, tmp_path, monkeypatch):
         return out
 
     monkeypatch.setattr(os, "replace", replace)
-    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True)
+    res = d.dispatch("storage.copy_in", scope="proj", source=str(src), if_exists="overwrite")
     monkeypatch.setattr(os, "replace", real)
     assert not res.ok and seen == [{"copy_leftovers": 0, "copy_running": 1}]
     dest = files() / "proj/f"
@@ -465,7 +473,7 @@ def test_rollback_hint_names_the_destination_root(d, tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "replace", replace)
     e = err(
-        d.dispatch("storage.copy_in", scope="proj", source=str(src), overwrite=True),
+        d.dispatch("storage.copy_in", scope="proj", source=str(src), if_exists="overwrite"),
         "COPY_ROLLBACK_INCOMPLETE",
     )
     monkeypatch.setattr(os, "replace", real)

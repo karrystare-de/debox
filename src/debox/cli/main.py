@@ -74,6 +74,7 @@ def _without_values(message: str) -> str:
 RENAMED_FLAGS = {
     ("storage.write_file", "--overwrite"): "--if-exists overwrite",
     ("storage.write_parquet", "--overwrite"): "--if-exists overwrite",
+    ("storage.copy_in", "--overwrite"): "--if-exists overwrite",
 }
 
 

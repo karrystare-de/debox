@@ -270,8 +270,8 @@ def _too_large(source: str, total: int | None, max_bytes: int) -> DeboxError:
         "COPY_TOO_LARGE",
         f"{source} holds {'more than ' if total is None else ''}"
         f"{max_bytes if total is None else total} bytes, over the {max_bytes}-byte limit",
-        "Copy a smaller folder, or raise StorageConfig max_unpack_bytes "
-        "(debox.session(storage=StorageConfig(max_unpack_bytes=N))).",
+        "Copy a smaller folder, or raise StorageConfig max_copy_bytes "
+        "(debox.session(storage=StorageConfig(max_copy_bytes=N))).",
     )
 
 
@@ -386,6 +386,39 @@ def _stage(pairs: list[tuple[Path, Path]], staged: Path, copy: Any, copied: Any)
         raise _staging_lost(staged)
 
 
+def _check_existing(dest: Path, src: Path, said: str, if_exists: str) -> None:
+    """Refuse an existing `dest` unless `if_exists` says what to do with it (`overwrite`
+    replaces a file and merges a folder, `skip` keeps what is there); a link, or a file where
+    a folder goes (or the other way), is always refused."""
+    other_kind = dest.is_symlink() or dest.is_dir() != src.is_dir()
+    if if_exists != "fail" and not other_kind:
+        return
+    free = _free(dest.name, lambda n: dest.with_name(n).exists())
+    raise _err(
+        ErrorCategory.CONFLICT,
+        "FILE_EXISTS",
+        said + (" as a different kind" if other_kind else ""),
+        (
+            ""
+            if other_kind
+            else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
+            "--if-exists skip to keep it, or "
+        )
+        + f"pass --path (path=) with a free name, e.g. {free[0]}.",
+    )
+
+
+def _without_existing(
+    pairs: list[tuple[Path, Path]], src: Path, dest: Path, base: Path
+) -> tuple[list[tuple[Path, Path]], list[str]]:
+    """The pairs `skip` still copies, and the paths in the scope (under `base`) it keeps."""
+    if not src.is_dir():
+        return [], [dest.relative_to(base).as_posix()]
+    there = {r for _, r in pairs if (dest / r).exists() or (dest / r).is_symlink()}
+    kept = [(dest / r).relative_to(base).as_posix() for _, r in pairs if r in there]
+    return [(s, r) for s, r in pairs if r not in there], kept
+
+
 def copy_in(
     cat: Cat,
     tenant: TenantContext,
@@ -397,7 +430,7 @@ def copy_in(
     *,
     caller: str | None,
     max_bytes: int,
-    overwrite: bool = False,
+    if_exists: str = "fail",
 ) -> dict[str, Any]:
     src, level, area = _source(cat, tenant, files, source)
     rel = path or src.name
@@ -413,19 +446,14 @@ def copy_in(
     override = check_classification(cat, name, level, allow)
     exists = dest.exists() or dest.is_symlink()
     if exists:
-        free = _free(dest.name, lambda n: dest.with_name(n).exists())
-        if not overwrite or dest.is_symlink() or dest.is_dir() != src.is_dir():
-            raise _err(
-                ErrorCategory.CONFLICT,
-                "FILE_EXISTS",
-                f"{rel} already exists in {scope}" + (" as a different kind" if overwrite else ""),
-                ("" if overwrite else "Pass --overwrite (overwrite=True) to replace it, or ")
-                + f"pass --path (path=) with a free name, e.g. {free[0]}.",
-            )
+        _check_existing(dest, src, f"{rel} already exists in {scope}", if_exists)
     pairs, skipped = _pairs(src)
     cache: dict = {}
     for s, _ in pairs:  # each file's real path, by identity, not only the folder's
         _where(tenant, s, str(s), area, cache)
+    kept: list[str] = []  # files in the scope that `skip` left as they were
+    if exists and if_exists == "skip":
+        pairs, kept = _without_existing(pairs, src, dest, folder(root, scope))
     total = _total(pairs)
     if total > max_bytes:
         raise _too_large(source, total, max_bytes)
@@ -440,8 +468,9 @@ def copy_in(
                 fo.write(chunk)
 
     if not src.is_dir():
-        write_atomic(root, dest, "overwrite" if overwrite else "fail", lambda tmp: copy(src, tmp))
-    else:
+        if pairs:  # else `skip` keeps the file there
+            write_atomic(root, dest, if_exists, lambda tmp: copy(src, tmp))
+    elif pairs or not exists:  # else `skip` keeps every file there
         made = _mkdirs(root, dest.parent)
         work = _work_dir(tenant, dest.parent)
         staged, backup = work / "s", work / "b"
@@ -470,6 +499,8 @@ def copy_in(
         "bytes": max_bytes - budget[0],
         "classification": level,
     }
+    if kept:
+        report["skipped"] = kept
     if skipped:
         report["skipped_links"] = skipped
     if override:
