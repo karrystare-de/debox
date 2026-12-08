@@ -363,7 +363,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [{ name = "debox", editable = "." }]
-provides-extras = ["run"]
+provides-extras = ["run", "echo"]
 
 [[package]]
 name = "debugpy"

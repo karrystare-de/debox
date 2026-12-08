@@ -23,6 +23,7 @@ Plugin `debox-echo` (import `debox_echo`), module `echo`.
 | `echo.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `echo.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
 | `echo.nested` | runtime | S0 | Say the text through a child echo.say (a fixture for child runs). |
+| `echo.probe` | runtime | S0 | Check a profile on the echo platform: whether its secret came, never the secret. |
 | `echo.register` | runtime | S1 | Register an echo artifact after the call (a fixture for deferred writes). |
 | `echo.say` | runtime | S0 | Say the text back (a fixture for runtime routing; `shout` for printing plugins). |
 | `echo.secret` | runtime | S0 | Report the length of a profile's secret, never the secret (a fixture for secrets). |
