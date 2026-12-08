@@ -417,6 +417,38 @@ def test_contract_target_gone_after_alias_change(s):
     assert [r["to"] for r in rules] == ["hr.people"]
 
 
+def test_contract_unreadable_is_a_finding_and_the_doctor_goes_on(s):
+    """A contract the catalog cannot read (its JSON damaged, or rules no write would store)
+    is a finding on its table, never repaired; the other checks still run, and setting the
+    contract again (or clearing it) puts it right."""
+    rule = [{"type": "unique", "columns": ["id"]}]
+    for table in ("sales.orders", "sales.lines"):
+        ok(write(s, table, orders()))
+        ok(s.dispatch("dataset.contract", table=table, rules=rule))
+    (lake_folder(s) / "notes.txt").write_text("x", encoding="utf-8")
+    with DatasetCatalog.for_tenant(s.dispatcher.tenant) as cat:
+        damage = "UPDATE entries SET rules_json = ? WHERE folder = ?"
+        cat.execute(damage, (SENTINEL + "[{not json", "orders"))
+        cat.execute(damage, (f'[{{"type": "{SENTINEL}"}}]', "lines"))
+    res = doctor(s)
+    assert codes(res) == ["CONTRACT_UNREADABLE", "CONTRACT_UNREADABLE", "STRAY_ENTRY"]
+    unreadable = sorted(found(res, "CONTRACT_UNREADABLE"), key=lambda w: w.message)
+    assert [w.message for w in unreadable] == [
+        "sales.lines's contract cannot be read (INVALID_RULES)",
+        "sales.orders's contract cannot be read (JSONDecodeError)",
+    ]
+    assert unreadable[1].hint == (
+        "Set it again: debox dataset contract sales.orders --rules-scope SCOPE --rules-file "
+        "FILE, or remove it: debox dataset contract sales.orders --clear."
+    )
+    assert SENTINEL not in str([(w.message, w.hint) for w in res.warnings])
+    fixed = doctor(s, repair=True)
+    assert codes(fixed) == codes(res) and fixed.report["repaired"] == []
+    ok(s.dispatch("dataset.contract", table="sales.orders", rules=rule))
+    ok(s.dispatch("dataset.contract", table="sales.lines", clear=True))
+    assert codes(doctor(s)) == ["STRAY_ENTRY"]
+
+
 # -- artifacts --------------------------------------------------------------------------
 
 

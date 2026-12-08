@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
+from debox.core import rules as core_rules
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import is_id
 from debox.core.paths import LAKE_TOML, OS_LITTER
@@ -191,8 +192,10 @@ class Doctor(InMain):
                     found.append(self._trash_gone(row, lake))
             elif not here:
                 found.append(self._orphan(row, lake))
-            elif row.entry.rules and lake is not None:
-                found += _targets(ask, row, lake)
+            elif lake is not None and row.entry is None:
+                found.append(_unreadable(lake, row, str(row.unreadable)))
+            elif lake is not None and row.entry is not None and row.entry.rules:
+                found += _targets(ask, row, row.entry.rules, lake)
         return found
 
     def _orphan(self, row: Stored, lake: _Lake | None) -> _Finding:
@@ -441,19 +444,36 @@ def _lock_left(entry: Path) -> bool:
     return lock
 
 
-def _targets(ask: refs.Ask, row: Stored, lake: _Lake) -> list[_Finding]:
+def _targets(ask: refs.Ask, row: Stored, rules: Any, lake: _Lake) -> list[_Finding]:
     """CONTRACT_TARGET_GONE: a relationship rule of the contract names a table that is not
     there, so every write to the table is refused. The same lookup a write plans
-    (`relationship_targets`), with its message and hint; never repaired."""
+    (`relationship_targets`), with its message and hint; never repaired. The rules are
+    checked first, as a contract checks them when it is set: rules no write would store
+    (or any other refusal but a missing table) are CONTRACT_UNREADABLE, on this row only."""
     table = f"{lake.alias}.{row.key.folder}"
     try:
-        relationship_targets(ask, row.entry.rules or [], own=table, contract_of=table)
+        checked = core_rules.load_rules(rules)
+        relationship_targets(ask, checked, own=table, contract_of=table)
     except DeboxError as exc:
         if exc.category is not ErrorCategory.NOT_FOUND:
-            raise
+            return [_unreadable(lake, row, exc.code)]
         issue = Issue("CONTRACT_TARGET_GONE", exc.message, exc.hint)
         return [_Finding(issue, frozenset({lake.lake_id}))]
     return []
+
+
+def _unreadable(lake: _Lake, row: Stored, why: str) -> _Finding:
+    """CONTRACT_UNREADABLE: the table's contract cannot be read (damaged), named by the
+    error's code or type only (the rules can hold anything). Never repaired: every write to
+    the table is refused until it is set again."""
+    table = f"{lake.alias}.{row.key.folder}"
+    issue = Issue(
+        "CONTRACT_UNREADABLE",
+        f"{table}'s contract cannot be read ({why})",
+        f"Set it again: debox dataset contract {table} --rules-scope SCOPE --rules-file FILE, "
+        f"or remove it: debox dataset contract {table} --clear.",
+    )
+    return _Finding(issue, frozenset({lake.lake_id}))
 
 
 def _blocked(f: _Finding, missing: Mapping[str, _Lake]) -> _Finding:
