@@ -22,6 +22,7 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 | `dataset.history` | runtime | S0 | List a lake table's versions, newest first: when, the operation, rows added, the run. |
 | `dataset.profile` | runtime | S0 | Profile a lake table: type, range, distinct count, nulls and quartiles of each column. |
 | `dataset.read_rules` | main | S0 | Read and check a TOML rules file in a scope, for `dataset.check` to plan. |
+| `dataset.reconcile` | runtime | S0 | Reconcile two lake tables, or two versions of one, and report what differs. |
 | `dataset.restore` | main | S1 | Put a dropped lake table back from the trash, every version, and its artifact with it. |
 | `dataset.show` | runtime | S0 | Show a lake table: its version, rows, files, bytes, columns, lake level and artifact. |
 | `dataset.tables` | main | S0 | List the lakes' tables: each folder that holds a Delta log, its level and artifact. |

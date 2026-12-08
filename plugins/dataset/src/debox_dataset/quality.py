@@ -1,14 +1,16 @@
-"""`dataset.profile` and `dataset.check`: what a lake table holds, and whether it keeps its rules.
+"""`dataset.profile`, `dataset.check` and `dataset.reconcile`: what lake tables hold, whether
+they keep their rules, and whether two of them agree.
 
 Both read every row of one table version in a runtime, on a DuckDB connection of the call's
 own. `check` takes its rules inline or from a TOML file in a scope: main reads the file while
 planning (`dataset.read_rules`), so the ticket carries the parsed rules and the runtime reads
 no file. A failed rule is a *returned* FAILED outcome, not a raised error, so the verdicts (and
-their sample rows) survive in the report.
+their sample rows) survive in the report; so is a reconcile that finds differences.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -21,7 +23,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Outcome, Request
 from debox_dataset import refs
 from debox_dataset.handlers import DatasetHandler, asker, duckdb_engine, find_table
-from debox_dataset.params import CheckParams, ProfileParams
+from debox_dataset.params import CheckParams, ProfileParams, ReconcileParams
 
 if TYPE_CHECKING:
     from debox.dispatch import Planner
@@ -94,6 +96,132 @@ class Check(DatasetHandler):
         )
         level = strictest(found.level, *(t.level for t in targets.values()))
         return _outcome(found.ref.name, version, verdicts, level)
+
+
+class Reconcile(DatasetHandler):
+    """Reconcile two lake tables, or two versions of one, and report what differs.
+
+    Rows match by `keys` (case-insensitive column names). Values compare in a canonical form:
+    NULL is not '', decimals compare at the wider scale, timestamps as UTC, text in NFC, floats
+    within `float_tolerance`. `group_by` and `measures` also compare each measure's exact sum
+    per group; `exclude` skips columns that differ by design. `alias.table@3` names version 3:
+    `sales.orders@3` against `sales.orders` compares two versions.
+
+    The report holds `summary` (exact counts), `duplicate_keys`, `mismatches` and `groups`
+    (each capped at `sample_rows`). Any difference, duplicate keys included, fails the call
+    (TABLES_DIFFER, CLI exit 1) and keeps the report. From Python it raises OperationError;
+    its `.result.report` holds the details."""
+
+    name = "dataset.reconcile"
+    params_cls = ReconcileParams
+    history_keys = ("left", "right")
+
+    @classmethod
+    def plan(cls, params: ReconcileParams, planner: Planner) -> None:
+        _sides(planner.ask, params)
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: ReconcileParams = request.params
+        left, right = _sides(asker(self.context), p)
+        left_version, right_version, got = duckdb_engine().reconcile(
+            left,
+            right,
+            keys=p.keys,
+            group_by=p.group_by,
+            measures=p.measures,
+            exclude=p.exclude,
+            tolerance=p.float_tolerance,
+            temp=self.context.tenant.temp,
+            sample=self.context.config.sample_rows,
+        )
+        summary = got.summary
+        differences = _differences(got)
+        report = core_rules.json_safe(
+            {
+                "left": left.ref.name,
+                "left_version": left_version,
+                "right": right.ref.name,
+                "right_version": right_version,
+                "matched": not differences,
+                "summary": summary,
+                "duplicate_keys": got.duplicate_keys,
+                "mismatches": got.mismatches,
+                "groups": got.groups,
+            }
+        )
+        return Outcome(
+            status=Status.FAILED if differences else Status.SUCCESS,
+            report=report,
+            errors=(_differ(summary),) if differences else (),
+            metrics={k: v for k, v in summary.items() if isinstance(v, int)},
+            classification=strictest(left.level, right.level),
+        )
+
+
+def _sides(ask: refs.Ask, params: ReconcileParams) -> tuple[refs.Located, refs.Located]:
+    """What a reconcile needs, in the order its refusals come: the parameters, then the two
+    tables. `plan()` and the runtime both call it, so they ask the same things."""
+    _refuse_bad_params(params)
+    return (
+        find_table(ask, refs.parse_table(params.left)),
+        find_table(ask, refs.parse_table(params.right)),
+    )
+
+
+def _refuse_bad_params(params: ReconcileParams) -> None:
+    if not params.keys:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            "keys needs at least one column: rows are matched by their key",
+            "Name the columns that identify a row: debox dataset reconcile a.t b.t --keys id",
+        )
+    if bool(params.group_by) != bool(params.measures):
+        given, missing = ("group_by", "measures") if params.group_by else ("measures", "group_by")
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"{given} needs {missing} too: group sums are compared per group",
+            f"Add {missing}, or leave out {given}.",
+        )
+    tolerance = params.float_tolerance
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            "float_tolerance must be a finite number that is not negative",
+            "Use a small non-negative number, e.g. 1e-9 (the default), or 0 for an exact match.",
+        )
+
+
+def _differences(got: Any) -> bool:
+    s = got.summary
+    return any(
+        s[k]
+        for k in (
+            "mismatched_values",
+            "only_left",
+            "only_right",
+            "group_differences",
+            "left_duplicate_keys",
+            "right_duplicate_keys",
+        )
+    )
+
+
+def _differ(s: Mapping[str, Any]) -> Issue:
+    """The counts of what differs: numbers only, never a key or a value."""
+    return Issue(
+        "TABLES_DIFFER",
+        f"the tables differ: {s['mismatched_values']} value, {s['only_left'] + s['only_right']} "
+        f"key-only ({s['only_left']} left, {s['only_right']} right) and "
+        f"{s['group_differences']} group differences; duplicate keys: "
+        f"{s['left_duplicate_keys']} left, {s['right_duplicate_keys']} right",
+        "The report's `mismatches`, `groups` and `duplicate_keys` hold up to `sample_rows` "
+        "of each (--json shows them). Skip columns that differ by design with exclude, "
+        "or fix the data.",
+        ErrorCategory.CONFLICT,
+    )
 
 
 def _setup(
@@ -194,4 +322,4 @@ def _named(verdicts: Sequence[core_rules.Verdict]) -> str:
     return "; ".join(shown) + (f"; and {more} more" if more > 0 else "")
 
 
-HANDLERS = (Profile, Check)
+HANDLERS = (Profile, Check, Reconcile)

@@ -24,6 +24,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.sql import sandbox_statements, single_select, sql_error
 from debox_dataset.refs import Lake, Located, TableRef, table_names
 from debox_dataset.types.delta import tables
+from debox_dataset.types.duckdb import reconcile as reconcile_sql
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -172,6 +173,39 @@ def check(
             views[to] = f"__to_{n}"
             _register(con, target, views[to])
         return version, core_rules.evaluate(con, DATA, rules, now, sample=sample, views=views)
+    finally:
+        con.close()
+
+
+def reconcile(
+    left: Located,
+    right: Located,
+    *,
+    keys: Sequence[str],
+    group_by: Sequence[str],
+    measures: Sequence[str],
+    exclude: Sequence[str],
+    tolerance: float,
+    temp: Path,
+    sample: int,
+) -> tuple[int, int, reconcile_sql.Comparison]:
+    """The two tables, each at its version, as views `__left` and `__right` (so one table
+    at two versions works), compared: both versions and the comparison. The connection is
+    closed on every path."""
+    con = sandboxed(temp)
+    try:
+        left_version = _register(con, left, reconcile_sql.LEFT)
+        right_version = _register(con, right, reconcile_sql.RIGHT)
+        got = reconcile_sql.compare(
+            con,
+            keys=keys,
+            group_by=group_by,
+            measures=measures,
+            exclude=exclude,
+            tolerance=tolerance,
+            sample=sample,
+        )
+        return left_version, right_version, got
     finally:
         con.close()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -93,6 +94,50 @@ class CheckParams(Params):
         metadata={
             "help": "A TOML file of [[rules]] tables, as a path inside rules_scope "
             "(e.g. rules/orders.toml). Not with rules."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReconcileParams(Params):
+    left: str = field(
+        metadata={
+            "help": f"{_TABLE}; alias.table@3 compares version 3 (default: the latest).",
+            "positional": True,
+            "complete": "lake_table",
+        }
+    )
+    right: str = field(
+        metadata={
+            "help": f"{_TABLE}, to compare with left; the same table at another version "
+            "works (sales.orders@3 against sales.orders).",
+            "positional": True,
+            "complete": "lake_table",
+        }
+    )
+    keys: Sequence[str] = field(
+        metadata={"help": "The key columns that identify a row (one or more)."}
+    )
+    group_by: Sequence[str] = field(
+        default=(),
+        metadata={"help": "Columns to group by when comparing the measures' sums (with measures)."},
+    )
+    measures: Sequence[str] = field(
+        default=(),
+        metadata={
+            "help": "Integer or decimal columns whose sums per group must match exactly "
+            "(with group_by)."
+        },
+    )
+    exclude: Sequence[str] = field(
+        default=(),
+        metadata={"help": "Columns that differ by design (load times, audit columns): skipped."},
+    )
+    float_tolerance: float = field(
+        default=1e-9,
+        metadata={
+            "help": "Float columns match when they differ by at most this (a small "
+            "non-negative number)."
         },
     )
 
