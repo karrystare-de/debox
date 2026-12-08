@@ -113,6 +113,10 @@ def test_restore_registers_a_table_whose_artifact_is_gone(s):
         "sales.orders": back.report["artifact_id"],
         **{"sales.other": ids["sales.other"]},
     }
+    # registered anew as a write registers one: tagged with its lake's id
+    lake_id = ok(s.dispatch("storage.show", scope="work/sales")).report["id"]
+    got = ok(s.dispatch("artifacts.get", id=back.report["artifact_id"])).report
+    assert got["tags"] == [f"lake-{lake_id}"]
 
 
 def test_drop_refuses_what_is_not_a_table(s):

@@ -117,7 +117,7 @@ class Write(DatasetHandler):
         # a new table is registered after the write; a write that is a dry run itself (a
         # child of a call that is not) registers nothing, so it plans no register either
         if refs.artifact_id(planner.ask, ref) is None and not params.dry_run:
-            planner.defer("artifacts.register", type=refs.ARTIFACT_TYPE, name=ref.name)
+            planner.defer("artifacts.register", **_registration(found))
 
     def on_handle(self, request: Request) -> Outcome:
         p: WriteParams = request.params
@@ -139,7 +139,7 @@ class Write(DatasetHandler):
             done = delta.write(
                 found, data, mode=p.mode, run_id=request.run_id, batch_rows=batch_rows
             )
-        return self._written(p, ref, done, artifact, override)
+        return self._written(p, found, done, artifact, override)
 
     def _checked(
         self,
@@ -187,7 +187,7 @@ class Write(DatasetHandler):
                 done = delta.write(
                     found, rows.rows(), mode=p.mode, run_id=request.run_id, batch_rows=batch_rows
                 )
-        written = self._written(p, found.ref, done, artifact, override)
+        written = self._written(p, found, done, artifact, override)
         return dataclasses.replace(
             written,
             report={**written.report, "verdicts": [v.to_dict() for v in verdicts]},
@@ -199,7 +199,7 @@ class Write(DatasetHandler):
     def _written(
         self,
         p: WriteParams,
-        ref: refs.TableRef,
+        found: refs.Located,
         done: Any,
         artifact: str | None,
         override: dict[str, str] | None,
@@ -208,9 +208,9 @@ class Write(DatasetHandler):
         was a dry run."""
         created = artifact is None
         if created and not p.dry_run:
-            self.context.dispatch("artifacts.register", type=refs.ARTIFACT_TYPE, name=ref.name)
+            self.context.dispatch("artifacts.register", **_registration(found))
         report: dict[str, Any] = {
-            "table": ref.name,
+            "table": found.ref.name,
             "version": done.version,
             "rows": done.rows,
             "mode": p.mode,
@@ -227,6 +227,16 @@ class Write(DatasetHandler):
             metrics={"rows": done.rows, "batches": done.batches},
             artifacts=touched,
         )
+
+
+def _registration(found: refs.Located) -> dict[str, Any]:
+    """A new table's `artifacts.register` params, as `plan()` defers them and the runtime
+    asks: named alias.table, and tagged with its lake's scope id (`refs.lake_tag`)."""
+    return {
+        "type": refs.ARTIFACT_TYPE,
+        "name": found.ref.name,
+        "tags": [refs.lake_tag(found.lake_id)],
+    }
 
 
 @dataclass(frozen=True)

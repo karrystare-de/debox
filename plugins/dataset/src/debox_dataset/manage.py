@@ -184,6 +184,7 @@ class Restore(InMain):
         lakes = ask("storage.list", kind="lake")["scopes"]
         item = _dropped(ask("storage.trash_list")["trash"], p.trash_id, lakes)
         aliases = {row["name"]: str(row["alias"]) for row in lakes}
+        ids = {row["name"]: str(row["id"]) for row in lakes}
         # the note and contract come back with the folder or not at all: a refused restore
         # rolls the unmark back
         with DatasetCatalog.for_tenant(self.context.tenant) as cat, cat.transaction():
@@ -199,7 +200,7 @@ class Restore(InMain):
                 raise _refused(res.errors[0], p.trash_id, table)
         back = res.report
         ref = refs.TableRef(aliases[back["scope"]], str(back["path"]))
-        artifact, how, warnings = self._artifact(ask, ref, p.trash_id)
+        artifact, how, warnings = self._artifact(ask, ref, ids[back["scope"]], p.trash_id)
         report: dict[str, Any] = {
             "trash_id": p.trash_id,
             "table": ref.name,
@@ -212,13 +213,14 @@ class Restore(InMain):
         return Outcome(report=report, warnings=warnings, artifacts=touched(artifact))
 
     def _artifact(
-        self, ask: refs.Ask, ref: refs.TableRef, tid: str
+        self, ask: refs.Ask, ref: refs.TableRef, lake_id: str, tid: str
     ) -> tuple[str | None, str, tuple[Issue, ...]]:
         """The restored table's artifact, how it came back, and ARTIFACT_MISSING if that
         failed (the table is back either way). The one its drop tagged with this trash id
         comes back (`reactivated`; `active` if it was never archived) and loses the tag.
         Without one (the drop's archive failed, or the table had none): an active artifact
-        of the name (`active`), else a new one (`registered`)."""
+        of the name (`active`), else a new one (`registered`, tagged with its lake's id as a
+        write tags one)."""
         tag = trash_tag(tid)
         found = ask("artifacts.find", type=refs.ARTIFACT_TYPE, tags=[tag], status="all", limit=1)
         tagged = found["artifacts"]
@@ -228,7 +230,11 @@ class Restore(InMain):
         if active is not None:
             return active, "active", ()
         res = self.context.dispatch(
-            "artifacts.register", check=False, type=refs.ARTIFACT_TYPE, name=ref.name
+            "artifacts.register",
+            check=False,
+            type=refs.ARTIFACT_TYPE,
+            name=ref.name,
+            tags=[refs.lake_tag(lake_id)],
         )
         if res.ok:
             return str(res.report["id"]), "registered", ()

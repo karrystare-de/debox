@@ -404,6 +404,18 @@ def test_new_table_artifact_registered_via_effect(s):
     assert lake_table_artifacts(s) == ["sales.order", "sales.orders"]
 
 
+def test_a_new_tables_artifact_is_tagged_with_its_lake_id(s):
+    """The artifact is named alias.table, which an alias change leaves behind; its tag
+    `lake-<scope id>` names the lake whatever its alias (dataset.doctor follows it). The
+    register that main applies after the write carries it: one write, never untagged."""
+    lake_id = ok(s.dispatch("storage.show", scope="work/sales")).report["id"]
+    (grant,) = plan_of(s, False).deferred
+    assert grant.call.params["tags"] == [f"lake-{lake_id}"]
+    ok(write(s, "sales.orders", orders()))
+    got = ok(s.dispatch("artifacts.get", id=artifact_ids(s)["sales.orders"])).report
+    assert got["tags"] == [f"lake-{lake_id}"]
+
+
 @dataclass(frozen=True, kw_only=True)
 class FillParams(Params):
     prefix: str = field(metadata={"help": "Names start with it."})

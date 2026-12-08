@@ -204,6 +204,14 @@ def require_table(found: Located) -> None:
         raise table_not_found(found.ref, found.lake_root)
 
 
+def lake_tag(lake_id: str) -> str:
+    """The tag a table's artifact gets when it is registered: its lake's scope id, which an
+    alias change keeps (the name, alias.table, it does not), so dataset.doctor can tell
+    which lake an artifact left behind by `storage mark --alias` is of. One word, well
+    within the 50 characters a tag may have."""
+    return f"lake-{lake_id}"
+
+
 def artifact_id(ask: Ask, ref: TableRef) -> str | None:
     """The table's active `lake_table` artifact; None for a new table. `exact`: a plain
     `find` matches part of a name and keeps the newest 100, so newer names that contain

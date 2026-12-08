@@ -98,6 +98,21 @@ def test_owner_only_register_refused_for_others(s):
     assert ok(s.dispatch("artifacts.get", id=a))["tags"] == ["q4"]
 
 
+def test_register_tags_what_it_registers_in_the_same_write(s):
+    """A module can tag an artifact as it registers it (one write: never registered without
+    its tags); the tags are checked as `artifacts.tag` checks them, and a refused tag
+    registers nothing."""
+    a = reg(s, "q3", tags=["lake-01ABC", "Q3", "q3"])
+    assert ok(s.dispatch("artifacts.get", id=a))["tags"] == ["lake-01ABC", "Q3"]  # any case once
+    found = ok(s.dispatch("artifacts.find", tags=["lake-01abc"]))["artifacts"]
+    assert [x["id"] for x in found] == [a]
+    assert ok(s.dispatch("artifacts.get", id=reg(s, "q4")))["tags"] == []  # none by default
+    for bad in ([], [""], ["x" * 51], ["a\nb"]):
+        args = {"type": "report", "name": "q5", "tags": bad}
+        err(as_(s, "maker", "artifacts.register", **args), "INVALID_PARAMS")
+    assert ok(s.dispatch("artifacts.find", name="q5"))["artifacts"] == []
+
+
 def test_get_by_prefix_name_and_find(s):
     a = reg(s, "Sales Report")
     b = reg(s, "notes 1", "note")
