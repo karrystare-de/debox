@@ -214,6 +214,18 @@ def test_mains_old_export_imports_without_a_passphrase_each_needing_its_secret(t
         assert "hunter2" not in res.to_json() + run_rows(s)
 
 
+def test_a_renamed_profile_needs_its_secret_under_its_new_name(tmp_path):
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps({**OLD, "profiles": OLD["profiles"][:1]}), encoding="utf-8")
+    with session() as s:
+        add_profile(s, "dev", "echo")
+        res = s.dispatch("vault.import", path=str(path), on_conflict="rename")
+        assert ok(res)["renamed"] == [{"from": "dev", "to": "dev-2"}]
+        assert res.report["needs_secret"] == ["dev-2"]
+        (w,) = res.warnings
+        assert "debox vault edit dev-2 --secret -" in w.hint
+
+
 def test_a_profile_the_vault_would_refuse_is_refused_on_its_own(tmp_path):
     path = export(
         tmp_path,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from tests.unit.vault.vault_helpers import (
 
 from debox.contracts import Status
 from debox.testing import MemorySecrets, add_profile
-from debox.vault import portable
+from debox.vault import exports, portable
 
 pytestmark = pytest.mark.usefixtures("fast_kdf")
 
@@ -121,7 +122,21 @@ def test_a_child_export_returns_the_bytes_and_no_run_keeps_them():
         rows = run_rows(s)
         assert '"vault.export"' in rows
         assert blob.hex()[:32] not in rows and repr(blob)[:40] not in rows
+        assert base64.b64encode(blob).decode()[:32] not in rows  # nor as JSON would carry it
         no_leak(res, s)
+
+
+def test_a_write_that_fails_leaves_neither_the_file_nor_its_stage(tmp_path, monkeypatch):
+    """`write_new` stages beside the target, then moves it: a failed move removes the stage."""
+
+    def refuse(src, dst):
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(exports.os, "replace", refuse)
+    target = tmp_path / "v.dbxvault"
+    with pytest.raises(PermissionError):
+        exports.write_new(target, b"sealed bytes")
+    assert list(tmp_path.iterdir()) == []  # no target, no .v.dbxvault.<id>.tmp
 
 
 def test_a_profile_whose_secret_is_gone_is_exported_as_needs_secret(tmp_path):
