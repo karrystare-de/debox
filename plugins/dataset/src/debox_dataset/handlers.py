@@ -1,0 +1,230 @@
+"""Handlers of the dataset plugin: lake tables written, read and inspected in a runtime.
+
+Every operation touches a Delta table, so it runs in a runtime. `plan()` asks main where the
+table is (`refs.locate`), and the runtime asks again with the same params, answered from the
+ticket: one function makes both sets of calls, so they always match. Rows travel only as the
+call's value; reports, metrics and errors carry names, versions and counts.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, Any
+
+from debox.core.classification import check_classification
+from debox.core.config import Classification
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.runtime import FetchHandler, Handler, HandlerContext, Outcome, Request
+from debox_dataset import refs
+from debox_dataset.params import HistoryParams, TableParams, WriteParams
+
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+    from debox.runtime import Planner
+
+# A value's level is its producer's. None reaches a write yet (Task 18b brings it), so every
+# value is internal, as at the top level.
+VALUE_LEVEL: Classification = "internal"
+
+
+def _delta() -> Any:
+    """The Delta engine, imported when a call runs (it imports deltalake)."""
+    from debox_dataset.types.delta import tables
+
+    return tables
+
+
+def _asker(context: HandlerContext) -> refs.Ask:
+    """A runtime's `ask`: the same calls as `plan()`'s, answered from the ticket."""
+    return lambda operation, **params: context.dispatch(operation, **params).report
+
+
+def _find(ask: refs.Ask, ref: refs.TableRef) -> refs.Located:
+    """An existing table: TABLE_NOT_FOUND, with close names, otherwise."""
+    found = refs.locate(ask, ref)
+    refs.require_table(found)
+    return found
+
+
+class _Dataset(Handler):
+    module = "dataset"
+    safety_tier = "S0"
+    runs_in = "runtime"
+
+
+class Write(_Dataset):
+    """Write rows to a lake table: append them, or overwrite the table; the first write makes it.
+
+    The rows are the call's value: a pyarrow.Table (or RecordBatch) from Python, or a
+    pyarrow.RecordBatchReader from an operation running in the same runtime (a value sent to
+    a runtime travels as a file, which a reader cannot). Each write makes a new version and
+    keeps the old ones readable (alias.table@N). `dry_run=True` checks the table and the
+    columns and counts the rows, and writes nothing.
+    """
+
+    name = "dataset.write"
+    params_cls = WriteParams
+    safety_tier = "S1"
+    takes_value = True
+    history_keys = ("table", "version", "rows", "mode", "created", "dry_run")
+
+    @classmethod
+    def plan(cls, params: WriteParams, planner: Planner) -> None:
+        ref = _target(params)
+        # a dry run or explain gets a read path: nothing may be written (C9)
+        refs.locate(planner.ask, ref, write=not (planner.dry_run or params.dry_run))
+        if refs.artifact_id(planner.ask, ref) is None:  # a new table: register it after
+            planner.defer("artifacts.register", type=refs.ARTIFACT_TYPE, name=ref.name)
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: WriteParams = request.params
+        ref = _target(p)
+        ask = _asker(self.context)
+        found = refs.locate(ask, ref, write=not p.dry_run)
+        created = refs.artifact_id(ask, ref) is None
+        delta = _delta()
+        data = delta.arrow_value(request.value)
+        override = check_classification(
+            VALUE_LEVEL, found.level, p.allow_classification, scope=found.scope
+        )
+        batch_rows = self.context.config.write_batch_rows
+        if p.dry_run:
+            temp = self.context.tenant.temp
+            done = delta.dry_run(found, data, mode=p.mode, batch_rows=batch_rows, scratch=temp)
+        else:
+            done = delta.write(
+                found, data, mode=p.mode, run_id=request.run_id, batch_rows=batch_rows
+            )
+            if created:
+                self.context.dispatch("artifacts.register", type=refs.ARTIFACT_TYPE, name=ref.name)
+        report: dict[str, Any] = {
+            "table": ref.name,
+            "version": done.version,
+            "rows": done.rows,
+            "mode": p.mode,
+            "created": created,
+            "dry_run": p.dry_run,
+        }
+        if override is not None:
+            report["classification_override"] = override
+        return Outcome(report=report, metrics={"rows": done.rows, "batches": done.batches})
+
+
+def _target(params: WriteParams) -> refs.TableRef:
+    """The table a write goes to; how it may write is checked first."""
+    if params.mode == "merge":
+        raise DeboxError(
+            ErrorCategory.UNSUPPORTED,
+            "MERGE_NOT_YET",
+            "dataset.write cannot merge yet",
+            "Use mode append (add the rows) or overwrite (replace the table); merge by keys "
+            "lands with Task 44.",
+        )
+    if params.keys:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "KEYS_NEED_MERGE",
+            f"keys name the columns a merge matches on, and mode is {params.mode}",
+            "Leave out keys for append or overwrite.",
+        )
+    ref = refs.parse_table(params.table)
+    refs.no_version(ref, "a write makes the next version itself")
+    return ref
+
+
+class Show(_Dataset):
+    """Show a lake table: its version, rows, files, bytes, columns, lake level and artifact."""
+
+    name = "dataset.show"
+    params_cls = TableParams
+    history_keys = ("table", "version", "rows")
+
+    @classmethod
+    def plan(cls, params: TableParams, planner: Planner) -> None:
+        found = _find(planner.ask, refs.parse_table(params.table))
+        refs.artifact_id(planner.ask, found.ref)
+
+    def on_handle(self, request: Request) -> Outcome:
+        ask = _asker(self.context)
+        found = _find(ask, refs.parse_table(request.params.table))
+        artifact = refs.artifact_id(ask, found.ref)
+        facts = _delta().describe(found)
+        return Outcome(
+            report={
+                "table": found.ref.name,
+                "lake": found.ref.alias,
+                "scope": found.scope,
+                **facts,
+                "level": found.level,
+                "artifact_id": artifact,
+            }
+        )
+
+
+class History(_Dataset):
+    """List a lake table's versions, newest first: when, the operation, rows added, the run."""
+
+    name = "dataset.history"
+    params_cls = HistoryParams
+    history_keys = ("table",)
+
+    @classmethod
+    def plan(cls, params: HistoryParams, planner: Planner) -> None:
+        _history_of(planner.ask, params)
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: HistoryParams = request.params
+        found = _history_of(_asker(self.context), p)
+        versions = _delta().history(found, p.limit)
+        return Outcome(
+            report={"table": found.ref.name, "versions": versions},
+            metrics={"versions": len(versions)},
+        )
+
+
+def _history_of(ask: refs.Ask, params: HistoryParams) -> refs.Located:
+    if params.limit < 1:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"limit {params.limit} is below 1",
+            "Pass --limit 1 or more (default 50).",
+        )
+    ref = refs.parse_table(params.table)
+    refs.no_version(ref, "history lists every version of the table")
+    return _find(ask, ref)
+
+
+class Rows(FetchHandler):
+    """A lake table's rows, at its latest version or at alias.table@N."""
+
+    module = "dataset"
+    source_cls = TableParams
+    history_keys = ("table", "version")
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._read: dict[str, Any] = {}  # the table and version read, for the report
+        self._levels: dict[str, Classification] = {}  # by `table` as given
+
+    @classmethod
+    def plan(cls, params: TableParams, planner: Planner) -> None:
+        _find(planner.ask, refs.parse_table(params.table))
+        super().plan(params, planner)
+
+    def batches(self, params: TableParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
+        found = _find(_asker(context), refs.parse_table(params.table))
+        self._levels[params.table] = found.level
+        version, batches = _delta().read_batches(found, context.config.fetch_size)
+        self._read = {"table": found.ref.name, "version": version}
+        yield from batches
+
+    def source_report(self) -> Mapping[str, Any]:
+        return dict(self._read)
+
+    def source_classification(self, params: TableParams) -> Classification | None:
+        return self._levels.get(params.table)  # the lake's effective level
+
+
+HANDLERS = (Write, Show, History, *Rows.verbs())

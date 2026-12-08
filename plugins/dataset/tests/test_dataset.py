@@ -1,0 +1,432 @@
+"""The dataset plugin's operations, through the Dispatcher: write, read, show and history."""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import decimal
+import os
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pyarrow as pa
+import pytest
+
+import debox_dataset
+from debox.contracts import Status
+from debox.core.config import ModuleConfig
+from debox.core.errors import ErrorCategory
+from debox.core.params import Params
+from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Planner, Request
+from debox.testing import inline_session
+from debox_dataset.configs import DatasetConfig
+
+SENTINEL = "ROW-SENTINEL-91c2"
+
+
+def orders(n: int = 2, note: str = "x") -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array(range(n), pa.int64()),
+            "amt": pa.array(
+                [decimal.Decimal("1.50"), None][:n] + [None] * max(0, n - 2), pa.decimal128(18, 2)
+            ),
+            "ts": pa.array(
+                [dt.datetime(2026, 12, 6, tzinfo=dt.UTC)] * n, pa.timestamp("us", "UTC")
+            ),
+            "note": pa.array([note] * n, pa.string()),
+        }
+    )
+
+
+def ok(res):
+    assert res.status is Status.SUCCESS, res.errors
+    return res
+
+
+def error(res):
+    assert res.status is Status.FAILED, res.report
+    (e,) = res.errors
+    assert e.hint, e.code
+    return e
+
+
+def write(s, table, value, **params):
+    return s.dispatch("dataset.write", value, table=table, **params)
+
+
+def read(s, table, **params):
+    return s.dispatch("dataset.fetch_all", table=table, **params)
+
+
+def own(report) -> dict:
+    """A write's own report: main adds the deferred writes it applied as `effects`."""
+    return {k: v for k, v in report.items() if k != "effects"}
+
+
+def lake_table_artifacts(s) -> list[str]:
+    found = s.dispatch("artifacts.find", type="lake_table").raise_for_error()
+    return sorted(a["name"] for a in found.report["artifacts"])
+
+
+@pytest.fixture
+def s():
+    with inline_session(modules=(debox_dataset.MODULE,)) as session:
+        ok(session.dispatch("storage.create", scope="work/sales", kind="lake"))
+        yield session
+
+
+def lake_folder(s) -> Path:
+    return Path(s.dispatch("storage.path", scope="work/sales").raise_for_error().report["path"])
+
+
+def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
+    d = Dispatcher(None, {}, NullRunStore())
+    d.register(debox_dataset.MODULE)
+    ops = {o.name: o for o in d.operations()}
+    assert set(ops) == {
+        "dataset.write",
+        "dataset.show",
+        "dataset.history",
+        "dataset.fetch_one",
+        "dataset.fetch_many",
+        "dataset.fetch_all",
+    }
+    assert all(o.runs_in == "runtime" for o in ops.values())
+    assert [n for n, o in ops.items() if not o.help.endswith(".")] == []
+    assert ops["dataset.write"].safety_tier == "S1"
+    spec = debox_dataset.MODULE
+    assert (spec.owns_scope, spec.artifact_types, spec.config_cls) == (
+        False,
+        ("lake_table",),
+        DatasetConfig,
+    )
+
+
+def test_write_then_read_exact_types(s):
+    out = ok(write(s, "sales.orders", orders()))
+    assert own(out.report) == {
+        "table": "sales.orders",
+        "version": 0,
+        "rows": 2,
+        "mode": "append",
+        "created": True,
+        "dry_run": False,
+    }
+    back = ok(read(s, "sales.orders"))
+    assert back.value.equals(orders())
+    assert back.metrics["rows"] == 2 and back.report["version"] == 0
+    assert back.classification == "internal"  # the lake's level
+
+
+def test_zero_row_table_keeps_schema(s):
+    assert ok(write(s, "sales.empty", orders(0))).report["rows"] == 0
+    back = ok(read(s, "sales.empty")).value
+    assert back.num_rows == 0 and back.schema.equals(orders(0).schema)
+    assert ok(s.dispatch("dataset.fetch_one", table="sales.empty")).value.num_rows == 0
+
+
+def test_write_append_overwrite_versions(s):
+    ok(write(s, "sales.orders", orders()))
+    assert ok(write(s, "sales.orders", orders())).report["version"] == 1
+    assert ok(read(s, "sales.orders")).value.num_rows == 4
+    out = ok(write(s, "sales.orders", orders(1), mode="overwrite"))
+    assert (out.report["version"], out.report["mode"], out.report["created"]) == (
+        2,
+        "overwrite",
+        False,
+    )
+    assert ok(read(s, "sales.orders")).value.num_rows == 1
+    assert ok(read(s, "sales.orders@0")).value.num_rows == 2
+
+
+def test_fetch_all_table_version(s):
+    ok(write(s, "sales.orders", orders(2)))
+    ok(write(s, "sales.orders", orders(3)))
+    old = ok(read(s, "sales.orders@0"))
+    assert old.value.num_rows == 2 and dict(old.report) == {"table": "sales.orders", "version": 0}
+    assert ok(s.dispatch("dataset.fetch_one", table="sales.orders@1")).value.num_rows == 1
+    cur = ok(s.dispatch("dataset.fetch_many", table="sales.orders@1", size=2))
+    assert cur.value.num_rows == 2 and cur.report["done"] is False
+    closed = s.dispatcher.close_cursor(cur.run_id)
+    assert closed.status is Status.SUCCESS and closed.classification == "internal"
+    assert ok(s.dispatch("dataset.show", table="sales.orders@0")).report["rows"] == 2
+    e = error(read(s, "sales.orders@7"))
+    assert (e.code, e.category) == ("TABLE_VERSION_NOT_FOUND", ErrorCategory.NOT_FOUND)
+    assert "debox dataset history sales.orders" in e.hint
+
+
+def test_table_version_invalid(s):
+    ok(write(s, "sales.orders", orders()))
+    for res in (
+        read(s, "sales.orders@abc"),
+        s.dispatch("dataset.show", table="sales.orders@"),
+        write(s, "sales.orders@1", orders()),
+        s.dispatch("dataset.history", table="sales.orders@0"),
+    ):
+        e = error(res)
+        assert e.code == "TABLE_VERSION_INVALID", e
+    assert "leave out @1" in error(write(s, "sales.orders@1", orders())).hint
+    assert ok(read(s, "sales.orders")).value.num_rows == 2  # nothing written
+
+
+def test_overwrite_replaces_columns(s):
+    ok(write(s, "sales.orders", orders()))
+    new = pa.table({"x": pa.array([1, 2, 3], pa.int32())})
+    out = ok(write(s, "sales.orders", new, mode="overwrite"))
+    assert out.report["version"] == 1
+    assert ok(read(s, "sales.orders")).value.equals(new)
+    old = ok(read(s, "sales.orders@0")).value
+    assert "amt" in old.column_names and old.num_rows == 2
+
+
+def test_schema_mismatch_hint(s):
+    ok(write(s, "sales.orders", orders()))
+    other = pa.table({"id": pa.array([1], pa.int64()), "extra": ["y"]})
+    for res in (write(s, "sales.orders", other), write(s, "sales.orders", other, dry_run=True)):
+        e = error(res)
+        assert (e.code, e.category) == ("SCHEMA_MISMATCH", ErrorCategory.INVALID_INPUT)
+        assert "--mode overwrite" in e.hint and "debox dataset show sales.orders" in e.hint
+        assert "extra" in e.message and "amt" in e.message  # which columns differ
+    assert ok(s.dispatch("dataset.show", table="sales.orders")).report["version"] == 0
+
+
+def test_history_has_run_id(s):
+    first = ok(write(s, "sales.orders", orders()))
+    second = ok(write(s, "sales.orders", orders(3), mode="overwrite"))
+    out = ok(s.dispatch("dataset.history", table="sales.orders"))
+    versions = out.report["versions"]
+    assert [v["version"] for v in versions] == [1, 0]
+    assert [v["run_id"] for v in versions] == [second.run_id, first.run_id]
+    assert [v["rows"] for v in versions] == [3, 2]
+    assert {v["operation"] for v in versions} == {"WRITE"}
+    assert all(set(v) == {"version", "at", "operation", "rows", "run_id"} for v in versions)
+    assert dt.datetime.fromisoformat(versions[0]["at"]).tzinfo is not None
+    assert [v["version"] for v in ok(s.dispatch(
+        "dataset.history", table="sales.orders", limit=1
+    )).report["versions"]] == [1]  # fmt: skip
+    e = error(s.dispatch("dataset.history", table="sales.orders", limit=0))
+    assert e.code == "INVALID_PARAMS"
+
+
+def test_show_reports_the_table_the_lake_level_and_the_artifact(s):
+    ok(write(s, "sales.orders", orders(3)))
+    (artifact,) = s.dispatch("artifacts.find", type="lake_table").report["artifacts"]
+    ok(s.dispatch("storage.mark", scope="work/sales", classification="confidential"))
+    report = dict(ok(s.dispatch("dataset.show", table="sales.orders")).report)
+    assert report.pop("bytes") > 0
+    assert report == {
+        "table": "sales.orders",
+        "lake": "sales",
+        "scope": "work/sales",
+        "version": 0,
+        "rows": 3,
+        "files": 1,
+        "columns": [
+            {"name": "id", "type": "int64"},
+            {"name": "amt", "type": "decimal128(18, 2)"},
+            {"name": "ts", "type": "timestamp[us, tz=UTC]"},
+            {"name": "note", "type": "string"},
+        ],
+        "level": "confidential",
+        "artifact_id": artifact["id"],
+    }
+    assert ok(read(s, "sales.orders")).classification == "confidential"
+
+
+def test_a_public_lake_needs_allow_classification_for_internal_rows(s):
+    ok(s.dispatch("storage.mark", scope="work/sales", classification="public"))
+    e = error(write(s, "sales.orders", orders()))
+    assert (e.code, e.category) == ("CLASSIFICATION_BLOCKED", ErrorCategory.PERMISSION)
+    assert "--allow-classification internal" in e.hint
+    assert lake_table_artifacts(s) == [] and not (lake_folder(s) / "orders").exists()
+    out = ok(write(s, "sales.orders", orders(), allow_classification="internal"))
+    assert out.report["classification_override"] == {
+        "value": "internal",
+        "scope": "public",
+        "allowed": "internal",
+    }
+
+
+def test_unknown_names(s):
+    ok(write(s, "sales.orders", orders()))
+    for res in (read(s, "sale.orders"), write(s, "sale.orders", orders())):
+        e = error(res)
+        assert (e.code, e.category) == ("LAKE_NOT_FOUND", ErrorCategory.NOT_FOUND)
+        assert "Did you mean `sales`?" in e.hint
+    for op in ("dataset.fetch_all", "dataset.fetch_one", "dataset.show", "dataset.history"):
+        e = error(s.dispatch(op, table="sales.order"))
+        assert (e.code, e.category) == ("TABLE_NOT_FOUND", ErrorCategory.NOT_FOUND), op
+        assert "Did you mean `sales.orders`?" in e.hint
+    assert error(read(s, "sales")).code == "INVALID_NAME"
+    assert error(write(s, "sales.Bad", orders())).code == "INVALID_NAME"
+    e = error(write(s, "sales.t", [1, 2]))  # the top level sends Arrow only
+    assert e.code == "VALUE_NOT_ARROW"
+    e = error(write(s, "sales.t", None))
+    assert e.code == "VALUE_NOT_ARROW" and "value=" in e.hint
+
+
+def test_merge_not_yet(s):
+    e = error(write(s, "sales.orders", orders(), mode="merge", keys=("id",)))
+    assert (e.code, e.category) == ("MERGE_NOT_YET", ErrorCategory.UNSUPPORTED)
+    assert "append" in e.hint and "overwrite" in e.hint
+    assert lake_table_artifacts(s) == [] and not (lake_folder(s) / "orders").exists()
+
+
+def test_keys_need_merge(s):
+    for mode in ("append", "overwrite"):
+        e = error(write(s, "sales.orders", orders(), mode=mode, keys=("id",)))
+        assert (e.code, e.category) == ("KEYS_NEED_MERGE", ErrorCategory.INVALID_INPUT)
+        assert "keys" in e.hint
+    assert lake_table_artifacts(s) == []
+
+
+def plan_of(s, dry_run: bool):
+    handler = s.dispatcher.handler_for("dataset.write")
+    params = handler.params_cls(table="sales.orders", dry_run=dry_run)
+    planner = Planner(
+        s.dispatcher._context_for("dataset"), run_id="R", temp_scope="tmp", dry_run=dry_run
+    )
+    return planner.plan(handler, params)
+
+
+def test_dry_run_write_has_no_write_answer(s):
+    (path_answer,) = [a for a in plan_of(s, True).answers if a.call.operation == "storage.path"]
+    assert path_answer.call.params["write"] is False  # a read path: nothing may be written
+    assert plan_of(s, True).deferred == ()
+    (path_answer,) = [a for a in plan_of(s, False).answers if a.call.operation == "storage.path"]
+    assert path_answer.call.params["write"] is True
+
+    out = ok(write(s, "sales.orders", orders(), dry_run=True))
+    assert dict(out.report) == {
+        "table": "sales.orders",
+        "version": 0,
+        "rows": 2,
+        "mode": "append",
+        "created": True,
+        "dry_run": True,
+    }
+    assert lake_table_artifacts(s) == [] and not (lake_folder(s) / "orders").exists()
+    ok(write(s, "sales.orders", orders()))
+    again = ok(write(s, "sales.orders", orders(5), dry_run=True))
+    assert (again.report["version"], again.report["rows"], again.report["created"]) == (1, 5, False)
+    assert ok(s.dispatch("dataset.show", table="sales.orders")).report["version"] == 0
+
+
+def test_new_table_artifact_registered_via_effect(s):
+    (grant,) = plan_of(s, False).deferred
+    assert grant.call.operation == "artifacts.register" and grant.call.module == "dataset"
+    assert (grant.call.params["type"], grant.call.params["name"]) == ("lake_table", "sales.orders")
+    assert grant.call.params["id"] is None and grant.ids == {}  # artifacts gives it its own id
+
+    first = ok(write(s, "sales.orders", orders()))
+    assert first.report["created"] is True
+    (effect,) = first.report["effects"]  # main applied the deferred register after the call
+    assert (effect["type"], effect["name"]) == ("lake_table", "sales.orders")
+    assert lake_table_artifacts(s) == ["sales.orders"]
+    second = ok(write(s, "sales.orders", orders()))
+    assert second.report["created"] is False and "effects" not in second.report
+    assert plan_of(s, False).deferred == ()  # the table has its artifact: nothing to register
+    # a name that holds another (find matches a part of a name) is still a new table
+    assert ok(write(s, "sales.order", orders())).report["created"] is True
+    assert lake_table_artifacts(s) == ["sales.order", "sales.orders"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class FeedParams(Params):
+    table: str = field(metadata={"help": "The lake table to write."})
+    fail: bool = field(default=False, metadata={"help": "Break the stream after a batch."})
+
+
+class Feed(Handler):
+    """Write two batches of three rows to a lake table as a reader, from the runtime."""
+
+    name = "feeder.feed"
+    module = "feeder"
+    params_cls = FeedParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.child("dataset.write", table=params.table)
+
+    def on_handle(self, request: Request) -> Outcome:
+        schema = orders(0).schema
+
+        def batches() -> Iterator[pa.RecordBatch]:
+            for start in (0, 3):
+                yield pa.RecordBatch.from_pylist(
+                    [r | {"id": start + r["id"]} for r in orders(3).to_pylist()], schema=schema
+                )
+                if request.params.fail:
+                    raise ValueError(f"the source broke at {SENTINEL}")
+
+        reader = pa.RecordBatchReader.from_batches(schema, batches())
+        res = self.context.dispatch("dataset.write", value=reader, table=request.params.table)
+        return Outcome(report=dict(res.report), metrics=dict(res.metrics))
+
+
+FEEDER = ModuleSpec("feeder", ModuleConfig, (Feed,))
+
+
+def test_write_batches():
+    small = DatasetConfig(write_batch_rows=2)
+    with inline_session(modules=(debox_dataset.MODULE, FEEDER), dataset=small) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        out = ok(write(s, "sales.orders", orders(5)))
+        assert (out.report["rows"], out.metrics["batches"]) == (5, 3)  # 2 + 2 + 1
+        fed = ok(s.dispatch("feeder.feed", table="sales.fed"))  # a reader, inside the runtime
+        assert (fed.report["rows"], fed.report["created"], fed.metrics["batches"]) == (6, True, 4)
+        fed_ids = ok(read(s, "sales.fed")).value.column("id").to_pylist()
+        assert sorted(fed_ids) == list(range(6))  # a table's files come back in any order
+        assert lake_table_artifacts(s) == ["sales.fed", "sales.orders"]
+
+        broken = s.dispatch("feeder.feed", table="sales.broken", fail=True)
+        e = error(broken)
+        assert (e.code, e.category) == ("VALUE_STREAM_FAILED", ErrorCategory.INVALID_INPUT)
+        assert "ValueError" in e.message and SENTINEL not in broken.to_json()
+        assert "sales.broken" not in lake_table_artifacts(s)
+
+
+def test_no_row_values_in_history(s, tmp_path):
+    results = [
+        ok(write(s, "sales.orders", orders(note=SENTINEL))),
+        ok(read(s, "sales.orders")),
+        ok(s.dispatch("dataset.show", table="sales.orders")),
+        ok(s.dispatch("dataset.history", table="sales.orders")),
+        ok(write(s, "sales.orders", orders(note=SENTINEL), dry_run=True)),
+    ]
+    # a value that cannot cast to the column's type: deltalake's message holds the value
+    bad = orders(1).set_column(0, "id", pa.array([SENTINEL], pa.string()))
+    failed = write(s, "sales.orders", bad)
+    e = error(failed)
+    assert (e.code, e.category) == ("TABLE_NOT_WRITTEN", ErrorCategory.EXTERNAL)
+    assert "debox dataset show sales.orders" in e.hint
+    for res in (*results, failed):
+        assert SENTINEL not in res.to_json() and SENTINEL not in repr(res)
+    home = Path(os.environ["DEBOX_HOME"])
+    catalogs = [p for p in home.rglob("*.sqlite*") if p.is_file()]
+    assert catalogs  # so the check below reads something
+    assert all(SENTINEL.encode() not in p.read_bytes() for p in catalogs)
+
+
+def test_without_deltalake_the_call_says_how_to_install_it(s, monkeypatch):
+    ok(write(s, "sales.orders", orders()))
+    monkeypatch.setitem(sys.modules, "deltalake", None)  # importing it raises ImportError
+    for res in (write(s, "sales.orders", orders()), read(s, "sales.orders")):
+        e = error(res)
+        assert (e.code, e.category) == ("NOT_INSTALLED", ErrorCategory.UNSUPPORTED)
+        assert "dataset" in e.hint
+
+
+def test_params_are_typed_and_the_write_value_is_described():
+    d = Dispatcher(None, {}, NullRunStore())
+    d.register(debox_dataset.MODULE)
+    write_params = d.handler_for("dataset.write").params_cls
+    names = [f.name for f in dataclasses.fields(write_params)]
+    assert names == ["table", "mode", "keys", "dry_run", "allow_classification"]
+    assert d.handler_for("dataset.write").takes_value is True
+    assert "RecordBatchReader" in d.handler_for("dataset.write").__doc__
