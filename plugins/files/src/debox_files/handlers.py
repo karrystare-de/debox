@@ -57,7 +57,7 @@ class Read(FetchHandler):
 
     module = "files"
     source_cls = SourceParams
-    history_keys = ("format", "inputs", "rows")
+    history_keys = ("format", "input_count")  # scalars: history drops a list (`inputs`)
 
     def __init__(self) -> None:
         super().__init__()
@@ -93,6 +93,7 @@ class Read(FetchHandler):
             return {}
         report: dict[str, Any] = {
             "inputs": [item.report() for item in self._found.inputs],
+            "input_count": len(self._found.inputs),
             "format": self._found.format,
         }
         changed = _changed(self._options)

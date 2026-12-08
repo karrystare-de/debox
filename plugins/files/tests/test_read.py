@@ -181,3 +181,13 @@ def test_a_file_without_an_extension_needs_format(s):
     e = error(fetch(s, "x/export"))
     assert e.code == "FORMAT_REQUIRED" and "format='csv'" in e.hint
     assert ok(fetch(s, "x/export", format="csv")).value.num_rows == 1
+
+
+def test_run_history_keeps_the_format_the_input_count_and_the_rows(s):
+    put(s, "d/a_1.csv", "id\n1\n")
+    put(s, "d/a_2.csv", "id\n2\n")
+    res = ok(fetch(s, "d/a_*.csv"))
+    assert res.report["input_count"] == 2 and len(res.report["inputs"]) == 2
+    kept = ok(s.dispatch("runs.show", run_id=res.run_id)).report["result"]
+    assert kept["summary"] == {"format": "csv", "input_count": 2}
+    assert kept["metrics"] == {"rows": 2}
