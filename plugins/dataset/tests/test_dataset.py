@@ -21,6 +21,7 @@ from debox.core.errors import ErrorCategory
 from debox.core.params import Params
 from debox.runtime import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Planner, Request
 from debox.testing import inline_session
+from debox_dataset import handlers
 from debox_dataset.configs import DatasetConfig
 
 SENTINEL = "ROW-SENTINEL-91c2"
@@ -76,6 +77,22 @@ def s():
     with inline_session(modules=(debox_dataset.MODULE,)) as session:
         ok(session.dispatch("storage.create", scope="work/sales", kind="lake"))
         yield session
+
+
+@pytest.fixture
+def plan_only(monkeypatch):
+    """Call it to make reaching the runtime fail the call (UNEXPECTED_ERROR): a refusal
+    seen after that came from plan(), before any runtime ran."""
+
+    def ran(*args, **kwargs):
+        raise AssertionError("the call reached the runtime")
+
+    def forbid() -> None:
+        for cls in (handlers.Write, handlers.Show, handlers.History):
+            monkeypatch.setattr(cls, "on_handle", ran)
+        monkeypatch.setattr(handlers.Rows, "batches", ran)  # the three fetch verbs
+
+    return forbid
 
 
 def lake_folder(s) -> Path:
@@ -250,8 +267,13 @@ def test_a_public_lake_needs_allow_classification_for_internal_rows(s):
     }
 
 
-def test_unknown_names(s):
+def test_unknown_names(s, plan_only):
     ok(write(s, "sales.orders", orders()))
+    e = error(write(s, "sales.t", [1, 2]))  # the top level sends Arrow only
+    assert e.code == "VALUE_NOT_ARROW"
+    e = error(write(s, "sales.t", None))
+    assert e.code == "VALUE_NOT_ARROW" and "value=" in e.hint
+    plan_only()  # every refusal below comes from plan(): no runtime starts for it
     for res in (read(s, "sale.orders"), write(s, "sale.orders", orders())):
         e = error(res)
         assert (e.code, e.category) == ("LAKE_NOT_FOUND", ErrorCategory.NOT_FOUND)
@@ -262,20 +284,18 @@ def test_unknown_names(s):
         assert "Did you mean `sales.orders`?" in e.hint
     assert error(read(s, "sales")).code == "INVALID_NAME"
     assert error(write(s, "sales.Bad", orders())).code == "INVALID_NAME"
-    e = error(write(s, "sales.t", [1, 2]))  # the top level sends Arrow only
-    assert e.code == "VALUE_NOT_ARROW"
-    e = error(write(s, "sales.t", None))
-    assert e.code == "VALUE_NOT_ARROW" and "value=" in e.hint
 
 
-def test_merge_not_yet(s):
+def test_merge_not_yet(s, plan_only):
+    plan_only()  # refused while planning
     e = error(write(s, "sales.orders", orders(), mode="merge", keys=("id",)))
     assert (e.code, e.category) == ("MERGE_NOT_YET", ErrorCategory.UNSUPPORTED)
     assert "append" in e.hint and "overwrite" in e.hint
     assert lake_table_artifacts(s) == [] and not (lake_folder(s) / "orders").exists()
 
 
-def test_keys_need_merge(s):
+def test_keys_need_merge(s, plan_only):
+    plan_only()  # refused while planning
     for mode in ("append", "overwrite"):
         e = error(write(s, "sales.orders", orders(), mode=mode, keys=("id",)))
         assert (e.code, e.category) == ("KEYS_NEED_MERGE", ErrorCategory.INVALID_INPUT)
