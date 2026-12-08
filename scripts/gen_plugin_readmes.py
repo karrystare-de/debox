@@ -16,6 +16,7 @@ import importlib
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 PLUGINS = Path(__file__).resolve().parents[1] / "plugins"
 NOTES_BEGIN = "<!-- notes: begin (hand-written; kept when the README is regenerated) -->"
@@ -25,6 +26,15 @@ GENERATED = (
     "block at the end by hand; change the rest in the plugin's files and regenerate. -->"
 )
 NO_NOTES = "- (none yet)"
+REQUIRED = ("title", "summary", "module")  # what [tool.debox] must give the README
+
+
+class ReadmeError(Exception):
+    """A README this script will not write: what is wrong (`message`) and the fix (`hint`)."""
+
+    def __init__(self, message: str, hint: str) -> None:
+        super().__init__(message)
+        self.message, self.hint = message, hint
 
 
 def _cell(text: object) -> str:
@@ -42,10 +52,27 @@ def operation_rows(name: str) -> list[str]:
     ]
 
 
+def plugin_info(folder: Path, meta: dict[str, Any]) -> dict[str, Any]:
+    """The plugin's `[tool.debox]` table: a hinted ReadmeError when it, or a key the README
+    needs, is missing."""
+    info = meta.get("tool", {}).get("debox")
+    where = f"plugins/{folder.name}/pyproject.toml"
+    hint = (
+        f"Add a [tool.debox] table to {where} with {', '.join(REQUIRED)} (see "
+        "plugins/README.md, which shows one), then run this again."
+    )
+    if not isinstance(info, dict):
+        raise ReadmeError(f"{where} has no [tool.debox] table", hint)
+    missing = [key for key in REQUIRED if key not in info]
+    if missing:
+        raise ReadmeError(f"{where}: [tool.debox] has no {', '.join(missing)}", hint)
+    return info
+
+
 def render(folder: Path, notes: str) -> str:
     name = folder.name
     meta = tomllib.loads((folder / "pyproject.toml").read_text(encoding="utf-8"))
-    info = meta["tool"]["debox"]
+    info = plugin_info(folder, meta)
     package = meta["project"]["name"]
     features = info.get("features", {})
     out = [f"# {info['title']}", "", info["summary"], "", GENERATED, ""]
@@ -89,7 +116,8 @@ def current_notes(text: str) -> str | None:
 
 
 def sync(plugins: Path | None = None, *, check: bool) -> list[str]:
-    """Names of plugins whose README differs (rewritten unless `check`)."""
+    """Names of plugins whose README differs (rewritten unless `check`). A README with text
+    but no notes markers is never overwritten: ReadmeError says how to add them."""
     stale = []
     plugins = plugins or PLUGINS
     for pyproject in sorted(plugins.glob("*/pyproject.toml")):
@@ -101,15 +129,31 @@ def sync(plugins: Path | None = None, *, check: bool) -> list[str]:
         if new != old:
             stale.append(name)
             if not check:
+                if notes is None and old.strip():
+                    raise _no_markers(name)
                 path.write_text(new, encoding="utf-8", newline="\n")
     return stale
+
+
+def _no_markers(name: str) -> ReadmeError:
+    return ReadmeError(
+        f"plugins/{name}/README.md has text but no notes markers, so regenerating it would "
+        "lose that text",
+        "Put the text to keep between these two lines at the end of the README, then run "
+        f"this again (the rest is regenerated): {NOTES_BEGIN} ... {NOTES_END}",
+    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true", help="only report differences")
     args = parser.parse_args()
-    stale = sync(check=args.check)
+    try:
+        stale = sync(check=args.check)
+    except ReadmeError as exc:
+        print(f"error: {exc.message}", file=sys.stderr)
+        print(f"fix: {exc.hint}", file=sys.stderr)
+        return 2
     for name in stale:
         print(f"plugins/{name}/README.md: {'differs' if args.check else 'updated'}")
     if args.check and stale:
