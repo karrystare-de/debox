@@ -1035,3 +1035,42 @@ def test_the_facades_signatures_are_the_operations_params(s):
             names = list(inspect.signature(method).parameters)
             want = [f.name for f in describe(handler.params_cls)]
             assert names == want + (["value"] if handler.takes_value else []), handler.name
+
+
+@dataclass(frozen=True, kw_only=True)
+class IntrudeParams(Params):
+    scope: str = field(metadata={"help": "The lake's scope."})
+
+
+class Intrude(Handler):
+    """Ask for a write path into a lake while planning, as a plugin that is not its owner."""
+
+    name = "intruder.write"
+    module = "intruder"
+    params_cls = IntrudeParams
+    safety_tier = "S1"
+    runs_in = "runtime"
+
+    @classmethod
+    def plan(cls, params, planner):
+        planner.ask("storage.path", scope=params.scope, relative="orders", write=True)
+
+    def on_handle(self, request: Request) -> Outcome:
+        raise AssertionError("a refused plan never runs")
+
+
+INTRUDER = ModuleSpec("intruder", ModuleConfig, (Intrude,))
+
+
+def test_non_owner_cannot_write_lake_folder():
+    """Only the dataset module writes inside a lake: another plugin's plan asking for a write
+    path there is refused while planning, before any runtime starts."""
+    with inline_session(modules=(debox_dataset.MODULE, INTRUDER)) as s:
+        ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+        res = s.dispatch("intruder.write", scope="work/sales")
+        e = error(res)
+        assert (e.code, e.category) == ("LAKE_READ_ONLY", ErrorCategory.PERMISSION)
+        assert "dataset" in e.hint, e.hint
+        assert not (lake_folder(s) / "orders").exists()
+        # its read path is anyone's to ask for: reading a lake is allowed
+        assert s.dispatch("storage.path", scope="work/sales", relative="orders").ok
