@@ -2681,7 +2681,13 @@ docs.
     naming the columns, hint `--mode overwrite`. Each commit carries its run id
     (`debox.run_id`).
   - The report is `table`, `version`, `rows`, `mode`, `created` and `dry_run`, all history
-    keys, plus `classification_override` when `allow_classification` let the rows in; its
+    keys, plus `classification_override` when `allow_classification` let the rows in.
+    `created` means the write registered a new `lake_table` artifact (no active one had the
+    table's name), not that the folder was new. *(PR 6a review)* Changing a lake's alias
+    (`storage mark --alias`) orphans its tables' artifacts, which are named `alias.table`:
+    `dataset.tables` then shows the tables `registered: false`, the next write to one says
+    `created: true` although the table already had versions, and the old names stay active
+    (and offered by completion) until `dataset.doctor` (Task 21) renames or archives them. Its
     metrics are `rows` and `batches`. `version` is the one this write committed, also past
     another writer's commit: deltalake moves the `DeltaTable` it writes through to its own
     commit. A table's first write has none to pass and reads the version again.

@@ -57,7 +57,8 @@ class HistoryParams(Params):
 class WriteParams(Params):
     table: str = field(
         metadata={
-            "help": f"{_TABLE}; made by the first write.",
+            "help": f"{_TABLE}; made by the first write. `created` in the report: this "
+            "write registered the table's artifact (named alias.table).",
             "positional": True,
             "complete": "lake_table",
         }

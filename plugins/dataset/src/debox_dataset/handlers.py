@@ -71,6 +71,10 @@ class Write(_Dataset):
     columns and counts the rows, and writes nothing. Rows above the lake's level are refused
     unless `allow_classification` allows them. From the CLI, write with a fetch:
     `debox dataset fetch-all sales.raw --to sales.orders`.
+
+    The report's `created` means the write registered a new lake_table artifact (none was
+    active under alias.table), not that the folder is new: after a lake's alias changes, its
+    tables' first writes say created.
     """
 
     name = "dataset.write"

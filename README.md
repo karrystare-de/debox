@@ -573,9 +573,12 @@ still exists). A lake health check, `dataset.doctor`, is planned (Task 21 of the
 will report anything that isn't a healthy table, such as stray files or folders, unreadable
 tables, bad names and a `lake.toml` out of step. Each lake has an alias, its schema name in
 DuckDB, which defaults to the last segment of the scope name (`work/2026.q3` becomes
-`2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share one. Like
-projects, lakes hold plain folders only. Deleting the scope deletes its tables; nothing about
-them is kept anywhere else.
+`2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share one. A
+lake's tables are registered under its alias (`sales.orders` is a `lake_table` artifact), so
+changing the alias leaves them unregistered under the new name until the planned
+`dataset.doctor` puts them right: change it before the lake has tables. Like projects, lakes
+hold plain folders only. Deleting the scope deletes its tables; nothing about them is kept
+anywhere else.
 
 **Lakes and datasets.** The dataset plugin writes and reads a lake's tables. A table is
 named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writing and

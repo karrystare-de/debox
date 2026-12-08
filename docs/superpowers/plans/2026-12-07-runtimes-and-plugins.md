@@ -1380,6 +1380,13 @@ Each new plugin from here on is:
   18b). The child plans a read path and no register only when its own `dry_run` is set; a
   dry-run parent whose child is not a dry run still plans the write path, and explain or a
   dry run refuses `write=True`.
+- **`dataset.doctor` renames or archives stale `lake_table` artifacts after an alias change**
+  (note from the PR 6a review). Artifacts are named `alias.table`, so `storage mark SCOPE
+  --alias NEW` orphans them: the tables show `registered: false`, the next write registers a
+  second artifact (`created: true`), and the old names stay active and offered by completion.
+  The doctor finds an active `lake_table` artifact whose alias no lake has and whose folder
+  is a table of a lake now under another alias, and renames it to the new name (or archives
+  it when the new name already has one).
 - **`dataset.doctor` removes archived `lake_table` artifacts whose trash entry is gone**
   (note from Task 18b). `dataset.drop` archives the table's artifact so `dataset.restore`
   can bring it back; `storage.gc` empties the trash but cannot remove another module's
