@@ -2698,7 +2698,10 @@ explain in `inline_session`.
   `_delta_log` (other folders and files are not tables), sorted by lake alias then table:
   `lake` (the alias), `table` (`alias.table`), `artifact_id` (its active `lake_table`
   artifact, exact name), `level` (the lake's effective level) and `registered` (false for a
-  folder with no active artifact; its next write registers it). `lake=` takes an alias
+  folder with no active artifact; its next write registers it). The artifacts are read with
+  one `artifacts.find(type=lake_table, limit=10_000)`; when that list is cut at its limit, a
+  table it missed is asked on its own, so a cut list never makes a table look unregistered.
+  History keeps the params and the `tables` count, never the list. `lake=` takes an alias
   (`LAKE_NOT_FOUND` with the closest one). A lake that is gone lists nothing.
 - **`dataset.drop(table, dry_run=False)`** (main, S1): finds the table as a read does
   (`TABLE_NOT_FOUND`, `LAKE_NOT_FOUND`; `@N` is `TABLE_VERSION_INVALID`), then

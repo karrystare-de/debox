@@ -376,3 +376,22 @@ def test_restore_completes_only_the_trash_items_it_takes(s):
         assert error(s.dispatch("dataset.restore", trash_id=tid)).code == "NOT_A_LAKE_TABLE"
     for tid in offered:
         ok(s.dispatch("dataset.restore", trash_id=tid))
+
+
+def test_tables_asks_for_the_artifacts_once_and_never_loses_one_to_a_limit(s, monkeypatch):
+    """One `artifacts.find` for every table, not one per table; and a list cut at its limit
+    never makes a table look unregistered: the tables it missed are asked one by one."""
+    from debox_dataset import manage
+
+    for name in ("a", "b", "c"):
+        ok(write(s, f"sales.{name}", orders(1)))
+    ids = artifact_ids(s)
+    listed = ok(s.dispatch("dataset.tables"))
+    run = ok(s.dispatch("runs.show", run_id=listed.run_id)).report
+    finds = [c for c in run["children"] if c["operation"].strip() == "artifacts.find"]
+    assert len(finds) == 1
+    want = [(f"sales.{n}", ids[f"sales.{n}"], True) for n in ("a", "b", "c")]
+    assert [(t["table"], t["artifact_id"], t["registered"]) for t in tables(s)] == want
+
+    monkeypatch.setattr(manage, "FIND_LIMIT", 2)  # the list comes back cut
+    assert [(t["table"], t["artifact_id"], t["registered"]) for t in tables(s)] == want

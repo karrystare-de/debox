@@ -8,7 +8,7 @@ only as the dataset module's (`storage.trash(lake_table=True)`, `storage.restore
 from __future__ import annotations
 
 import difflib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,9 @@ from debox_dataset import refs
 from debox_dataset.params import DropParams, RestoreParams, TablesParams
 
 _TRASH_LIST = "debox storage trash_list"
+# the active lake_table artifacts `tables` reads in one ask; past it, it asks the tables the
+# list missed one by one, so a cut list never makes a table look unregistered
+FIND_LIMIT = 10_000
 
 
 def _ask(context: HandlerContext) -> refs.Ask:
@@ -48,12 +51,13 @@ class Tables(_Main):
         lakes: Sequence[Mapping[str, Any]] = ask("storage.list", kind="lake")["scopes"]
         if p.lake is not None:
             lakes = [refs.find_lake(lakes, p.lake)]
+        artifacts = _active_artifacts(ask)
         rows = []
         for lake in sorted(lakes, key=lambda row: str(row["alias"])):
             root = Path(ask("storage.path", scope=lake["name"])["path"])
             for name in refs.table_names(root):
                 ref = refs.TableRef(str(lake["alias"]), name)
-                artifact = refs.artifact_id(ask, ref)
+                artifact = artifacts(ref)
                 rows.append(
                     {
                         "lake": ref.alias,
@@ -232,6 +236,23 @@ def _missing(ref: refs.TableRef, how: str, code: str, fix: str) -> Issue:
     return Issue(
         "ARTIFACT_MISSING", f"{ref.name} is back, but its artifact was not {how} ({code})", fix
     )
+
+
+def _active_artifacts(ask: refs.Ask) -> Callable[[refs.TableRef], str | None]:
+    """Every active lake_table artifact, read once, as a lookup by table (the newest of a
+    name, as `refs.artifact_id` picks). A list cut at FIND_LIMIT may miss some: a table not in
+    it is then asked on its own."""
+    found = ask("artifacts.find", type=refs.ARTIFACT_TYPE, limit=FIND_LIMIT)["artifacts"]
+    by_name: dict[str, str] = {}
+    for row in found:  # newest change first
+        by_name.setdefault(str(row["name"]), str(row["id"]))
+    cut = len(found) >= FIND_LIMIT
+
+    def artifact(ref: refs.TableRef) -> str | None:
+        known = by_name.get(ref.name)
+        return refs.artifact_id(ask, ref) if known is None and cut else known
+
+    return artifact
 
 
 def _ids(artifact: str | None) -> tuple[str, ...]:
