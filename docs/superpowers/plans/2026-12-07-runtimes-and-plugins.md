@@ -1443,28 +1443,54 @@ PRs: 7a covers Tasks 22–24, 7b Tasks 25–27, 7c Tasks 28–29, and 7d Tasks 3
 
 ### Task 22: `storage.copy_in`: move when asked, and the size prompt
 
-**Files:** Modify `src/debox/storage/{handlers,configs}.py`; Test:
-`tests/unit/storage/test_copy_in.py`.
+**Files:** Modify `src/debox/storage/{reading,handlers,configs,scopes}.py`,
+`src/debox/runtimes/common.py`, `src/debox/cli/main.py`; Create `src/debox/core/sizes.py`;
+Test: `tests/unit/storage/test_copy_in.py`, `tests/unit/core/test_sizes.py`,
+`tests/unit/cli/test_cli.py`. Built as the design's "Settled when it was built (Task 22)"
+(pre-flight phase 7a: C1-C4, C10, G1-G5, G29, G31, G32, G34, A1).
 
 **Interfaces:**
-- **`CopyInParams`** gains `mode: Literal["copy","move"] = "copy"` and `dry_run: bool = False`.
-- **`StorageConfig.copy_warn_bytes = 2**30`.** In a terminal, a copy above it asks first.
-- **Progress** goes to stderr; `dry_run` reports the size.
-- **Move:**
-  - on the same disk it is an `os.replace`;
-  - across disks (`errno.EXDEV`) it copies, checks the SHA-256, then deletes the original;
-  - an original that can't be deleted makes the call PARTIAL with `ORIGINAL_KEPT`.
-- **Links:** never created.
+- **`CopyInParams`** gains `mode: Literal["copy","move"] = "copy"`, `confirm: bool = False` and
+  `dry_run: bool = False`; `if_exists: IfExists = "fail"` replaces `overwrite` (ruling C2), and
+  `--overwrite` points at `--if-exists overwrite`.
+- **`StorageConfig.copy_warn_bytes = 2**30`.** In a terminal, a copy above it asks first, after
+  every check (`COPY_NOT_CONFIRMED` on no); `max_unpack_bytes` is renamed `max_copy_bytes`
+  (ruling C10).
+- **Progress** goes to a terminal's stderr above `copy_warn_bytes / 8`, at most once a second
+  (`debox.core.sizes.Progress`, with `human_size`); `dry_run` reports `files`, `bytes`, `size`,
+  `would_prompt` and `mode`.
+- **Move** (outside sources only, `MOVE_NEEDS_OUTSIDE_SOURCE`; never into a temp scope,
+  `MOVE_INTO_TEMP`):
+  - on the same disk it is an `os.replace` (the `reading._rename` seam), group and other write
+    bits cleared on POSIX; a busy file is `RESOURCE_BUSY`, a refused one `MOVE_NOT_PERMITTED`;
+  - across disks (`errno.EXDEV`), and for a hard-linked file, it copies, checks the SHA-256
+    and the original's size and time (`MOVE_VERIFY_FAILED`, `SOURCE_CHANGED`), then deletes
+    the original (the `reading._delete_original` seam);
+  - an original that can't be deleted makes the call PARTIAL with `ORIGINAL_KEPT`, through
+    storage's `PARTIAL` report marker.
+- **Links:** never created; a link, a junction or a folder holding one is never moved
+  (`MOVE_SOURCE_HAS_LINKS`).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_move_same_disk_is_rename`.
   - `test_move_across_disks_verifies_then_deletes`.
   - `test_move_original_delete_fails_partial`.
   - `test_large_copy_prompts_in_tty`.
   - `test_dry_run_shows_size`.
   - `test_result_is_regular_file_not_link`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
-  `Let copy_in move when asked and warn before large copies`.
+  - The pre-flight's: `test_move_refuses_links`, `test_move_hard_linked_file_copies`,
+    `test_move_needs_outside_source`, `test_move_into_temp_refused`,
+    `test_move_hash_mismatch_keeps_original`, `test_move_source_changed_keeps_original`,
+    `test_move_busy_source_is_resource_busy`, `test_move_clears_group_write_bits` (POSIX),
+    `test_large_copy_not_asked_without_tty`, `test_confirm_skips_the_prompt`,
+    `test_dry_run_never_prompts`, `test_progress_on_stderr_for_big_copies`, `test_if_exists`,
+    the CLI's `copy-in` renamed-flag case and `tests/unit/core/test_sizes.py`; plus
+    `test_move_folder_needs_a_free_destination` and
+    `test_move_without_permission_keeps_original`.
+- [x] Steps 2–5: Fail, implement, pass, commit, as five commits: `Move the size helpers into
+  core`, `Name copy_in's flags like the other storage writes`, `Let copy_in move a file from
+  outside`, `Ask before a large copy, with dry run and progress` and `Document copy_in's
+  move, prompt and dry run`.
 
 ### Task 23: The files plugin: reading files into Arrow
 

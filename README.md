@@ -175,6 +175,43 @@ only the runtimes operations change them, `ENV_MANAGED`) and `temp` (one runtime
 files). `storage run`, `notebook` and `approve_secrets` work only on projects (`NOT_A_PROJECT`). In
 code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the scope.
 
+`debox storage copy-in SCOPE SOURCE [--path P]` brings a file or folder from outside debox (a
+local folder, a network share), or from another scope (`raw:2026/a.csv`), into a scope:
+
+```sh
+uv run debox storage copy-in inbox ~/drop/orders.csv --dry-run    # files, bytes, size, would_prompt
+uv run debox storage copy-in inbox ~/drop/orders.csv --path 2026/orders.csv
+uv run debox storage copy-in inbox ~/drop/2026-12 --mode move     # a drop folder: move it in
+```
+
+It streams, refuses paths inside `DEBOX_HOME` or another tenant, and copies at most
+`StorageConfig.max_copy_bytes` (10 GiB, `COPY_TOO_LARGE`). A name that exists is `FILE_EXISTS`
+unless `--if-exists overwrite` (a folder is merged, and put back as it was if the merge fails) or
+`--if-exists skip` (what is there stays, listed under `skipped`). Nothing in a scope is ever a
+link: a folder's links are copied as the files they point at when those are inside it, else
+skipped (`skipped_links`). In a terminal, a copy of more than `StorageConfig.copy_warn_bytes`
+(1 GiB) asks first, `Copy 3.4 GiB from ~/drop/big.csv into inbox:big.csv? [y/N]`, once every
+check has passed, so a yes is never followed by a refusal (no is `COPY_NOT_CONFIRMED`);
+`--confirm` skips the question, and scripts, CI and notebooks are never asked. A copy of more than
+an eighth of it shows `copying 1.2 GiB of 3.4 GiB (35%)` on the terminal, at most once a second.
+`--dry-run` runs the same checks and reports `files`, `bytes`, `size`, `would_prompt` and `mode`,
+copying nothing.
+
+A copy leaves the original as it was. `--mode move` is for drop folders: it takes only an outside
+file or folder (`MOVE_NEEDS_OUTSIDE_SOURCE`; inside debox, copy, then `storage trash` the
+original), never into a temp scope (`MOVE_INTO_TEMP`), never a link, a junction or a folder
+holding one (`MOVE_SOURCE_HAS_LINKS`), and a folder only to a free name. On one disk it is a
+rename, so it is instant and keeps the file's permissions: on POSIX the group and other write
+bits are cleared, on Windows the file keeps its own ACL (a copy, the default, takes the scope
+folder's). Across disks, and for a file another name shares (a hard link) or, on POSIX, another
+user owns, it copies, checks the copy's SHA-256 (`sha256` in the report, for one file) and that
+the original did not change meanwhile, then deletes the original; a copy that does not match is
+removed and the original kept (`MOVE_VERIFY_FAILED`, `SOURCE_CHANGED`). An original that can't be
+deleted (open, read-only) makes the call PARTIAL with `ORIGINAL_KEPT`: the copy is complete and
+checked, and `original_kept` says where the original is, for you to delete. A file another program
+holds open is `RESOURCE_BUSY`, and one in a folder you may not change `MOVE_NOT_PERMITTED`, before
+anything moves.
+
 A temp scope lives in `tenants/<t>/temp/scopes/<id>/`, named by its id. Storage makes one for each
 runtime call and removes it when the call's value is released, its cursor closes or the call
 ends; you can only `list --kind temp` and `show` them (`TEMP_MANAGED`). Every session holds a lock
@@ -904,13 +941,10 @@ with debox.session() as s:
 Notebooks are saved without outputs while the `notebooks` scope is classified `internal` or
 above (its default); execution counts are always cleared.
 
-Data reaches a project only by copy: `storage copy-in SCOPE rates@3` (a dataset version) or
-`storage copy-in SCOPE downloads:bank/stmt.csv` (a file or folder in a folder scope) copies
-it to `inputs/<name>` (or `--to`), checks every file's sha256, adds the destination to
-`.git/info/exclude` so it is never committed, and keeps a receipt. Confidential or
-restricted data is refused into a project with a git remote unless `--allow-classification`.
-`storage status` lists inputs whose dataset has a newer version; `storage copy-in SCOPE
---refresh` re-copies them. Results go back with `file ingest SCOPE --glob 'outputs/*.parquet' --dataset NAME`.
+Data reaches a project only by copy, with `storage copy-in` (see `debox storage` above): an
+outside file, or a scope's file or folder (`storage copy-in proj downloads:bank/stmt.csv --path
+inputs/stmt.csv`) at that scope's level, so confidential or restricted data is refused into a
+laxer project (`CLASSIFICATION_BLOCKED`) unless `--allow-classification`.
 
 `debox storage notebook SCOPE [--port N] [--wait]` starts JupyterLab inside the project's own
 uv environment (`uv run --with jupyterlab`), with the same clean environment as `storage run`:

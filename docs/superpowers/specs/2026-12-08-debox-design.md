@@ -2180,9 +2180,10 @@ a user scope. Everything under "Writing files (`FileTarget`)" applies.
 ### Files from outside debox *(owner)*
 
 `storage.copy_in` copies a file or folder from an outside path (a local folder, a network
-share) into a scope. It streams, has a size cap (`StorageConfig.max_unpack_bytes`), and
+share) into a scope. It streams, has a size cap (`StorageConfig.max_copy_bytes`), and
 refuses paths inside `DEBOX_HOME` or another tenant. The owner decided: copy by default, move
-only when asked, no links.
+only when asked, no links. How each is built is in "Settled when it was built (Task 22)"
+below.
 - **Copy, by default.** debox then controls the bytes, and the original is untouched.
   - Big files are made bearable: progress on stderr, `dry_run` shows the size first, and in a
     terminal it asks before copying more than `StorageConfig.copy_warn_bytes` (1 GiB).
@@ -2195,6 +2196,57 @@ only when asked, no links.
 - **For a file too big to copy on every read,** the `outside=` shortcut's hint points to the
   proper flow: copy it in once with `storage.copy_in`, then read it from the scope as often
   as needed.
+
+#### Settled when it was built (Task 22)
+
+`storage.copy_in(scope, source, path=None, allow_classification=None, if_exists="fail",
+mode="copy", confirm=False, dry_run=False)`.
+
+- **Names.** `if_exists` (`fail`, `overwrite`, `skip`) replaces `overwrite`, the vocabulary of
+  every storage write; `--overwrite` on the CLI points at `--if-exists overwrite`. A folder with
+  `overwrite` is merged (put back as it was if the merge fails); with `skip` its existing files
+  stay and are listed in `skipped`. `StorageConfig.max_unpack_bytes` is renamed
+  `max_copy_bytes` (10 GiB), the name of what it caps; the files plugin's unpack limit is its
+  own. A move on one disk copies nothing, so the cap counts only bytes copied.
+- **What a move takes.** Only an outside source: a scope's files leave through the trash, so
+  `mode="move"` of `SCOPE:PATH` (or a path into this tenant's `files/`) is
+  `MOVE_NEEDS_OUTSIDE_SOURCE`, with the hint to copy, then trash. Never into a temp scope
+  (`MOVE_INTO_TEMP`: it is discarded with its call). Never a link, a junction or a folder holding
+  one (`MOVE_SOURCE_HAS_LINKS`; a pipe or device inside is `NOT_A_FILE`), checked with `lstat`
+  before anything moves. A folder moves only to a free name (`if_exists` other than `fail` is
+  `INVALID_PARAMS`), and all of it moves: nothing is skipped as a copy skips `.git` or `.venv`.
+  `planner.stage` never passes `mode`.
+- **Same disk.** A rename (`os.replace`), except for a file another name shares (a hard link)
+  or, on POSIX, another user owns: renaming keeps those shared, so they are copied instead. On
+  POSIX the group and other write bits are cleared after the rename; on Windows the file keeps
+  its own ACL, which is one more reason copy is the default. A file another program holds open
+  is `RESOURCE_BUSY`, and a rename refused for permission (a read-only drop folder, another
+  user's) `MOVE_NOT_PERMITTED`: no copy falls back, as the delete would fail too.
+- **Across disks** (`EXDEV`). The copy hashes the source as it reads it, then the staged copy is
+  read again and its SHA-256 compared (`MOVE_VERIFY_FAILED`, INTERNAL), and the source's size
+  and change time compared with those from before the copy, and a folder's listing with the
+  one copied (`SOURCE_CHANGED`, CONFLICT). Either removes the copy and leaves the original
+  untouched. Only then does the copy go into place and the original go, file by file, then its
+  emptied folders. A single file's report has its `sha256`.
+- **An original that can't go** makes the call PARTIAL, through storage's `PARTIAL` report
+  marker (popped into the result's errors, as `WARNINGS` is into its warnings), with
+  `ORIGINAL_KEPT` (CONFLICT): the message says how many of a folder's files stayed, the hint
+  names the original with the home folder as `~` and says the copy is complete and verified.
+  What stays is never chmod-ed. The report's `original_kept` holds the same path.
+- **The size prompt.** In a terminal (stdin and stderr), a copy of more than
+  `StorageConfig.copy_warn_bytes` (1 GiB) asks `Copy 3.4 GiB from SOURCE into SCOPE:PATH?
+  [y/N]` (`Move` for a move that copies), after every check (source, gate, classification,
+  `if_exists`, cap) and before the first byte. No is `COPY_NOT_CONFIRMED` (PERMISSION; hint
+  `--confirm` or `--dry-run`). `confirm=True` skips it; a caller off a terminal is not asked and
+  proceeds, so scripts never hang. A rename is never asked about. The prompt also fires inside
+  `planner.stage`'s child call, in main, where nothing is held while it waits.
+- **Dry run** runs the same checks, asks nothing, moves nothing, and reports `dry_run`, `files`,
+  `bytes`, `size` (readable), `would_prompt` (whether this call would ask) and `mode`.
+- **Progress** goes to stderr only when it is a terminal, for copies of more than an eighth of
+  `copy_warn_bytes`, at most once a second: `copying 1.2 GiB of 3.4 GiB (35%)`, then `copied
+  3.4 GiB`; never in a report or a log. `human_size` and the writer, `Progress`, live in
+  `debox.core.sizes`, which the runtimes module uses too.
+- **Run history** keeps `files`, `bytes`, `classification` and `mode`.
 
 ### Shortcuts: the flows, combined *(owner)*
 
@@ -3186,8 +3238,8 @@ The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap 
 
 Ported from `git show dc3289409f21:src/debox/modules/files/`.
 - **Config.** `FilesConfig(FetchConfig)`: `max_unpack_bytes=10 * 2**30`, the files module's
-  own guard for unpacking *(call)*. `StorageConfig.max_unpack_bytes` stays as the cap
-  `storage.copy_in` uses; renaming it `max_copy_bytes` is left to the builder.
+  own guard for unpacking *(call)*. `storage.copy_in`'s cap is `StorageConfig.max_copy_bytes`
+  (renamed from `max_unpack_bytes` in Task 22), so the two never share a name.
 - **In a runtime:** `fetch_*(+FileSource)`. Internal or outside file → Arrow.
   - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` with `files[excel]`; XML
     with `files[xml]`. The readers are main's old `file.ingest` readers.
@@ -3954,7 +4006,6 @@ standalone decisions:
 - How a kit with several input or output fields names them as debox params, and how
   `[tool.kit]` maps profile fields to `Config` fields.
 - The order in which kits get the interface (the most used first).
-- Whether to rename `StorageConfig.max_unpack_bytes` to `max_copy_bytes`.
 - The pipeline's exact allow-list spelling, as long as it covers the groups in "Expressions";
   the report layout; how DuckDB stretches are fused; and whether `Pipeline` steps and direct
   functions share one implementation (they should).
@@ -3962,6 +4013,8 @@ standalone decisions:
   and pytest at build time (lower bound and a cap on the next major, as every dependency).
 
 Decided during the build (these were left to the builder, and are now settled):
+- **Whether to rename `StorageConfig.max_unpack_bytes`:** it is `max_copy_bytes` (see
+  "Settled when it was built (Task 22)").
 - **The framing on stdin and stdout:** see "The worker: running one ticket", "The channel".
 - **How wheels are named and grouped in the store:** see "Runtime scopes and the package
   store" (the wheels keep their own file names; `store.toml` records each one).
