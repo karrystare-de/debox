@@ -2382,7 +2382,9 @@ person using it.
   file over main's `MAX_IMPORT_BYTES` (10 MiB, refused before it is read) and duplicate names
   are `EXPORT_INVALID`. Main's old metadata-only export (plain JSON, schema 1) is read without
   a passphrase: `params` become settings, `environment` the tag, an archived profile is
-  refused (`PROFILE_ARCHIVED`), and each profile needs its secret set again.
+  refused (`PROFILE_ARCHIVED`), and *(ruled in the final review)* a profile with
+  `rebind_required: true` (it had a secret) needs it set again, while `false` or no flag
+  has none.
 - **`vault.export(passphrase, path=None)`**, S1: the passphrase is a required secret param
   (asked hidden in a terminal; empty is `INVALID_PARAMS`). *(Ruled in the final review:)*
   it is marked `confirm`, so a terminal asks for it twice (a typo would seal the export with
@@ -2416,7 +2418,10 @@ person using it.
   name), then adds the new one; if that fails, the old profile and its artifact are active
   again. Each entry goes in through `vault.add`'s own path (`VaultHandler.insert`: row,
   secret, artifact, undone together), so a failed entry is refused and leaves nothing.
-  `dry_run` reports `added`, `renamed` (`{from, to}`), `replaced`, `skipped`, `refused`
+  *(Ruled in the final review:)* an entry that needs a secret (`needs_secret`, no `secret`)
+  is added with `has_secret` and no keyring entry, so `vault.secret` gives
+  `SECRET_UNAVAILABLE` with the edit hint and `vault doctor` lists it until it is set; an
+  entry with a secret stores it, and one with neither has none. `dry_run` reports `added`, `renamed` (`{from, to}`), `replaced`, `skipped`, `refused`
   (`{name, code}`), `needs_secret` and `conflicts`, and writes nothing; without
   `on_conflict` its conflicts are a `PROFILE_EXISTS` warning and the call is PARTIAL. The
   report also says `path`, `schema_version` and `encrypted`; the call's artifacts are the new

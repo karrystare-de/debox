@@ -15,8 +15,8 @@ The document is main's shape (`format`, `schema_version`, `exported_at`, `profil
 version 2, each profile with its id, settings, connector values, tag and classification, and its
 secret (null when none). A reader ignores unknown fields and refuses other schema versions.
 Main's old metadata-only export (plain JSON, schema version 1, no secrets) reads without a
-passphrase: `params` become settings, `environment` the tag, and each profile needs its secret
-set again.
+passphrase: `params` become settings, `environment` the tag, and a profile that had a secret
+(`rebind_required`) needs it set again.
 
 `cryptography` is main's extra: it is imported only when an export is sealed or opened, so a
 runtime (debox with no extra) imports this module.
@@ -251,8 +251,9 @@ def _entry(item: Any, where: str) -> Entry:
 
 def _old_entry(item: Any, where: str) -> Entry:
     """A profile of main's old export: `params` are settings, `environment` the tag, no
-    connector values, and no secret (each needs one set again). `id`, `tags`, `aliases`,
-    `secret_ref` and `rebind_required` mean nothing here."""
+    connector values, and no secret: one that had a secret (`rebind_required: true`) needs
+    it set again, one without (`false`, or no flag) has none. `id`, `tags`, `aliases` and
+    `secret_ref` mean nothing here."""
     item = _object(item, where)
     return Entry(
         name=_text(item, "name", where),
@@ -262,7 +263,7 @@ def _old_entry(item: Any, where: str) -> Entry:
         connector={},
         classification=_optional_text(item, "classification", where),
         secret=None,
-        needs_secret=True,
+        needs_secret=_flag(item, "rebind_required", where),
         archived=_optional_text(item, "archived_at", where) is not None,
     )
 

@@ -231,7 +231,7 @@ def test_mains_old_export_imports_without_a_passphrase_each_needing_its_secret(t
         assert (dev["environment"], dev["classification"], dev["has_secret"]) == (
             "dev",
             "internal",
-            False,
+            True,  # rebind_required: it had a secret, which no old export holds
         )
         assert "hunter2" not in res.to_json() + run_rows(s)
 
@@ -276,6 +276,55 @@ def test_a_profile_the_vault_would_refuse_is_refused_on_its_own(tmp_path):
         assert "debox vault edit empty-secret --secret -" in empty.hint
         assert [p["name"] for p in ok(s.dispatch("vault.list"))["profiles"]] == ["good"]
         no_leak(res, s)
+
+
+def test_a_profile_that_needs_its_secret_keeps_saying_so(tmp_path):
+    """An entry exported without the secret it needs is added with has_secret and no keyring
+    entry: vault.secret says how to set it, and vault doctor lists it. An entry with a secret
+    keeps it; one with neither has none."""
+    path = export(
+        tmp_path,
+        entry("lost", secret=None, needs_secret=True),
+        entry("plain", secret=None),
+        entry("erp"),
+    )
+    secrets = MemorySecrets()
+    with session(secrets=secrets) as s:
+        res = import_(s, path)
+        assert ok(res)["needs_secret"] == ["lost"]
+        shown = {n: ok(s.dispatch("vault.show", name=n)) for n in ("lost", "plain", "erp")}
+        assert {n: p["has_secret"] for n, p in shown.items()} == {
+            "lost": True,
+            "plain": False,
+            "erp": True,
+        }
+        assert secrets.entries == {("debox/t", shown["erp"]["id"]): f"{SECRET}-erp"}
+        e = failed(ask(s, "vault.secret", name="lost"), "SECRET_UNAVAILABLE")
+        assert "debox vault edit lost --secret -" in e.hint
+        assert ok(ask(s, "vault.secret", name="plain")) == {"secret": None}
+        found = ok(s.dispatch("vault.doctor"))["findings"]
+        assert [(f["profile"], f["code"]) for f in found] == [("lost", "SECRET_UNAVAILABLE")]
+        no_leak(res, s)
+
+
+def test_an_old_export_needs_a_secret_only_where_it_had_one(tmp_path):
+    """Main's old export flags each profile that had a secret with `rebind_required`."""
+    old = {
+        **OLD,
+        "profiles": [
+            {"name": "had", "platform": "echo", "rebind_required": True},
+            {"name": "never", "platform": "echo", "rebind_required": False},
+            {"name": "unsaid", "platform": "echo"},
+        ],
+    }
+    path = tmp_path / "old.json"
+    path.write_text(json.dumps(old), encoding="utf-8")
+    with session() as s:
+        res = s.dispatch("vault.import", path=str(path))
+        assert ok(res)["needs_secret"] == ["had"]
+        has = {n: ok(s.dispatch("vault.show", name=n))["has_secret"] for n in ("had", "never")}
+        assert has == {"had": True, "never": False}
+        assert ok(s.dispatch("vault.show", name="unsaid"))["has_secret"] is False
 
 
 def test_an_entry_that_has_its_secret_needs_none(tmp_path):

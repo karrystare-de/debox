@@ -356,7 +356,9 @@ class Import(VaultHandler):
             settings=e.settings,
             connector=e.connector,
             classification=cast(Classification | None, e.classification),  # check_level
-            has_secret=e.secret is not None,
+            # one that needs a secret keeps saying so: vault.secret gives SECRET_UNAVAILABLE
+            # with the fix, and vault doctor lists it, until it is set
+            has_secret=e.secret is not None or e.needs_secret,
         )
         old = cat.active(step.name) if step.action == "replace" else None
         if old is None:

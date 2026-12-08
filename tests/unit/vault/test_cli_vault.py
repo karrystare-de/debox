@@ -188,7 +188,14 @@ def test_import_asks_for_a_passphrase_an_old_export_does_without(
             {
                 "format": "debox.vault.profiles",
                 "schema_version": 1,
-                "profiles": [{"name": "dev", "platform": "echo", "params": {"host": "db1"}}],
+                "profiles": [
+                    {
+                        "name": "dev",
+                        "platform": "echo",
+                        "params": {"host": "db1"},
+                        "rebind_required": True,
+                    }
+                ],
             }
         ),
         encoding="utf-8",

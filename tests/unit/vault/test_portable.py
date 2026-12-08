@@ -244,9 +244,10 @@ def test_mains_old_metadata_only_export_reads_without_a_passphrase():
         connector={},
         classification="internal",
         secret=None,
-        needs_secret=True,  # its secret is in no export: each must be set again
+        needs_secret=True,  # rebind_required: its secret is in no export, set it again
     )
     assert (gone.name, gone.archived, gone.settings, gone.tag) == ("gone", True, {}, None)
+    assert gone.needs_secret is False  # no rebind_required: it had no secret
     assert portable.read(json.dumps(OLD).encode(), PASSPHRASE).entries == got.entries
 
 

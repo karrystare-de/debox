@@ -138,6 +138,9 @@ file`) is read once.
 - Each profile goes in as `vault add` adds one (row, secret, artifact); if any step fails,
   that profile is undone, refused, and the others stay. A failed replace brings the old
   profile back.
+- A profile exported without the secret it needs (listed in `needs_secret`) keeps saying so:
+  `vault show` says `has_secret`, a call that uses it fails with `SECRET_UNAVAILABLE`, and
+  `vault doctor` lists it, until you set it: `debox vault edit NAME --secret -`.
 - `--dry-run` reports `added`, `renamed`, `replaced`, `skipped`, `refused`, `needs_secret`
   and `conflicts`, and writes nothing.
 - A file larger than 10 MiB is refused unread; a file that can't be read (another program
@@ -147,7 +150,8 @@ file`) is read once.
 
 An old debox's export (plain JSON, schema version 1, profiles without secrets) imports
 without a passphrase: its `params` become settings and its `environment` the tag, and each
-profile is listed in `needs_secret` (fix: `debox vault edit NAME --secret -`). A setting that
+profile that had a secret (`rebind_required`) is listed in `needs_secret` (fix: `debox vault
+edit NAME --secret -`). A setting that
 looks like a secret is refused, never dropped silently; a `local` profile is
 `PLATFORM_REMOVED` (copy its files into a storage scope instead: `debox storage copy-in`).
 
