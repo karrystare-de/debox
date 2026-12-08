@@ -213,6 +213,68 @@ def test_lake_folder_missing_blocks_its_repairs(s, tmp_path):
     assert codes(doctor(s)) == ["ARTIFACT_TRASH_GONE"] and note_of(s) == "kept"
 
 
+@pytest.mark.parametrize("where", ["the lake's folder", "a folder in it", "what is in it"])
+def test_a_lake_folder_that_cannot_be_read_is_that_lakes_finding(s, monkeypatch, where):
+    """One lake whose folder debox cannot list (or look into) is LAKE_UNREADABLE, by the
+    error's type only, never repaired, and nothing of that lake is repaired while it lasts;
+    the doctor goes on with the other lakes, and repairs theirs."""
+    ok(s.dispatch("storage.create", scope="work/hr", kind="lake"))
+    for table in ("sales.lines", "hr.staff"):
+        ok(write(s, table, orders()))
+        ok(s.dispatch("dataset.annotate", table=table, note="dropped"))
+        ok(s.dispatch("dataset.drop", table=table))
+    ok(s.dispatch("storage.gc", older_than="0m"))  # neither can come back: both repairable
+    hr = Path(ok(s.dispatch("storage.path", scope="work/hr")).report["path"])
+    (hr / "notes").mkdir()  # not a table: listed to tell a lock left behind from a stray
+    (lake_folder(s) / "notes.txt").write_text("x", encoding="utf-8")
+    real_iterdir, real_stat = Path.iterdir, Path.stat
+    unlisted = {"the lake's folder": hr, "a folder in it": hr / "notes"}.get(where)
+
+    def iterdir(self):
+        if self == unlisted:
+            raise PermissionError(13, SENTINEL)
+        return real_iterdir(self)
+
+    def stat(self, **kw):  # a folder listed but not looked into (POSIX: r without x)
+        if where == "what is in it" and hr in self.parents:
+            raise PermissionError(13, SENTINEL)
+        return real_stat(self, **kw)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(Path, "stat", stat)
+    res = doctor(s)
+    assert codes(res) == [
+        "ARTIFACT_TRASH_GONE",
+        "ARTIFACT_TRASH_GONE",
+        "ENTRY_TRASH_GONE",
+        "ENTRY_TRASH_GONE",
+        "LAKE_UNREADABLE",
+        "STRAY_ENTRY",
+    ]
+    (w,) = found(res, "LAKE_UNREADABLE")
+    assert w.message == "the folder of lake hr (work/hr) cannot be read (PermissionError)"
+    assert "debox storage show work/hr" in w.hint and SENTINEL not in w.message + w.hint
+    staff = [w for w in res.warnings if "hr.staff" in w.message]
+    assert sorted(w.code for w in staff) == ["ARTIFACT_TRASH_GONE", "ENTRY_TRASH_GONE"]
+    for w in staff:
+        assert "(LAKE_UNREADABLE)" in w.hint and REPAIR not in w.hint, w.code
+    assert [(r["lake"], r["tables"], r["issues"]) for r in res.report["lakes"]] == [
+        ("hr", 0, 3),
+        ("sales", 0, 3),
+    ]
+    fixed = doctor(s, repair=True)  # the other lake's are repaired
+    assert sorted((r["code"], r["what"].split()[-1]) for r in fixed.report["repaired"]) == [
+        ("ARTIFACT_TRASH_GONE", "(sales.lines)"),
+        ("ENTRY_TRASH_GONE", "sales.lines"),
+    ]
+    assert codes(fixed) == [
+        "ARTIFACT_TRASH_GONE",
+        "ENTRY_TRASH_GONE",
+        "LAKE_UNREADABLE",
+        "STRAY_ENTRY",
+    ]
+
+
 def test_cli_doctor(s, cli):
     ok(write(s, "sales.orders", orders()))
     code, out, _ = cli("dataset", "doctor")

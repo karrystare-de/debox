@@ -4,10 +4,10 @@ lake's tables in a runtime when the doctor is asked to (`deep=True`).
 The doctor makes every check that needs no driver in main, so `debox doctor`, which runs it
 with no params, stays offline and starts nothing:
 - a lake's folder: an entry that is not a Delta table (STRAY_ENTRY), a Delta table whose name
-  is no table name (BAD_TABLE_NAME), a lake whose folder is missing (LAKE_FOLDER_MISSING:
-  until it is back, nothing of that lake is repaired). `lake.toml` (storage's, which checks
-  it), what file browsers leave, and a table's write lock are known. Folders are never
-  repaired.
+  is no table name (BAD_TABLE_NAME), a lake whose folder is missing (LAKE_FOLDER_MISSING) or
+  cannot be read (LAKE_UNREADABLE: the doctor goes on with the other lakes); until either is
+  put right, nothing of that lake is repaired. `lake.toml` (storage's, which checks it), what
+  file browsers leave, and a table's write lock are known. Folders are never repaired.
 - the dataset catalog: a note or contract whose table is gone (CONTRACT_ORPHAN), a dropped
   table's note or contract whose trash item is gone (ENTRY_TRASH_GONE), a contract whose
   relationship rule names a table that is not there (CONTRACT_TARGET_GONE), a contract that
@@ -52,6 +52,11 @@ if TYPE_CHECKING:
 REPAIR = "debox dataset doctor --repair"
 _GONE_FOR_GOOD = "Its lake is gone for good (not in the trash):"
 _KNOWN = frozenset({LAKE_TOML, *OS_LITTER})
+# a lake's folder findings that hold back its repairs, and what their hints say to do first
+_FOLDER_HELD = {
+    "LAKE_FOLDER_MISSING": "is missing (LAKE_FOLDER_MISSING): put it back first.",
+    "LAKE_UNREADABLE": "cannot be read (LAKE_UNREADABLE): let debox read it first.",
+}
 _LOCK_LEFT = frozenset({refs.WRITE_LOCK, *OS_LITTER})
 # a runtime call that failed with one of these never ran its worker: no worker could start
 # in the runtime (storage.env_spawn's and the runtimes executor's codes)
@@ -66,8 +71,13 @@ class _Lake:
     root: Path
 
     def holds(self, folder: str) -> bool:
-        """Whether the lake holds a table (a folder with a Delta log) named `folder`."""
-        return (self.root / folder / refs.DELTA_LOG).is_dir()
+        """Whether the lake holds a table (a folder with a Delta log) named `folder`. In a
+        folder debox cannot look into it finds none: LAKE_UNREADABLE says so, and holds back
+        that lake's repairs."""
+        try:
+            return (self.root / folder / refs.DELTA_LOG).is_dir()
+        except OSError:
+            return False
 
 
 @dataclass(frozen=True)
@@ -169,7 +179,7 @@ class Doctor(InMain):
         checked = [lake for lake in lakes if named in (None, lake.lake_id)]
         tables: dict[str, list[str]] = {}
         found: list[_Finding] = []
-        for lake in checked:
+        for lake in lakes:  # every lake's folder: a finding of two lakes waits for both
             tables[lake.lake_id], in_folder = _folder(lake)
             found += in_folder
         opened: dict[str, int] = {}
@@ -495,25 +505,29 @@ def _lake_root(ask: refs.Ask, alias: str) -> tuple[Mapping[str, Any], Path]:
 
 def _folder(lake: _Lake) -> tuple[list[str], list[_Finding]]:
     """The lake's tables (well-named folders that hold a Delta log), and what else is in
-    its folder: STRAY_ENTRY, BAD_TABLE_NAME. A lake whose folder is missing holds nothing:
-    LAKE_FOLDER_MISSING."""
+    its folder: STRAY_ENTRY, BAD_TABLE_NAME. A lake whose folder is missing, or cannot be
+    read (listed, or looked into), holds nothing the doctor can tell: LAKE_FOLDER_MISSING,
+    LAKE_UNREADABLE (by the error's type only)."""
     mine = frozenset({lake.lake_id})
-    if not lake.root.is_dir():
-        return [], [_Finding(_folder_missing(lake), mine)]
     tables: list[str] = []
     found: list[_Finding] = []
-    for entry in sorted(lake.root.iterdir(), key=lambda entry: entry.name):
-        # quoted: a name in the folder is whatever its maker typed (a newline, a space)
-        name, where = entry.name, repr(f"{lake.scope}/{entry.name}")
-        if name in _KNOWN:
-            continue
-        if (entry / refs.DELTA_LOG).is_dir():  # a table: its files are never listed
-            if refs.is_table_name(name):
-                tables.append(name)
-            else:
-                found.append(_Finding(_bad_name(where), mine))
-        elif not _lock_left(entry):
-            found.append(_Finding(_stray(where, lake.scope), mine))
+    try:
+        if not lake.root.is_dir():
+            return [], [_Finding(_folder_missing(lake), mine)]
+        for entry in sorted(lake.root.iterdir(), key=lambda entry: entry.name):
+            # quoted: a name in the folder is whatever its maker typed (a newline, a space)
+            name, where = entry.name, repr(f"{lake.scope}/{entry.name}")
+            if name in _KNOWN:
+                continue
+            if (entry / refs.DELTA_LOG).is_dir():  # a table: its files are never listed
+                if refs.is_table_name(name):
+                    tables.append(name)
+                else:
+                    found.append(_Finding(_bad_name(where), mine))
+            elif not _lock_left(entry):
+                found.append(_Finding(_stray(where, lake.scope), mine))
+    except OSError as exc:  # this lake's only: the doctor goes on with the others
+        return [], [_Finding(_folder_unreadable(lake, type(exc).__name__), mine)]
     return tables, found
 
 
@@ -562,15 +576,16 @@ def _unreadable(lake: _Lake, row: Stored, why: str) -> _Finding:
 
 def _held(lakes: Sequence[_Lake], found: Sequence[_Finding], trash: _Trash) -> dict[str, str]:
     """The lakes whose findings are not repaired, by scope id, each with why: a folder that
-    is missing (moved away, it may come back with its tables), or a lake in the trash (its
-    restore brings them back)."""
+    is missing (moved away, it may come back with its tables) or cannot be read (what is in
+    it is not known), or a lake in the trash (its restore brings them back)."""
+    alias = {lake.lake_id: lake.alias for lake in lakes}
     held = {
-        lake.lake_id: f"The folder of lake {lake.alias} is missing (LAKE_FOLDER_MISSING): put "
-        "it back first."
-        for lake in lakes
-        if not lake.root.is_dir()
+        lake_id: f"The folder of lake {alias[lake_id]} {_FOLDER_HELD[f.issue.code]}"
+        for f in found
+        if f.issue.code in _FOLDER_HELD
+        for lake_id in f.lakes or ()
     }
-    listed = {lake.lake_id for lake in lakes}
+    listed = set(alias)
     for lake_id in sorted({i for f in found if f.fix is not None for i in f.lakes or ()}):
         away = None if lake_id in listed else trash.lake(lake_id)
         if away is not None:
@@ -643,6 +658,16 @@ def _stray(where: str, scope: str) -> Issue:
         f"{where} is not a Delta table: a lake holds only tables",
         f"Move it out of the lake's folder by hand (debox storage show {scope} shows where "
         "the folder is): debox never removes what it did not write.",
+    )
+
+
+def _folder_unreadable(lake: _Lake, why: str) -> Issue:
+    return Issue(
+        "LAKE_UNREADABLE",
+        f"the folder of lake {lake.alias} ({lake.scope}) cannot be read ({why})",
+        f"Check that debox can list the lake's folder and what is in it (debox storage show "
+        f"{lake.scope} shows where): its permissions, or a disk that is not there. Until then "
+        "the doctor repairs none of its notes, contracts or artifacts.",
     )
 
 
