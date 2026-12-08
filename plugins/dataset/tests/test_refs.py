@@ -81,4 +81,4 @@ def test_the_config_caps_the_rows_per_written_batch():
     with pytest.raises(DeboxError) as e:
         DatasetConfig(write_batch_rows=0)
     assert e.value.code == "INVALID_CONFIG" and "write_batch_rows" in e.value.hint
-    assert not hasattr(config, "sample_rows")  # Task 20 adds it, with its user
+    assert config.sample_rows == 20  # the rows a check's report keeps per rule

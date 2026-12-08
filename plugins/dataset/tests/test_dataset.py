@@ -57,7 +57,8 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
     d = Dispatcher(None, {}, NullRunStore())
     d.register(debox_dataset.MODULE)
     ops = {o.name: o for o in d.operations()}
-    in_main = {"dataset.tables", "dataset.drop", "dataset.restore"}  # folders and artifacts
+    # folders and artifacts, and the rules file `check` plans (hidden, child-only)
+    in_main = {"dataset.tables", "dataset.drop", "dataset.restore", "dataset.read_rules"}
     assert set(ops) == {
         "dataset.write",
         "dataset.show",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from debox.core.config import Classification
 from debox.core.params import Params
@@ -51,6 +52,55 @@ class HistoryParams(Params):
         metadata={"help": f"{_TABLE}.", "positional": True, "complete": "lake_table"}
     )
     limit: int = field(default=50, metadata={"help": "At most this many versions, newest first."})
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProfileParams(Params):
+    table: str = field(
+        metadata={
+            "help": f"{_TABLE}; alias.table@3 profiles version 3 (default: the latest).",
+            "positional": True,
+            "complete": "lake_table",
+        }
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class CheckParams(Params):
+    table: str = field(
+        metadata={
+            "help": f"{_TABLE}; alias.table@3 checks version 3 (default: the latest).",
+            "positional": True,
+            "complete": "lake_table",
+        }
+    )
+    rules: list[dict[str, Any]] | None = field(
+        default=None,
+        metadata={
+            "help": 'The rules, as a JSON list (e.g. \'[{"type": "not_null", '
+            '"column": "id"}]\'). Not with rules_file.'
+        },
+    )
+    rules_scope: str | None = field(
+        default=None,
+        metadata={
+            "help": "The scope that holds the rules file (with rules_file).",
+            "complete": "scope",
+        },
+    )
+    rules_file: str | None = field(
+        default=None,
+        metadata={
+            "help": "A TOML file of [[rules]] tables, as a path inside rules_scope "
+            "(e.g. rules/orders.toml). Not with rules."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ReadRulesParams(Params):
+    scope: str = field(metadata={"help": "The scope that holds the rules file."})
+    path: str = field(metadata={"help": "The TOML file, as a path inside the scope."})
 
 
 @dataclass(frozen=True, kw_only=True)
