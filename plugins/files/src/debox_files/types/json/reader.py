@@ -1,0 +1,431 @@
+"""JSON and JSON Lines files into Arrow, in pure Python: numbers never pass through float
+(ported from main's old reader).
+
+Values are parsed with `parse_float=Decimal` and Python's exact integers. The records are the
+document's top-level list, or the list at `records` (`data.items`); in JSON Lines each line is
+one, read a line at a time.
+
+`flatten`: `dotted` (nested objects become `a.b.c` columns, lists JSON text), `struct`
+(Arrow structs, their types inferred by Arrow) or `none` (one `json` text column).
+
+The types come from the first `sample_rows` records (of every file read, in order); `types`
+sets a column's instead. Widening warns JSON_TYPE_WIDENED naming the column: whole numbers
+and decimals mixed become decimal, a whole number past int64 decimal, other mixes text. A key
+first seen after the sample fails with SCHEMA_DRIFT rather than being dropped; a key twice in
+one object warns JSON_DUPLICATE_KEY (the last value is kept). Messages name the file, the
+line or record and the column, never a value.
+"""
+
+from __future__ import annotations
+
+import codecs
+import difflib
+import itertools
+import json
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
+
+from debox.contracts import Issue
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.dispatch import JsonOptions
+from debox.dispatch.files import arrow_type
+from debox_files.reading import Tagged, Warn
+from debox_files.sources import Input
+
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+INT64 = (-(2**63), 2**63 - 1)
+
+
+@dataclass(frozen=True)
+class _Record:
+    index: int  # the input it came from
+    where: str  # "line 3" (JSON Lines) or "record 3"
+    value: Any
+
+
+def read(inputs: Sequence[Input], options: JsonOptions, size: int, warn: Warn) -> Tagged:
+    """The records of JSON documents."""
+    return _read(inputs, options, size, warn, _document)
+
+
+def read_lines(inputs: Sequence[Input], options: JsonOptions, size: int, warn: Warn) -> Tagged:
+    """The records of JSON Lines files, one per line."""
+    return _read(inputs, options, size, warn, _lines)
+
+
+Records = Callable[[int, Input, JsonOptions, "_Plan"], Iterator[_Record]]
+
+
+def _read(
+    inputs: Sequence[Input], options: JsonOptions, size: int, warn: Warn, records: Records
+) -> Tagged:
+    import pyarrow as pa
+
+    plan = _Plan(options, warn)
+    found = itertools.chain.from_iterable(
+        records(i, item, options, plan) for i, item in enumerate(inputs)
+    )
+    sample = list(itertools.islice(found, options.sample_rows))
+    schema = plan.infer(sample, inputs)
+    any_rows = False
+    for chunk in _chunks(itertools.chain(sample, found), size):
+        any_rows = True
+        index = chunk[0].index
+        yield index, plan.batch(chunk, schema, inputs[index].label)
+    if not any_rows:
+        yield 0, pa.RecordBatch.from_pylist([], schema=schema)
+
+
+def _chunks(records: Iterable[_Record], size: int) -> Iterator[list[_Record]]:
+    """`size` records at most, all from one input."""
+    chunk: list[_Record] = []
+    for record in records:
+        if chunk and (len(chunk) >= size or record.index != chunk[0].index):
+            yield chunk
+            chunk = []
+        chunk.append(record)
+    if chunk:
+        yield chunk
+
+
+def _lines(index: int, item: Input, options: JsonOptions, plan: _Plan) -> Iterator[_Record]:
+    with item.path.open("rb") as file:
+        for number, raw in enumerate(file, 1):
+            line = raw.removeprefix(codecs.BOM_UTF8) if number == 1 else raw
+            try:
+                text = line.decode("utf-8")
+                if not text.strip():
+                    continue
+                value = plan.loads(text)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise _bad(
+                    "JSON_BAD_LINE",
+                    f"{item.label}: line {number} is not one JSON value in UTF-8",
+                    "Check the line: JSON Lines holds one complete JSON object per line.",
+                ) from None
+            yield _Record(index, f"line {number}", value)
+
+
+def _document(index: int, item: Input, options: JsonOptions, plan: _Plan) -> Iterator[_Record]:
+    try:
+        document = plan.loads(item.path.read_bytes().decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        raise _bad(
+            "JSON_UNREADABLE",
+            f"{item.label} is not UTF-8 text",
+            "JSON files are UTF-8: save it as UTF-8 and read it again.",
+        ) from None
+    except json.JSONDecodeError as exc:
+        raise _bad(
+            "JSON_UNREADABLE",
+            f"{item.label} is not JSON: line {exc.lineno}, column {exc.colno} breaks it",
+            "Check the file is complete; a JSON Lines file is read with format='jsonl'.",
+        ) from None
+    path = options.records.split(".") if options.records else []
+    for depth, key in enumerate(path):
+        if not isinstance(document, dict) or key not in document:
+            raise _no_path(item, path, depth, document)
+        document = document[key]
+    if not isinstance(document, list):
+        raise _not_records(item, document, bool(path))
+    for number, value in enumerate(document, 1):
+        yield _Record(index, f"record {number}", value)
+
+
+class _Plan:
+    """How records become rows and rows a schema, for one read."""
+
+    def __init__(self, options: JsonOptions, warn: Warn) -> None:
+        self.options, self.warn = options, warn
+        self.flatten = options.flatten
+        self._twice: set[str] = set()  # duplicate keys warned about, once each
+
+    def loads(self, text: str) -> Any:
+        # NaN and Infinity (not JSON, yet written by some tools) stay text, never a float
+        return json.loads(
+            text, parse_float=Decimal, parse_constant=str, object_pairs_hook=self._pairs
+        )
+
+    def _pairs(self, pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out and key not in self._twice:
+                self._twice.add(key)
+                self.warn(
+                    Issue(
+                        "JSON_DUPLICATE_KEY",
+                        f"key `{key}` appears twice in one object; the last value is kept",
+                        "Fix the file if the first value was the one meant.",
+                    )
+                )
+            out[key] = value
+        return out
+
+    def row(self, record: _Record, label: str) -> dict[str, Any]:
+        value = record.value
+        if self.flatten == "none":
+            return {"json": json.dumps(value, ensure_ascii=False, default=str)}
+        if not isinstance(value, dict):
+            raise _bad(
+                "NOT_RECORDS",
+                f"{label}: {record.where} is not a JSON object",
+                "Each record must be an object ({...}); read anything else with "
+                "json={'flatten': 'none'}, one `json` text column.",
+            )
+        if self.flatten == "struct":
+            return value
+        out: dict[str, Any] = {}
+
+        def walk(prefix: str, inner: Any) -> None:
+            if isinstance(inner, dict) and inner:
+                for key, nested in inner.items():
+                    walk(f"{prefix}.{key}" if prefix else key, nested)
+            else:
+                out[prefix] = inner
+
+        walk("", value)
+        return out
+
+    def infer(self, sample: list[_Record], inputs: Sequence[Input]) -> pa.Schema:
+        import pyarrow as pa
+
+        if not sample:  # no records: no columns
+            return pa.schema([])
+        label = inputs[0].label
+        rows = [self.row(r, inputs[r.index].label) for r in sample]
+        if self.flatten == "none":
+            schema = pa.schema([("json", pa.string())])
+        elif self.flatten == "struct":
+            try:
+                schema = pa.Table.from_pylist(rows).schema
+            except (pa.ArrowInvalid, pa.ArrowTypeError):
+                raise _bad(
+                    "JSON_TYPE_CONFLICT",
+                    f"{label}: the values of a field do not share one type",
+                    "Read it with json={'flatten': 'dotted'} (a column of mixed values becomes "
+                    "text), or set the types with json={'types': {...}}.",
+                ) from None
+        else:
+            names = list(dict.fromkeys(k for r in rows for k in r))
+            types = [self._column_type(n, [r.get(n) for r in rows]) for n in names]
+            schema = pa.schema(list(zip(names, types, strict=True)))
+        return self._typed(schema, label)
+
+    def _typed(self, schema: pa.Schema, label: str) -> pa.Schema:
+        """`schema` with the columns `types` names set to their types."""
+        import pyarrow as pa
+
+        names = schema.names
+        for name in self.options.types:
+            if name not in names:
+                near = difflib.get_close_matches(name, names, n=1)
+                raise _bad(
+                    "COLUMN_NOT_FOUND",
+                    f"{label} has no column `{name}`, which json types names",
+                    (f"Did you mean `{near[0]}`? " if near else "")
+                    + f"The columns of the first {self.options.sample_rows:_} records: "
+                    f"{', '.join(names)} (a key first seen later needs a larger sample_rows).",
+                )
+        types = {n: arrow_type(t) for n, t in self.options.types.items()}
+        return pa.schema([pa.field(f.name, types.get(f.name, f.type)) for f in schema])
+
+    def _column_type(self, name: str, values: list[Any]) -> pa.DataType:
+        import pyarrow as pa
+
+        kinds = {_kind(v) for v in values if v is not None}
+        if not kinds:
+            return pa.string()
+        if kinds == {"bool"}:
+            return pa.bool_()
+        if kinds <= {"int", "decimal"}:
+            ints = [v for v in values if _kind(v) == "int"]
+            if kinds == {"int"} and all(INT64[0] <= v <= INT64[1] for v in ints):
+                return pa.int64()
+            decimals = [Decimal(v) for v in values if v is not None]
+            scale = max(0, max(-d.as_tuple().exponent for d in decimals))
+            digits = max(len(d.as_tuple().digits) + d.as_tuple().exponent for d in decimals)
+            precision = max(digits, 1) + scale
+            if precision > 38:
+                self._widened(name, "more than 38 digits; read as text")
+                return pa.string()
+            if kinds != {"decimal"}:
+                self._widened(
+                    name,
+                    "whole numbers and decimals (or whole numbers past int64); read as "
+                    f"decimal128({precision}, {scale})",
+                )
+            return pa.decimal128(precision, scale)
+        if kinds == {"str"}:
+            return pa.string()
+        self._widened(name, f"mixed {', '.join(sorted(kinds))}; read as text")
+        return pa.string()
+
+    def _widened(self, name: str, what: str) -> None:
+        self.warn(
+            Issue(
+                "JSON_TYPE_WIDENED",
+                f"`{name}`: {what}",
+                f"Set its type with json={{'types': {{{name!r}: '...'}}}} if another fits.",
+            )
+        )
+
+    def batch(self, records: list[_Record], schema: pa.Schema, label: str) -> pa.RecordBatch:
+        import pyarrow as pa
+
+        rows = [self.row(r, label) for r in records]
+        names = set(schema.names)
+        for record, row in zip(records, rows, strict=True):
+            extra = sorted(set(row) - names)
+            if extra:
+                raise _bad(
+                    "SCHEMA_DRIFT",
+                    f"{label}, {record.where}: "
+                    + ", ".join(f"`{k}`" for k in extra[:10])
+                    + " not in the records the types were taken from",
+                    f"Raise json={{'sample_rows': ...}} (now {self.options.sample_rows:_}) so "
+                    "the sample holds every key.",
+                )
+        if self.flatten == "struct":
+            try:
+                return pa.RecordBatch.from_pylist(rows, schema=schema)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+                pairs = zip(records, rows, strict=True)
+                bad = next((r for r, row in pairs if not _fits(row, schema)), records[0])
+                raise _drift(label, bad, None) from None
+        arrays = []
+        for field in schema:
+            values = [row.get(field.name) for row in rows]
+            try:
+                arrays.append(_array(values, field.type))
+            except (pa.ArrowException, OverflowError):
+                pairs = zip(records, values, strict=True)
+                bad = next((r for r, v in pairs if not _fits_one(v, field)), records[0])
+                raise _drift(label, bad, field) from None
+        return pa.RecordBatch.from_arrays(arrays, schema=schema)
+
+
+def _array(values: list[Any], type_: pa.DataType) -> pa.Array:
+    """`values` as an Arrow array of `type_`: text for a text column (nested values as JSON),
+    exact decimals (one that would round fails), text cast for other types."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    converted = [_convert(v, type_) for v in values]
+    try:
+        return pa.array(converted, type=type_)
+    except (pa.ArrowInvalid, pa.ArrowTypeError):
+        if not all(isinstance(v, str) for v in converted if v is not None):
+            raise
+        return pc.cast(pa.array(converted, pa.string()), type_)  # e.g. dates written as text
+
+
+def _fits_one(value: Any, field: pa.Field) -> bool:
+    import pyarrow as pa
+
+    try:
+        _array([value], field.type)
+    except (pa.ArrowException, OverflowError):
+        return False
+    return True
+
+
+def _fits(row: dict[str, Any], schema: pa.Schema) -> bool:
+    import pyarrow as pa
+
+    try:
+        pa.RecordBatch.from_pylist([row], schema=schema)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+        return False
+    return True
+
+
+def _convert(value: Any, type_: pa.DataType) -> Any:
+    import pyarrow as pa
+
+    if value is None:
+        return None
+    if pa.types.is_string(type_):
+        if isinstance(value, str):
+            return value
+        if isinstance(value, Decimal | int) and not isinstance(value, bool):
+            return str(value)
+        return json.dumps(value, ensure_ascii=False, default=str)
+    if pa.types.is_decimal(type_) and _kind(value) in ("int", "decimal"):
+        quantum = Decimal(1).scaleb(-type_.scale)
+        exact = Decimal(value).quantize(quantum)
+        if exact != Decimal(value):
+            raise OverflowError("would round")
+        return exact
+    return value
+
+
+def _kind(value: Any) -> str:
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, Decimal):
+        return "decimal"
+    if isinstance(value, str):
+        return "str"
+    return "nested"
+
+
+def _drift(label: str, record: _Record, field: pa.Field | None) -> DeboxError:
+    what = "a value" if field is None else f"`{field.name}`"
+    return _bad(
+        "SCHEMA_DRIFT",
+        f"{label}, {record.where}: {what} does not fit the type taken from the sample"
+        + ("" if field is None else f" ({field.type})"),
+        "Raise json={'sample_rows': ...} so the sample holds such values, or set the type "
+        "with json={'types': {...}} ('string' reads anything).",
+    )
+
+
+def _no_path(item: Input, path: list[str], depth: int, document: Any) -> DeboxError:
+    where = ".".join(path[:depth]) or "the top"
+    keys = list(document) if isinstance(document, dict) else []
+    near = difflib.get_close_matches(path[depth], keys, n=1)
+    return _bad(
+        "RECORD_PATH_NOT_FOUND",
+        f"{item.label}: no `{path[depth]}` at {where} (records={'.'.join(path)!r})",
+        (f"Did you mean `{near[0]}`? " if near else "")
+        + (
+            f"Keys at {where}: {', '.join(f'`{k}`' for k in keys[:20])}."
+            if keys
+            else f"There is no object at {where} to look in."
+        ),
+    )
+
+
+def _not_records(item: Input, document: Any, named: bool) -> DeboxError:
+    lists = _lists(document)
+    if lists:
+        hint = f"Name the list of records: json={{'records': {lists[0]!r}}}" + (
+            f" (lists: {', '.join(lists[:5])})." if len(lists) > 1 else "."
+        )
+    else:
+        hint = "A JSON file holds a list of objects, or an object with one inside (records=)."
+    where = "records names" if named else "the file holds"
+    return _bad("NOT_RECORDS", f"{item.label}: {where} no list of records", hint)
+
+
+def _lists(document: Any, prefix: str = "", depth: int = 0) -> list[str]:
+    """The dotted paths of the lists inside `document`, three objects deep at most."""
+    found: list[str] = []
+    if isinstance(document, dict) and depth < 3:
+        for key, value in document.items():
+            path = f"{prefix}.{key}" if prefix else key
+            if isinstance(value, list):
+                found.append(path)
+            else:
+                found.extend(_lists(value, path, depth + 1))
+    return found
+
+
+def _bad(code: str, message: str, hint: str) -> DeboxError:
+    return DeboxError(ErrorCategory.INVALID_INPUT, code, message, hint)
