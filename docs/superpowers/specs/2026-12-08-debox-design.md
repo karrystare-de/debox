@@ -2770,6 +2770,12 @@ explain in `inline_session`.
   the runtime: the same calls, so plan and run agree. The dataset plugin's `Rows` gives the
   lake's level from the calls `plan()` makes anyway. `fetch_all(table="conf.t",
   to="internal.t")` is `CLASSIFICATION_BLOCKED` unless `allow_classification`.
+- **A refusal says what set the level** *(PR 6a review)*.
+  `FetchHandler.classification_origin(params, ask)` (a classmethod, default None, asked as
+  `planned_classification` is) names it in a few words; `fetch_all(to=)` passes it to the child as the internal `level_from`, and
+  `dataset.write`'s `CLASSIFICATION_BLOCKED` hint starts "The rows are <level> because of
+  <level_from>.". The SQL fetch names its strictest visible lake (the first by alias among
+  the strictest), and its own report carries it as `strictest_lake`.
 - **A level the plan never saw fails closed.** Once the first batch is read, `fetch_all(to=)`
   asks `source_classification`. A level stricter than the planned one (or any level, when
   none was planned) is `CLASSIFICATION_NOT_PLANNED` before the write is dispatched: the

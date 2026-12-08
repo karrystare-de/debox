@@ -251,6 +251,7 @@ class TableP(Params):
     keys: tuple[str, ...] = ()
     allow_classification: str | None = None
     classification: str | None = field(default=None, metadata={"internal": True})
+    level_from: str | None = field(default=None, metadata={"internal": True})
 
 
 class DatasetWrite(Handler):
@@ -438,15 +439,17 @@ def test_fetch_targets_plans_dataset_write_when_registered():
         "keys": ["id"],
         "allow_classification": None,
         "classification": None,  # the rows' level: none named, so internal
+        "level_from": None,
     }
     p = planner(DATASET)
     target = FetchP(to="sales.orders", allow_classification="secret")
-    p.fetch_targets(target, classification="confidential")
+    p.fetch_targets(target, classification="confidential", level_from="lake crm")
     (child,) = p.finish().children
     assert (child.params["allow_classification"], child.params["classification"]) == (
         "secret",
         "confidential",
     )
+    assert child.params["level_from"] == "lake crm"
     p = planner(DATASET)
     p.fetch_targets(FetchP())  # no `to`: nothing planned
     assert p.finish().children == ()

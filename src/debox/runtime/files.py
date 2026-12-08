@@ -433,11 +433,16 @@ class LakeTarget(Protocol):
 
 
 def plan_fetch_targets(
-    planner: Planner, params: LakeTarget, *, classification: Classification | None = None
+    planner: Planner,
+    params: LakeTarget,
+    *,
+    classification: Classification | None = None,
+    level_from: str | None = None,
 ) -> None:
     """A fetch with `to=` lets the runtime run `dataset.write` with the rows' level
-    (`classification`, None for internal), whose own plan checks the table; refused when
-    the dataset plugin is not registered."""
+    (`classification`, None for internal) and what set it (`level_from`, for a refusal's
+    hint), whose own plan checks the table; refused when the dataset plugin is not
+    registered."""
     if params.to is None:
         return
     if not any(o.name == "dataset.write" for o in planner.context.dispatcher.operations()):
@@ -455,6 +460,7 @@ def plan_fetch_targets(
         keys=params.keys,
         allow_classification=params.allow_classification,
         classification=classification,
+        level_from=level_from,
     )
 
 

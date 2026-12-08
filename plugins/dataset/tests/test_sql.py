@@ -150,7 +150,10 @@ def test_join_across_two_lakes(lakes):
         )
     )
     assert out.value.to_pylist() == [{"id": 0, "name": "An"}, {"id": 1, "name": "Bình"}]
-    assert dict(out.report) == {"versions": {"crm.customer": 0, "sales.orders": 0}}
+    assert dict(out.report) == {
+        "versions": {"crm.customer": 0, "sales.orders": 0},
+        "strictest_lake": "crm",
+    }
     assert out.classification == "confidential"
     quoted = ok(sql(lakes, 'SELECT count(*) AS n FROM "crm"."customer"')).value
     assert quoted.to_pylist() == [{"n": 2}]
@@ -380,6 +383,24 @@ def test_an_sql_write_above_the_lakes_level_is_refused_before_the_query_runs(lak
     assert "--allow-classification confidential" in e.hint
     assert "AssertionError" not in e.message
     assert lake_table_artifacts(lakes) == ["crm.customer", "sales.allowed", "sales.orders"]
+
+
+def test_an_sql_writes_refusal_names_the_lake_that_set_the_level(lakes, plan_only):
+    """A query of the internal lake alone is still as strict as the strictest lake it can
+    see (fail-closed), so its refusal names that lake; the SQL fetch's report names it too."""
+    res = ok(sql(lakes, "SELECT * FROM sales.orders"))
+    assert res.report["strictest_lake"] == "crm" and res.classification == "confidential"
+    plan_only()
+    e = error(sql(lakes, "SELECT * FROM sales.orders", to="sales.copy"))
+    assert e.code == "CLASSIFICATION_BLOCKED" and "the data is confidential" in e.message
+    assert "lake crm" in e.hint and "the strictest lake the query can see" in e.hint
+    assert "--allow-classification confidential" in e.hint
+    # a table's own refusal needs no such words: the data is that lake's
+    e = error(lakes.dispatch("dataset.fetch_all", table="crm.customer", to="sales.copy"))
+    assert e.code == "CLASSIFICATION_BLOCKED" and "strictest" not in e.hint
+    # what set the level is the calling operation's to say, never a person's
+    e = error(write(lakes, "sales.copy", orders(), level_from="lake sales"))
+    assert e.code == "INVALID_PARAMS" and "level_from" in e.message
 
 
 def test_the_sandbox_locks_every_setting(tmp_path):

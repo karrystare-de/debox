@@ -250,6 +250,15 @@ class FetchHandler(Handler):
         return None
 
     @classmethod
+    def classification_origin(cls, params: Params, ask: Ask) -> str | None:
+        """Optional: what set `planned_classification`'s level, in a few words, when the
+        data alone would not say (an SQL fetch: "lake crm, the strictest lake the query can
+        see"). `fetch_all(to=)` passes it to its `dataset.write` child, whose
+        CLASSIFICATION_BLOCKED hint names it; asked as `planned_classification` is (the same
+        calls, while planning and in the runtime). None: nothing to add."""
+        return None
+
+    @classmethod
     def verbs(cls) -> tuple[type[Handler], type[Handler], type[Handler]]:
         """`<module>.fetch_one`, `fetch_many` and `fetch_all`, built from this source."""
         return (_verb(cls, FetchOne), _verb(cls, FetchMany), _verb(cls, FetchAll))
@@ -421,7 +430,8 @@ class FetchAll(_Verb):
         super().plan(params, planner)
         if params.to is not None:
             level = cls.planned_classification(params, planner.ask)
-            planner.fetch_targets(params, classification=level)
+            origin = cls.classification_origin(params, planner.ask)
+            planner.fetch_targets(params, classification=level, level_from=origin)
 
     def on_handle(self, request: Request) -> Outcome:
         if request.params.to is not None:
@@ -457,6 +467,7 @@ class FetchAll(_Verb):
             return self.context.dispatch(operation, **kw).report
 
         level = type(self).planned_classification(params, ask)
+        origin = type(self).classification_origin(params, ask)
         reader = self._open(params)
         named: Classification | None = None
         try:
@@ -471,6 +482,7 @@ class FetchAll(_Verb):
                 keys=params.keys,
                 allow_classification=params.allow_classification,
                 classification=level,
+                level_from=origin,
             )
         except DeboxError as exc:
             known = None if level is None and named is None else strictest(level, named)

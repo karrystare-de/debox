@@ -87,6 +87,14 @@ class WriteParams(Params):
             "internal": True,  # set by the calling operation (fetch_all's to=), never a person
         },
     )
+    level_from: str | None = field(
+        default=None,
+        metadata={
+            "help": "What set the rows' level, named in a refusal's hint (an SQL fetch's "
+            "strictest lake).",
+            "internal": True,
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)

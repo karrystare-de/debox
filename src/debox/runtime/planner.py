@@ -373,11 +373,15 @@ class Planner:
         return ids
 
     def fetch_targets(
-        self, params: LakeTarget, *, classification: Classification | None = None
+        self,
+        params: LakeTarget,
+        *,
+        classification: Classification | None = None,
+        level_from: str | None = None,
     ) -> None:
         """Plan where a fetch with `to=` writes its rows: `dataset.write` as a child, told
-        the rows' level (`classification`; None: internal)."""
-        plan_fetch_targets(self, params, classification=classification)
+        the rows' level (`classification`; None: internal) and what set it (`level_from`)."""
+        plan_fetch_targets(self, params, classification=classification, level_from=level_from)
 
     def download_targets(
         self,

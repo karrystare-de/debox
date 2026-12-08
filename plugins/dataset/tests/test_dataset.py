@@ -600,8 +600,17 @@ def test_params_are_typed_and_the_write_value_is_described():
     d.register(debox_dataset.MODULE)
     write_params = d.handler_for("dataset.write").params_cls
     names = [f.name for f in dataclasses.fields(write_params)]
-    assert names == ["table", "mode", "keys", "dry_run", "allow_classification", "classification"]
-    assert dataclasses.fields(write_params)[-1].metadata["internal"] is True  # callers only
+    assert names == [
+        "table",
+        "mode",
+        "keys",
+        "dry_run",
+        "allow_classification",
+        "classification",
+        "level_from",
+    ]
+    for internal in dataclasses.fields(write_params)[-2:]:  # callers only
+        assert internal.metadata["internal"] is True, internal.name
     assert d.handler_for("dataset.write").takes_value is True
     assert "RecordBatchReader" in d.handler_for("dataset.write").__doc__
 

@@ -140,9 +140,18 @@ class Write(_Dataset):
 
 def _check_level(params: WriteParams, found: refs.Located) -> dict[str, str] | None:
     """The rows' level (their producer's, else a top-level value's) against the lake's:
-    CLASSIFICATION_BLOCKED, or the override `allow_classification` records."""
+    CLASSIFICATION_BLOCKED, or the override `allow_classification` records. The refusal's
+    hint names what set the level when the producer said (`level_from`)."""
     level = params.classification or VALUE_LEVEL
-    return check_classification(level, found.level, params.allow_classification, scope=found.scope)
+    try:
+        return check_classification(
+            level, found.level, params.allow_classification, scope=found.scope
+        )
+    except DeboxError as exc:
+        if params.level_from is None:
+            raise
+        why = f"The rows are {level} because of {params.level_from}. "
+        raise DeboxError(exc.category, exc.code, exc.message, why + exc.hint) from None
 
 
 def _target(params: WriteParams) -> refs.TableRef:
@@ -246,6 +255,7 @@ class Rows(FetchHandler):
         super().__init__()
         self._read: dict[str, Any] = {}  # the table and version read, for the report
         self._query: Any = None  # an SQL fetch's engine.Query: its versions and skipped tables
+        self._strictest: str | None = None  # an SQL fetch's strictest lake, by alias
         self._levels: dict[tuple[str, str], Classification] = {}  # by `_source(params)`
 
     @classmethod
@@ -274,13 +284,17 @@ class Rows(FetchHandler):
         to the call's temp folder (and nothing else to any folder)."""
         lakes = refs.visible_lakes(_asker(context))
         self._levels[("sql", sql)] = _strictest(lakes)
+        self._strictest = _strictest_lake(lakes)
         temp = context.tenant.temp  # the call's own in a runtime
         self._query = _duckdb().Query(sql, lakes, temp=temp, size=context.config.fetch_size)
         yield from self._query.batches()
 
     def source_report(self) -> Mapping[str, Any]:
         if self._query is not None:  # what the query could see, at which version
-            return {"versions": dict(sorted(self._query.versions.items()))}
+            report = {"versions": dict(sorted(self._query.versions.items()))}
+            if self._strictest is not None:  # the lake that set the result's level
+                report["strictest_lake"] = self._strictest
+            return report
         return dict(self._read)
 
     def source_warnings(self) -> Sequence[Issue]:
@@ -296,6 +310,14 @@ class Rows(FetchHandler):
         if kind == "sql":
             return _strictest(refs.visible_lakes(ask))
         return _find(ask, refs.parse_table(text)).level
+
+    @classmethod
+    def classification_origin(cls, params: RowsParams, ask: refs.Ask) -> str | None:
+        """An SQL result's level comes from a lake the query may not even read: name it. A
+        table's comes from its own lake, which the refusal already names."""
+        kind, _ = _source(params)
+        alias = _strictest_lake(refs.visible_lakes(ask)) if kind == "sql" else None
+        return None if alias is None else f"lake {alias}, the strictest lake the query can see"
 
 
 def _source(params: RowsParams) -> tuple[str, str]:
@@ -324,6 +346,15 @@ def _source(params: RowsParams) -> tuple[str, str]:
 def _strictest(lakes: Sequence[refs.Lake]) -> Classification:
     """An SQL result's level: the strictest lake it can see (internal when there is none)."""
     return strictest(*(lake.level for lake in lakes))
+
+
+def _strictest_lake(lakes: Sequence[refs.Lake]) -> str | None:
+    """The alias of the lake that sets an SQL result's level (the first by alias of the
+    strictest); None when the query can see no lake."""
+    if not lakes:
+        return None
+    level = _strictest(lakes)
+    return min(lake.alias for lake in lakes if lake.level == level)
 
 
 HANDLERS = (Write, Show, History, *Rows.verbs())

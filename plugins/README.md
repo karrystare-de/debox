@@ -299,6 +299,12 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
     dispatched: the source is closed, nothing is written, and the call keeps the source's
     level. A planned level stricter than the source's is allowed: the rows are written at
     the planned level (over-classified, never under).
+  - **`classification_origin(params, ask)`** (optional, a classmethod) names what set the
+    planned level when the data alone would not say, in a few words: the dataset plugin's
+    SQL fetch gives "lake crm, the strictest lake the query can see". `fetch_all(to=)` passes
+    it to the `dataset.write` child (`level_from`), whose `CLASSIFICATION_BLOCKED` hint, while
+    planning, names it. Ask what `planned_classification` asks. None (the default): nothing
+    to add.
 - **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
   `close()` in one could run while the other's batch is read). Hold your own lock if you must.
 - **A later batch gets only what the plan granted,** like the first: a child call `plan()`
