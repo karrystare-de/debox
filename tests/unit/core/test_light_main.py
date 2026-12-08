@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -11,7 +13,22 @@ import pytest
 
 ROOT = Path(__file__).parents[3]
 DRIVERS = ("oracledb", "psycopg", "paramiko", "exchangelib", "keyring", "deltalake", "duckdb")
-MAIN_EXTRA = ("keyring", "cryptography", "requests", "duckdb", "defusedxml")  # pyproject `main`
+# distribution -> import name, for a main-extra package whose two names differ
+IMPORT_NAMES: dict[str, str] = {}
+
+
+def _main_extra() -> tuple[str, ...]:
+    """The import names of the root pyproject's `main` extra (what main needs and a runtime
+    never has), read from it, so a package added there is blocked here too."""
+    meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    names = []
+    for requirement in meta["project"]["optional-dependencies"]["main"]:
+        dist = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower().replace("-", "_")
+        names.append(IMPORT_NAMES.get(dist, dist))
+    return tuple(names)
+
+
+MAIN_EXTRA = _main_extra()
 
 
 class _Refuse:
@@ -121,3 +138,9 @@ def test_a_runtime_imports_the_modules_and_the_vault_without_mains_extra(light_r
         assert blocked not in sys.modules
         with pytest.raises(ModuleNotFoundError):
             importlib.import_module(blocked)
+
+
+def test_the_main_extra_is_read_from_pyproject_as_import_names():
+    assert {"keyring", "cryptography", "requests", "duckdb", "defusedxml"} <= set(MAIN_EXTRA)
+    for name in MAIN_EXTRA:  # installed here (--all-extras): a wrong name would block nothing
+        assert importlib.util.find_spec(name) is not None, f"map {name!r} in IMPORT_NAMES"
