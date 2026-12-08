@@ -129,9 +129,9 @@ def listens_here(port: int, kind: socket.SocketKind = socket.SOCK_STREAM) -> boo
     """Whether a socket of this process listens on `port` (a UDP socket: is bound to it)."""
     if kind == socket.SOCK_DGRAM:
         sockets = psutil.Process().net_connections("udp")
-        return any(s.laddr.port == port for s in sockets)
+        return any(s.laddr and s.laddr.port == port for s in sockets)
     sockets = psutil.Process().net_connections("tcp")
-    return any(s.laddr.port == port and s.status == psutil.CONN_LISTEN for s in sockets)
+    return any(s.laddr and s.laddr.port == port and s.status == psutil.CONN_LISTEN for s in sockets)
 
 
 def error_code(out: str) -> str | None:

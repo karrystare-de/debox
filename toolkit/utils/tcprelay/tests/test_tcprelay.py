@@ -48,8 +48,7 @@ def start(tmp_path, monkeypatch, capsys):
     holder = {}
 
     def go(target, environ=None, duration=1.5, host=""):
-        """Relay from an unused port (on `host`, or every address) to `target`; returns the
-        port."""
+        """Relay an unused port (on `host`, or all addresses) to `target`; returns the port."""
 
         def launch(port):
             argv = ["--json", "--duration", str(duration), f"{host}:{port}" if host else str(port)]

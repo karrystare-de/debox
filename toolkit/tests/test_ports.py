@@ -38,7 +38,8 @@ def test_no_other_socket_can_bind_a_closed_port(host: str, reuse: bool) -> None:
 def test_no_connection_list_shows_a_closed_port() -> None:
     # What portwho reads: a port held this way is free to it.
     with closed_port() as port:
-        assert [c for c in psutil.net_connections("tcp") if c.laddr.port == port] == []
+        listed = psutil.net_connections("tcp")
+        assert [c for c in listed if c.laddr and c.laddr.port == port] == []
 
 
 class FakeServer:
