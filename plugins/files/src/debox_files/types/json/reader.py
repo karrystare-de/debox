@@ -11,7 +11,9 @@ one, read a line at a time.
 The types come from the first `sample_rows` records (of every file read, in order); `types`
 sets a column's instead. Widening warns JSON_TYPE_WIDENED naming the column: whole numbers
 and decimals mixed become decimal, a whole number past int64 decimal, other mixes text. A key
-first seen after the sample fails with SCHEMA_DRIFT rather than being dropped; a key twice in
+first seen after the sample fails with SCHEMA_DRIFT rather than being dropped, and so does a
+value the sample's type cannot hold exactly: text in a column the sample made numeric is never
+cast ("0012" is not 12; text is cast only into a column `types` sets); a key twice in
 one object warns JSON_DUPLICATE_KEY (the last value is kept). Messages name the file, the
 line or record and the column, never a value.
 """
@@ -24,7 +26,7 @@ import itertools
 import json
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
@@ -299,18 +301,21 @@ class _Plan:
         arrays = []
         for field in schema:
             values = [row.get(field.name) for row in rows]
+            text = field.name in self.options.types  # only a type set from text is cast
             try:
-                arrays.append(_array(values, field.type))
+                arrays.append(_array(values, field.type, text))
             except (pa.ArrowException, OverflowError):
                 pairs = zip(records, values, strict=True)
-                bad = next((r for r, v in pairs if not _fits_one(v, field)), records[0])
+                bad = next((r for r, v in pairs if not _fits_one(v, field, text)), records[0])
                 raise _drift(label, bad, field) from None
         return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
 
-def _array(values: list[Any], type_: pa.DataType) -> pa.Array:
+def _array(values: list[Any], type_: pa.DataType, text: bool) -> pa.Array:
     """`values` as an Arrow array of `type_`: text for a text column (nested values as JSON),
-    exact decimals (one that would round fails), text cast for other types."""
+    exact decimals (one that would round fails). Text is cast to another type only when
+    `text` (the column's type was set with `types`, e.g. dates written as text): a column
+    the sample made numeric never turns "0012" into 12."""
     import pyarrow as pa
     import pyarrow.compute as pc
 
@@ -318,16 +323,16 @@ def _array(values: list[Any], type_: pa.DataType) -> pa.Array:
     try:
         return pa.array(converted, type=type_)
     except (pa.ArrowInvalid, pa.ArrowTypeError):
-        if not all(isinstance(v, str) for v in converted if v is not None):
+        if not text or not all(isinstance(v, str) for v in converted if v is not None):
             raise
-        return pc.cast(pa.array(converted, pa.string()), type_)  # e.g. dates written as text
+        return pc.cast(pa.array(converted, pa.string()), type_)
 
 
-def _fits_one(value: Any, field: pa.Field) -> bool:
+def _fits_one(value: Any, field: pa.Field, text: bool) -> bool:
     import pyarrow as pa
 
     try:
-        _array([value], field.type)
+        _array([value], field.type, text)
     except (pa.ArrowException, OverflowError):
         return False
     return True
@@ -356,10 +361,14 @@ def _convert(value: Any, type_: pa.DataType) -> Any:
         return json.dumps(value, ensure_ascii=False, default=str)
     if pa.types.is_decimal(type_) and _kind(value) in ("int", "decimal"):
         quantum = Decimal(1).scaleb(-type_.scale)
-        exact = Decimal(value).quantize(quantum)
-        if exact != Decimal(value):
-            raise OverflowError("would round")
-        return exact
+        # the column's own precision (up to 38 digits; the default context has 28), and a
+        # value that would round or needs more digits fails: it does not fit the column
+        try:
+            with localcontext(prec=type_.precision) as exact:
+                exact.traps[Inexact] = True
+                return Decimal(value).quantize(quantum)
+        except (InvalidOperation, Inexact):
+            raise OverflowError("does not fit") from None
     return value
 
 

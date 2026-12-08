@@ -9,6 +9,10 @@ from decimal import Decimal
 import pyarrow as pa
 from plugins.files.tests.files_helpers import error, fetch, never_shown, ok, put
 
+import debox_files
+from debox.testing import inline_session
+from debox_files.configs import FilesConfig
+
 
 def test_money_and_ids_never_pass_through_float(s):
     put(
@@ -120,3 +124,49 @@ def test_json_lines_types_and_empty_lines(s):
     res = ok(fetch(s, "t.jsonl", json={"types": {"day": "date32"}}))
     assert res.value.schema == pa.schema([("day", pa.date32()), ("n", pa.int64())])
     assert res.value.column("n").to_pylist() == [1, None]
+
+
+def test_text_is_never_cast_into_a_column_the_sample_made_numeric(s):
+    # a later file of a pattern: "007766554433" must not become 7766554433
+    put(s, "d/a.jsonl", '{"id": 1}\n')
+    put(s, "d/b.jsonl", '{"id": "007766554433"}\n')
+    res = fetch(s, "d/*.jsonl", json={"sample_rows": 1})
+    e = error(res)
+    assert e.code == "SCHEMA_DRIFT" and "d/b.jsonl, line 1" in e.message and "`id`" in e.message
+    never_shown(s, res, "007766554433", "7766554433")
+    # set as text, it reads as written
+    res = ok(fetch(s, "d/*.jsonl", json={"sample_rows": 1, "types": {"id": "string"}}))
+    assert res.value.column("id").to_pylist() == ["1", "007766554433"]
+
+
+def test_text_in_a_numeric_column_is_found_in_a_mixed_batch():
+    put_ = '{"id": 1}\n{"id": 2}\n{"id": 3}\n{"id": "000555444"}\n'
+    with inline_session(modules=(debox_files.MODULE,), files=FilesConfig(fetch_size=2)) as s:
+        ok(s.dispatch("storage.create", scope="raw"))
+        put(s, "c.jsonl", put_)
+        res = fetch(s, "c.jsonl", json={"sample_rows": 1})
+        e = error(res)
+        assert e.code == "SCHEMA_DRIFT" and "line 4" in e.message
+        never_shown(s, res, "000555444", "555444")
+        # a batch of text only is no different
+        put(s, "t.jsonl", '{"id": 1}\n{"id": "000555444"}\n')
+        e = error(fetch(s, "t.jsonl", json={"sample_rows": 1}, verb="fetch_many", size=1))
+        assert e.code == "SCHEMA_DRIFT" and "line 2" in e.message
+
+
+def test_decimals_of_29_to_38_digits_read_exactly(s):
+    put(s, "w.json", '[{"a": 1234567890123456789.1234567890}, {"a": 1.5}]')
+    res = ok(fetch(s, "w.json"))
+    assert res.value.schema.field("a").type == pa.decimal128(29, 10)
+    assert res.value.column("a").to_pylist() == [
+        Decimal("1234567890123456789.1234567890"),
+        Decimal("1.5000000000"),
+    ]
+    put(s, "big.jsonl", '{"n": 12345678901234567890123456789}\n{"n": 1}\n')
+    res = ok(fetch(s, "big.jsonl"))
+    assert res.value.schema.field("n").type == pa.decimal128(29, 0)
+    assert res.value.column("n").to_pylist() == [Decimal("12345678901234567890123456789"), 1]
+    # a later value wider than the sample's type is drift, never a crash
+    put(s, "late.jsonl", '{"n": 1.5}\n{"n": 123456789012345678901234567890123456.5}\n')
+    e = error(fetch(s, "late.jsonl", json={"sample_rows": 1}))
+    assert e.code == "SCHEMA_DRIFT" and "line 2" in e.message
