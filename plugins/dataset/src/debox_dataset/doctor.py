@@ -23,12 +23,14 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.paths import LAKE_TOML, OS_LITTER
+from debox.core.tenant import tenant_archived
 from debox.dispatch import Outcome, Request
 from debox_dataset import manage, refs
 from debox_dataset.catalog import DatasetCatalog, Stored
@@ -87,12 +89,7 @@ class Doctor(InMain):
         p: DoctorParams = request.params
         tenant = self.context.tenant
         if p.repair and tenant.archived:
-            raise DeboxError(
-                ErrorCategory.PERMISSION,
-                "TENANT_ARCHIVED",
-                f"tenant {tenant.name!r} is archived; repair would change it",
-                f"debox tenant unarchive {tenant.name}",
-            )
+            raise tenant_archived(tenant.name, "repair")
         ask = asker(self.context)
         rows = ask("storage.list", kind="lake")["scopes"]
         named = None if p.lake is None else str(refs.find_lake(rows, p.lake)["id"])
@@ -195,8 +192,8 @@ class Doctor(InMain):
 
     def _orphan(self, row: Stored, lake: _Lake | None) -> _Finding:
         """CONTRACT_ORPHAN: a live row whose table is gone (its folder, or its lake)."""
+        what = _label(row, lake)
         if lake is None:
-            what = f"{row.key.folder} (scope id {row.key.lake_id})"
             message = (
                 f"table {row.key.folder} of a lake that is gone (scope id {row.key.lake_id}) "
                 "has a note or contract"
@@ -206,14 +203,13 @@ class Doctor(InMain):
                 f"trash_list), restore it first; otherwise {REPAIR} removes them for good."
             )
         else:
-            what = f"{lake.alias}.{row.key.folder}"
             message = f"{what} has a note or contract, but its folder is gone"
             hint = f"{REPAIR} removes them."
         return _Finding(
             Issue("CONTRACT_ORPHAN", message, hint),
             frozenset({row.key.lake_id}),
             what,
-            lambda: self._remove(row),
+            partial(self._remove, row),
         )
 
     def _trash_gone(self, row: Stored, lake: _Lake | None) -> _Finding:
@@ -221,12 +217,7 @@ class Doctor(InMain):
         cannot come back. The row goes, even when a table of the name is there: after the
         trash is emptied that is a new table, which must not get the old note and contract
         (a restore whose catalog change failed sets them again by hand)."""
-        tid = str(row.trash_id)
-        what = (
-            f"{row.key.folder} (scope id {row.key.lake_id})"
-            if lake is None
-            else f"{lake.alias}.{row.key.folder}"
-        )
+        tid, what = str(row.trash_id), _label(row, lake)
         hint = f"{REPAIR} removes them."
         if lake is not None:
             hint += (
@@ -240,7 +231,7 @@ class Doctor(InMain):
             Issue("ENTRY_TRASH_GONE", message, hint),
             frozenset({row.key.lake_id}),
             what,
-            lambda: self._remove(row),
+            partial(self._remove, row),
         )
 
     def _remove(self, row: Stored) -> str:
@@ -288,7 +279,7 @@ class Doctor(InMain):
                 Issue("ARTIFACT_TRASH_GONE", message, hint),
                 _lakes_of(row, lakes),
                 what,
-                lambda: self._artifact_op("artifacts.remove", "removed", id=aid),
+                partial(self._artifact_op, "artifacts.remove", "removed", id=aid),
             )
         ]
 
@@ -324,8 +315,8 @@ class Doctor(InMain):
             )
             message = f"{head}, and lakes {shown} each hold a table {folder}"
             return [_Finding(Issue("ALIAS_ORPHAN_AMBIGUOUS", message, hint), ids)]
-        archive = lambda: self._artifact_op(  # noqa: E731
-            "artifacts.set_status", "archived", id=aid, status="archived"
+        archive = partial(
+            self._artifact_op, "artifacts.set_status", "archived", id=aid, status="archived"
         )
         if not homes:
             message = f"{head} or holds its table"
@@ -342,8 +333,8 @@ class Doctor(InMain):
         else:
             claimed[new] = aid
             hint = f"{REPAIR} renames it to {new}."
-            fix = lambda: self._artifact_op(  # noqa: E731
-                "artifacts.rename", f"renamed to {new}", id=aid, name=new
+            fix = partial(
+                self._artifact_op, "artifacts.rename", f"renamed to {new}", id=aid, name=new
             )
         return [_Finding(Issue("ALIAS_ORPHAN", message, hint), ids, what, fix)]
 
@@ -439,6 +430,14 @@ def _targets(ask: refs.Ask, row: Stored, lake: _Lake) -> list[_Finding]:
         issue = Issue("CONTRACT_TARGET_GONE", exc.message, exc.hint)
         return [_Finding(issue, frozenset({lake.lake_id}))]
     return []
+
+
+def _label(row: Stored, lake: _Lake | None) -> str:
+    """A catalog row's table as a finding names it: alias.table, or, when its lake is gone,
+    the folder and the lake's scope id."""
+    if lake is None:
+        return f"{row.key.folder} (scope id {row.key.lake_id})"
+    return f"{lake.alias}.{row.key.folder}"
 
 
 def _repaired(f: _Finding) -> dict[str, str] | Issue:
