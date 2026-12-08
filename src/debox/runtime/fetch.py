@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from debox.contracts import Issue, Status
+from debox.core.classification import LEVELS, strictest
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
@@ -237,8 +238,9 @@ class FetchHandler(Handler):
         `fetch_all(to=)` passes it to its `dataset.write` child, whose grant names it, so it
         is asked twice: while planning (`ask` is `planner.ask`) and in the runtime (`ask` is
         answered from the ticket). Make the same calls both times, and agree with
-        `source_classification`. None: the source names none (the write takes the rows as
-        internal, as a value from the top level)."""
+        `source_classification`: a stricter level from it, once rows are read, refuses the
+        write (CLASSIFICATION_NOT_PLANNED). None: the source names none (the write takes the
+        rows as internal, as a value from the top level)."""
         return None
 
     @classmethod
@@ -274,14 +276,18 @@ class _Verb(FetchHandler):
         self._config()  # every verb refuses a module without a FetchConfig, alike
         return BatchReader(self.batches(params, self.context))
 
-    def _failed(self, exc: DeboxError, reader: BatchReader) -> Outcome:
-        """The source failed while it was read: close it, and keep both problems."""
+    def _failed(
+        self, exc: DeboxError, reader: BatchReader, classification: Classification | None = None
+    ) -> Outcome:
+        """The source failed while it was read: close it, and keep both problems (and the
+        level of the rows read, when it is known)."""
         problem = reader.close()
         return Outcome(
             Status.FAILED,
             dict(self.source_report()),
             warnings=(problem,) if problem else (),
             errors=(Issue.from_error(exc),),
+            classification=classification,
         )
 
     def _abort(self, reader: BatchReader) -> None:
@@ -446,10 +452,14 @@ class FetchAll(_Verb):
 
         level = type(self).planned_classification(params, ask)
         reader = self._open(params)
+        named: Classification | None = None
         try:
+            rows = reader.stream()  # the first batch is read: the source knows its level
+            named = self.source_classification(params)
+            _check_planned(self.name, level, named)
             written = self.context.dispatch(
                 "dataset.write",
-                value=reader.stream(),
+                value=rows,
                 table=params.to,
                 mode=params.mode,
                 keys=params.keys,
@@ -457,7 +467,8 @@ class FetchAll(_Verb):
                 classification=level,
             )
         except DeboxError as exc:
-            return self._failed(exc, reader)
+            known = None if level is None and named is None else strictest(level, named)
+            return self._failed(exc, reader, classification=known)
         except BaseException:
             self._abort(reader)
             raise
@@ -468,6 +479,31 @@ class FetchAll(_Verb):
             metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
             classification=level,
         )
+
+
+def _check_planned(
+    operation: str, planned: Classification | None, named: Classification | None
+) -> None:
+    """The level a source names while it runs must not be stricter than the planned one, the
+    level the write was granted at: CLASSIFICATION_NOT_PLANNED, so rows are never written
+    below their level. A planned level that is stricter is fine (over-classified)."""
+    if named is None or (planned is not None and LEVELS.index(named) <= LEVELS.index(planned)):
+        return
+    why = (
+        "The source names its level only while it runs, too late for the write's grant. Its "
+        "plugin must implement planned_classification(params, ask)"
+        if planned is None
+        else "The source's plugin gave a lower level from planned_classification(params, ask) "
+        "than its source_classification gives. The plugin must make them agree"
+    )
+    raise DeboxError(
+        ErrorCategory.PERMISSION,
+        "CLASSIFICATION_NOT_PLANNED",
+        f"{operation} gives {named} rows, and its write to `to` was planned at "
+        f"{planned or 'no level (internal)'}",
+        f"{why}, so a write can be granted at the rows' level; report it to the plugin's "
+        "author. Until then, fetch the rows without `to`.",
+    )
 
 
 def _verb(source: type[FetchHandler], verb: type[_Verb]) -> type[Handler]:

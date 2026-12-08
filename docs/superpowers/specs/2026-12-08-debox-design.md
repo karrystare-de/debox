@@ -2738,6 +2738,11 @@ explain in `inline_session`.
   the runtime: the same calls, so plan and run agree. The dataset plugin's `Rows` gives the
   lake's level from the calls `plan()` makes anyway. `fetch_all(table="conf.t",
   to="internal.t")` is `CLASSIFICATION_BLOCKED` unless `allow_classification`.
+- **A level the plan never saw fails closed.** Once the first batch is read, `fetch_all(to=)`
+  asks `source_classification`. A level stricter than the planned one (or any level, when
+  none was planned) is `CLASSIFICATION_NOT_PLANNED` before the write is dispatched: the
+  source is closed, nothing is written, and the call keeps the source's level. A planned
+  level stricter than the source's is allowed: the rows are written at the planned level.
 - **A child write's own `dry_run`** plans no deferred `artifacts.register` (it would never be
   applied), so a parent's explain lists none.
 - **`@last` and completion.** A real write to an existing table lists its artifact on the run

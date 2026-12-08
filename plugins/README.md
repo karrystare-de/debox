@@ -271,16 +271,25 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   call returns the write's report (`written`), no table; `max_rows` is refused with `to`.
   Without the dataset plugin, planning refuses `to` with `NEEDS_DATASET` (main gets the
   plugin with its `main` extra).
-- **`source_classification(params)`** (optional) is the level of the data the source gives
-  (a lake's, a profile's): `fetch_one` and `fetch_all` set it on what they return. An open
-  cursor's batches carry no level; main gets it on the cursor's run when the cursor closes.
-  Return None (the default) when the source names none.
-- **`planned_classification(params, ask)`** (optional, a classmethod) is the same level,
-  known before any row is read, from main's answers. `fetch_all(to=)` tells its
-  `dataset.write` child this level, and the child's grant names it, so it is asked twice:
-  while planning (`ask` is `planner.ask`) and in the runtime (`ask` is answered from the
-  ticket). Make the same `ask` calls both times, as the dataset plugin's `Rows` does. None
-  (the default): the write takes the rows as internal.
+- **The data's level: two hooks.** A source that holds data above `internal` (a lake's, a
+  profile's) says so. Implement both when the level is known while planning, and make them
+  agree:
+  - **`source_classification(params)`** (optional) is the level of the rows the source
+    gives, asked once its first rows are read: `fetch_one` and `fetch_all` set it on what
+    they return. An open cursor's batches carry no level; main gets it on the cursor's run
+    when the cursor closes. Return None (the default) when the source names none.
+  - **`planned_classification(params, ask)`** (optional, a classmethod) is the same level,
+    known before any row is read, from main's answers. `fetch_all(to=)` tells its
+    `dataset.write` child this level, and the child's grant names it, so it is asked twice:
+    while planning (`ask` is `planner.ask`) and in the runtime (`ask` is answered from the
+    ticket). Make the same `ask` calls both times, as the dataset plugin's `Rows` does. None
+    (the default): the write takes the rows as internal.
+  - **When they disagree,** `fetch_all(to=)` fails closed. Once the first batch is read, a
+    `source_classification` stricter than the planned level (or any level, when none was
+    planned) refuses the call with `CLASSIFICATION_NOT_PLANNED` before the write is
+    dispatched: the source is closed, nothing is written, and the call keeps the source's
+    level. A planned level stricter than the source's is allowed: the rows are written at
+    the planned level (over-classified, never under).
 - **One thread per cursor.** A `Cursor` takes no lock: never share one between threads (a
   `close()` in one could run while the other's batch is read). Hold your own lock if you must.
 - **A later batch gets only what the plan granted,** like the first: a child call `plan()`

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -339,6 +340,121 @@ def test_fetch_all_to_writes_every_row_so_it_takes_no_max_rows(s):
         assert capped.dispatch("storage.create", scope="work/sales", kind="lake").ok
         res = capped.dispatch("echo.fetch_all", n=5, to="sales.orders")
         assert res.status is Status.SUCCESS and res.report["written"]["rows"] == 5
+
+
+CLOSED: list[str] = []  # the sources below that were closed, by module
+
+
+class Unplanned(Classified):
+    """Confidential, but only once it runs: no planned_classification."""
+
+    module = "unplanned"
+
+    def batches(self, params, context):
+        try:
+            yield pa.record_batch({"i": pa.array(range(params.n))})
+        finally:
+            CLOSED.append(self.module)
+
+
+class Agreed(Unplanned):
+    """Confidential while planning and while it runs."""
+
+    module = "agreed"
+
+    @classmethod
+    def planned_classification(cls, params, ask):
+        return "confidential"
+
+
+class Under(Unplanned):
+    """Planned internal, but confidential once it runs: its two hooks disagree."""
+
+    module = "under"
+
+    @classmethod
+    def planned_classification(cls, params, ask):
+        return "internal"
+
+
+class Over(Unplanned):
+    """Planned stricter (confidential) than it turns out (public): over-classified."""
+
+    module = "over"
+
+    def source_classification(self, params):
+        return "public"
+
+    @classmethod
+    def planned_classification(cls, params, ask):
+        return "confidential"
+
+
+def levelled(*sources: type[FetchHandler]):
+    specs = tuple(ModuleSpec(src.module, FetchConfig, src.verbs()) for src in sources)
+    return inline_session("levels", modules=specs)
+
+
+def test_a_source_level_the_plan_never_saw_is_refused_before_the_write():
+    """A source that names its level only while it runs (source_classification) cannot have
+    its rows written: the write was granted at the planned level (none: internal), so the
+    call fails closed after the first batch, closes the source, and writes nothing."""
+    CLOSED.clear()
+    with levelled(Unplanned) as s:
+        assert s.dispatch("storage.create", scope="work/pub", kind="lake").ok
+        res = s.dispatch("unplanned.fetch_all", n=3, to="pub.t")
+        assert res.status is Status.FAILED
+        (e,) = res.errors
+        assert e.code == "CLASSIFICATION_NOT_PLANNED" and "confidential" in e.message
+        assert "planned_classification" in e.hint
+        assert res.classification == "confidential"  # the call keeps the source's level
+        assert CLOSED == ["unplanned"] and res.value is None
+        children = [c["operation"].strip() for c in run_of(s, res.run_id)["children"]]
+        assert "dataset.write" not in children  # refused before the write was dispatched
+        assert lake_tables(s) == []
+        lake = s.dispatch("storage.path", scope="work/pub").raise_for_error().report["path"]
+        assert not (Path(lake) / "t").exists()
+        allowed = s.dispatch(
+            "unplanned.fetch_all", n=3, to="pub.t", allow_classification="restricted"
+        )
+        assert allowed.errors[0].code == "CLASSIFICATION_NOT_PLANNED"  # no grant to widen
+
+
+def test_a_source_level_stricter_than_its_planned_one_is_refused():
+    CLOSED.clear()
+    with levelled(Under) as s:
+        assert s.dispatch("storage.create", scope="work/pub", kind="lake").ok
+        res = s.dispatch("under.fetch_all", n=3, to="pub.t")
+        (e,) = res.errors
+        assert e.code == "CLASSIFICATION_NOT_PLANNED" and "planned at internal" in e.message
+        assert "agree" in e.hint and res.classification == "confidential"
+        assert CLOSED == ["under"] and lake_tables(s) == []
+
+
+def test_a_source_whose_two_hooks_agree_writes_at_that_level():
+    CLOSED.clear()
+    with levelled(Agreed) as s:
+        assert s.dispatch("storage.create", scope="work/pub", kind="lake").ok
+        blocked = s.dispatch("agreed.fetch_all", n=3, to="pub.t")  # the lake is internal
+        assert blocked.errors[0].code == "CLASSIFICATION_BLOCKED"
+        res = s.dispatch("agreed.fetch_all", n=3, to="pub.t", allow_classification="confidential")
+        assert res.status is Status.SUCCESS, res.errors
+        assert res.report["written"]["rows"] == 3 and res.classification == "confidential"
+        override = res.report["written"]["classification_override"]
+        assert override["value"] == "confidential"
+        assert CLOSED == ["agreed", "agreed"]
+
+
+def test_a_planned_level_stricter_than_the_sources_writes_at_the_planned_level():
+    """Over-classified is allowed, never under: the write takes the planned level."""
+    with levelled(Over) as s:
+        assert s.dispatch("storage.create", scope="work/pub", kind="lake").ok
+        blocked = s.dispatch("over.fetch_all", n=3, to="pub.t")
+        assert blocked.errors[0].code == "CLASSIFICATION_BLOCKED"  # confidential, as planned
+        res = s.dispatch("over.fetch_all", n=3, to="pub.t", allow_classification="confidential")
+        assert res.status is Status.SUCCESS, res.errors
+        assert res.report["written"]["classification_override"]["value"] == "confidential"
+        assert res.classification == "confidential"
 
 
 def test_opens_cursor_is_a_handler_class_variable():
