@@ -203,6 +203,28 @@ def test_contract_rules_come_inline_or_from_a_file_and_are_validated_in_main(t):
     assert ok(contract(t, rules=[{"type": "not_null", "column": "nope"}])).report["rules"] == 1
 
 
+def test_a_contract_refuses_a_relationship_target_that_is_not_there(t):
+    """A relationship rule's other table is looked up when the contract is set: a typo is
+    refused then, with the close name, instead of refusing every later write."""
+    ok(write(t, "sales.customers", orders(5)))
+    rel = {"type": "relationship", "column": "id", "to": "sales.customers", "to_column": "id"}
+    for to, code, near in (
+        ("sales.custmers", "TABLE_NOT_FOUND", "Did you mean `sales.customers`?"),
+        ("sale.customers", "LAKE_NOT_FOUND", "Did you mean `sales`?"),
+    ):
+        e = error(contract(t, rules=[*UNIQUE, {**rel, "to": to}]))
+        assert (e.code, e.category) == (code, ErrorCategory.NOT_FOUND)
+        assert near in e.hint and "contract" not in e.message  # nothing is kept yet
+    assert contract_rules(t) == []
+    ok(contract(t, rules=[*UNIQUE, rel]))  # a table that is there: kept
+    assert [r["to"] for r in contract_rules(t) if r["type"] == "relationship"] == [
+        "sales.customers"
+    ]
+    ok(write(t, "sales.orders", with_ids(3)))  # 3 is a customer
+    # the table itself is no other table: it is read as the write leaves it
+    ok(contract(t, rules=[{**rel, "to": "sales.orders"}]))
+
+
 def test_contract_clear_with_rules_refused(t):
     ok(contract(t, rules=UNIQUE))
     for given in ({"rules": UNIQUE}, {"rules_scope": "work/rules", "rules_file": "a.toml"}):
@@ -542,10 +564,10 @@ def test_relationship_contract_checks_target_and_counts_its_level(t):
     assert e.code == "CONTRACT_FAILED" and "1:relationship (1 violations)" in e.message
     assert bad.classification == "restricted"
     assert [row["id"] for row in bad.report["verdicts"][0]["sample"]] == [5]
-    # a target that is gone is refused while planning, with a close name
-    ok(contract(t, rules=[{**rel, "to": "hr.peple"}]))
+    # a target that goes later is refused while planning, every write until it is back
+    ok(t.dispatch("dataset.drop", table="hr.people"))
     e = error(write(t, "sales.orders", with_ids(3)))
-    assert e.code == "TABLE_NOT_FOUND" and "hr.people" in e.hint
+    assert e.code == "TABLE_NOT_FOUND" and "names hr.people" in e.message
     assert shown(t)["version"] == 1
 
 

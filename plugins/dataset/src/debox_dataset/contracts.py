@@ -3,10 +3,11 @@
 `dataset.annotate` keeps a note with a table, `dataset.contract` the quality rules every
 write to it must keep; `dataset.show` shows both. They live in the tenant's dataset catalog
 (`DatasetCatalog`), keyed by the lake's scope id and the table's folder, so an alias change
-or a scope rename keeps them. The rules are validated here, in main; their columns are not,
-as main cannot open a Delta table: a trial `dataset.check(table, rules=...)` or the next
-write finds a missing column. Writes ask `dataset.contract_rules` while planning and check
-the rules in their runtime; `show` asks `dataset.entry`.
+or a scope rename keeps them. The rules are validated here, in main, and each relationship
+rule's other table must be there; their columns are not checked, as main cannot open a Delta
+table: a trial `dataset.check(table, rules=...)` or the next write finds a missing column.
+Writes ask `dataset.contract_rules` while planning and check the rules in their runtime;
+`show` asks `dataset.entry`.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import HandlerContext, Outcome, Request
 from debox_dataset import refs
 from debox_dataset.catalog import Change, DatasetCatalog, Entry, Key, key_of
-from debox_dataset.handlers import asker, find_table
+from debox_dataset.handlers import asker, find_table, relationship_targets
 from debox_dataset.manage import InMain, rules_in_file, touched
 from debox_dataset.params import AnnotateParams, ContractParams, EntryParams
 from debox_dataset.quality import CONTRACT_FILE_FORM, given_rules
@@ -61,8 +62,9 @@ class Contract(InMain):
     The rules (inline, or a TOML file of [[rules]] tables in a scope, as for dataset check)
     replace the whole contract; `clear=True` removes it. Every write checks the table as it
     would be after the write and writes nothing when an error-level rule fails
-    (CONTRACT_FAILED). The rules are validated now, their columns are not (main cannot open
-    the table): try them first with `debox dataset check TABLE --rules ...`."""
+    (CONTRACT_FAILED). The rules are validated now, and a relationship rule's other table
+    must be there; their columns are not (main cannot open the table): try them first with
+    `debox dataset check TABLE --rules ...`."""
 
     name = "dataset.contract"
     params_cls = ContractParams
@@ -82,6 +84,8 @@ class Contract(InMain):
                 "it and takes no rules.",
             )
         rules = None if p.clear else self._rules(p)
+        if rules is not None:  # a missing other table is refused now, not at every write
+            relationship_targets(asker(self.context), rules, own=found.ref.name)
         with DatasetCatalog.for_tenant(self.context.tenant) as cat:
             change = cat.set_rules(key_of(found), rules, _now())
         had = change.old is not None and change.old.rules is not None
