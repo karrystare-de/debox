@@ -14,17 +14,23 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 
 | Operation | Runs in | Tier | Help |
 |---|---|---|---|
+| `dataset.annotate` | main | S1 | Keep a note with a lake table, shown by dataset show; an empty note clears it. |
 | `dataset.check` | runtime | S0 | Check a lake table against quality rules: one verdict per rule, with sample rows. |
+| `dataset.contract` | main | S1 | Set a lake table's contract: quality rules every write to the table must keep. |
+| `dataset.contract_rules` | main | S0 | Read a lake table's contract rules, for a write or a check to plan (none if unset). |
+| `dataset.doctor` | main | S0 | Check the lakes: their folders, notes and contracts, and lake_table artifacts. |
 | `dataset.drop` | main | S1 | Drop a lake table: move its folder, every version, to the trash and archive its artifact. |
+| `dataset.entry` | main | S0 | Read a lake table's note and contract, for dataset show to plan. |
 | `dataset.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`; or write them all to a lake table. |
 | `dataset.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `dataset.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
 | `dataset.history` | runtime | S0 | List a lake table's versions, newest first: when, the operation, rows added, the run. |
+| `dataset.inspect_tables` | runtime | S0 | Open each table of a lake with deltalake, for dataset.doctor --deep. |
 | `dataset.profile` | runtime | S0 | Profile a lake table: type, range, distinct count, nulls and quartiles of each column. |
 | `dataset.read_rules` | main | S0 | Read and check a TOML rules file in a scope, for `dataset.check` to plan. |
 | `dataset.reconcile` | runtime | S0 | Reconcile two lake tables, or two versions of one, and report what differs. |
 | `dataset.restore` | main | S1 | Put a dropped lake table back from the trash, every version, and its artifact with it. |
-| `dataset.show` | runtime | S0 | Show a lake table: its version, rows, files, bytes, columns, lake level and artifact. |
+| `dataset.show` | runtime | S0 | Show a lake table: version, rows, files, columns, level, artifact, note and contract. |
 | `dataset.tables` | main | S0 | List the lakes' tables: each folder that holds a Delta log, its level and artifact. |
 | `dataset.write` | runtime | S1 | Write rows to a lake table: append them, or overwrite the table; the first write makes it. |
 
@@ -52,4 +58,35 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **The level is the strictest lake's.** A query can read every active lake, so its rows
   are as strict as the strictest one, even when it reads only a looser lake's tables. A
   table that cannot be read is left out of the views with a `TABLE_SKIPPED` warning.
+- **Notes and contracts.** `annotate` and `contract` keep a note and quality rules with a
+  table, in main's dataset catalog (`catalog.py`, keyed by the lake's scope id and the
+  table's folder, so an alias change keeps them; `drop` hides them, `restore` brings them
+  back). `contract` looks up each relationship rule's other table when it is set (a
+  missing one is `TABLE_NOT_FOUND` with the close name). Every write checks the contract
+  in its runtime, on the table as the write would leave it, before it commits:
+  `CONTRACT_FAILED` writes nothing and keeps the verdicts in the report (a
+  `fetch_all(to=)`'s too, under `written`); a warn rule gives `CONTRACT_WARNING`; a rule
+  that cannot run says it is the contract's (`INVALID_RULES`, "rule ... of TABLE's
+  contract"). Such a write refuses other columns before it reads a row
+  (`SCHEMA_MISMATCH`), holds the table's `_debox_write.lock` (`TABLE_BUSY` after a
+  minute), reads a `RecordBatchReader` value once, into Parquet in the call's temp folder,
+  and confirms the table is still there before it commits (`TABLE_GONE`: dropped
+  meanwhile). `drop` takes the same lock first (`TABLE_BUSY` after a few seconds). A
+  damaged contract is `CONTRACT_UNREADABLE`: writes and `check` are refused until it is
+  set again or cleared, and `show` reports `contract: {"unreadable": true}`. `check` with
+  no rules checks the contract:
+  `debox dataset contract sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'`.
+- **The doctor.** `doctor` (`doctor.py`) runs in main and opens no table, so `debox doctor`
+  stays offline: a lake's folder (`STRAY_ENTRY`, `BAD_TABLE_NAME`, `LAKE_FOLDER_MISSING`,
+  `LAKE_UNREADABLE`), the catalog (`CONTRACT_ORPHAN`, `ENTRY_TRASH_GONE`,
+  `CONTRACT_TARGET_GONE`, `CONTRACT_UNREADABLE`) and the `lake_table` artifacts
+  (`ARTIFACT_TRASH_GONE`, `ALIAS_ORPHAN`, `ALIAS_ORPHAN_AMBIGUOUS`). A table's
+  artifact is tagged `lake-<scope id>` when it is registered, so an alias change still
+  says which lake it is of. `--repair` fixes the catalog and the artifacts, never a folder
+  or a contract, and nothing of a lake whose folder is missing or unreadable, or that is in
+  the trash (its scope artifact is archived; the hint names the trash item to restore).
+  `--deep` child-dispatches the hidden `inspect_tables` per lake, which opens each table
+  with deltalake in a runtime (`BAD_TABLE`, the error's type only); a runtime
+  that cannot start is `INSPECT_SKIPPED` for the lakes left, any other failure that lake's
+  `INSPECT_FAILED`. `debox dataset doctor --lake sales --deep`.
 <!-- notes: end -->

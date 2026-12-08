@@ -461,7 +461,8 @@ class FetchAll(_Verb):
     def _write(self, params: Any) -> Outcome:
         """Every row to the lake table `to`, through the `dataset.write` child the plan
         granted (the same params: the level comes from the same answers). No table is
-        returned: the call reports the source and the write."""
+        returned: the call reports the source and the write (`written`), and a write that
+        failed fails the call with its errors, its report kept (a contract's verdicts)."""
 
         def ask(operation: str, **kw: Any) -> Mapping[str, Any]:
             return self.context.dispatch(operation, **kw).report
@@ -474,8 +475,11 @@ class FetchAll(_Verb):
             rows = reader.stream()  # the first batch is read: the source knows its level
             named = self.source_classification(params)
             _check_planned(self.name, level, named)
+            # a failed write comes back as its result, so its report (a contract's verdicts)
+            # is the call's too
             written = self.context.dispatch(
                 "dataset.write",
+                check=False,
                 value=rows,
                 table=params.to,
                 mode=params.mode,
@@ -491,15 +495,20 @@ class FetchAll(_Verb):
             self._abort(reader)
             raise
         problem = reader.close()
+        # the write's report can hold rows of its table (a contract's verdict samples), so
+        # the call is as strict as the write's outcome too, failed or not
+        seen = written.classification
         return Outcome(
+            Status.SUCCESS if written.ok else Status.FAILED,
             report={**self.source_report(), "written": dict(written.report)},
             warnings=(
                 *written.warnings,
                 *((problem,) if problem else ()),
                 *self.source_warnings(),
             ),
+            errors=written.errors,
             metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
-            classification=level,
+            classification=None if level is None and seen is None else strictest(level, seen),
         )
 
 

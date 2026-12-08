@@ -585,16 +585,20 @@ that would write into one (`mkdir`, `move` in or out, deleting or restoring a pa
 fetch/api/load outputs, `file.unpack`, a SQLite `scope:` path) fail with `LAKE_READ_ONLY`.
 Deleting or renaming the whole lake still works. `debox dataset drop sales.orders` moves a
 table to the storage trash (`debox dataset restore TRASH_ID` brings it back, while its lake
-still exists). A lake health check, `dataset.doctor`, is planned (Task 21 of the plan): it
-will report anything that isn't a healthy table, such as stray files or folders, unreadable
-tables, bad names and a `lake.toml` out of step. Each lake has an alias, its schema name in
+still exists). `debox dataset doctor` checks the lakes' health (see "The lake doctor"
+below), and `debox doctor` (`storage.doctor`) finds a `lake.toml` that is missing or out of
+step with its scope (`LAKE_TOML_DRIFT`; `storage mark SCOPE --alias ALIAS` rewrites it).
+Each lake has an alias, its schema name in
 DuckDB, which defaults to the last segment of the scope name (`work/2026.q3` becomes
 `2026_q3`); `storage mark SCOPE --alias NAME` changes it, and two lakes can't share one. A
 lake's tables are registered under its alias (`sales.orders` is a `lake_table` artifact), so
-changing the alias leaves them unregistered under the new name until the planned
-`dataset.doctor` puts them right: change it before the lake has tables. Like projects, lakes
-hold plain folders only. Deleting the scope deletes its tables; nothing about them is kept
-anywhere else.
+changing the alias leaves them unregistered under the new name until `debox dataset doctor
+--repair` renames them: change it before the lake has tables, or repair after. Their notes and
+contracts are kept by the lake's id, not its alias, so they stay with the tables (but a
+relationship rule names its other table by alias: see "Notes and contracts"). Like
+projects, lakes hold plain folders only. Deleting the scope deletes its tables; their notes
+and contracts stay in main's dataset catalog, under an id no other lake gets, until `debox
+dataset doctor --repair` removes them (`CONTRACT_ORPHAN`).
 
 **Lakes and datasets.** The dataset plugin writes and reads a lake's tables. A table is
 named `alias.table` (`sales.orders`), and `alias.table@3` is its version 3. Writing and
@@ -626,7 +630,8 @@ with debox.Datasets() as ds:  # the same, on a session of its own
 uv run debox dataset fetch-all sales.orders               # the latest version, printed
 uv run debox dataset fetch-all sales.orders@0             # version 0, as it was
 uv run debox dataset fetch-all sales.orders --to sales.copy2  # any module's fetch-all takes --to
-uv run debox dataset show sales.orders        # version, rows, files, columns, level, artifact
+uv run debox dataset show sales.orders        # version, rows, files, columns, level, artifact,
+                                              # note and contract
 uv run debox dataset history sales.orders     # every version, newest first, with its run
 uv run debox dataset tables --lake sales      # the lake's tables and their artifacts
 uv run debox dataset show @last               # the table a run touched last (sales.copy2)
@@ -678,8 +683,8 @@ succeeds.
 ```sh
 uv run debox dataset profile sales.orders
 uv run debox dataset check sales.orders --rules '[{"type": "not_null", "column": "id"}]'
-# put a rules file into a scope first (orders.toml holds [[rules]] tables):
-uv run debox storage create work
+# put a rules file into a scope first (orders.toml holds [[rules]] tables); the scope
+# `work` is there already: making work/sales made it
 uv run debox storage write_file work rules/orders.toml --from-file orders.toml
 uv run debox dataset check sales.orders --rules-scope work --rules-file rules/orders.toml
 uv run debox dataset check sales.orders@0 --rules-scope work --rules-file rules/orders.toml --json
@@ -690,6 +695,66 @@ with debox.session() as s:
     s.dataset.profile(table="sales.orders")  # Rows, one per column
     rows = s.dataset.check(table="sales.orders", rules=[{"type": "row_count", "min": 1}])
     # a failed rule raises OperationError; its .result.report["verdicts"] has them all
+```
+
+**Notes and contracts.** `annotate` keeps a note with a table, and `contract` keeps quality
+rules with it, in `check`'s form (inline, or a TOML file in a scope), which every write to
+the table must pass. A write checks the contract on the table as the write would leave it,
+before it commits: an append's rows already there plus the new ones, an overwrite's new rows
+alone. A failed `error` rule writes nothing and fails the call with `CONTRACT_FAILED` (exit 1):
+its message names the rules and their violation counts, never a value, and the report's
+`verdicts` hold every rule's result with up to `sample_rows` violating rows. A failed `warn`
+rule writes, with a `CONTRACT_WARNING`. A dry run (`dry_run=True`) checks the contract too
+and writes nothing; its report's `version` is the version the write would make, or, on
+`CONTRACT_FAILED`, the table's current version. `check` with no rules checks the table's
+contract. A table with a
+contract takes one write at a time: another write waits for the first, up to a minute, then
+gives `TABLE_BUSY`. A write to a table with no contract works as before.
+
+A `fetch-all --to` that the contract refuses keeps the write's report, verdicts too, under
+`written`. Data with other columns is refused before a row is read (`SCHEMA_MISMATCH`). A
+rule that cannot run on the table, such as one naming a column it does not have, is
+`INVALID_RULES` naming the contract's rule ("rule 1:not_null of sales.orders's contract:
+..."), with the engine's close names. `drop` waits a few seconds for a running write, then
+gives `TABLE_BUSY`; a write that finds its table dropped right before it commits writes
+nothing (`TABLE_GONE`). A contract the catalog cannot read, damaged, is
+`CONTRACT_UNREADABLE`: every write and `check` of the contract are refused until you set it
+again or `--clear` it, and `show` reports `"contract": {"unreadable": true}`.
+
+Notes and contracts are kept in main's dataset catalog, by the lake's id and the table's
+folder name, so they survive `storage mark SCOPE --alias NAME`, except a `relationship`
+rule's `to`: it names its other table by alias, so after that lake's alias changes, every
+write to the table is refused (`LAKE_NOT_FOUND`, naming the rule) until you update the
+contract to name the table as it is now. `contract` looks the other table up when you set
+it: one that is not there is `TABLE_NOT_FOUND` (or `LAKE_NOT_FOUND`), with the close name.
+`show` prints them, `drop` hides them with the table, and `restore` brings them back. A
+contract replaces the last one, and `--clear` removes it; an empty note clears the note. A
+write is checked in its runtime with the rules main read; a relationship rule's other table
+is read at its current version.
+
+```sh
+uv run debox dataset annotate sales.orders "The web shop's orders, one row per order."
+uv run debox dataset contract sales.orders --rules-scope work --rules-file rules/orders.toml
+uv run debox dataset contract sales.orders --rules '[{"type": "unique", "columns": ["id"]}]'
+uv run debox dataset show sales.orders        # "note", and "contract": its count and rules
+uv run debox dataset check sales.orders       # no rules given: the table's contract
+uv run debox dataset fetch-all sales.orders --to sales.orders   # exit 1: CONTRACT_FAILED,
+                                              # every id would be there twice
+uv run debox dataset contract sales.orders --clear
+```
+
+```python
+import pyarrow as pa
+from debox.api import OperationError
+
+with debox.session() as s:
+    s.dataset.contract(table="sales.orders", rules=[{"type": "unique", "columns": ["id"]}])
+    try:
+        s.dataset.write(table="sales.orders", value=pa.table({"id": [3]}))  # 3 is there
+    except OperationError as e:  # nothing was written
+        e.result.report["verdicts"]  # [{"rule": "1:unique", "passed": False, "violations": 1,
+        # "sample": [{"id": 3, "duplicates": 2}], ...}, ...]
+    s.dataset.write(table="sales.orders", value=pa.table({"id": [4]}), dry_run=True)
 ```
 
 **Reconcile.** `reconcile` compares two lake tables, or two versions of one
@@ -719,9 +784,63 @@ A write appends (or `mode="overwrite"` replaces the table, columns too; older ve
 readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
 the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
 passes its source's level to the write, so a confidential lake's rows never land in an
-internal lake by accident. `dry_run=True` checks the table and counts the rows without
-writing. Each table is a `lake_table` artifact; `drop` archives it and `restore` makes it
-active again. Run history keeps names, versions and counts, never rows.
+internal lake by accident. `dry_run=True` checks the table (and its contract) and counts the
+rows without writing; an operation that is a dry run passes it on to its own write
+(`DRY_RUN_CHILD_WRITES` otherwise, before anything runs). Each table is a `lake_table`
+artifact; `drop` archives it and `restore` makes it active again. Run history keeps names,
+versions and counts, never rows.
+
+**The lake doctor.** `dataset doctor` checks every lake (`--lake ALIAS` for one) in main,
+without a runtime, so `debox doctor`, which runs it with the other doctors, stays offline.
+Each finding is a warning with its fix. The plain run lists what `--repair` would do;
+`--repair` does it and lists what it did (`TENANT_ARCHIVED` on an archived tenant). It never
+changes a folder or a contract: their findings say what to do by hand.
+
+- **A lake's folder.** `STRAY_ENTRY`: something that is not a Delta table (move it out of the
+  folder). `BAD_TABLE_NAME`: a table whose folder name is no table name (rename the folder).
+  Both quote the name as it is. `lake.toml`, what file browsers leave (`.DS_Store`,
+  `Thumbs.db`, `desktop.ini`) and a table's `_debox_write.lock` are known; `lake.toml` itself
+  is `storage.doctor`'s. `LAKE_FOLDER_MISSING`: the lake's folder is gone (put it back, or
+  `storage trash` the lake); until it is back, `--repair` changes nothing of that lake.
+  `LAKE_UNREADABLE`: debox cannot list the lake's folder or look into it (the error's type
+  only; check its permissions); the doctor goes on with the other lakes, and `--repair`
+  changes nothing of that lake until it can read it.
+- **A lake in the trash** (`storage trash`) can come back with its tables, so `--repair`
+  changes nothing of it: its findings name the trash item to restore (`debox storage
+  restore ID`). Once the trash is emptied, the lake is gone and `--repair` does its work.
+- **Notes and contracts.** `CONTRACT_ORPHAN`: a note or contract whose table, or whole lake,
+  is gone (`--repair` removes it; while the lake is in the trash it is kept).
+  `ENTRY_TRASH_GONE`: a dropped table's note or contract whose trash item is gone
+  (`--repair` removes it; a new table of the name never gets it, and a table that was
+  restored gets its note and contract set again with `dataset annotate` and `dataset
+  contract`). `CONTRACT_TARGET_GONE`: a relationship rule names a
+  table that is not there, so every write to the table is refused (update the contract with
+  `dataset contract`). `CONTRACT_UNREADABLE`: a contract the catalog cannot read, damaged
+  (set it again with `dataset contract`, or `--clear` it); the other checks still run.
+- **`lake_table` artifacts.** `ARTIFACT_TRASH_GONE`: a dropped table's archived artifact
+  whose trash item is gone (`--repair` removes it). `ALIAS_ORPHAN`: an artifact still named
+  after a lake's old alias (`--repair` renames it `NEWALIAS.table`, or archives it when that
+  name has an artifact already or no lake holds its table; while its lake is in the trash
+  it is kept). `ALIAS_ORPHAN_AMBIGUOUS`: an
+  older artifact with no lake tag, whose table two lakes hold: never repaired; archive it
+  (`debox artifacts set_status ID archived`) and the table's next write registers it.
+  `DOCTOR_LIST_CUT`: only the newest 10000 artifacts of a status were checked. Debox tags a
+  table's artifacts `lake-<id>` and `trash-<id>`; a tag of yours such as `trash-later`, with
+  no id after the dash, is never taken for one.
+- **`--deep`** also opens each table with deltalake, in a runtime (the `dataset` feature):
+  `BAD_TABLE` names a table it cannot open and the error's type only (put the folder back
+  from a backup, or `dataset drop` it). A runtime that cannot start is `INSPECT_SKIPPED` for
+  every lake left, a warning, and the other checks still run. A lake whose tables could not
+  be opened for another reason (its folder cannot be read, the worker crashed) is
+  `INSPECT_FAILED`, and the next lake is still opened. Without `--deep` the report's
+  `not_opened` counts the tables it did not open.
+
+```sh
+uv run debox dataset doctor                     # every lake: what is wrong, what --repair would do
+uv run debox dataset doctor --lake sales --deep # one lake, each table opened in a runtime
+uv run debox dataset doctor --repair            # does it, and lists what it did
+uv run debox doctor                             # every doctor, dataset's too; exit 5 if one finds
+```
 
 From Python the same operations take typed configs:
 
@@ -746,9 +865,8 @@ debox asks you to rename yours (`SCOPE_EXISTS`) rather than taking it over. Ther
 DuckDB scratch file: an SQL fetch's DuckDB lives in memory for one call.
 
 Lake tables are Delta tables (Parquet plus a `_delta_log/` of JSON commits), written and read
-as Arrow with exact types; "Lakes and datasets" above shows the operations that exist today,
-SQL over every lake table at once among them. Planned in the plan's Phase 6, and not built
-yet: notes, contracts and `dataset.doctor` (Task 21). The design,
+as Arrow with exact types; "Lakes and datasets" above shows the operations, SQL over every
+lake table at once, notes and contracts and the lake doctor among them. The design,
 `docs/superpowers/specs/2026-12-08-debox-design.md`, describes them.
 
 **Notebook.** `run.sh TENANT` (Linux, macOS) or `run.bat TENANT` (Windows) opens debox in a

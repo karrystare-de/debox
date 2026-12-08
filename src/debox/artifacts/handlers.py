@@ -231,6 +231,10 @@ class RegisterParams(Params):
     workspace: str = field(default="main", metadata={"help": "`main` or a project scope."})
     description: str | None = field(default=None, metadata={"help": "What it is."})
     classification: Level | None = field(default=None, metadata={"help": "Data level."})
+    tags: list[str] | None = field(
+        default=None,
+        metadata={"help": "Tags, one word each, checked as artifacts.tag checks them."},
+    )
     id: str | None = field(
         default=None, metadata={"help": "Use this id (storage: the scope's).", "internal": True}
     )
@@ -418,6 +422,7 @@ class Register(_Artifacts):
                 + f"Its types: {', '.join(types) or '(none: set ModuleSpec.artifact_types)'}.",
             )
         name = _check_text(p.name, "name", 200)
+        tags = [] if p.tags is None else _tags(p.tags)  # with the row: never registered untagged
         if p.id and r.caller != STORAGE:
             raise _err(
                 ErrorCategory.PERMISSION,
@@ -433,8 +438,19 @@ class Register(_Artifacts):
         _write(
             cat,
             "INSERT INTO artifacts (id, type, module, name, workspace, description, "
-            "classification, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (aid, p.type, r.caller, name, p.workspace, p.description, p.classification, now, now),
+            "classification, tags, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                aid,
+                p.type,
+                r.caller,
+                name,
+                p.workspace,
+                p.description,
+                p.classification,
+                json.dumps(tags),
+                now,
+                now,
+            ),
             {"type": p.type, "name": name},
         )
         return {"id": aid, "type": p.type, "name": name}

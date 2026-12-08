@@ -113,7 +113,9 @@ class Query:
         unreadable = _unreadable()
         made: list[TableRef] = []
         found = [
-            Located(TableRef(lake.alias, name), lake.scope, lake.level, lake.root / name)
+            Located(
+                TableRef(lake.alias, name), lake.scope, lake.level, lake.root / name, lake.lake_id
+            )
             for lake in self.lakes
             for name in table_names(lake.root)
         ]
@@ -182,6 +184,49 @@ def check(
             views[to] = f"__to_{n}"
             _register(con, target, views[to])
         return version, core_rules.evaluate(con, DATA, rules, now, sample=sample, views=views)
+    finally:
+        con.close()
+
+
+NEW, CURRENT = "__new", "__current"  # a contract's views of the new rows and the table
+
+
+def contract(
+    found: Located,
+    new: Any,
+    rules: Sequence[Mapping[str, Any]],
+    targets: Mapping[str, Located],
+    *,
+    mode: str,
+    temp: Path,
+    now: datetime,
+    sample: int,
+) -> tuple[int | None, list[core_rules.Verdict]]:
+    """A table's contract over the table as a write would leave it, view `data`: an append's
+    is the current version `UNION ALL BY NAME` the new rows (`new`: an Arrow table or
+    dataset), an overwrite's (or a new table's) the new rows alone. Each relationship target
+    is a view of its own, at its current version; a rule whose `to` is the table itself reads
+    `data`. Only Arrow data is registered: DuckDB reads no file. The table's current version
+    (None for a new table) and a verdict per rule. The connection is closed on every path."""
+    db = duckdb()
+    con = sandboxed(temp)
+    try:
+        con.register(NEW, new)
+        current = tables.open_table(found) if tables.exists(found) else None
+        rows = f"SELECT * FROM {ident(NEW)}"
+        if current is not None and mode == "append":
+            con.register(CURRENT, current.to_pyarrow_dataset())
+            rows = f"SELECT * FROM {ident(CURRENT)} UNION ALL BY NAME {rows}"
+        try:
+            con.execute(f"CREATE VIEW {ident(DATA)} AS {rows}")
+        except db.Error as exc:
+            raise sql_error(exc) from None
+        views = {to: f"__to_{n}" for n, to in enumerate(targets)}
+        for to, target in targets.items():
+            _register(con, target, views[to])
+        views.setdefault(found.ref.name, DATA)  # the table itself, after the write
+        verdicts = core_rules.evaluate(con, DATA, rules, now, sample=sample, views=views)
+        return (None if current is None else current.version()), verdicts
     finally:
         con.close()
 

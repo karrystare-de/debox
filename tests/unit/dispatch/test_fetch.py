@@ -316,6 +316,57 @@ def test_fetch_all_to_writes_the_rows_to_the_lake_table(s):
     assert done["written"]["rows"] == 4 and done["written"]["version"] == 2
 
 
+def test_fetch_all_to_is_as_strict_as_the_verdict_samples_its_write_reports(s):
+    """A write's contract verdicts hold rows of the table it writes: a fetch from a looser
+    source that reports them is as strict as the table's lake, not the source."""
+    made = s.dispatch(
+        "storage.create", scope="work/vault", kind="lake", classification="confidential"
+    )
+    assert made.ok, made.errors
+    assert s.dispatch("echo.fetch_all", n=2, to="vault.orders").ok
+    warn = [{"type": "accepted_values", "column": "id", "values": [0], "level": "warn"}]
+    assert s.dispatch("dataset.contract", table="vault.orders", rules=warn).ok
+    res = s.dispatch("echo.fetch_all", n=2, to="vault.orders")
+    assert res.status is Status.SUCCESS, res.errors
+    (verdict,) = res.report["written"]["verdicts"]
+    assert [row["id"] for row in verdict["sample"]] == [1, 1]  # the table's row, the new one
+    assert [w.code for w in res.warnings] == ["CONTRACT_WARNING"]
+    assert res.classification == "confidential"
+
+
+def test_fetch_all_to_refused_by_a_contract_keeps_the_writes_verdicts(s):
+    """A contract that refuses the write fails the fetch, and the fetch's report keeps the
+    write's: its `verdicts`, with their sample rows, which the error's hint points to. The
+    call is as strict as those rows (the table's lake), the source is closed, and nothing
+    of the write is left (no lock, no staged rows)."""
+    made = s.dispatch(
+        "storage.create", scope="work/vault", kind="lake", classification="confidential"
+    )
+    assert made.ok, made.errors
+    assert s.dispatch("echo.fetch_all", n=2, to="vault.orders").ok
+    unique = [{"type": "unique", "columns": ["id"]}]
+    assert s.dispatch("dataset.contract", table="vault.orders", rules=unique).ok
+    res = s.dispatch("echo.fetch_all", n=2, to="vault.orders")  # ids 0 and 1 again
+    assert res.status is Status.FAILED
+    (e,) = res.errors
+    assert (e.code, e.category) == ("CONTRACT_FAILED", ErrorCategory.CONFLICT)
+    assert "verdicts" in e.hint
+    written = res.report["written"]
+    (verdict,) = written["verdicts"]
+    assert (verdict["rule"], verdict["passed"], verdict["violations"]) == ("1:unique", False, 2)
+    assert sorted(row["id"] for row in verdict["sample"]) == [0, 1]
+    assert (written["table"], written["version"], written["dry_run"]) == ("vault.orders", 0, False)
+    assert (res.report["opened"], res.report["closed"]) == (1, 1)  # the source's, closed
+    assert res.metrics["failed"] == 1
+    assert res.classification == "confidential"  # the samples are the table's rows
+    lake = Path(s.dispatch("storage.path", scope="work/vault").report["path"])
+    assert not (lake / "orders" / "_debox_write.lock").exists()
+    temp = s.dispatcher._context_for("dataset").tenant.temp
+    assert not list(temp.rglob("stage-*"))
+    shown = s.dispatch("dataset.show", table="vault.orders").report
+    assert shown["version"] == 0 and shown["rows"] == 2
+
+
 def test_fetch_all_to_fails_with_the_source_and_writes_nothing(s):
     assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
     res = s.dispatch("echo.fetch_all", n=6, batch=2, fault="fail", fault_at=1, to="sales.t")

@@ -16,7 +16,9 @@ from plugins.dataset.tests.dataset_helpers import (
 )
 
 from debox.contracts import Status
+from debox.core import locks
 from debox.core.errors import ErrorCategory
+from debox_dataset import manage
 
 
 def test_tables_lists_each_lakes_delta_tables_with_their_artifacts(s):
@@ -113,6 +115,10 @@ def test_restore_registers_a_table_whose_artifact_is_gone(s):
         "sales.orders": back.report["artifact_id"],
         **{"sales.other": ids["sales.other"]},
     }
+    # registered anew as a write registers one: tagged with its lake's id
+    lake_id = ok(s.dispatch("storage.show", scope="work/sales")).report["id"]
+    got = ok(s.dispatch("artifacts.get", id=back.report["artifact_id"])).report
+    assert got["tags"] == [f"lake-{lake_id}"]
 
 
 def test_drop_refuses_what_is_not_a_table(s):
@@ -148,6 +154,47 @@ def test_windows_busy_drop(s, monkeypatch):
     assert s.dispatch("storage.trash_list").report["trash"] == []
     again = ok(s.dispatch("dataset.drop", table="sales.orders"))  # closed now: it works
     assert artifact_ids(s, "archived") == {"sales.orders": artifact} and again.report["trash_id"]
+
+
+def test_a_drop_while_a_write_holds_the_table_lock_is_table_busy(s, monkeypatch):
+    """A write to a table with a contract holds its write lock until it commits. A drop
+    waits a few seconds for it, then refuses (TABLE_BUSY) and moves nothing: moving the
+    folder under the writer would let it make a new table with no contract. Once the write
+    is done, the drop works and leaves no lock file in the trash."""
+    ok(write(s, "sales.orders", orders()))
+    artifact = artifact_ids(s)["sales.orders"]
+    lock = lake_folder(s) / "orders" / "_debox_write.lock"
+    monkeypatch.setattr(manage, "DROP_LOCK_WAIT_S", 0.2)
+    held = locks.try_lock(lock)  # another handle: a write, mid-way
+    try:
+        e = error(s.dispatch("dataset.drop", table="sales.orders"))
+    finally:
+        locks.unlock(held)
+    assert (e.code, e.category) == ("TABLE_BUSY", ErrorCategory.CONFLICT)
+    assert "sales.orders" in e.message and "drop" in e.hint and "write" in e.hint
+    assert (lake_folder(s) / "orders" / "_delta_log").is_dir()  # nothing moved
+    assert s.dispatch("storage.trash_list").report["trash"] == []
+    assert artifact_ids(s) == {"sales.orders": artifact}
+    lock.unlink()  # what the write's own release does
+    tid = ok(s.dispatch("dataset.drop", table="sales.orders")).report["trash_id"]
+    assert not (lake_folder(s) / "orders").exists()
+    ok(s.dispatch("dataset.restore", trash_id=tid))
+    assert not lock.exists()  # the drop released and removed its own lock before the move
+
+
+def test_a_drop_that_cannot_take_the_table_lock_moves_nothing(s, monkeypatch):
+    ok(write(s, "sales.orders", orders()))
+
+    def refused(path):
+        raise PermissionError(f"{path} is not yours")
+
+    monkeypatch.setattr(manage.locks, "try_lock", refused)
+    e = error(s.dispatch("dataset.drop", table="sales.orders"))
+    assert (e.code, e.category) == ("TABLE_LOCK_FAILED", ErrorCategory.RESOURCE)
+    assert e.message == "the write lock of sales.orders could not be taken (PermissionError)"
+    assert "debox storage show work/sales" in e.hint and "not yours" not in e.hint
+    assert (lake_folder(s) / "orders" / "_delta_log").is_dir()
+    assert ok(s.dispatch("dataset.drop", table="sales.orders", dry_run=True))  # takes no lock
 
 
 def test_a_drop_whose_artifact_update_fails_warns_artifact_missing(s, monkeypatch):

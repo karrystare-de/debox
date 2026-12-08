@@ -12,7 +12,6 @@ from debox.core.config import Classification, Config, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.storage.uv import UvRunner
 
-LAKE_TOML = "lake.toml"
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 TASK_NAME = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 PYTHON = re.compile(r"^3\.\d{1,2}$")

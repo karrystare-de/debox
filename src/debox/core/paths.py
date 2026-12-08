@@ -15,6 +15,11 @@ Area = Literal[
     "outside", "above", "home", "tenants", "tenant", "own", "catalogs", "files", "temp"
 ]  # fmt: skip
 OWN_AREAS = ("catalogs", "files", "temp")
+# A lake's folder holds its tables, the file storage writes so the folder describes itself,
+# and what file browsers leave in any folder. Storage writes the first; the dataset doctor
+# knows them all, and a plugin may not import storage.
+LAKE_TOML = "lake.toml"
+OS_LITTER = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 
 MAX_PATH = 260  # Windows' limit on a path, unless long paths are enabled
 LONG_PATHS_HINT = (

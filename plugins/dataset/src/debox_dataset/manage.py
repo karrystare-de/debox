@@ -3,20 +3,25 @@ restore it. They move folders and change artifacts, and never open a table, so t
 driver and no runtime. Storage does the moving: a lake's tables go to the trash and back
 only as the dataset module's (`storage.trash(lake_table=True)`, `storage.restore`); the
 `lake_table` artifact is archived with its table, tagged with the trash id
-(`trash-<trash_id>`), and that tag finds it again when the table is restored."""
+(`trash-<trash_id>`), and that tag finds it again when the table is restored. The table's
+note and contract (`DatasetCatalog`) are marked with the trash id the same way: hidden
+while it is dropped, back when it is restored."""
 
 from __future__ import annotations
 
 import difflib
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from debox.contracts import Issue
+from debox.core import locks
 from debox.core import rules as core_rules
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Handler, HandlerContext, Outcome, Request
 from debox_dataset import refs
+from debox_dataset.catalog import DatasetCatalog, key_of
 from debox_dataset.params import DropParams, ReadRulesParams, RestoreParams, TablesParams
 
 _TRASH_LIST = "debox storage trash_list"
@@ -24,18 +29,21 @@ _TRASH_LIST = "debox storage trash_list"
 # list missed one by one, so a cut list never makes a table look unregistered
 FIND_LIMIT = 10_000
 MAX_RULES_BYTES = 1024 * 1024  # a rules file is a few lines; more is a mistake, not a rule set
+DROP_LOCK_WAIT_S = 5.0  # how long a drop waits for a running write's lock: then TABLE_BUSY
 
 
 def _ask(context: HandlerContext) -> refs.Ask:
     return lambda operation, **params: context.dispatch(operation, **params).report
 
 
-class _Main(Handler):
+class InMain(Handler):
+    """A dataset operation that runs in main: it never opens a table."""
+
     module = "dataset"
     runs_in = "main"
 
 
-class Tables(_Main):
+class Tables(InMain):
     """List the lakes' tables: each folder that holds a Delta log, its level and artifact.
 
     `registered` is false for a table folder with no active lake_table artifact (made by
@@ -72,7 +80,7 @@ class Tables(_Main):
         return Outcome(report={"tables": rows}, metrics={"tables": len(rows)})
 
 
-class Drop(_Main):
+class Drop(InMain):
     """Drop a lake table: move its folder, every version, to the trash and archive its artifact.
 
     `debox dataset restore TRASH_ID` brings both back, until the trash is emptied
@@ -91,6 +99,8 @@ class Drop(_Main):
         found = refs.locate(ask, ref)
         refs.require_table(found)
         artifact = refs.artifact_id(ask, ref)
+        if not p.dry_run:
+            _no_write_running(found)
         # the folder first: a failed move (a file held open) leaves the artifact as it was
         trashed = self.context.dispatch(
             "storage.trash", scope=found.scope, path=ref.table, lake_table=True, dry_run=p.dry_run
@@ -106,8 +116,32 @@ class Drop(_Main):
             return Outcome(report=report)
         tid = trashed["trash_id"]
         report.update(trash_id=tid, restore=f"debox dataset restore {tid}")
-        warnings = () if artifact is None else self._archive(ref, artifact, tid)
-        return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
+        warnings = self._mark(found, tid)
+        if artifact is not None:
+            warnings += self._archive(ref, artifact, tid)
+        return Outcome(report=report, warnings=warnings, artifacts=touched(artifact))
+
+    def _mark(self, found: refs.Located, tid: str) -> tuple[Issue, ...]:
+        """Hide the table's note and contract with its trash id. Marked after the move: the
+        table is in the trash already, which is the drop, so a mark that fails is
+        ENTRY_NOT_MARKED, a warning. The entry stays live (fail-closed): a new table of the
+        name is checked against it, and a restore finds it where it was."""
+        try:
+            with DatasetCatalog.for_tenant(self.context.tenant) as cat:
+                cat.mark(key_of(found), tid)
+        except (DeboxError, sqlite3.Error) as exc:
+            why = exc.code if isinstance(exc, DeboxError) else type(exc).__name__
+            return (
+                Issue(
+                    "ENTRY_NOT_MARKED",
+                    f"{found.ref.name} is in the trash, but its note and contract stayed live "
+                    f"({why}): a new table of the name is checked against them",
+                    f"debox dataset restore {tid} brings the table back to them; to clear "
+                    "them while it is dropped, run debox dataset doctor --repair, which finds "
+                    f"the entry trash item {tid} left live.",
+                ),
+            )
+        return ()
 
     def _archive(self, ref: refs.TableRef, artifact: str, tid: str) -> tuple[Issue, ...]:
         """Tag the dropped table's artifact with its trash id, so restore finds this one and
@@ -137,7 +171,35 @@ class Drop(_Main):
         return ()
 
 
-class Restore(_Main):
+def _no_write_running(found: refs.Located) -> None:
+    """TABLE_BUSY while a write holds the table's write lock (`refs.WRITE_LOCK`), after a
+    short wait: on POSIX the drop would move the folder from under it, and it would make a
+    new table, without the contract. The lock is released before the move (Windows cannot
+    move a folder holding an open file); a write that takes it after this finds the table
+    gone before it commits (TABLE_GONE)."""
+    path = found.path / refs.WRITE_LOCK
+    try:
+        fh = locks.wait_for(lambda: locks.try_lock(path), wait_s=DROP_LOCK_WAIT_S)
+    except OSError as exc:
+        raise DeboxError(
+            ErrorCategory.RESOURCE,
+            "TABLE_LOCK_FAILED",
+            f"the write lock of {found.ref.name} could not be taken ({type(exc).__name__})",
+            "Check the permissions of the lake's folder (debox storage show "
+            f"{found.scope}), then drop the table again.",
+        ) from None
+    if fh is None:
+        raise DeboxError(
+            ErrorCategory.CONFLICT,
+            "TABLE_BUSY",
+            f"{found.ref.name} is being written by another call, which holds its write lock",
+            f"A write is running (this drop waited {DROP_LOCK_WAIT_S:g} s): drop the table "
+            "again when it ends.",
+        )
+    locks.drop(fh, path)
+
+
+class Restore(InMain):
     """Put a dropped lake table back from the trash, every version, and its artifact with it.
 
     The archived lake_table artifact is made active again; a table that has none left is
@@ -154,18 +216,23 @@ class Restore(_Main):
         lakes = ask("storage.list", kind="lake")["scopes"]
         item = _dropped(ask("storage.trash_list")["trash"], p.trash_id, lakes)
         aliases = {row["name"]: str(row["alias"]) for row in lakes}
-        res = self.context.dispatch(
-            "storage.restore",
-            check=False,
-            trash_id=p.trash_id,
-            allow_classification=p.allow_classification,
-        )
-        if not res.ok:  # its lake is there for a conflict: only a table in a lake clashes
-            table = f"{aliases.get(item['scope'], item['scope'])}.{item['path']}"
-            raise _refused(res.errors[0], p.trash_id, table)
+        ids = {row["name"]: str(row["id"]) for row in lakes}
+        # the note and contract come back with the folder or not at all: a refused restore
+        # rolls the unmark back
+        with DatasetCatalog.for_tenant(self.context.tenant) as cat, cat.transaction():
+            cat.unmark(p.trash_id)
+            res = self.context.dispatch(
+                "storage.restore",
+                check=False,
+                trash_id=p.trash_id,
+                allow_classification=p.allow_classification,
+            )
+            if not res.ok:  # its lake is there for a conflict: only a table in a lake clashes
+                table = f"{aliases.get(item['scope'], item['scope'])}.{item['path']}"
+                raise _refused(res.errors[0], p.trash_id, table)
         back = res.report
         ref = refs.TableRef(aliases[back["scope"]], str(back["path"]))
-        artifact, how, warnings = self._artifact(ask, ref, p.trash_id)
+        artifact, how, warnings = self._artifact(ask, ref, ids[back["scope"]], p.trash_id)
         report: dict[str, Any] = {
             "trash_id": p.trash_id,
             "table": ref.name,
@@ -175,16 +242,17 @@ class Restore(_Main):
         }
         if "classification_override" in back:
             report["classification_override"] = back["classification_override"]
-        return Outcome(report=report, warnings=warnings, artifacts=_ids(artifact))
+        return Outcome(report=report, warnings=warnings, artifacts=touched(artifact))
 
     def _artifact(
-        self, ask: refs.Ask, ref: refs.TableRef, tid: str
+        self, ask: refs.Ask, ref: refs.TableRef, lake_id: str, tid: str
     ) -> tuple[str | None, str, tuple[Issue, ...]]:
         """The restored table's artifact, how it came back, and ARTIFACT_MISSING if that
         failed (the table is back either way). The one its drop tagged with this trash id
         comes back (`reactivated`; `active` if it was never archived) and loses the tag.
         Without one (the drop's archive failed, or the table had none): an active artifact
-        of the name (`active`), else a new one (`registered`)."""
+        of the name (`active`), else a new one (`registered`, tagged with its lake's id as a
+        write tags one)."""
         tag = trash_tag(tid)
         found = ask("artifacts.find", type=refs.ARTIFACT_TYPE, tags=[tag], status="all", limit=1)
         tagged = found["artifacts"]
@@ -194,7 +262,11 @@ class Restore(_Main):
         if active is not None:
             return active, "active", ()
         res = self.context.dispatch(
-            "artifacts.register", check=False, type=refs.ARTIFACT_TYPE, name=ref.name
+            "artifacts.register",
+            check=False,
+            type=refs.ARTIFACT_TYPE,
+            name=ref.name,
+            tags=[refs.lake_tag(lake_id)],
         )
         if res.ok:
             return str(res.report["id"]), "registered", ()
@@ -228,7 +300,7 @@ class Restore(_Main):
         return artifact, how, (left,)
 
 
-class ReadRules(_Main):
+class ReadRules(InMain):
     """Read and check a TOML rules file in a scope, for `dataset.check` to plan.
 
     Main reads the file, so the runtime never does: its ticket carries the parsed rules."""
@@ -241,22 +313,26 @@ class ReadRules(_Main):
 
     def on_handle(self, request: Request) -> Outcome:
         p: ReadRulesParams = request.params
-        if not PurePosixPath(p.path.strip().replace("\\", "/")).parts:  # "", "." and the like
-            raise DeboxError(
-                ErrorCategory.INVALID_INPUT,
-                "INVALID_PARAMS",
-                "the rules file path is empty: it must name a file inside the scope",
-                "Pass the file's path inside the scope, as in: debox dataset check "
-                "sales.orders --rules-scope work --rules-file rules/orders.toml",
-            )
-        shown = f"{p.scope}:{p.path}"  # what messages say: never the host path
-        # storage refuses `..`, links and a scope that is not there
-        path = Path(
-            self.context.dispatch("storage.path", scope=p.scope, relative=p.path).report["path"]
-        )
-        text = _rules_text(path, shown)
-        rules = core_rules.load_rules(core_rules.parse_rules_toml(text, source=shown))
+        rules = rules_in_file(self.context, p.scope, p.path)
         return Outcome(report={"rules": rules}, metrics={"rules": len(rules)})
+
+
+def rules_in_file(context: HandlerContext, scope: str, path: str) -> list[dict[str, Any]]:
+    """The validated rules of the TOML file `path` in `scope`, read in main: what
+    `dataset.read_rules` answers, and what `dataset.contract` stores."""
+    if not PurePosixPath(path.strip().replace("\\", "/")).parts:  # "", "." and the like
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            "the rules file path is empty: it must name a file inside the scope",
+            "Pass the file's path inside the scope, as in: debox dataset check "
+            "sales.orders --rules-scope work --rules-file rules/orders.toml",
+        )
+    shown = f"{scope}:{path}"  # what messages say: never the host path
+    # storage refuses `..`, links and a scope that is not there
+    where = Path(context.dispatch("storage.path", scope=scope, relative=path).report["path"])
+    text = _rules_text(where, shown)
+    return core_rules.load_rules(core_rules.parse_rules_toml(text, source=shown))
 
 
 def _rules_text(path: Path, shown: str) -> str:
@@ -312,10 +388,13 @@ def _too_large(shown: str) -> DeboxError:
     )
 
 
+TRASH_TAG = "trash-"  # with the trash id: what trash_tag gives
+
+
 def trash_tag(tid: str) -> str:
     """The tag that ties a dropped table's archived artifact to its trash item: one word,
     well within the 50 characters a tag may have."""
-    return f"trash-{tid}"
+    return f"{TRASH_TAG}{tid}"
 
 
 def _missing(ref: refs.TableRef, how: str, code: str, fix: str) -> Issue:
@@ -341,7 +420,8 @@ def _active_artifacts(ask: refs.Ask) -> Callable[[refs.TableRef], str | None]:
     return artifact
 
 
-def _ids(artifact: str | None) -> tuple[str, ...]:
+def touched(artifact: str | None) -> tuple[str, ...]:
+    """The artifacts a call touched (`@last`): the table's, when it has one."""
     return () if artifact is None else (artifact,)
 
 

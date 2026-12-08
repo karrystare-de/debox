@@ -7,7 +7,15 @@ import pytest
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import FetchConfig
 from debox_dataset.configs import DatasetConfig
-from debox_dataset.refs import TableRef, find_lake, parse_table, table_names, table_not_found
+from debox_dataset.refs import (
+    TableRef,
+    find_lake,
+    locate,
+    parse_table,
+    table_names,
+    table_not_found,
+    visible_lakes,
+)
 
 
 def refused(text: str) -> DeboxError:
@@ -72,6 +80,24 @@ def test_tables_are_the_lake_folders_with_a_delta_log(tmp_path):
     assert "Did you mean `sales.orders`?" in e.hint and "customers, orders" in e.hint
     empty = table_not_found(TableRef("sales", "order"), tmp_path / "missing")
     assert "no tables yet" in empty.hint and "dataset.write" in empty.hint
+
+
+def test_a_table_is_keyed_by_its_lakes_scope_id_across_alias_and_name_changes(s):
+    """A table's notes and contract are kept by (lake scope id, folder): the id `storage.list`
+    reports, which an alias change (storage mark --alias) and a rename both keep."""
+
+    def ask(operation: str, **params):
+        return s.dispatch(operation, **params).raise_for_error().report
+
+    (lake,) = ask("storage.list", kind="lake")["scopes"]
+    found = locate(ask, parse_table("sales.orders"))  # a table that does not exist yet
+    assert (found.lake_id, found.path.name) == (lake["id"], "orders")
+    assert [v.lake_id for v in visible_lakes(ask)] == [lake["id"]]
+    ask("storage.mark", scope="work/sales", alias="shop")
+    assert locate(ask, parse_table("shop.orders")).lake_id == lake["id"]
+    ask("storage.rename", scope="work/sales", new="store")
+    moved = locate(ask, parse_table("shop.orders"))
+    assert (moved.lake_id, moved.scope) == (lake["id"], "work/store")
 
 
 def test_the_config_caps_the_rows_per_written_batch():

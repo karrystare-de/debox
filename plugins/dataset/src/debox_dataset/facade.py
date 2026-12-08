@@ -63,7 +63,8 @@ class DatasetFacade:
         """Check a lake table against quality rules: Rows, one verdict per rule.
 
         Pass `rules=[{"type": "not_null", "column": "id"}]`, or a TOML file of [[rules]]
-        tables as `rules_scope` and `rules_file`. Each verdict has `rule`, `passed`,
+        tables as `rules_scope` and `rules_file`; pass neither to check the table's
+        contract (`s.dataset.contract(...)`). Each verdict has `rule`, `passed`,
         `violations` and up to `sample_rows` violating rows in `sample`; `rows.result.report`
         keeps `table` and `version` (`table="sales.orders@3"` checks version 3).
 

@@ -57,8 +57,20 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
     d = Dispatcher(None, {}, NullRunStore())
     d.register(debox_dataset.MODULE)
     ops = {o.name: o for o in d.operations()}
-    # folders and artifacts, and the rules file `check` plans (hidden, child-only)
-    in_main = {"dataset.tables", "dataset.drop", "dataset.restore", "dataset.read_rules"}
+    # folders, artifacts and the catalog, and the doctor that checks them; the rules file
+    # `check` plans, a contract's rules a write plans and the entry `show` plans (hidden,
+    # child-only)
+    in_main = {
+        "dataset.tables",
+        "dataset.drop",
+        "dataset.restore",
+        "dataset.doctor",
+        "dataset.read_rules",
+        "dataset.annotate",
+        "dataset.contract",
+        "dataset.contract_rules",
+        "dataset.entry",
+    }
     assert set(ops) == {
         "dataset.write",
         "dataset.show",
@@ -69,12 +81,19 @@ def test_the_plugin_registers_runtime_operations_with_whole_sentences_of_help():
         "dataset.fetch_one",
         "dataset.fetch_many",
         "dataset.fetch_all",
+        "dataset.inspect_tables",
         *in_main,
     }
     assert {n for n, o in ops.items() if o.runs_in == "main"} == in_main
     assert [n for n, o in ops.items() if not o.help.endswith(".")] == []
     tiers = {n: o.safety_tier for n, o in ops.items() if o.safety_tier != "S0"}
-    assert tiers == {"dataset.write": "S1", "dataset.drop": "S1", "dataset.restore": "S1"}
+    assert tiers == {
+        "dataset.write": "S1",
+        "dataset.drop": "S1",
+        "dataset.restore": "S1",
+        "dataset.annotate": "S1",
+        "dataset.contract": "S1",
+    }
     spec = debox_dataset.MODULE
     assert (spec.owns_scope, spec.artifact_types, spec.config_cls) == (
         False,
@@ -258,6 +277,8 @@ def test_show_reports_the_table_the_lake_level_and_the_artifact(s):
         ],
         "level": "confidential",
         "artifact_id": artifact["id"],
+        "note": None,  # annotate and contract set them (test_contracts.py)
+        "contract": {"count": 0, "rules": []},
     }
     assert ok(read(s, "sales.orders")).classification == "confidential"
 
@@ -384,6 +405,18 @@ def test_new_table_artifact_registered_via_effect(s):
     # a name that holds another (find matches a part of a name) is still a new table
     assert ok(write(s, "sales.order", orders())).report["created"] is True
     assert lake_table_artifacts(s) == ["sales.order", "sales.orders"]
+
+
+def test_a_new_tables_artifact_is_tagged_with_its_lake_id(s):
+    """The artifact is named alias.table, which an alias change leaves behind; its tag
+    `lake-<scope id>` names the lake whatever its alias (dataset.doctor follows it). The
+    register that main applies after the write carries it: one write, never untagged."""
+    lake_id = ok(s.dispatch("storage.show", scope="work/sales")).report["id"]
+    (grant,) = plan_of(s, False).deferred
+    assert grant.call.params["tags"] == [f"lake-{lake_id}"]
+    ok(write(s, "sales.orders", orders()))
+    got = ok(s.dispatch("artifacts.get", id=artifact_ids(s)["sales.orders"])).report
+    assert got["tags"] == [f"lake-{lake_id}"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -630,10 +663,15 @@ def test_write_plans_path_and_register(s):
         "runtime",
         ["dataset"],
     )
-    assert got["reads"] == ["artifacts.find", "storage.list", "storage.path", "storage.show"]
+    assert got["reads"] == [
+        "artifacts.find",
+        "dataset.contract_rules",  # the table's contract, read in main (none here)
+        "storage.list",
+        "storage.path",
+        "storage.show",
+    ]
     assert got["writes"] == ["artifacts.register"]  # a new table: registered after the write
     assert got["scopes"] == ["work/sales"] and got["children"] == []
-    assert not [r for r in got["reads"] if "contract" in r]  # contracts come with Task 21
     # the path is asked as a read: explaining must not grant a write (C9)
     handler = s.dispatcher.handler_for("dataset.write")
     planner = Planner.for_explain(s.dispatcher._context_for("dataset"))

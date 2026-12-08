@@ -20,3 +20,9 @@ def new_id() -> str:
             _last = (ms << 80) | int.from_bytes(os.urandom(10), "big")
         value = _last
     return "".join(_ALPHABET[(value >> s) & 31] for s in range(125, -1, -5))
+
+
+def is_id(text: str) -> bool:
+    """Whether `text` has the shape of an id `new_id` makes: 26 characters of its alphabet,
+    upper case. A tag such as `trash-<id>` is debox's only when this holds after the dash."""
+    return len(text) == 26 and all(c in _ALPHABET for c in text)

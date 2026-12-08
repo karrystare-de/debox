@@ -6,19 +6,22 @@ the first dataset call makes the `default` runtime and installs the `dataset` fe
 it, and the worker loads `debox_dataset` by name. A table goes in from a value made here
 (it travels to the runtime as an Arrow file), comes back, and `fetch_all(to=)` copies it
 into a second table inside the runtime (a `dataset.write` child fed a RecordBatchReader).
-One SQL fetch (Task 19) queries the lake through DuckDB's sandbox in the same runtime."""
+One SQL fetch (Task 19) queries the lake through DuckDB's sandbox in the same runtime. Then
+(Task 21) a contract refuses a `fetch_all(to=)` in the runtime, its verdicts kept in the
+fetch's report, and `dataset doctor --deep` opens each table there and finds a damaged one."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
 import pytest
 from tests.e2e.e2e_helpers import offline, ok
 
-from debox.contracts import DispatchResult
+from debox.contracts import DispatchResult, Status
 from debox.session import session
 from debox.testing import MemorySecrets
 from debox.vault.configs import VaultConfig
@@ -42,6 +45,9 @@ class World:
     tables: list[dict[str, Any]]
     copied_run: dict[str, Any]
     queried: DispatchResult
+    refused: DispatchResult
+    after: DispatchResult
+    doctor: DispatchResult
 
 
 @pytest.fixture(scope="module")
@@ -64,7 +70,29 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
             tables = [dict(t) for t in ok(s.dispatch("dataset.tables")).report["tables"]]
             copied_run = dict(s.dispatch("runs.show", run_id=copied.run_id).report)
             queried = s.dispatch("dataset.fetch_all", sql=SQL)
-            yield World(dict(fetched), written, back, copied, copy, tables, copied_run, queried)
+            unique = [{"type": "unique", "columns": ["id"]}]
+            ok(s.dispatch("dataset.contract", table="sales.orders", rules=unique))
+            # the copy's ids are all in sales.orders already
+            refused = s.dispatch("dataset.fetch_all", table="sales.copy", to="sales.orders")
+            after = s.dispatch("dataset.show", table="sales.orders")
+            ok(s.dispatch("dataset.write", ROWS, table="sales.broken"))
+            lake = Path(ok(s.dispatch("storage.path", scope="work/sales")).report["path"])
+            for log in (lake / "broken" / "_delta_log").glob("*.json"):
+                log.write_text("not a Delta log", encoding="utf-8")  # damaged by hand
+            doctor = s.dispatch("dataset.doctor", deep=True)
+            yield World(
+                dict(fetched),
+                written,
+                back,
+                copied,
+                copy,
+                tables,
+                copied_run,
+                queried,
+                refused,
+                after,
+                doctor,
+            )
 
 
 def _sorted(table: pa.Table) -> pa.Table:
@@ -106,3 +134,28 @@ def test_sql_queries_the_lake_in_the_runtime(world: World) -> None:
     assert queried.report["runtime"] == "default"
     assert queried.report["versions"] == {"sales.copy": 0, "sales.orders": 0}
     assert queried.classification == "internal"  # the strictest active lake's level
+
+
+def test_a_contract_refuses_fetch_all_to_in_the_runtime(world: World) -> None:
+    refused = world.refused
+    assert refused.status is Status.FAILED
+    (e,) = refused.errors
+    assert e.code == "CONTRACT_FAILED" and "1:unique (3 violations)" in e.message
+    assert refused.report["runtime"] == "default"
+    (verdict,) = refused.report["written"]["verdicts"]  # the write's, kept in the fetch's
+    assert (verdict["rule"], verdict["passed"], verdict["violations"]) == ("1:unique", False, 3)
+    assert sorted(row["id"] for row in verdict["sample"]) == [1, 2, 3]
+    assert refused.classification == "internal"
+    after = ok(world.after).report
+    assert (after["version"], after["rows"]) == (0, 3)  # nothing was written
+    assert after["contract"]["count"] == 1
+
+
+def test_the_deep_doctor_finds_a_damaged_table_in_the_runtime(world: World) -> None:
+    doctor = ok(world.doctor)
+    assert [w.code for w in doctor.warnings] == ["BAD_TABLE"]
+    (bad,) = doctor.warnings
+    assert bad.message.startswith("sales.broken cannot be opened (")
+    assert "debox dataset drop sales.broken" in bad.hint
+    (lake,) = doctor.report["lakes"]
+    assert (lake["lake"], lake["tables"], lake["opened"], lake["issues"]) == ("sales", 3, 2, 1)

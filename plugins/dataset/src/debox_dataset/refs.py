@@ -21,6 +21,11 @@ from debox.core.names import is_reserved
 
 ARTIFACT_TYPE = "lake_table"
 DELTA_LOG = "_delta_log"
+# A table with a contract takes one write at a time: the writer holds an OS lock on this file
+# in the table's folder from the schema check to the commit (types/delta/tables.write_lock).
+# Delta never reads it, and the doctor knows it: on Windows a lock file someone had open when
+# it was released can stay.
+WRITE_LOCK = "_debox_write.lock"
 # a table is a folder name, and SQL views use it: the lake alias rule (storage's ALIAS)
 TABLE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 MAX_VERSION = 2**63 - 1  # a Delta version is a signed 64-bit integer
@@ -44,12 +49,15 @@ class TableRef:
 
 @dataclass(frozen=True)
 class Located:
-    """Where a table is: its lake's scope and effective level, and the table's folder."""
+    """Where a table is: its lake's scope and effective level, the table's folder, and the
+    lake's scope id. `(lake_id, path.name)` keys the table's note and contract: an alias
+    change or a scope rename keeps both."""
 
     ref: TableRef
     scope: str
     level: Classification
     path: Path
+    lake_id: str
 
     @property
     def lake_root(self) -> Path:
@@ -59,12 +67,13 @@ class Located:
 @dataclass(frozen=True)
 class Lake:
     """An active lake an SQL query can see: its alias (the views' schema), scope, effective
-    level and folder."""
+    level, folder and scope id."""
 
     alias: str
     scope: str
     level: Classification
     root: Path
+    lake_id: str
 
 
 def visible_lakes(ask: Ask) -> list[Lake]:
@@ -77,6 +86,7 @@ def visible_lakes(ask: Ask) -> list[Lake]:
             scope=str(row["name"]),
             level=row["level"],
             root=Path(ask("storage.path", scope=row["name"])["path"]),
+            lake_id=str(row["id"]),
         )
         for row in rows
         if row.get("status") != "archived"
@@ -95,7 +105,7 @@ def parse_table(text: str) -> TableRef:
             "Name a table as alias.table, e.g. sales.orders: the lake's alias, a dot, the "
             f"table. See the lakes and their aliases with: {_LIST_LAKES}",
         )
-    if not TABLE_NAME.match(table) or is_reserved(table):
+    if not is_table_name(table):
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "INVALID_NAME",
@@ -126,6 +136,11 @@ def parse_table(text: str) -> TableRef:
             hint,
         )
     return TableRef(alias, table, int(digits))
+
+
+def is_table_name(name: str) -> bool:
+    """Whether `name` may name a table: `TABLE_NAME`, and not a name Windows reserves."""
+    return bool(TABLE_NAME.match(name)) and not is_reserved(name)
 
 
 def no_version(ref: TableRef, why: str) -> None:
@@ -183,13 +198,13 @@ def table_not_found(ref: TableRef, lake_root: Path) -> DeboxError:
 
 
 def locate(ask: Ask, ref: TableRef, *, write: bool = False) -> Located:
-    """Find the table's lake (storage.list), its level (storage.show) and its folder
-    (storage.path; `write`: the owner's write path)."""
+    """Find the table's lake (storage.list: its scope and id), its level (storage.show) and
+    its folder (storage.path; `write`: the owner's write path)."""
     lake = find_lake(ask("storage.list", kind="lake")["scopes"], ref.alias)
     scope = str(lake["name"])
     level = ask("storage.show", scope=scope)["level"]
     path = ask("storage.path", scope=scope, relative=ref.table, write=write)["path"]
-    return Located(ref, scope, level, Path(path))
+    return Located(ref, scope, level, Path(path), str(lake["id"]))
 
 
 def require_table(found: Located) -> None:
@@ -197,6 +212,17 @@ def require_table(found: Located) -> None:
     a wrong name fails before a runtime starts)."""
     if not (found.path / DELTA_LOG).is_dir():
         raise table_not_found(found.ref, found.lake_root)
+
+
+LAKE_TAG = "lake-"  # with the lake's scope id: what lake_tag gives
+
+
+def lake_tag(lake_id: str) -> str:
+    """The tag a table's artifact gets when it is registered: its lake's scope id, which an
+    alias change keeps (the name, alias.table, it does not), so dataset.doctor can tell
+    which lake an artifact left behind by `storage mark --alias` is of. One word, well
+    within the 50 characters a tag may have."""
+    return f"{LAKE_TAG}{lake_id}"
 
 
 def artifact_id(ask: Ask, ref: TableRef) -> str | None:

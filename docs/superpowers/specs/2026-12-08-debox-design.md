@@ -674,7 +674,8 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
 - The dataset module writes inside the lake itself, after `storage.path` resolves the folder for
   it as owner.
 - Storage writes `lake.toml` (alias, classification, purpose) into the lake folder, so the
-  folder makes sense without debox.
+  folder makes sense without debox. `storage.doctor` finds one that is missing or out of step
+  with the scope (`LAKE_TOML_DRIFT`, Task 21b).
 
 ### Owner writes, classification and cross-catalog steps *(calls, from the builder check)*
 
@@ -2517,7 +2518,8 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
 ### Config, catalog and lakes
 
 - **Config.** `DatasetConfig(FetchConfig)`: `write_batch_rows=100_000`, `sample_rows=20`.
-- **Catalog.** `DatasetCatalog` (`notes`, `contracts`), written only in main.
+- **Catalog.** `DatasetCatalog` (`entries`: a table's note and contract, by the lake's scope
+  id and the table's folder), written only in main (see "Contracts").
 - **Lakes** are storage scopes of kind `lake`, owned by `dataset` (see "Lakes").
 - **Facade:** `debox.Datasets`.
 - **CLI.** `debox dataset profile|check|reconcile|annotate|contract ...`. Rules come inline as
@@ -2529,26 +2531,33 @@ Ported from `git show dc3289409f21:src/debox/lake/` and `src/debox/datasets/qual
 - `tables(lake=None)`: the lakes' folders that hold a Delta log (`storage.list(kind=lake)`,
   `storage.path`), joined with their `lake_table` artifacts.
 - `annotate(table, note)`: a note kept with the table, shown by `dataset.show`.
-- `contract(table, rules=None, rules_file=None, clear=False)`: rules stored with the table,
-  shown by `show`, and removed with `clear=True`. Rules are parsed and validated in main. The
-  rule schema is plain Python. `annotate` and `contract` refuse a missing table with
-  `TABLE_NOT_FOUND`.
+- `contract(table, rules=None, rules_scope=None, rules_file=None, clear=False)`: rules stored
+  with the table, shown by `show`, replaced by the next `contract`, and removed with
+  `clear=True`. Rules come inline or from a TOML file in a scope, as `check`'s do, and are
+  parsed and validated in main. The rule schema is plain Python. `annotate` and `contract`
+  refuse a missing table with `TABLE_NOT_FOUND` *(Task 21a)*.
 - `read_rules(scope, path)`: S0, hidden, child-only. It reads a TOML rules file (at most 1 MiB:
   `RULES_TOO_LARGE`; `RULES_UNREADABLE` when it is missing or not UTF-8 text) through
   `storage.path` and parses it with `core.rules`, and `check` plans it. *(Task 20b)*
-- `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for.
+- `contract_rules(table)`: S0, hidden, child-only. It is what the planner asks for: a write's
+  and a `check` without rules.
+- `entry(table)`: S0, hidden, child-only. The note and the contract, which `show` plans.
 - `drop(table, dry_run=False)`: `storage.trash(lake_table=True)` as owner, then tags the
   `lake_table` artifact `trash-<trash_id>` and archives it (Task 18b: not `artifacts.remove`,
   so `restore` brings that one back), and
-  the catalog rows (its note and contract, Task 21). Delta handles live in short-lived
-  workers, so `RESOURCE_BUSY` on Windows becomes rare. It stays mapped.
+  marks the table's catalog entry (its note and contract) with the trash id, which hides it
+  (Task 21a). Delta handles live in short-lived workers, so `RESOURCE_BUSY` on Windows
+  becomes rare. It stays mapped.
 - `restore(trash_id, allow_classification=None)`: `storage.restore` as owner, then the
   `lake_table` artifact tagged with that trash id is made active again and untagged, or one is
-  registered anew if there is none.
-- `doctor(lake=None)`: catalog and artifact drift, and `CONTRACT_ORPHAN` for a note or contract
-  whose table is gone. It child-dispatches the hidden runtime operation
-  `dataset.inspect_tables(lake)` for the Delta checks. It is the lake-health check: "check"
-  means quality rules everywhere.
+  registered anew if there is none. The catalog entry marked with that trash id is unmarked,
+  in one transaction with `storage.restore`, so a refused restore keeps it hidden.
+- `doctor(lake=None, deep=False, repair=False)`: a lake folder's entries, catalog and artifact
+  drift, and `CONTRACT_ORPHAN` for a note or contract whose table is gone (its lake's scope id
+  or its folder), all in main with no driver. Only `deep=True` child-dispatches the hidden
+  runtime operation `dataset.inspect_tables(lake)`, which opens each table. It is the
+  lake-health check: "check" means quality rules everywhere. See "Settled when it was built
+  (Task 21b)".
 
 ### In a runtime
 
@@ -2557,12 +2566,12 @@ All plan read paths with `ask storage.path(lake, name)` as dataset.
 | Operation | Plans as well | Was |
 |---|---|---|
 | `fetch_*(table=None, sql=None)` | exactly one of `table` or `sql` (`TABLE_OR_SQL`); `table="alias.table@N"` reads version N. `sql` plans a read path for every active lake of the tenant (views over every table, as on main). | `read`, `sql` |
-| `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)`; for a new table, `defer artifacts.register(type=lake_table, name=table)` | |
-| `show(table)` | the note and the contract | `describe` |
+| `write(table, value, mode="append", keys=(), dry_run=False, allow_classification=None)` | the lake's classification (`ask storage.show`); `ask storage.path(..., write=True)` unless `dry_run`; `ask dataset.contract_rules(table)` and each relationship target's read path; refused with `DRY_RUN_CHILD_WRITES` when its parent is a dry run and it is not; for a new table, `defer artifacts.register(type=lake_table, name=table)` | |
+| `show(table)` | the note and the contract (`ask dataset.entry(table)`) | `describe` |
 | `history(table)`, `profile(table)` | | |
 | `check(table, rules=None, rules_scope=None, rules_file=None)` | the rules (inline, or `ask dataset.read_rules`), and each relationship target's read path; `table="alias.table@N"` reads version N | |
 | `reconcile(left, right, keys, group_by=(), measures=(), exclude=(), float_tolerance=1e-9)` | both tables' read paths | |
-| `inspect_tables(lake)` | hidden; read paths | |
+| `inspect_tables(lake)` | hidden, for `doctor(deep=True)`; the lake's read path | |
 
 - **`write`** takes a Table or batches, with `mode` `append`, `overwrite` or `merge` (a Delta
   upsert by `keys`).
@@ -2604,23 +2613,55 @@ copied. Each rule gives one `Verdict`.
 
 - **Every write to a table checks its contract before committing:** `dataset.write`, a
   pipeline write, and anything else that writes the table (they all go through
-  `dataset.write`). There is no bypass flag.
+  `dataset.write`). There is no bypass flag. A write to a table with no contract opens no
+  DuckDB and takes no lock: it is as it was before contracts.
+- **The key.** A note and a contract are one catalog entry, keyed by the lake's scope id and
+  the table's folder name, never by `alias.table`: `storage mark --alias` and
+  `storage rename` keep them, and a new lake given an old alias inherits nothing. `show`,
+  `contract_rules` and `entry` find the lake by alias through `storage.list` when they run.
+  The exception is a `relationship` rule, whose `to` names its other table by alias: after
+  that lake's alias changes, the target is not found, so every write to the table (and a
+  `check` of its contract) is refused, naming the rule and how to update the contract
+  (fail-closed), until the contract names the table as it is now. *(Final review:)*
+  `contract` looks each target up when it is set, so a typo is refused then
+  (`TABLE_NOT_FOUND` or `LAKE_NOT_FOUND`, with the close name), not on the next write.
+- **Drop and restore.** `drop` marks the entry with the trash id (hidden from `show`, writes
+  and `check`); `restore` unmarks it. A new table made under a dropped one's name, then given
+  a note or a contract, replaces the marked entry, with a `DROPPED_ENTRY_REPLACED` warning
+  that names the trash id.
 - **The contract is checked in the runtime,** with rules that came from main
   (`ask dataset.contract_rules`).
 - **Verdicts.** A rule at level `error` refuses the write with `CONTRACT_FAILED` and the
   findings, and nothing is committed. A rule at level `warn` lets the write through with a
-  `CONTRACT_WARNING`.
+  `CONTRACT_WARNING`. A failed contract is returned, not raised, so the report keeps the
+  verdicts (as a failed `check` does).
 - **How a write is checked.** It evaluates the contract on the table as it would be after the
   write:
   - **append:** existing plus new rows;
   - **overwrite:** the new rows;
-  - **merge:** the merged result.
+  - **merge:** the merged result (with merge itself, Task 44).
 
   It does this for every rule, before committing, in the same sandboxed DuckDB *(call: one
   meaning for every rule; checking a large table costs a scan per write, which is
-  acceptable)*. A `relationship` rule checks against the other table's current version.
+  acceptable)*. A `relationship` rule checks against the other table's current version; one
+  whose `to` is the table itself reads the table as the write would leave it.
+- **One write at a time.** A write to a table with a contract holds the table's
+  `_debox_write.lock` (an OS lock, `debox.core.locks`) from the schema check, after its rows
+  are staged, to after the commit, so two writers cannot both pass a `unique` rule with the
+  same rows. The second waits up to a minute, then gets `TABLE_BUSY`. A dry run takes no
+  lock.
+- **The rows are read once.** A `RecordBatchReader` value is spooled to Parquet in the call's
+  temp folder; the contract's view and the write both read that file as an Arrow dataset
+  (DuckDB reads no file: only Arrow data is registered).
+- **Codes.** `CONTRACT_FAILED` (`CONFLICT`), `CONTRACT_WARNING`, `TABLE_BUSY` (`CONFLICT`),
+  `TABLE_LOCK_FAILED` (`RESOURCE`), `DROPPED_ENTRY_REPLACED` and `ENTRY_NOT_MARKED`
+  (warnings), and `DRY_RUN_CHILD_WRITES` (`INVALID_INPUT`) for a child write that is not a
+  dry run under a call that is one. *(Final review:)* `TABLE_GONE` (`CONFLICT`) for a table
+  dropped while its checked write ran, and `CONTRACT_UNREADABLE` (`CONFLICT`) for a stored
+  contract that cannot be read (see "Settled when it was built (Task 21a)").
 - `dataset.doctor` reports `CONTRACT_ORPHAN` for an entry whose table is gone, and
-  `dataset.drop` removes the entry.
+  `ENTRY_TRASH_GONE` for an entry `drop` marked whose trash entry is gone (as it does the
+  archived artifact); `repair=True` removes them (Task 21b).
 
 ### SQL
 
@@ -2698,7 +2739,8 @@ docs.
     (`storage mark --alias`) orphans its tables' artifacts, which are named `alias.table`:
     `dataset.tables` then shows the tables `registered: false`, the next write to one says
     `created: true` although the table already had versions, and the old names stay active
-    (and offered by completion) until `dataset.doctor` (Task 21) renames or archives them. Its
+    (and offered by completion) until `dataset.doctor --repair` (Task 21b) renames or archives
+    them. Its
     metrics are `rows` and `batches`. `version` is the one this write committed, also past
     another writer's commit: deltalake moves the `DeltaTable` it writes through to its own
     commit. A table's first write has none to pass and reads the version again.
@@ -2767,8 +2809,8 @@ explain in `inline_session`.
   `trash_id`, `table`, `scope`, `artifact_id`, `artifact`, plus `classification_override`.
 - **The archived artifact outlives an emptied trash.** `storage.gc` removes storage's own
   artifacts only, and `artifacts.remove` is the owner's: a dropped table's archived
-  `lake_table` artifact stays until `dataset.doctor` (Task 21) removes the ones whose trash
-  entry is gone.
+  `lake_table` artifact stays until `dataset.doctor --repair` (Task 21b) removes the ones
+  whose trash entry is gone.
 - **`fetch_all(to=)` writes.** The plan refuses `max_rows` with `to` (`INVALID_PARAMS`: `to`
   writes every row; the module's `max_rows` caps returned tables only), plans the source, then
   `fetch_targets`. In the runtime the source becomes a `pyarrow.RecordBatchReader` (its first
@@ -2925,8 +2967,8 @@ The expression language and the rule engine in `debox.core`.
   failed `warn`-level rule is a `RULE_WARNING` and the call succeeds. The CLI prints a failed
   call's report (stdout) beside its errors (stderr) and exits 1; `s.dataset.check(...)` raises
   `OperationError` whose `.result.report["verdicts"]` holds them.
-- **Rules.** Neither `rules` nor the file pair is `RULES_REQUIRED` (Task 21 will make that
-  "the table's contract"); both is `INVALID_PARAMS`; one of `rules_scope`/`rules_file` is
+- **Rules.** Neither `rules` nor the file pair checks the table's contract (Task 21a), and is
+  `RULES_REQUIRED` only when it has none; both is `INVALID_PARAMS`; one of `rules_scope`/`rules_file` is
   `INVALID_PARAMS` naming the other. Inline rules are validated while planning, so a bad rule
   starts no runtime. A relationship's `to` with `@N` is refused by `load_rules`
   (`INVALID_RULES`, naming the rule) before the target is looked up.
@@ -2980,6 +3022,163 @@ The expression language and the rule engine in `debox.core`.
   overflowing sum) is `SQL_ERROR` with the error's type only and a hint that names `exclude`.
 - **Classification** is the strictest of the two tables' lakes.
 - **Params** take lists from Python (`keys=["id"]`); the CLI repeats the flag.
+
+### Settled when it was built (Task 21a)
+
+Notes and contracts, and the contract every write checks. `dataset.doctor` came next (Task
+21b).
+
+- **Where it lives.** `catalog.py` holds `DatasetCatalog` (one table, `entries(lake_id,
+  folder, note, rules_json, updated_at, trash_id)`, primary key `(lake_id, folder)`);
+  `contracts.py` holds `annotate`, `contract`, `contract_rules` and `entry`, all in main;
+  `handlers.py`'s `Write` checks the contract; `types/delta/tables.py` gains `write_lock`,
+  `staged`, `check_schema` and `count`; `types/duckdb/engine.py` gains `contract`.
+- **The key** is the lake's scope id (`refs.Located.lake_id`, from `storage.list`) and the
+  table's folder name. An alias change or a scope rename keeps a table's entry. A
+  relationship rule's `to` stays an `alias.table` the user wrote; a target not found while
+  planning a write, or a check of the contract, keeps its code (`LAKE_NOT_FOUND`,
+  `TABLE_NOT_FOUND`) and says which rule of which contract to update.
+- **A note** is stripped; an empty one clears it; more than 4000 characters, or a lone
+  surrogate, is `INVALID_PARAMS`. An entry with neither a note nor rules is deleted.
+- **Drop and restore** (ruling C4). `drop` marks the entry after the trash. The table is in
+  the trash by then, which is the drop, so a mark that fails is an `ENTRY_NOT_MARKED` warning,
+  not an error, and the drop's report (its `trash_id`, `restore`) stays; the entry stays live
+  (fail-closed: a new table of the name is checked against it), and the doctor finds it.
+  `restore` unmarks it in a catalog transaction
+  around `storage.restore`, so a refused restore (`RESTORE_CONFLICT`) leaves it hidden.
+- **The order of a checked write.** The rows staged once (staging reads only the producer,
+  so a slow source holds no lock), the table's lock (not for a dry run), the schema check
+  (`SCHEMA_MISMATCH` comes before the contract), the contract, then the write. Every handle (the DuckDB connection, each Parquet reader) is closed and the
+  staged file removed before the call's temp folder goes.
+- **The view by mode.** Append: the current version's Arrow dataset `UNION ALL BY NAME` the
+  new rows; overwrite, or a new table: the new rows. Relationship targets are views `__to_N`
+  at their current version and are planned (`TABLE_NOT_FOUND` before a runtime starts).
+- **The lock.** `_debox_write.lock` in the table's folder, taken with `core.locks`: a second
+  writer waits `LOCK_WAIT_S` (60 s), then `TABLE_BUSY`. Delta reads only the files its log
+  names, and vacuum (deltalake's and Spark's) skips names that start with `_`, so the file is
+  never taken for data. A folder the lock had to make is removed when nothing was written.
+- **`CONTRACT_FAILED`** is returned with `report = {table, version (the table's, unchanged),
+  verdicts, dry_run, mode}`. Its message is `<n> contract rule(s) failed on <table>: <rule
+  (violations)>; ...`, labels and counts only. Its hint says how to read the verdicts and how
+  to check the table with other rules. *(Final review:)* `fetch_all(to=)` dispatches its
+  write with `check=False` and returns the write's outcome as its own: the source's report
+  with `written` (the write's report, verdicts included), the write's errors and warnings,
+  its status and its classification, which is the strictest of the source's and the
+  write's.
+- **Classification** of a checked write's outcome is the strictest of the lake's level, the
+  rows' level and each relationship target's: the verdicts' samples hold all three.
+- **Metrics** of a checked write add `rules`, `failed` and `warned` to `rows` and `batches`;
+  the report adds `verdicts`. A write with no contract keeps its old report and metrics.
+- **A dry-run parent's child write** (ruling C7). A top-level call's planner is a dry run
+  exactly when the call is, and a child's planner keeps its parent's (`call_dry_run`). So
+  `Write.plan` refuses `planner.call_dry_run and not params.dry_run` with
+  `DRY_RUN_CHILD_WRITES` before a runtime starts; a top-level write and its explain are never
+  refused, and explaining such a parent refuses as running it would.
+- **Settled in the final review.**
+  - *The schema first.* A checked write compares the value's schema with the table's
+    (`SCHEMA_MISMATCH`) before it stages any row, for a Table and a reader alike, so a reader
+    of other columns is refused unread and waits for no lock. The check under the lock stays.
+  - *A rule that cannot run.* An `INVALID_RULES` the engine raises while it evaluates a
+    contract (the column is gone, a type does not fit) says it is the table's contract's:
+    `rule <label> of <table>'s contract: <why>`, and the hint says how to set the contract
+    again and how to try rules with `check --rules`. A `check` with rules given keeps the
+    engine's message.
+  - *A table dropped during its write.* The write remembers, under the lock, whether the
+    table was there; if it was and is not when the contract has passed, it is `TABLE_GONE`
+    and nothing is written (a write would make a new table with no contract). `drop` takes
+    the table's write lock for up to `DROP_LOCK_WAIT_S` (5 s) before it trashes the table:
+    a write that holds it makes the drop `TABLE_BUSY`, and a lock it cannot take is
+    `TABLE_LOCK_FAILED`. A dry-run drop takes no lock.
+  - *A contract that cannot be read.* `DatasetCatalog` reads stored rules once, in `_read`:
+    rules that are not JSON, JSON `null`, or rules `core.rules.load_rules` refuses are
+    unreadable. `entry()` (the write's and `check`'s lookup) raises `CONTRACT_UNREADABLE`
+    (`CONFLICT`) with a hint to set the contract again or clear it, never the stored text, so
+    a write stays fail-closed; `dataset.entry` reports `unreadable: true` and `show` shows
+    `contract: {unreadable: true}` with a `CONTRACT_UNREADABLE` warning.
+  - *A replaced dropped entry.* `DROPPED_ENTRY_REPLACED` names `debox dataset restore
+    <trash_id>` only while `storage.trash_list` still lists that trash item; once it is gone
+    the warning says the old table cannot come back and that nothing is to be done.
+
+### Settled when it was built (Task 21b)
+
+The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap and offline).
+
+- **Where it lives.** `doctor.py` holds `dataset.doctor` (main, S0) and
+  `dataset.inspect_tables` (hidden, runtime, S0); `types/delta/tables.unopened` opens a table.
+  `debox.core.paths` holds `LAKE_TOML` and `OS_LITTER`, which storage and dataset share.
+- **Offline by default.** The doctor makes every check that needs no driver in main. Only
+  `deep=True` child-dispatches `inspect_tables` per lake that has tables; without it the report's
+  `not_opened` counts them and a `note` names `debox dataset doctor --deep`. Only an inspect
+  that never ran its worker ends the deep pass *(fix round 1)*: its result names no runtime
+  (planning, creating or installing it failed: the runtimes executor adds `runtime` to a
+  result only once the runtime is ready) or it failed with `SPAWN_FAILED`,
+  `RUNTIME_NOT_BUILT` or `PATH_TOO_LONG` (no worker could start in it). The lakes left are
+  then one `INSPECT_SKIPPED` warning with that call's code and hint. Any other failure (a
+  worker that crashed, a lake folder `inspect_tables` cannot list) is that lake's
+  `INSPECT_FAILED`, by code or type only, and the next lake is still opened.
+- **The checks.** A lake's folder: `STRAY_ENTRY`, `BAD_TABLE_NAME` (`refs.is_table_name`),
+  each naming the path quoted (`!r`: a name is whatever its maker typed);
+  `lake.toml`, `OS_LITTER` and a folder that holds only `_debox_write.lock` (and litter) are
+  known. A folder with a Delta log is a table and is never listed; another folder is listed
+  only up to its first name that is neither the lock nor litter. `LAKE_FOLDER_MISSING`: the
+  lake's folder is gone (never repaired; the hint says put it back or trash the lake), and
+  while it is, every finding of that lake is listed without its repair: a folder moved away
+  may come back with its tables. *(Final review:)* `LAKE_UNREADABLE`: listing the lake's
+  folder, a folder in it or what is in it raised `OSError` (named by type only); the
+  doctor holds that lake's repairs the same way and goes on with the other lakes. Every
+  lake's folder is checked, also in a narrowed run, so a held lake is known. The catalog
+  (`DatasetCatalog.entries`, one SELECT; a row whose rules are not JSON is listed with no
+  entry): `CONTRACT_ORPHAN` (a live entry
+  whose lake or folder is gone), `ENTRY_TRASH_GONE` (a marked entry whose trash id
+  `storage.trash_list` no longer lists), `CONTRACT_TARGET_GONE` (`relationship_targets`, the
+  write's own lookup, raises a `NOT_FOUND`: its message and hint, so a gone table counts as
+  well as a gone alias), `CONTRACT_UNREADABLE` (rules that are not JSON, JSON `null`, or
+  that `core.rules.load_rules` refuses, or any other refusal of the target lookup: by code or
+  type only, never repaired, and the other checks still run; `set_rules` replaces damaged
+  rules, so setting the contract again or clearing it puts it right, while `entry()` raises
+  `CONTRACT_UNREADABLE` with the same hint, so a write stays fail-closed). The artifacts
+  (`artifacts.find` per status, `manage.FIND_LIMIT`, newest change first; `DOCTOR_LIST_CUT`
+  at the limit): `ARTIFACT_TRASH_GONE` (archived,
+  tagged `trash-<id>`, none of its trash items left), `ALIAS_ORPHAN` and
+  `ALIAS_ORPHAN_AMBIGUOUS`.
+- **A lake in the trash** *(final review)*. A finding whose lake is not among the active
+  lakes asks `artifacts.get` for the lake's scope artifact (its id is the scope id). An
+  archived one is a lake in the trash: the finding is listed without its repair
+  (`CONTRACT_ORPHAN`, `ALIAS_ORPHAN` and any other repairable finding of that lake), and the
+  hint says to restore the lake (`debox storage restore <trash_id>` when exactly one trash
+  item is that lake's scope, otherwise `TRASH_ID` and `debox storage trash_list`) or to wait
+  until the trash is emptied. `ARTIFACT_NOT_FOUND` is a lake gone for good: the hint says so
+  and the repair removes or archives as before. Any other failure of that lookup fails the
+  doctor.
+- **An artifact's lake.** `artifacts.register` takes `tags`, and a write's or a restore's
+  register tags the artifact `lake-<scope id>` in the same call. A `lake-` or `trash-` tag is
+  debox's only when an id follows the dash (`debox.core.ids.is_id`: trash ids and scope ids
+  are `new_id()` values), so a user's `trash-later` is never taken for a drop's. An
+  `ALIAS_ORPHAN`'s lake is
+  its tag's; an older artifact with none falls back to the lakes that hold a table of its
+  folder name, and two such lakes is `ALIAS_ORPHAN_AMBIGUOUS`, never repaired. It is renamed
+  only to a table that is there: when its lake no longer holds the table, or the lake is
+  gone for good, the repair archives it (its hint says the lake is gone for good; a lake in
+  the trash keeps it, as above). Of two orphans that would take one new name, the
+  newest takes it and the other is archived; a name that has an active artifact already
+  archives the orphan.
+- **Repair.** `repair=False` lists; each finding's hint says what the repair would do.
+  `repair=True` (`TENANT_ARCHIVED` on an archived tenant) removes orphaned and trash-gone
+  entries (`DatasetCatalog.remove`, only if the row is still as it was read), removes
+  trash-gone artifacts and renames or archives alias orphans, through the artifacts
+  operations as their owner. A trash-gone entry is removed even when a table of its name is
+  there *(fix round 1 ruling, reversing the scope's unmark)*: after a purge that is a new
+  table, which must not get the old note and contract; a restore whose catalog commit failed
+  sets them again by hand, as the hint says. The report's `repaired` lists `{code, what, done}`; a repair that fails is a
+  `REPAIR_FAILED` warning with its code only. Folders and contracts are never repaired.
+- **Report and history.** `{lakes: [{lake, scope, tables, opened, issues}], repaired,
+  not_opened, note?}`; findings are warnings; metrics `lakes`, `tables`, `issues` (and
+  `repaired`). The doctor keeps no history keys (its report names tables);
+  `inspect_tables` keeps `lake`, `tables`, `opened`. `BAD_TABLE` names the table and the
+  exception's type, never deltalake's message (it can hold paths and values).
+- **A narrowed run.** `lake=ALIAS` (`LAKE_NOT_FOUND` with did-you-mean otherwise) checks that
+  lake's folder and keeps the catalog and artifact findings of its scope id; a finding of a
+  lake that is gone shows only in a run of every lake.
 
 ## Files and fetchers
 
@@ -3624,14 +3823,18 @@ terminal, `--json` everywhere, shell completion, `@last` / `@last-run`, notebook
 `debox doctor` runs the doctors and lists each finding with the command that fixes it. It
 exits 5 when it finds anything.
 - **`storage.doctor`:** temp scopes that could not be removed, each with the fix for its
-  problem (see "Temp scopes").
+  problem (see "Temp scopes"), and lakes whose `lake.toml` is missing or out of step with the
+  scope (`LAKE_TOML_DRIFT`; `storage mark SCOPE --alias ALIAS` rewrites it).
 - **`runtimes.doctor`:** each runtime's first problem (half-removed, expired, unused, broken,
   stale, unpinned packages) and the store's size (see "Settled when it was built (Task 16b)").
 - **Projects** whose template is missing parts, with the `project_update` command.
 
 Modules that keep records also have their own doctor operation: `artifacts.doctor` (broken
-links, and missing registrations, which it re-registers), `dataset.doctor` (catalog and
-artifact drift, `CONTRACT_ORPHAN`, the Delta checks) and `toolkit.doctor`.
+links, and missing registrations, which it re-registers), `dataset.doctor` (a lake folder's
+entries, catalog and artifact drift, `CONTRACT_ORPHAN`) and `toolkit.doctor`. `debox doctor`
+runs each with no params, so every doctor it runs stays in main and offline: `dataset.doctor`
+opens a Delta table only with `deep=True`, in a runtime (see "Settled when it was built (Task
+21b)").
 
 ## Tests
 

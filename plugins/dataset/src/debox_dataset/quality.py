@@ -11,7 +11,7 @@ their sample rows) survive in the report; so is a reconcile that finds differenc
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -22,16 +22,30 @@ from debox.core.config import Classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import Outcome, Request
 from debox_dataset import refs
-from debox_dataset.handlers import DatasetHandler, asker, duckdb_engine, find_table
+from debox_dataset.handlers import (
+    DatasetHandler,
+    asker,
+    contract_rule_failed,
+    duckdb_engine,
+    failed_rules,
+    find_table,
+    relationship_targets,
+    rule_labels,
+    verdict_counts,
+    warned_rules,
+)
 from debox_dataset.params import CheckParams, ProfileParams, ReconcileParams
 
 if TYPE_CHECKING:
     from debox.dispatch import Planner
 
-_SHOWN = 5  # the failed rules a message names; the report's verdicts hold them all
 _INLINE_FORM = 'debox dataset check sales.orders --rules \'[{"type": "not_null", "column": "id"}]\''
 _FILE_FORM = "debox dataset check sales.orders --rules-scope work/rules --rules-file orders.toml"
 _RULES_FORMS = f"Pass rules inline: {_INLINE_FORM}; or from a TOML file in a scope: {_FILE_FORM}"
+# a contract from a rules file: check's hint shows it, and so does contract's own
+CONTRACT_FILE_FORM = (
+    "debox dataset contract sales.orders --rules-scope work/rules --rules-file orders.toml"
+)
 
 
 class Profile(DatasetHandler):
@@ -63,7 +77,8 @@ class Check(DatasetHandler):
     """Check a lake table against quality rules: one verdict per rule, with sample rows.
 
     Rules are `rules=[{"type": "not_null", "column": "id"}, ...]` or a TOML file of [[rules]]
-    tables (`rules_scope` and `rules_file`); `alias.table@3` checks version 3. The types are
+    tables (`rules_scope` and `rules_file`); given neither, the table's contract is checked
+    (`dataset.contract`). `alias.table@3` checks version 3. The types are
     not_null, unique, accepted_values, range, relationship, freshness, sql, row_count,
     columns and expect; a rule's `level` is error (default) or warn. A `sql` rule selects the
     violating rows from view `data`, the checked table, plus the views of the relationship
@@ -85,15 +100,20 @@ class Check(DatasetHandler):
 
     def on_handle(self, request: Request) -> Outcome:
         p: CheckParams = request.params
-        found, rules, targets = _setup(asker(self.context), p)
-        version, verdicts = duckdb_engine().check(
-            found,
-            rules,
-            targets,
-            temp=self.context.tenant.temp,
-            now=datetime.now(UTC),
-            sample=self.context.config.sample_rows,
-        )
+        found, rules, targets, contract_of = _setup(asker(self.context), p)
+        try:
+            version, verdicts = duckdb_engine().check(
+                found,
+                rules,
+                targets,
+                temp=self.context.tenant.temp,
+                now=datetime.now(UTC),
+                sample=self.context.config.sample_rows,
+            )
+        except DeboxError as exc:  # rules given are the caller's; the contract's say so
+            if contract_of is None:
+                raise
+            raise contract_rule_failed(exc, contract_of, rules) from None
         level = strictest(found.level, *(t.level for t in targets.values()))
         return _outcome(found.ref.name, version, verdicts, level)
 
@@ -226,35 +246,67 @@ def _differ(s: Mapping[str, Any]) -> Issue:
 
 def _setup(
     ask: refs.Ask, params: CheckParams
-) -> tuple[refs.Located, list[dict[str, Any]], dict[str, refs.Located]]:
+) -> tuple[refs.Located, list[dict[str, Any]], dict[str, refs.Located], str | None]:
     """What a check needs, in the order its refusals come: the table, the rules, then each
-    relationship target. `plan()` and the runtime both call it, so they ask the same things."""
+    relationship target; and the table whose contract the rules are (None: rules given).
+    `plan()` and the runtime both call it, so they ask the same things."""
     found = find_table(ask, refs.parse_table(params.table))
-    rules = _rules_of(ask, params)
-    return found, rules, _targets(ask, rules)
+    rules, contract_of = _rules_of(ask, params, found.ref.name)
+    targets = relationship_targets(ask, rules, contract_of=contract_of)
+    return found, rules, targets, contract_of
 
 
-def _rules_of(ask: refs.Ask, params: CheckParams) -> list[dict[str, Any]]:
-    """The rules: inline (validated here), or the file's (main reads and validates it)."""
-    pair = (params.rules_scope, params.rules_file)
-    if params.rules is None and pair == (None, None):
+def _rules_of(
+    ask: refs.Ask, params: CheckParams, table: str
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The rules given (inline, or the file's: main reads and validates it), else the
+    table's contract (`dataset.contract_rules`, and the table, whose contract they are);
+    RULES_REQUIRED when there are none."""
+
+    def read(scope: str, path: str) -> list[dict[str, Any]]:
+        return list(ask("dataset.read_rules", scope=scope, path=path)["rules"])
+
+    rules = given_rules(
+        params.rules, params.rules_scope, params.rules_file, read=read, file_form=_FILE_FORM
+    )
+    contract_of = None
+    if rules is None:  # no rules given: the table's contract, if it has one
+        rules, contract_of = list(ask("dataset.contract_rules", table=table)["rules"]), table
+    if not rules:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "RULES_REQUIRED",
-            "dataset.check needs rules to check",
-            _RULES_FORMS,
+            f"dataset.check needs rules to check, and {table} has no contract",
+            f"{_RULES_FORMS}. Or give the table a contract, which check then uses: "
+            f"{CONTRACT_FILE_FORM}",
         )
-    if params.rules is not None and pair != (None, None):
+    return rules, contract_of
+
+
+def given_rules(
+    rules: list[dict[str, Any]] | None,
+    scope: str | None,
+    path: str | None,
+    *,
+    read: Callable[[str, str], list[dict[str, Any]]],
+    file_form: str,
+) -> list[dict[str, Any]] | None:
+    """The rules a call was given: inline (validated here), or the TOML file `path` in
+    `scope`, which `read` reads and validates in main; None when it was given neither. Both,
+    or half the file pair, is INVALID_PARAMS (`file_form` is the hint's example)."""
+    pair = (scope, path)
+    if rules is not None and pair != (None, None):
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
             "pass rules or a rules file, not both",
-            "Leave out rules_scope and rules_file to check inline rules, or leave out rules "
+            "Leave out rules_scope and rules_file to pass inline rules, or leave out rules "
             "to read a file.",
         )
-    if params.rules is not None:
-        return core_rules.load_rules(params.rules)
-    scope, path = pair
+    if rules is not None:
+        return core_rules.load_rules(rules)
+    if scope is None and path is None:
+        return None
     if scope is None or path is None:
         missing = "rules_scope" if scope is None else "rules_file"
         given = "rules_file" if scope is None else "rules_scope"
@@ -262,21 +314,9 @@ def _rules_of(ask: refs.Ask, params: CheckParams) -> list[dict[str, Any]]:
             ErrorCategory.INVALID_INPUT,
             "INVALID_PARAMS",
             f"{given} needs {missing} too: a rules file is a path inside a scope",
-            f"Add {missing}, as in: {_FILE_FORM}",
+            f"Add {missing}, as in: {file_form}",
         )
-    return list(ask("dataset.read_rules", scope=scope, path=path)["rules"])
-
-
-def _targets(ask: refs.Ask, rules: Sequence[Mapping[str, Any]]) -> dict[str, refs.Located]:
-    """Each relationship rule's other table, by the rule's `to`, and it must exist
-    (TABLE_NOT_FOUND, with close names, while planning). Its current version is read: a `to`
-    with `@N` is refused by `load_rules`, which runs first."""
-    targets: dict[str, refs.Located] = {}
-    for rule in rules:
-        if rule["type"] != "relationship" or rule["to"] in targets:
-            continue
-        targets[rule["to"]] = find_table(ask, refs.parse_table(rule["to"]))
-    return targets
+    return read(scope, path)
 
 
 def _outcome(
@@ -284,15 +324,13 @@ def _outcome(
 ) -> Outcome:
     """The verdicts as an outcome: FAILED (returned, so the report stays) when an error-level
     rule failed, a warning for each failed warn-level rule."""
-    failed = [v for v in verdicts if not v.passed]
-    errors = [v for v in failed if v.level == "error"]
-    warned = [v for v in failed if v.level != "error"]
+    errors = failed_rules(verdicts)
     return Outcome(
         status=Status.FAILED if errors else Status.SUCCESS,
         report={"table": table, "version": version, "verdicts": [v.to_dict() for v in verdicts]},
-        warnings=tuple(_warning(v) for v in warned),
+        warnings=tuple(_warning(v) for v in warned_rules(verdicts)),
         errors=(_failure(errors),) if errors else (),
-        metrics={"rules": len(verdicts), "failed": len(errors), "warned": len(warned)},
+        metrics=verdict_counts(verdicts),
         classification=level,
     )
 
@@ -300,7 +338,7 @@ def _outcome(
 def _failure(errors: Sequence[core_rules.Verdict]) -> Issue:
     return Issue(
         "RULE_FAILED",
-        f"{len(errors)} rule{'s' * (len(errors) != 1)} failed: {_named(errors)}",
+        f"{len(errors)} rule{'s' * (len(errors) != 1)} failed: {rule_labels(errors)}",
         "The report's `verdicts` hold every rule's result and up to `sample_rows` violating "
         "rows each (debox dataset check ... --json); fix the data, or the rule.",
         ErrorCategory.CONFLICT,
@@ -310,16 +348,9 @@ def _failure(errors: Sequence[core_rules.Verdict]) -> Issue:
 def _warning(verdict: core_rules.Verdict) -> Issue:
     return Issue(
         "RULE_WARNING",
-        f"warn rule failed: {_named([verdict])}",
+        f"warn rule failed: {rule_labels([verdict])}",
         "A warn-level rule does not fail the call; the report's `verdicts` hold its sample rows.",
     )
-
-
-def _named(verdicts: Sequence[core_rules.Verdict]) -> str:
-    """The rules' labels and violation counts: never a value from a row."""
-    shown = [f"{v.rule} ({v.detail or f'{v.violations} violations'})" for v in verdicts[:_SHOWN]]
-    more = len(verdicts) - _SHOWN
-    return "; ".join(shown) + (f"; and {more} more" if more > 0 else "")
 
 
 HANDLERS = (Profile, Check, Reconcile)
