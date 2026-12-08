@@ -30,6 +30,7 @@ from debox_dataset.catalog import DatasetCatalog
 
 SENTINEL = "ROW-SENTINEL-77d1"
 REPAIR = "debox dataset doctor --repair"
+UNIQUE_ID = {"type": "unique", "columns": ["id"]}
 
 
 def doctor(s, **params):
@@ -381,7 +382,8 @@ def test_only_a_runtime_that_cannot_start_ends_the_deep_pass(s, monkeypatch, cod
 
 def test_contract_orphan(s, monkeypatch):
     """A note or contract whose table is gone: a drop that could not mark it (it stayed
-    live), or a lake that was deleted. Listed, then removed by --repair; a live one stays."""
+    live), or a lake that is gone. A lake in the trash may come back, so nothing of it is
+    repaired until the trash is emptied; then --repair removes it. A live one stays."""
     for table in ("sales.orders", "sales.lines"):
         ok(write(s, table, orders()))
         ok(s.dispatch("dataset.annotate", table=table, note="kept"))
@@ -389,6 +391,7 @@ def test_contract_orphan(s, monkeypatch):
     ok(write(s, "hr.staff", orders(1)))
     ok(s.dispatch("dataset.annotate", table="hr.staff", note="kept"))
     sales, hr = lake_id(s), lake_id(s, "work/hr")
+    dropped_artifact = artifact_ids(s)["sales.orders"]
 
     def broken(self, key, trash_id):
         raise sqlite3.OperationalError("database is locked")
@@ -397,7 +400,7 @@ def test_contract_orphan(s, monkeypatch):
         m.setattr(DatasetCatalog, "mark", broken)
         dropped = ok(s.dispatch("dataset.drop", table="sales.orders"))
         assert [w.code for w in dropped.warnings] == ["ENTRY_NOT_MARKED"]
-    ok(s.dispatch("storage.trash", scope="work/hr"))  # the whole lake
+    tid = ok(s.dispatch("storage.trash", scope="work/hr")).report["trash_id"]  # the whole lake
 
     res = doctor(s)
     # hr.staff's artifact is named after an alias no lake has now
@@ -405,38 +408,115 @@ def test_contract_orphan(s, monkeypatch):
     orphans = sorted(found(res, "CONTRACT_ORPHAN"), key=lambda w: w.message)
     assert orphans[0].message == "sales.orders has a note or contract, but its folder is gone"
     assert REPAIR in orphans[0].hint
-    assert orphans[1].message == (
-        f"table staff of a lake that is gone (scope id {hr}) has a note or contract"
+    in_trash = (
+        f"Its lake work/hr (scope id {hr}) is in the trash: restore it (debox storage restore "
+        f"{tid}), or wait until the trash is emptied (debox storage gc); then run the doctor "
+        "again. Until then the repair leaves this."
     )
-    assert "debox storage trash_list" in orphans[1].hint and REPAIR in orphans[1].hint
-    (alias,) = found(res, "ALIAS_ORPHAN")  # its lake is in the trash: restore it first
+    assert orphans[1].message == (
+        f"table staff of lake work/hr (scope id {hr}), which is in the trash, has a note or "
+        "contract"
+    )
+    assert orphans[1].hint == in_trash
+    (alias,) = found(res, "ALIAS_ORPHAN")
     staff = artifact_ids(s)["hr.staff"]
     assert alias.message == (
         f"artifact {staff} is named hr.staff, but no lake has the alias hr, and its lake "
-        f"(scope id {hr}) is gone"
+        f"work/hr (scope id {hr}) is in the trash"
     )
-    assert alias.hint == (
-        "If its lake is in the trash and you will restore it (debox storage trash_list), "
-        f"restore it first; otherwise {REPAIR} archives it."
-    )
+    assert alias.hint == in_trash
     assert sorted(stored(s)) == sorted(
         [(hr, "staff", None), (sales, "lines", None), (sales, "orders", None)]
     )  # listing changes nothing
-    # a named lake lists its own only: the gone lake's entry is no lake's
+    # a named lake lists its own only: the trashed lake's entry is no listed lake's
     only = doctor(s, lake="sales")
     assert [w.message for w in only.warnings] == [orphans[0].message]
     assert only.report["lakes"][0]["issues"] == 1
 
+    fixed = doctor(s, repair=True)  # only what is of no lake in the trash
+    assert sorted(w.message for w in fixed.warnings) == sorted([alias.message, orphans[1].message])
+    assert [(r["code"], r["what"], r["done"]) for r in fixed.report["repaired"]] == [
+        ("CONTRACT_ORPHAN", "sales.orders", "removed")
+    ]
+    assert sorted(stored(s)) == sorted([(hr, "staff", None), (sales, "lines", None)])
+    assert artifact_ids(s)["hr.staff"] == staff
+
+    ok(s.dispatch("storage.gc", older_than="0m"))  # the lake is gone for good now
+    res = doctor(s)
+    # the drop of sales.orders whose trash went with it left its archived artifact
+    assert codes(res) == ["ALIAS_ORPHAN", "ARTIFACT_TRASH_GONE", "CONTRACT_ORPHAN"]
+    (orphan,) = found(res, "CONTRACT_ORPHAN")
+    assert orphan.message == (
+        f"table staff of a lake that is gone (scope id {hr}) has a note or contract"
+    )
+    assert orphan.hint == f"Its lake is gone for good (not in the trash): {REPAIR} removes them."
+    (alias,) = found(res, "ALIAS_ORPHAN")
+    assert alias.message == (
+        f"artifact {staff} is named hr.staff, but no lake has the alias hr, and its lake "
+        f"(scope id {hr}) is gone"
+    )
+    assert alias.hint == f"Its lake is gone for good (not in the trash): {REPAIR} archives it."
     fixed = doctor(s, repair=True)
     assert fixed.warnings == ()
     assert sorted((r["code"], r["what"], r["done"]) for r in fixed.report["repaired"]) == [
-        ("ALIAS_ORPHAN", f"{artifact_ids(s, 'archived')['hr.staff']} (hr.staff)", "archived"),
-        ("CONTRACT_ORPHAN", "sales.orders", "removed"),
+        ("ALIAS_ORPHAN", f"{staff} (hr.staff)", "archived"),
+        ("ARTIFACT_TRASH_GONE", f"{dropped_artifact} (sales.orders)", "removed"),
         ("CONTRACT_ORPHAN", f"staff (scope id {hr})", "removed"),
     ]
     assert fixed.metrics["repaired"] == 3 and fixed.metrics["issues"] == 3
     assert stored(s) == [(sales, "lines", None)] and note_of(s, "sales.lines") == "kept"
     assert doctor(s).warnings == ()
+
+
+def test_a_lake_in_the_trash_keeps_its_notes_contracts_and_artifacts(s):
+    """A trashed lake (its scope artifact archived) can be restored with its tables: the
+    repair changes nothing of it, the hint names the trash item to restore, and after the
+    restore the table has its note, contract and artifact."""
+    ok(write(s, "sales.orders", orders()))
+    ok(s.dispatch("dataset.contract", table="sales.orders", rules=[UNIQUE_ID]))
+    ok(s.dispatch("dataset.annotate", table="sales.orders", note="kept"))
+    ok(write(s, "sales.lines", orders()))
+    ok(s.dispatch("dataset.annotate", table="sales.lines", note="dropped"))
+    ok(s.dispatch("dataset.drop", table="sales.lines"))
+    ok(s.dispatch("storage.gc", older_than="0m"))  # sales.lines can never come back
+    artifact = artifact_ids(s)["sales.orders"]
+    sales = lake_id(s)
+    tid = ok(s.dispatch("storage.trash", scope="work")).report["trash_id"]  # the lake with it
+    res = doctor(s)
+    assert codes(res) == [
+        "ALIAS_ORPHAN",
+        "ARTIFACT_TRASH_GONE",
+        "CONTRACT_ORPHAN",
+        "ENTRY_TRASH_GONE",
+    ]
+    for w in res.warnings:
+        assert f"Its lake work/sales (scope id {sales}) is in the trash" in w.hint, w.code
+        assert f"debox storage restore {tid}" in w.hint and REPAIR not in w.hint, w.code
+    fixed = doctor(s, repair=True)
+    assert codes(fixed) == codes(res) and fixed.report["repaired"] == []
+    assert [row[:2] for row in stored(s)] == [(sales, "lines"), (sales, "orders")]
+
+    ok(s.dispatch("storage.restore", trash_id=tid))
+    shown = ok(s.dispatch("dataset.show", table="sales.orders")).report
+    assert (shown["note"], shown["contract"]["count"]) == ("kept", 1)
+    assert shown["artifact_id"] == artifact
+    assert error(write(s, "sales.orders", orders(1))).code == "CONTRACT_FAILED"  # still kept
+    # the lake is back: what its gone drop left is repaired now
+    assert codes(doctor(s)) == ["ARTIFACT_TRASH_GONE", "ENTRY_TRASH_GONE"]
+    assert len(ok(s.dispatch("dataset.doctor", repair=True)).report["repaired"]) == 2
+    assert doctor(s).warnings == ()
+
+
+def test_a_trashed_lake_whose_trash_item_is_unclear_points_to_trash_list(s):
+    """Two trash items could hold the lake (itself, and its parent trashed later): the hint
+    names no trash id rather than a wrong one."""
+    ok(write(s, "sales.orders", orders()))
+    ok(s.dispatch("dataset.annotate", table="sales.orders", note="kept"))
+    ok(s.dispatch("storage.trash", scope="work/sales"))
+    ok(s.dispatch("storage.trash", scope="work"))
+    for w in doctor(s).warnings:
+        assert "restore it (debox storage restore TRASH_ID; debox storage trash_list " in w.hint
+    assert ok(s.dispatch("dataset.doctor", repair=True)).report["repaired"] == []
 
 
 def test_entry_trash_gone_repair_leaves_a_new_table_no_old_note_or_contract(s):

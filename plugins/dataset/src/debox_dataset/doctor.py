@@ -15,6 +15,9 @@ with no params, stays offline and starts nothing:
 - lake_table artifacts: an archived one whose trash item is gone (ARTIFACT_TRASH_GONE), an
   active one named after an alias no lake has (ALIAS_ORPHAN, or ALIAS_ORPHAN_AMBIGUOUS when
   two lakes could be its own: never repaired).
+A lake that is no longer listed is in the trash while its scope artifact (id: the scope's) is
+there, archived, and gone once the trash is emptied: nothing of a lake in the trash is
+repaired, as its restore brings its tables back.
 `deep=True` opens each table with deltalake in a runtime (BAD_TABLE); a runtime that cannot
 start is INSPECT_SKIPPED for the lakes left, any other failure that lake's INSPECT_FAILED.
 Every finding is a warning; the plain run lists what `repair=True` would do, and the repair
@@ -36,7 +39,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import is_id
 from debox.core.paths import LAKE_TOML, OS_LITTER
 from debox.core.tenant import tenant_archived
-from debox.dispatch import Outcome, Request
+from debox.dispatch import HandlerContext, Outcome, Request
 from debox_dataset import manage, refs
 from debox_dataset.catalog import DatasetCatalog, Stored
 from debox_dataset.handlers import DatasetHandler, asker, delta_engine, relationship_targets
@@ -47,6 +50,7 @@ if TYPE_CHECKING:
     from debox.dispatch import Planner
 
 REPAIR = "debox dataset doctor --repair"
+_GONE_FOR_GOOD = "Its lake is gone for good (not in the trash):"
 _KNOWN = frozenset({LAKE_TOML, *OS_LITTER})
 _LOCK_LEFT = frozenset({refs.WRITE_LOCK, *OS_LITTER})
 # a runtime call that failed with one of these never ran its worker: no worker could start
@@ -64,6 +68,66 @@ class _Lake:
     def holds(self, folder: str) -> bool:
         """Whether the lake holds a table (a folder with a Delta log) named `folder`."""
         return (self.root / folder / refs.DELTA_LOG).is_dir()
+
+
+@dataclass(frozen=True)
+class _Trashed:
+    """A lake in the trash: its scope id, its scope's name when it was trashed, and the trash
+    item that holds it (None when the trash list cannot say which)."""
+
+    lake_id: str
+    scope: str
+    trash_id: str | None
+
+    def why(self) -> str:
+        """What its findings' hints say: how the lake comes back, or when it is gone."""
+        restore = (
+            f"debox storage restore {self.trash_id}"
+            if self.trash_id is not None
+            else "debox storage restore TRASH_ID; debox storage trash_list shows it"
+        )
+        return (
+            f"Its lake {self.scope} (scope id {self.lake_id}) is in the trash: restore it "
+            f"({restore}), or wait until the trash is emptied (debox storage gc); then run the "
+            "doctor again."
+        )
+
+
+class _Trash:
+    """The trash as the doctor reads it once (`storage.trash_list`): its items' ids, and,
+    asked per lake that is no longer listed, whether that lake is in it. A lake's scope
+    artifact (`artifacts.get`, by the scope id) is archived while the lake is in the trash
+    and gone once the trash is emptied; each lake is asked once."""
+
+    def __init__(self, context: HandlerContext, items: Sequence[Mapping[str, Any]]) -> None:
+        self._context = context
+        self._items = items
+        self._ids = {str(item["trash_id"]) for item in items}
+        self._lakes: dict[str, _Trashed | None] = {}
+
+    def __contains__(self, trash_id: object) -> bool:
+        return trash_id in self._ids
+
+    def lake(self, lake_id: str) -> _Trashed | None:
+        """The lake `lake_id` when it is in the trash; None when it is gone for good."""
+        if lake_id not in self._lakes:
+            self._lakes[lake_id] = self._look(lake_id)
+        return self._lakes[lake_id]
+
+    def _look(self, lake_id: str) -> _Trashed | None:
+        res = self._context.dispatch("artifacts.get", check=False, id=lake_id)
+        if not res.ok:
+            if res.errors and res.errors[0].code == "ARTIFACT_NOT_FOUND":
+                return None  # the trash was emptied: the lake is gone
+            res.raise_for_error()  # the artifacts cannot be read: the doctor cannot tell
+        scope = str(res.report["name"])
+        # the item of the lake's scope, or of one it was in; a guess is never named
+        held = [
+            str(item["trash_id"])
+            for item in self._items
+            if item.get("path") is None and _within(scope, str(item.get("scope") or ""))
+        ]
+        return _Trashed(lake_id, scope, held[0] if len(held) == 1 else None)
 
 
 @dataclass(frozen=True)
@@ -112,11 +176,11 @@ class Doctor(InMain):
         if p.deep:
             opened, deep = self._inspect([lake for lake in checked if tables[lake.lake_id]])
             found += deep
-        trash = {str(item["trash_id"]) for item in ask("storage.trash_list")["trash"]}
+        trash = _Trash(self.context, ask("storage.trash_list")["trash"])
         found += self._catalog(ask, lakes, trash)
         found += self._artifacts(ask, lakes, trash)
-        missing = {lake.lake_id: lake for lake in lakes if not lake.root.is_dir()}
-        found = [_blocked(f, missing) for f in found]
+        held = _held(lakes, found, trash)
+        found = [_blocked(f, held) for f in found]
         found = [f for f in found if named is None or f.lakes is None or named in f.lakes]
         return self._outcome(p, checked, tables, opened, found)
 
@@ -185,7 +249,7 @@ class Doctor(InMain):
 
     # -- the dataset catalog -----------------------------------------------------------
 
-    def _catalog(self, ask: refs.Ask, lakes: Sequence[_Lake], trash: set[str]) -> list[_Finding]:
+    def _catalog(self, ask: refs.Ask, lakes: Sequence[_Lake], trash: _Trash) -> list[_Finding]:
         """The catalog's rows against the lakes and the trash: a dropped table's row is
         fine while its trash item is there, a live one while its table is."""
         by_id = {lake.lake_id: lake for lake in lakes}
@@ -199,33 +263,36 @@ class Doctor(InMain):
                 if row.trash_id not in trash:
                     found.append(self._trash_gone(row, lake))
             elif not here:
-                found.append(self._orphan(row, lake))
+                found.append(self._orphan(row, lake, trash))
             elif lake is not None and row.entry is None:
                 found.append(_unreadable(lake, row, str(row.unreadable)))
             elif lake is not None and row.entry is not None and row.entry.rules:
                 found += _targets(ask, row, row.entry.rules, lake)
         return found
 
-    def _orphan(self, row: Stored, lake: _Lake | None) -> _Finding:
-        """CONTRACT_ORPHAN: a live row whose table is gone (its folder, or its lake)."""
+    def _orphan(self, row: Stored, lake: _Lake | None, trash: _Trash) -> _Finding:
+        """CONTRACT_ORPHAN: a live row whose table is gone (its folder, or its lake). A lake
+        in the trash may come back with the table: never repaired."""
         what = _label(row, lake)
+        mine = frozenset({row.key.lake_id})
+        away = None if lake is not None else trash.lake(row.key.lake_id)
+        if away is not None:
+            message = (
+                f"table {row.key.folder} of lake {away.scope} (scope id {away.lake_id}), which "
+                "is in the trash, has a note or contract"
+            )
+            return _Finding(Issue("CONTRACT_ORPHAN", message, _leaves(away.why())), mine)
         if lake is None:
             message = (
                 f"table {row.key.folder} of a lake that is gone (scope id {row.key.lake_id}) "
                 "has a note or contract"
             )
-            hint = (
-                "If its lake is in the trash and you will restore it (debox storage "
-                f"trash_list), restore it first; otherwise {REPAIR} removes them for good."
-            )
+            hint = f"{_GONE_FOR_GOOD} {REPAIR} removes them."
         else:
             message = f"{what} has a note or contract, but its folder is gone"
             hint = f"{REPAIR} removes them."
         return _Finding(
-            Issue("CONTRACT_ORPHAN", message, hint),
-            frozenset({row.key.lake_id}),
-            what,
-            partial(self._remove, row),
+            Issue("CONTRACT_ORPHAN", message, hint), mine, what, partial(self._remove, row)
         )
 
     def _trash_gone(self, row: Stored, lake: _Lake | None) -> _Finding:
@@ -257,7 +324,7 @@ class Doctor(InMain):
 
     # -- artifacts ---------------------------------------------------------------------
 
-    def _artifacts(self, ask: refs.Ask, lakes: Sequence[_Lake], trash: set[str]) -> list[_Finding]:
+    def _artifacts(self, ask: refs.Ask, lakes: Sequence[_Lake], trash: _Trash) -> list[_Finding]:
         """The lake_table artifacts, each list read once (`manage.FIND_LIMIT`, newest change
         first; DOCTOR_LIST_CUT when it is cut): archived ones whose trash is gone, active
         ones named after an alias no lake has."""
@@ -273,11 +340,11 @@ class Doctor(InMain):
             found += self._dropped(row, lakes, trash)
         claimed: dict[str, str] = {}  # a new name, by the artifact that takes it
         for row in listed["active"]:  # newest first: the newest left behind takes the name
-            found += self._alias_orphan(ask, row, lakes, claimed)
+            found += self._alias_orphan(ask, row, lakes, claimed, trash)
         return found
 
     def _dropped(
-        self, row: Mapping[str, Any], lakes: Sequence[_Lake], trash: set[str]
+        self, row: Mapping[str, Any], lakes: Sequence[_Lake], trash: _Trash
     ) -> list[_Finding]:
         """ARTIFACT_TRASH_GONE: an archived artifact a drop tagged, none of whose drops'
         trash items is left (two tags: its restore could not untag the first)."""
@@ -305,12 +372,13 @@ class Doctor(InMain):
         row: Mapping[str, Any],
         lakes: Sequence[_Lake],
         claimed: dict[str, str],
+        trash: _Trash,
     ) -> list[_Finding]:
         """ALIAS_ORPHAN: an active artifact named alias.table whose alias no lake has (after
         `storage mark --alias`). Its lake is the one its `lake-<id>` tag names; an older
         artifact has none, and its lake is the one that holds a table of its folder name:
         when two do, ALIAS_ORPHAN_AMBIGUOUS, never repaired. It is renamed only to a table
-        that is there; with none, it is archived."""
+        that is there; with none, it is archived, unless its lake is in the trash."""
         name = str(row["name"])
         alias, _, folder = name.partition(".")
         if not folder or any(lake.alias == alias for lake in lakes):
@@ -334,16 +402,19 @@ class Doctor(InMain):
             self._artifact_op, "artifacts.set_status", "archived", id=aid, status="archived"
         )
         if not homes:
+            away = None if own else next(filter(None, map(trash.lake, sorted(tagged))), None)
+            if away is not None:  # its lake may come back, with the alias
+                message = f"{head}, and its lake {away.scope} (scope id {away.lake_id}) is in "
+                message += "the trash"
+                return [_Finding(Issue("ALIAS_ORPHAN", message, _leaves(away.why())), ids)]
             if tagged and own:  # its lake is there, its table is not
                 message = f"{head}, and its lake {own[0].alias} holds no table {folder}"
                 hint = f"{REPAIR} archives it."
-            else:
-                gone = ", ".join(sorted(tagged))
-                message = (
-                    f"{head}, and its lake (scope id {gone}) is gone"
-                    if tagged
-                    else f"{head}, and no lake holds a table {folder}"
-                )
+            elif tagged:
+                message = f"{head}, and its lake (scope id {', '.join(sorted(tagged))}) is gone"
+                hint = f"{_GONE_FOR_GOOD} {REPAIR} archives it."
+            else:  # an older artifact names no lake: the doctor cannot tell where it was
+                message = f"{head}, and no lake holds a table {folder}"
                 hint = (
                     "If its lake is in the trash and you will restore it (debox storage "
                     f"trash_list), restore it first; otherwise {REPAIR} archives it."
@@ -492,18 +563,40 @@ def _unreadable(lake: _Lake, row: Stored, why: str) -> _Finding:
     return _Finding(issue, frozenset({lake.lake_id}))
 
 
-def _blocked(f: _Finding, missing: Mapping[str, _Lake]) -> _Finding:
-    """The finding without its repair when it is of a lake whose folder is missing: moved
-    away, the folder may come back with its tables, so nothing of that lake is changed
-    until it does."""
-    gone = sorted(missing[i].alias for i in (f.lakes or ()) if i in missing)
-    if f.fix is None or not gone:
+def _held(lakes: Sequence[_Lake], found: Sequence[_Finding], trash: _Trash) -> dict[str, str]:
+    """The lakes whose findings are not repaired, by scope id, each with why: a folder that
+    is missing (moved away, it may come back with its tables), or a lake in the trash (its
+    restore brings them back)."""
+    held = {
+        lake.lake_id: f"The folder of lake {lake.alias} is missing (LAKE_FOLDER_MISSING): put "
+        "it back first."
+        for lake in lakes
+        if not lake.root.is_dir()
+    }
+    listed = {lake.lake_id for lake in lakes}
+    for lake_id in sorted({i for f in found if f.fix is not None for i in f.lakes or ()}):
+        away = None if lake_id in listed else trash.lake(lake_id)
+        if away is not None:
+            held[lake_id] = away.why()
+    return held
+
+
+def _blocked(f: _Finding, held: Mapping[str, str]) -> _Finding:
+    """The finding without its repair when it is of a lake `_held` holds: nothing of that
+    lake is changed until it is back."""
+    why = [held[i] for i in sorted(f.lakes or ()) if i in held]
+    if f.fix is None or not why:
         return f
-    hint = (
-        f"The folder of lake {', '.join(gone)} is missing (LAKE_FOLDER_MISSING): put it back "
-        "first. Until then the repair leaves this."
-    )
-    return _Finding(Issue(f.issue.code, f.issue.message, hint), f.lakes, f.what)
+    return _Finding(Issue(f.issue.code, f.issue.message, _leaves(" ".join(why))), f.lakes, f.what)
+
+
+def _leaves(why: str) -> str:
+    return f"{why} Until then the repair leaves this."
+
+
+def _within(scope: str, trashed: str) -> bool:
+    """Whether trashing the scope `trashed` took the scope `scope` (itself or a parent)."""
+    return bool(trashed) and (scope == trashed or scope.startswith(f"{trashed}/"))
 
 
 def _label(row: Stored, lake: _Lake | None) -> str:
