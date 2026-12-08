@@ -704,7 +704,9 @@ alone. A failed `error` rule writes nothing and fails the call with `CONTRACT_FA
 its message names the rules and their violation counts, never a value, and the report's
 `verdicts` hold every rule's result with up to `sample_rows` violating rows. A failed `warn`
 rule writes, with a `CONTRACT_WARNING`. A dry run (`dry_run=True`) checks the contract too
-and writes nothing. `check` with no rules checks the table's contract. A table with a
+and writes nothing; its report's `version` is the version the write would make, or, on
+`CONTRACT_FAILED`, the table's current version. `check` with no rules checks the table's
+contract. A table with a
 contract takes one write at a time: another write waits for the first, up to a minute, then
 gives `TABLE_BUSY`. A write to a table with no contract works as before.
 

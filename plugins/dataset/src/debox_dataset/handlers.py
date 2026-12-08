@@ -82,8 +82,10 @@ class Write(DatasetHandler):
     append's existing rows and new rows, an overwrite's new rows. A failed error-level rule
     writes nothing and fails the call with CONTRACT_FAILED, the verdicts in its report
     (`report["verdicts"]`, with sample rows); a failed warn-level rule writes, with a
-    CONTRACT_WARNING. A dry run checks the contract too. Such a table takes one write at a
-    time: another waits for the first (TABLE_BUSY after a minute).
+    CONTRACT_WARNING. A dry run checks the contract too. A report's `version` is the version
+    the write made (or, in a dry run, would make); on CONTRACT_FAILED it is the table's
+    current version, as nothing was written. Such a table takes one write at a time: another
+    waits for the first (TABLE_BUSY after a minute).
 
     The report's `created` means the write registered a new lake_table artifact (none was
     active under alias.table), not that the folder is new: after a lake's alias changes, its
