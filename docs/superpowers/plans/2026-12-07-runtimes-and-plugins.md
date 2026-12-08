@@ -1492,6 +1492,19 @@ Test: `tests/unit/storage/test_copy_in.py`, `tests/unit/core/test_sizes.py`,
   copy_in's flags like the other storage writes`, `Let copy_in move a file from outside`, `Ask
   before a large copy, with dry run and progress` and `Document copy_in's move, prompt and dry
   run`, then the self-review's fix (`test_original_kept_without_a_home_folder`).
+- [x] Review fix round 1, each test first: a `skip` that `write_atomic` skips deletes and
+  counts nothing (`test_skip_when_the_file_appears_while_asked`); a folder moved across disks
+  keeps its empty folders (`test_move_keeps_empty_folders`); an unreadable folder is
+  `MOVE_NOT_PERMITTED` and a failed chmod after a rename a `MODE_NOT_CHANGED` warning
+  (`test_move_unreadable_folder_not_permitted`, `test_move_unreadable_folder_for_real` (POSIX),
+  `test_move_mode_not_changed_is_a_warning`); Windows access denied (5) is
+  `MOVE_NOT_PERMITTED`, 32 and 33 `RESOURCE_BUSY` (both tests parametrized); a blocked merge is
+  refused before the prompt (`test_merge_refusal_comes_before_the_prompt`); each file is looked
+  at again before its delete (`test_move_keeps_a_file_changed_after_its_check`); a folder that
+  changes during the copy has its own hint (`test_move_folder_changed_meanwhile_keeps_original`);
+  junctions have their own test (`test_move_refuses_junctions`); a child call's
+  `COPY_NOT_CONFIRMED` hint (`test_not_confirmed_in_a_child_call`); `if_exists` and `mode` are
+  typed; then `copy_in` moves, alone, into `storage/copying.py`.
 
 ### Task 23: The files plugin: reading files into Arrow
 

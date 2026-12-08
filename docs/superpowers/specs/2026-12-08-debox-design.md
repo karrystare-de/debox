@@ -2207,7 +2207,11 @@ mode="copy", confirm=False, dry_run=False)`.
 - **Names.** `if_exists` (`fail`, `overwrite`, `skip`) replaces `overwrite`, the vocabulary of
   every storage write; `--overwrite` on the CLI points at `--if-exists overwrite`. A folder with
   `overwrite` is merged (put back as it was if the merge fails); with `skip` its existing files
-  stay and are listed in `skipped`. `StorageConfig.max_unpack_bytes` is renamed
+  stay and are listed in `skipped`, as does a file that appears while the prompt waits
+  (`write_atomic` says `skipped`: `files: 0`, nothing deleted). Every target of a merge is
+  checked before the prompt and in a dry run: a folder or link where the source has a file, or a
+  file or link where it has a folder, is `FILE_EXISTS` before anyone is asked (the merge checks
+  again, for what changes meanwhile). `StorageConfig.max_unpack_bytes` is renamed
   `max_copy_bytes` (10 GiB), the name of what it caps; the files plugin's unpack limit is its
   own. A move on one disk copies nothing, so the cap counts only bytes copied.
 - **What a move takes.** Only an outside source: a scope's files leave through the trash, so
@@ -2216,30 +2220,45 @@ mode="copy", confirm=False, dry_run=False)`.
   (`MOVE_INTO_TEMP`: it is discarded with its call). Never a link, a junction or a folder holding
   one (`MOVE_SOURCE_HAS_LINKS`; a pipe or device inside is `NOT_A_FILE`), checked with `lstat`
   before anything moves. A folder moves only to a free name (`if_exists` other than `fail` is
-  `INVALID_PARAMS`), and all of it moves: nothing is skipped as a copy skips `.git` or `.venv`.
+  `INVALID_PARAMS`), and all of it moves: nothing is skipped as a copy skips `.git` or `.venv`,
+  and its empty folders move too (the listing holds folders, staging makes them, and the
+  re-listing compares them). A folder that can't be listed (or a file in it looked at), first
+  or again before the original goes, is `MOVE_NOT_PERMITTED`, naming the folder, with nothing
+  moved.
   `planner.stage` never passes `mode`.
 - **Same disk.** A rename (`os.replace`), except for a file another name shares (a hard link)
   or, on POSIX, another user owns: renaming keeps those shared, so they are copied instead. On
-  POSIX the group and other write bits are cleared after the rename; on Windows the file keeps
-  its own ACL, which is one more reason copy is the default. A file another program holds open
-  is `RESOURCE_BUSY`, and a rename refused for permission (a read-only drop folder, another
-  user's) `MOVE_NOT_PERMITTED`: no copy falls back, as the delete would fail too.
+  POSIX the group and other write bits are cleared after the rename; a chmod that fails then
+  is a `MODE_NOT_CHANGED` warning on a successful result (hint: `chmod go-w PATH`), never
+  FAILED, as the original name is gone by then. On Windows the file keeps its own ACL, which is
+  one more reason copy is the default. A file another program holds open is `RESOURCE_BUSY`
+  (Windows errors 32 and 33, sharing and lock violations), and a rename refused for permission
+  (a read-only drop folder, another user's; Windows error 5, access denied)
+  `MOVE_NOT_PERMITTED`: no copy falls back, as the delete would fail too. Windows also says
+  access denied of a folder holding an open file, so that hint says to close such a program.
+  Other storage operations keep `busy_error`'s default, where 5 is busy too.
 - **Across disks** (`EXDEV`). The copy hashes the source as it reads it, then the staged copy is
   read again and its SHA-256 compared (`MOVE_VERIFY_FAILED`, INTERNAL), and the source's size
   and change time compared with those from before the copy, and a folder's listing with the
-  one copied (`SOURCE_CHANGED`, CONFLICT). Either removes the copy and leaves the original
-  untouched. Only then does the copy go into place and the original go, file by file, then its
-  emptied folders. A file moved this way reports its `sha256`.
+  one copied (`SOURCE_CHANGED`, CONFLICT; a folder's hint says a file was added or changed in
+  it). Either removes the copy and leaves the original untouched. Only then does the copy go
+  into place and the original go, file by file, each one's size and change time compared again
+  just before its delete, then its emptied folders. A file moved this way reports its
+  `sha256`.
 - **An original that can't go** makes the call PARTIAL, through storage's `PARTIAL` report
   marker (popped into the result's errors, as `WARNINGS` is into its warnings), with
   `ORIGINAL_KEPT` (CONFLICT): the message says how many of a folder's files stayed, the hint
   names the original with the home folder as `~` and says the copy is complete and verified.
-  What stays is never chmod-ed. The report's `original_kept` holds the same path.
+  A file that changed after its check stays too, named in the message, and the hint says to
+  copy it in again with `--if-exists overwrite`. What stays is never chmod-ed. The report's
+  `original_kept` holds the same path.
 - **The size prompt.** In a terminal (stdin and stderr), a copy of more than
   `StorageConfig.copy_warn_bytes` (1 GiB) asks `Copy 3.4 GiB from SOURCE into SCOPE:PATH?
   [y/N]` (`Move` for a move that copies), after every check (source, gate, classification,
-  `if_exists`, cap) and before the first byte. No is `COPY_NOT_CONFIRMED` (PERMISSION; hint
-  `--confirm` or `--dry-run`). `confirm=True` skips it; a caller off a terminal is not asked and
+  `if_exists`, a merge's targets, cap) and before the first byte. No is `COPY_NOT_CONFIRMED`
+  (PERMISSION; hint `--confirm` or `--dry-run`, or, in a child call such as `planner.stage`'s,
+  which has no `--confirm` of its own, to copy the file in first with `debox storage copy-in
+  SCOPE PATH --confirm`). `confirm=True` skips it; a caller off a terminal is not asked and
   proceeds, so scripts never hang. A rename is never asked about. The prompt also fires inside
   `planner.stage`'s child call, in main, where nothing is held while it waits.
 - **Dry run** runs the same checks, asks nothing, moves nothing, and reports `dry_run`, `files`,
