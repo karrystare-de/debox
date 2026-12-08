@@ -145,3 +145,4 @@ def test_store_durations_records_the_files_that_ran(pytester):
     assert stored["test_f0.py"] == 99.0
     assert stored["test_f1.py"] >= 0.0
     assert list(durations.parent.iterdir()) == [durations]  # no staged copy left behind
+    assert b"\r" not in durations.read_bytes()  # the same bytes whichever system refreshed it

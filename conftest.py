@@ -153,7 +153,6 @@ class _DurationRecorder:
         path = self.root / DURATIONS
         path.parent.mkdir(parents=True, exist_ok=True)
         stage = path.with_name(f"{path.name}.tmp")
-        stage.write_text(
-            json.dumps(dict(sorted(stored.items())), indent=1) + "\n", encoding="utf-8"
-        )
+        text = json.dumps(dict(sorted(stored.items())), indent=1) + "\n"
+        stage.write_text(text, encoding="utf-8", newline="\n")  # LF on Windows too
         os.replace(stage, path)
