@@ -127,6 +127,19 @@ def test_sanitize_counts_an_unrecorded_field():
     assert "a.csv" not in str(out)
 
 
+@dataclass(frozen=True, kw_only=True)
+class MaybeBatch(Params):
+    names: tuple[str, ...] | None = field(
+        default=None, metadata={"help": "Paths.", "unrecorded": True}
+    )
+
+
+def test_sanitize_keeps_an_unrecorded_field_that_is_none():
+    """An optional batch left out is recorded as None, not counted (None has no length)."""
+    assert sanitize(parse(MaybeBatch, {})) == {"names": None}
+    assert sanitize(parse(MaybeBatch, {"names": ["a"]})) == {"names": "<1 not recorded>"}
+
+
 def test_sanitize_redacts_secret_looking_keys_of_a_mapping():
     """Run history keeps no value under a key that looks like a secret, even one an operation
     refuses (the vault's SECRET_IN_SETTINGS): the call is recorded before it fails."""

@@ -365,7 +365,7 @@ def sanitize(params: Params) -> dict[str, Any]:
 def _sanitized(f: dataclasses.Field[Any], value: Any) -> Any:
     if f.metadata.get("secret") or f.name in ("binds", "values"):
         return _REDACTED
-    if f.metadata.get("unrecorded"):
+    if f.metadata.get("unrecorded") and value is not None:
         return f"<{len(value)} not recorded>"
     return _without_secret_keys(value)
 
