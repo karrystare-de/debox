@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import io
 import os
 import sys
@@ -564,3 +565,291 @@ def test_unpack_a_name_windows_ignores_the_case_of(s, work):
     (work / "A.csv").write_bytes(b"mine")
     put(s, "in/a.zip", zipped({"a.csv": SECRET}))
     refused(s, unpack(s, "in/a.zip"), "FILE_EXISTS", work, {"A.csv": b"mine"})
+
+
+# -- pack -----------------------------------------------------------------------------------
+
+
+def pack(s, folder_: str, *names: str, scope: str = "raw", **params):
+    """files.pack of `names` in `folder_` of `scope` into `work`."""
+    params.setdefault("to_scope", "work")
+    return s.dispatch("files.pack", scope=scope, dir=folder_, names=list(names), **params)
+
+
+def link_folder(target: Path, link: Path) -> None:
+    """A link to the folder `target` at `link`: a symlink, or on Windows without the right to
+    make one a junction (which is a link too, for pack)."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            raise
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+def listed(path: Path) -> list[str]:
+    with zipfile.ZipFile(path) as z:
+        return z.namelist()
+
+
+def test_pack_unpack_round_trip(s, work):
+    """Files and folders (with everything in them) of `dir` go into one zip, each member at
+    its path under `dir`; unpacking it gives the same files back."""
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/2026/b.csv", b"id\n2\n")
+    put(s, "in/2026/12/c.csv", b"id\n3\n")
+    put(s, "in/other.csv", b"id\n4\n")
+    res = ok(pack(s, "in", "a.csv", "2026"))
+    report = res.report
+    members = ["a.csv", "2026/12/c.csv", "2026/b.csv"]  # each folder's entries in name order
+    assert (report["scope"], report["to_scope"], report["path"]) == ("raw", "work", "in.zip")
+    assert report["members"] == members and report["member_count"] == 3
+    assert report["member_bytes"] == len(SECRET) + 10
+    archive = work / "in.zip"
+    assert listed(archive) == members
+    assert report["bytes"] == archive.stat().st_size
+    assert report["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert report["action"] == "written"
+    assert report["classification"] == "internal" == res.classification
+    assert "classification_override" not in report and "dry_run" not in report
+    assert temp_scopes(s) == []
+    never_shown(s, res, HIDDEN)
+    ok(s.dispatch("storage.create", scope="back"))
+    ok(unpack(s, "in.zip", scope="work", to_scope="back"))
+    assert tree(folder(s, "back")) == {
+        "a.csv": SECRET,
+        "2026/b.csv": b"id\n2\n",
+        "2026/12/c.csv": b"id\n3\n",
+    }
+
+
+def test_pack_dry_run_lists_members(s, work):
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/d/b.csv", b"id\n2\n")
+    res = ok(pack(s, "in", "a.csv", "d", dry_run=True, to_name="out.zip"))
+    report = res.report
+    assert report["members"] == ["a.csv", "d/b.csv"] and report["member_bytes"] == len(SECRET) + 5
+    assert report["action"] == "would_write" and report["dry_run"] is True
+    assert report["path"] == "out.zip" and "bytes" not in report and "sha256" not in report
+    assert tree(work) == {} and temp_scopes(s) == []
+    runs = ok(s.dispatch("runs.list", operation="files.pack", where="dry_run=true")).report
+    assert len(runs["runs"]) == 1
+    never_shown(s, res, HIDDEN)
+
+
+def test_pack_patterns_and_names(s, work):
+    """A pattern takes the files and folders of `dir` it matches, in name order, leaving out
+    dotfiles and downloads not finished (`*.part`); a member named twice is packed once."""
+    put(s, "in/b.csv", SECRET)
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/.hidden.csv", SECRET)
+    put(s, "in/c.csv.part", SECRET)
+    put(s, "in/x.txt", SECRET)
+    put(s, "in/d.csv/e.txt", SECRET)  # a folder whose name matches
+    res = ok(pack(s, "in", "*.csv", "a.csv", ".hidden.csv"))
+    assert res.report["members"] == ["a.csv", "b.csv", "d.csv/e.txt", ".hidden.csv"]
+    assert listed(work / "in.zip") == res.report["members"]
+
+
+def test_pack_a_name_that_matches_nothing_is_not_found(s, work):
+    put(s, "in/orders.csv", SECRET)
+    e = refused(s, pack(s, "in", "orders.csv", "ordres.csv"), "FILE_NOT_FOUND", work)
+    assert "in/ordres.csv" in e.message and "`orders.csv`" in e.hint
+    e = refused(s, pack(s, "in", "*.parquet"), "FILE_NOT_FOUND", work)
+    assert "in/*.parquet" in e.message
+    e = refused(s, pack(s, "nowhere", "a.csv"), "FILE_NOT_FOUND", work)
+    assert "no folder nowhere in raw" in e.message
+    (folder(s) / "in" / "empty").mkdir()
+    e = refused(s, pack(s, "in", "empty"), "FILE_NOT_FOUND", work)
+    assert "nothing to pack" in e.message
+    e = refused(s, pack(s, "in/orders.csv", "a.csv"), "NOT_A_FOLDER", work)
+    assert "debox files pack raw in orders.csv --to-scope X" in e.hint
+    put(s, "top.csv", SECRET)  # `debox files pack raw top.csv a.csv`: the folder left out
+    e = refused(s, pack(s, "top.csv", "a.csv"), "NOT_A_FOLDER", work)
+    assert "debox files pack raw . top.csv --to-scope X" in e.hint
+
+
+@pytest.mark.parametrize("names", [[], [""], ["d/a.csv"], ["d\\a.csv"], [".."], ["."]])
+def test_pack_names_are_entries_of_dir(s, work, names):
+    put(s, "in/d/a.csv", SECRET)
+    e = refused(s, pack(s, "in", *names), "INVALID_PARAMS", work)
+    assert "names" in e.message
+
+
+def test_pack_never_packs_the_archive_into_itself(s, work):
+    """Replacing an archive inside the folder being packed leaves the old one out: the
+    archive never holds itself."""
+    put(s, "a.csv", SECRET)
+    put(s, "d/b.csv", SECRET)
+    first = ok(pack(s, "", "*", to_scope="raw", to_name="all.zip"))
+    assert first.report["members"] == ["a.csv", "d/b.csv"]
+    again = ok(pack(s, ".", "*", to_scope="raw", to_name="all.zip", if_exists="overwrite"))
+    assert again.report["members"] == ["a.csv", "d/b.csv"]
+    assert again.report["action"] == "overwritten"
+    assert listed(folder(s) / "all.zip") == ["a.csv", "d/b.csv"]
+    inside = ok(pack(s, "", "d", to_scope="raw", to_dir="d", to_name="d.zip"))
+    assert inside.report["members"] == ["d/b.csv"]
+    again = ok(pack(s, "", "d", to_scope="raw", to_dir="d", to_name="d.zip", if_exists="overwrite"))
+    assert again.report["members"] == ["d/b.csv"]
+    e = refused(
+        s,
+        pack(s, "d", "d.zip", to_scope="raw", to_dir="d", if_exists="overwrite"),
+        "FILE_NOT_FOUND",
+        work,
+    )
+    assert "nothing to pack" in e.message
+
+
+def test_pack_skips_links_with_a_warning(s, work):
+    """A link (or a Windows junction) is never followed: it is left out, and LINK_SKIPPED
+    names it. A file outside what was named never gets into the archive through one."""
+    ok(s.dispatch("storage.create", scope="secret"))
+    put(s, "x.csv", SECRET, scope="secret")
+    put(s, "in/d/a.csv", b"id\n1\n")
+    link_folder(folder(s, "secret"), folder(s) / "in" / "d" / "j")
+    link_folder(folder(s, "secret"), folder(s) / "in" / "k")
+    links = ["in/d/j", "in/k"]
+    if sys.platform == "win32":  # a junction says it is a folder: it must still be left out
+        import _winapi
+
+        _winapi.CreateJunction(str(folder(s, "secret")), str(folder(s) / "in" / "d" / "jn"))
+        links.insert(1, "in/d/jn")
+    res = ok(pack(s, "in", "d", "k"))
+    assert res.report["members"] == ["d/a.csv"]
+    (w,) = res.warnings
+    assert w.code == "LINK_SKIPPED"
+    assert w.message == f"skipped {len(links)} links (or special files): {', '.join(links)}"
+    assert listed(work / "in.zip") == ["d/a.csv"]
+    with zipfile.ZipFile(work / "in.zip") as z:
+        assert z.read("d/a.csv") == b"id\n1\n"
+    e = refused(s, pack(s, "in", "k", to_name="k.zip"), "FILE_NOT_FOUND", work, tree(work))
+    assert "nothing to pack" in e.message
+
+
+def test_pack_takes_the_strictest_level(s, work):
+    """The archive's level is the strictest of what it holds: a folder holding a restricted
+    scope makes it restricted; a laxer target takes it only with allow_classification,
+    recorded as the override."""
+    put(s, "in/a.csv", SECRET)
+    ok(s.dispatch("storage.create", scope="raw/in/hr", classification="restricted"))
+    put(s, "in/hr/pay.csv", SECRET)
+    only_a = ok(pack(s, "in", "a.csv", to_name="a.zip"))
+    assert only_a.report["classification"] == "internal"
+    e = refused(s, pack(s, "in", "*", to_name="b.zip"), "CLASSIFICATION_BLOCKED", work, tree(work))
+    assert "restricted" in e.message and "allow_classification" in e.hint
+    res = ok(pack(s, "in", "*", to_name="b.zip", allow_classification="restricted"))
+    assert res.report["classification"] == "restricted" == res.classification
+    assert res.report["classification_override"] == {
+        "value": "restricted",
+        "scope": "internal",
+        "allowed": "restricted",
+    }
+    assert res.report["members"] == ["a.csv", "hr/pay.csv"]
+    # files in a restricted scope's own folder
+    res = ok(pack(s, "in/hr", "pay.csv", to_name="c.zip", allow_classification="restricted"))
+    assert res.report["classification"] == "restricted"
+
+
+def test_pack_makes_zip_archives_only(s, work):
+    put(s, "in/a.csv", SECRET)
+    for name in ("in.tar.gz", "in.csv", "in"):
+        e = refused(s, pack(s, "in", "a.csv", to_name=name), "ARCHIVE_FORMAT_UNSUPPORTED", work)
+        assert e.category == ErrorCategory.UNSUPPORTED and ".zip" in e.hint
+    e = refused(s, pack(s, "in", "a.csv", to_name="d/in.zip"), "INVALID_PARAMS", work)
+    assert "to_dir='out/2026', to_name='orders.zip'" in e.hint
+    refused(s, pack(s, "in", "a.csv", to_name="in?.zip"), "INVALID_NAME", work)
+    refused(s, pack(s, "in", "a.csv", to_dir="../up"), "INVALID_PARAMS", work)
+    refused(s, pack(s, "../in", "a.csv"), "INVALID_PARAMS", work)
+    res = ok(pack(s, "in", "a.csv", to_name="in_{run_id}.ZIP"))
+    assert res.report["path"] == f"in_{res.run_id}.ZIP"
+
+
+def test_pack_default_name(s, work):
+    """`<dir's last folder>.zip`, or the scope's last segment's for its top folder."""
+    put(s, "in/2026/a.csv", SECRET)
+    assert ok(pack(s, "in/2026", "a.csv")).report["path"] == "2026.zip"
+    ok(s.dispatch("storage.create", scope="raw/sales"))
+    put(s, "sales/b.csv", SECRET)
+    assert ok(pack(s, "", "b.csv", scope="raw/sales")).report["path"] == "sales.zip"
+    assert ok(pack(s, ".", "in", to_dir="d")).report["path"] == "d/raw.zip"
+
+
+def test_pack_refuses_lakes(s, work):
+    """A lake's files are its tables' versions: refused as the folder packed, and inside a
+    folder named; as the target, storage refuses to write into one."""
+    ok(s.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    put(s, "t/part-0.parquet", SECRET, scope="lakes/sales")
+    e = refused(s, pack(s, "t", "*", scope="lakes/sales"), "LAKE_FILES_REFUSED", work)
+    assert "lakes/sales is a lake" in e.message
+    put(s, "in/a.csv", SECRET)
+    ok(s.dispatch("storage.create", scope="raw/in/lake", kind="lake"))
+    put(s, "in/lake/t/part-0.parquet", SECRET)
+    e = refused(s, pack(s, "in", "*"), "LAKE_FILES_REFUSED", work)
+    assert "in/lake" in e.message and "raw/in/lake" in e.message
+    ok(pack(s, "in", "a.csv"))
+    lake = folder(s, "lakes/sales")
+    before = tree(lake)
+    res = pack(s, "in", "a.csv", to_scope="lakes/sales")
+    refused(s, res, "LAKE_READ_ONLY", lake, before)
+
+
+def test_pack_target_that_exists(s, work):
+    put(s, "in/a.csv", SECRET)
+    (work / "in.zip").write_bytes(b"mine")
+    e = refused(s, pack(s, "in", "a.csv"), "FILE_EXISTS", work, {"in.zip": b"mine"})
+    assert "in.zip already exists" in e.message
+    res = ok(pack(s, "in", "a.csv", if_exists="skip"))
+    assert res.report["action"] == "skipped" and res.report["members"] == []
+    assert res.report["bytes"] == 4 and tree(work) == {"in.zip": b"mine"}
+    assert temp_scopes(s) == []
+    dry = ok(pack(s, "in", "a.csv", if_exists="skip", dry_run=True))
+    assert dry.report["action"] == "would_skip" and dry.report["members"] == []
+    res = ok(pack(s, "in", "a.csv", if_exists="overwrite"))
+    assert res.report["action"] == "overwritten" and listed(work / "in.zip") == ["a.csv"]
+
+
+@pytest.mark.parametrize(
+    ("winerror", "hint", "category"),
+    [(32, CLOSE_IT, ErrorCategory.RESOURCE), (None, READ_IT, ErrorCategory.PERMISSION)],
+    ids=["held-open", "not-readable"],
+)
+def test_a_file_pack_cannot_read_says_why(s, work, monkeypatch, winerror, hint, category):
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/b.csv", SECRET)
+    cannot_open(monkeypatch, "b.csv", winerror)
+    e = refused(s, pack(s, "in", "*"), "FILE_UNREADABLE", work)
+    assert (e.category, e.hint) == (category, hint)
+    assert e.message == "in/b.csv could not be read (PermissionError)"
+
+
+def test_a_full_disk_while_packing_is_disk_full(s, work, monkeypatch):
+    put(s, "in/a.csv", SECRET)
+    real = zipfile.ZipFile.open
+
+    def open_(self, name, mode="r", *args, **kwargs):
+        if mode == "w":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(self, name, mode, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", open_)
+    e = refused(s, pack(s, "in", "a.csv"), "DISK_FULL", work)
+    assert e.category == ErrorCategory.RESOURCE and "in.zip" in e.message
+
+
+def test_pack_from_the_cli(s, work, cli, capsys):
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/d/b.csv", SECRET)
+    code, out, err = cli("files", "pack", "raw", "in", "a.csv", "d", "--to-scope", "work")
+    assert code == 0, err
+    assert "d/b.csv" in out and HIDDEN not in out
+    assert listed(work / "in.zip") == ["a.csv", "d/b.csv"]
+    argv = ("files", "pack", "raw", ".", "in", "--to-scope", "work", "--to-name", "all.zip")
+    code, out, err = cli(*argv, "--dry-run")
+    assert code == 0, err
+    assert "in/d/b.csv" in out and not (work / "all.zip").exists()
+    with pytest.raises(SystemExit):
+        cli("files", "pack", "--help")
+    words = " ".join(capsys.readouterr().out.split())  # argparse wraps the help
+    assert "skips links, refuses lakes" in words

@@ -170,7 +170,7 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
     (LAKE_FILES_REFUSED: a table's rows are read through the dataset plugin); a missing file,
     or a pattern that matches none, is FILE_NOT_FOUND with the close names in its folder."""
     answer = read_path(params, ask)
-    _refuse_lake(answer)
+    refuse_lake(answer)
     if is_pattern(params):
         return _pattern(params, answer)
     item, level_ = _one(params, answer)
@@ -181,11 +181,13 @@ def one_file(params: SourceParams, ask: Ask) -> tuple[Input, Classification]:
     """The one file `params` names in a scope (not a pattern), and its level, refused as
     `in_scope` refuses it, whatever its format (`files.show` looks at any file)."""
     answer = read_path(params, ask)
-    _refuse_lake(answer)
+    refuse_lake(answer)
     return _one(params, answer)
 
 
-def _refuse_lake(answer: Mapping[str, Any]) -> None:
+def refuse_lake(answer: Mapping[str, Any]) -> None:
+    """LAKE_FILES_REFUSED when `storage.path`'s `answer` is in a lake: its files are its
+    tables' versions (files.pack refuses packing them too)."""
     if answer["kind"] == "lake":
         raise _err(
             ErrorCategory.INVALID_INPUT,

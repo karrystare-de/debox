@@ -1,6 +1,6 @@
 """The files module's operations: `files.fetch_one`, `fetch_many` and `fetch_all` over files
 (light: each format's reader is imported when a call reads it), and `files.write`,
-`files.show` and `files.unpack`, which run in main.
+`files.show`, `files.unpack` and `files.pack`, which run in main.
 
 Main plans a read: it checks the params, finds the file (the scope's level and kind come
 with `storage.path`) and refuses a lake's files or a missing file before a runtime starts.
@@ -18,15 +18,15 @@ from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue, Status
 from debox.core.checkout import feature_text
-from debox.core.classification import DEFAULT_LEVEL, LEVELS
+from debox.core.classification import DEFAULT_LEVEL, LEVELS, strictest
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox.dispatch.files import check_folder, check_outside, fill_dir_template
 from debox.dispatch.wire import to_json
-from debox_files import archives, reading, showing, sources, writing
+from debox_files import archives, packing, reading, showing, sources, writing
 from debox_files.archives import Member
-from debox_files.params import ShowParams, SourceParams, UnpackParams, WriteParams
+from debox_files.params import PackParams, ShowParams, SourceParams, UnpackParams, WriteParams
 from debox_files.sources import Ask, Found, Input
 
 if TYPE_CHECKING:
@@ -535,4 +535,138 @@ def _partial(exc: DeboxError, scope: str) -> Issue:
     )
 
 
-HANDLERS = (*Read.verbs(), Write, Show, Unpack)
+class Pack(_Staging):
+    """Pack files and folders of a scope into a zip in a scope; skips links, refuses lakes.
+
+    `debox files pack raw in a.csv 2026 --to-scope work` makes work/in.zip of in/a.csv and
+    the folder in/2026, each member at its path under `dir` (`.` is the scope's top folder).
+    `names` are files, folders (with everything in them) or patterns (`*.csv`, leaving out
+    dotfiles and `*.part`) in `dir`. `to_name` ends in .zip, and is by default the name of
+    `dir`'s last folder (or the scope's) with .zip. A link, or a special file, is left out
+    and named in a LINK_SKIPPED warning; a lake, or one inside a folder named, is refused;
+    an archive replaced (if_exists="overwrite") is never packed into itself. The zip takes
+    the strictest level of what it holds: `allow_classification` lets it into a laxer
+    scope, once. Storage checks the target (the scope, its level, `if_exists`) before a
+    file is read; the zip is made in a temp scope, then moved into place by
+    `storage.write_file`. `dry_run=True` lists the members and their size, and writes
+    nothing.
+    """
+
+    name = "files.pack"
+    module = "files"
+    params_cls = PackParams
+    safety_tier = "S1"
+    history_keys = (
+        "scope",
+        "to_scope",
+        "path",
+        "member_count",
+        "member_bytes",
+        "bytes",
+        "sha256",
+        "action",
+        "classification",
+        "dry_run",
+    )
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: PackParams = request.params
+        names = packing.check_names(p.names)
+        folder = packing.source_dir(p.dir)
+        now = datetime.now().astimezone()
+        to_name = p.to_name or packing.default_name(p.scope, folder)
+        name = writing.plain_name(to_name, run_id=request.run_id, now=now, example="orders.zip")
+        packing.check_zip(name)
+        to_dir = fill_dir_template(p.to_dir, run_id=request.run_id, now=now)
+        check_folder(to_dir, "to_dir")
+        got, level = self._gather(p, folder, names)
+        target = {
+            "scope": p.to_scope,
+            "path": f"{to_dir}/{name}" if to_dir else name,
+            "if_exists": p.if_exists,
+            "allow_classification": p.allow_classification,
+            "classification": level,
+        }
+        # storage's own checks first: a refused pack reads no file
+        checked = self.context.dispatch("storage.write_file", dry_run=True, **target).report
+        files = packing.without(got.files, Path(checked["path"]))
+        if not files:
+            raise packing.nothing_to_pack(p.scope, folder, names)
+        warnings = (packing.skipped(got.skipped),) if got.skipped else ()
+        if p.dry_run or checked["action"] == "would_skip":
+            done = checked if p.dry_run else {**checked, "action": "skipped"}
+            return Outcome(
+                report=_packed(p, done, files, level), warnings=warnings, classification=level
+            )
+        temp = self._temp(request)
+        try:
+            staged = Path(temp["path"]) / name
+            packing.build(files, staged, folder=folder)
+            done = self.context.dispatch("storage.write_file", staged=str(staged), **target)
+        finally:
+            left = self._discard(temp["scope"])
+        return Outcome(
+            report=_packed(p, done.report, files, level),
+            warnings=(*warnings, *left),
+            classification=level,
+        )
+
+    def _gather(
+        self, p: PackParams, folder: str, names: tuple[str, ...]
+    ) -> tuple[packing.Gathered, Classification]:
+        """The files `names` take in `folder` (a lake refused, as the folder or inside a
+        folder named), and the zip's level: a file's is its folder's scope's, a folder's the
+        strictest of every scope inside it."""
+        ask = asker(self.context)
+        answer = ask("storage.path", scope=p.scope, relative=folder)
+        sources.refuse_lake(answer)
+        lakes = self._lakes(answer["scope"])
+        got = packing.gather(Path(answer["path"]), names, scope=p.scope, folder=folder, lakes=lakes)
+        inside = (
+            ask("storage.path", scope=p.scope, relative=packing.join(folder, f))["level"]
+            for f in got.folders
+        )
+        return got, strictest(answer["scope_level"], *inside)
+
+    def _lakes(self, scope: str) -> dict[str, str]:
+        """Every lake in `scope` (and its children), by its folder's real path: a folder
+        packed must not hold one."""
+        found = self.context.dispatch("storage.list", kind="lake", under=scope).report
+        lakes: dict[str, str] = {}
+        for row in found["scopes"]:
+            path = self.context.dispatch("storage.path", scope=row["name"]).report["path"]
+            lakes[packing.real(path)] = row["name"]
+        return lakes
+
+
+def _packed(
+    p: PackParams, done: Mapping[str, Any], files: list[packing.Packed], level: Classification
+) -> dict[str, Any]:
+    """files.pack's report: where the files are (`scope`) and the zip went (`to_scope`,
+    `path` in it), its `members` (their paths under `dir`; none when it is skipped), their
+    size (`member_bytes`), the zip's (`bytes`, `sha256`: a skip's are what is there, a dry
+    run's none), `action`, and the zip's level with any override."""
+    skip = done["action"] in ("skipped", "would_skip")
+    members = [] if skip else [f.name for f in files]
+    report: dict[str, Any] = {
+        "scope": p.scope,
+        "to_scope": done["scope"],
+        "path": done["rel_path"],
+        "members": members,
+        "member_count": len(members),
+        "member_bytes": 0 if skip else sum(f.size for f in files),
+    }
+    if "size" in done:
+        report["bytes"] = done["size"]
+    if "sha256" in done:
+        report["sha256"] = done["sha256"]
+    report["action"] = done["action"]
+    report["classification"] = level
+    if "classification_override" in done:
+        report["classification_override"] = done["classification_override"]
+    if p.dry_run:
+        report["dry_run"] = True
+    return report
+
+
+HANDLERS = (*Read.verbs(), Write, Show, Unpack, Pack)

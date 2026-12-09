@@ -52,16 +52,16 @@ def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxErro
 # -- the call ------------------------------------------------------------------------------
 
 
-def file_name(p: WriteParams, *, run_id: str, now: datetime) -> str:
+def plain_name(to_name: str, *, run_id: str, now: datetime, example: str = "orders.parquet") -> str:
     """`to_name` with `{date}`, `{time}` and `{run_id}` filled in: a plain file name, never
-    rewritten (`safe_name` would change it: INVALID_NAME), whose extension, when it names a
-    format, names `format`'s (A4: `format` decides)."""
-    filled = fill_name_template(p.to_name, source_name=None, run_id=run_id, now=now)
+    rewritten (`safe_name` would change it: INVALID_NAME). files.write's and files.pack's
+    (`example` is a name the caller takes, for the hint)."""
+    filled = fill_name_template(to_name, source_name=None, run_id=run_id, now=now)
     if "/" in filled or "\\" in filled:
         raise _invalid(
-            f"`to_name` {p.to_name!r} holds a folder",
+            f"`to_name` {to_name!r} holds a folder",
             "Put the folder in to_dir= and keep to_name a file name, e.g. to_dir='out/2026', "
-            "to_name='orders.parquet'.",
+            f"to_name={example!r}.",
         )
     name = safe_name(filled)  # INVALID_NAME: empty, reserved, too long
     if name != filled:
@@ -70,6 +70,13 @@ def file_name(p: WriteParams, *, run_id: str, now: datetime) -> str:
             'Rename it: no < > : " | ? * or control characters, and no dot or space at the end.',
             "INVALID_NAME",
         )
+    return name
+
+
+def file_name(p: WriteParams, *, run_id: str, now: datetime) -> str:
+    """`to_name` as `plain_name` fills it, whose extension, when it names a format, names
+    `format`'s (A4: `format` decides)."""
+    name = plain_name(p.to_name, run_id=run_id, now=now)
     said = format_of(name)
     if said is not None and said != p.format:
         right = PurePosixPath(name).stem + EXTENSIONS[p.format]

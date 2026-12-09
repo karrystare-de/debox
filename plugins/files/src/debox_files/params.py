@@ -111,3 +111,43 @@ class UnpackParams(Params):
         default=None,
         metadata={"help": "Write the members up to this level into a laxer scope, once."},
     )
+
+
+@dataclass(frozen=True, kw_only=True)
+class PackParams(FileTarget):
+    """What files.pack puts in its zip (on the CLI `SCOPE DIR NAME...`) and where the zip
+    goes: `FileTarget`, whose `to_name` is the archive's."""
+
+    scope: str = field(
+        metadata={
+            "help": "The storage scope holding the files.",
+            "positional": True,
+            "complete": "scope",
+        }
+    )
+    dir: str = field(
+        default="",
+        metadata={
+            "help": "The folder inside the scope that holds them (. for its top folder).",
+            "positional": True,
+            "complete": "scope_path",
+        },
+    )
+    names: tuple[str, ...] | list[str] = field(
+        metadata={
+            "help": "Files, folders (packed with everything in them) or patterns (*.csv) in "
+            "the folder.",
+            "positional": True,
+        }
+    )
+    to_name: str | None = field(
+        default=None,
+        metadata={
+            "help": "The zip's name, ending in .zip; may use {date}, {time}, {run_id} "
+            "(default: the folder's name, or the scope's, with .zip)."
+        },
+    )
+    allow_classification: Classification | None = field(
+        default=None,
+        metadata={"help": "Write the zip up to this level into a laxer scope, once."},
+    )
