@@ -3380,11 +3380,15 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
   - `write(value, format="parquet", csv={}, parquet={}, +FileTarget)` (S1): Arrow → a file.
     It replaced `storage.write_parquet` *(call: storage only manages files)*. pyarrow is in
     main, so a notebook's table never travels to a runtime to be saved.
-  - `pack(scope, dir, names, +FileTarget)` (S1). `to_name` is the archive's name.
-  - `unpack(scope, dir, name, to_scope, to_dir="", if_exists="fail", dry_run=False)` (S1):
-    `FileTarget` without `to_name`, because members keep their names. It guards against
-    zip-slip and the size limit, writes each member through `storage.write_file`, and storage
-    refuses lakes.
+  - `pack(scope, dir, names, allow_classification=None, +FileTarget)` (S1): a zip of files,
+    folders and patterns in `dir`. `to_name` is the archive's name, ending in `.zip`. See
+    "Settled when it was built (Task 24b)".
+  - `unpack(scope, dir, name, to_scope, to_dir="", if_exists="fail", dry_run=False,
+    allow_classification=None)` (S1): `FileTarget` without `to_name`, because members keep
+    their names. A zip or tar; every hostile case (a path out of its folder, a link, a bomb,
+    a lying header, a name Windows refuses, two names one file where case does not matter)
+    fails before the first write, each member is written through `storage.write_file`, and
+    lakes are refused. See "Settled when it was built (Task 24b)".
 - **Large files.** `storage.write_file` accepts a staged file as well as bytes, so large files
   are never held in memory.
 
@@ -3730,6 +3734,103 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   Merge is not built (`MERGE_NOT_YET`), so append is the only path that reaches a table's
   rows with other types. A table's schema is read from its log (`pa.schema(table.schema()
   .to_arrow())`), which lists no data file.
+
+#### Settled when it was built (Task 24b)
+
+`files.unpack` and `files.pack`, in main (PR 7a2), from the pre-flight's G23, G24 and A8.
+
+- **One ratio rule.** `debox_files/archives.py` (the plugin's light part) holds `RATIO = 100`,
+  `SMALL = 2**20` and `expands_too_much(size, packed)`: more than `SMALL` and more than
+  `RATIO` times `packed`. The workbook guard (`types/excel/package.py`) imports it; the codes
+  stay each caller's (`WORKBOOK_UNSAFE`, `ARCHIVE_BOMB`).
+- **`files.unpack`.** Formats by the extension: `.zip`, `.tar`, `.tgz`, `.tar.gz`,
+  `.tar.bz2`, `.tar.xz` (a tar opened with `r:*`, whatever its extension says), else
+  `NOT_AN_ARCHIVE`. The order:
+  1. the params, then the target (`storage.path` of `to_scope`/`to_dir`: a lake is
+     `LAKE_FILES_REFUSED`, a missing scope `SCOPE_NOT_FOUND`), then the source (found as
+     `files.show` finds it: `LAKE_FILES_REFUSED`, `FILE_NOT_FOUND` with close names), before
+     the archive is opened. One that can't be opened gives the readers' codes and hints
+     (`ARCHIVE_UNREADABLE` for held open or not readable, else `ARCHIVE_CORRUPT`);
+  2. the listing, one entry at a time (a tar reads a header at a time, so it stops at the
+     first problem): at most `MAX_MEMBERS = 10_000` entries, folders counted
+     (`ARCHIVE_TOO_MANY_MEMBERS`); the path (`ARCHIVE_UNSAFE_PATH`: a backslash, a leading
+     `/`, a drive, `..`, an empty segment, or no name; a `.` segment is dropped, since `tar
+     -czf x.tgz .` lists `./a.csv`); each folder through `check_folder` and the name through
+     `safe_name(name) == name` (`ARCHIVE_UNSAFE_NAME`); a link, a device or a FIFO
+     (`ARCHIVE_UNSAFE_MEMBER`); an encrypted zip member (`ARCHIVE_ENCRYPTED`) or one
+     compressed with a method zipfile does not read (`ARCHIVE_FORMAT_UNSUPPORTED`, both
+     UNSUPPORTED); a tar member through `tarfile.data_filter`, after debox's own checks;
+     then, for files, no two that are one file where case does not matter, keyed by
+     `casefold()` on every system (`same_name_key` is the identity on Linux, and the archive
+     could not be unpacked on Windows or macOS), and no file another member needs as a
+     folder (`ARCHIVE_UNSAFE_MEMBER`); then the sizes: a zip member past the ratio rule, and
+     a tar's running declared total past it against the archive file's own size, is
+     `ARCHIVE_BOMB` (every tar, compressed or not: a plain tar's sparse member declares
+     more than the file holds too); the declared total past `max_unpack_bytes`
+     `ARCHIVE_TOO_LARGE`. Folder entries are checked, then left out;
+  3. every member copied into the call's temp scope as `0`, `1`, ... (no name from the
+     archive is ever a path there), its bytes counted against its header: more or fewer is
+     `ARCHIVE_SIZE_MISMATCH`; a full disk `DISK_FULL`. The archive is closed before the next
+     step, since a member may replace it (`if_exists="overwrite"`);
+  4. `storage.write_file(dry_run=True)` for every member (scope, level, `if_exists`:
+     `FILE_EXISTS`, a skip; `NOT_A_FOLDER`; `LAKE_READ_ONLY` for a path into a lake inside
+     the target);
+  5. each member moved into place with `staged=`. A failure once one is written is
+     `PARTIAL`: the error keeps the child's code and category, its message adds "the
+     members before it were written", and its hint starts "Trash them with debox storage
+     trash SCOPE PATH (each path in `written`), or keep them and unpack again with
+     --if-exists skip". Nothing is deleted (A8). A failure before any write is the child's
+     error as it is.
+  The temp scope is discarded in a `finally` (`TEMP_NOT_REMOVED` warning, as `files.write`).
+  A dry run stops after step 4 with no temp scope and nothing copied out.
+  - Every member takes the archive's level (`storage.path`'s `level`), passed as
+    `classification`, with `allow_classification`; `classification_override` is the one
+    storage recorded for the laxest target.
+  - Report: `scope`, `path` (the archive), `to_scope`, `members` (files in it), `written`
+    and `skipped` (paths in `to_scope`), `bytes` (written), `classification`,
+    `classification_override`, `dry_run`. History keeps `scope`, `path`, `to_scope`,
+    `members`, `bytes`, `classification`, `dry_run`; each member's check and write is a
+    child run of `storage.write_file`.
+  - Messages name a member as the archive lists it (`repr`, cut at 120 characters), never
+    its content; a broken archive names the error's type only.
+- **`files.pack`.** `PackParams(FileTarget)` adds `scope`, `dir` and `names` (positional:
+  `debox files pack raw in a.csv 2026 --to-scope work`; `dir` `.` is the scope's top
+  folder) and `allow_classification`.
+  - `names` are entries of `dir`: a name holding `/` or `\`, `.`, `..`, an empty one or
+    none is `INVALID_PARAMS`. A pattern takes the files and folders it matches, leaving out
+    dotfiles and `*.part` (a name given whole is taken whatever it is); a folder is packed
+    with everything in it, each folder's entries in name order; a member named twice is
+    packed once. A name that matches nothing is `FILE_NOT_FOUND` with close names; names
+    that hold no file (an empty folder, links only) are `FILE_NOT_FOUND` "nothing to pack";
+    a `dir` that is missing `FILE_NOT_FOUND`, and one that is a file `NOT_A_FOLDER`, whose
+    hint splits it into the folder and the name.
+  - Zips only: `to_name` must end in `.zip` (any case), else `ARCHIVE_FORMAT_UNSUPPORTED`
+    (UNSUPPORTED). It is filled and checked as `files.write`'s (`writing.plain_name`), and
+    defaults to `<dir's last folder, or the scope's last segment>.zip`.
+  - A link, a Windows junction (which `DirEntry` calls a folder) or a special file is never
+    followed: it is left out, and one `LINK_SKIPPED` warning names them (the first 10).
+  - A lake is refused: as `dir`'s scope (the sources' `LAKE_FILES_REFUSED`), and inside a
+    folder named (the lakes under `dir`'s scope, from `storage.list(kind="lake", under=)`,
+    by their folders' real paths).
+  - The level is the strictest of `dir`'s scope's (`scope_level`) and, for each folder
+    named, `storage.path`'s `level` (every scope inside it). It is passed to
+    `storage.write_file` as `classification`, with `allow_classification`.
+  - Order: the params; the files (listed and sized, none read), since the level decides
+    the target's check; `storage.write_file(dry_run=True)`; the archive being replaced
+    (`if_exists="overwrite"`, the target's path from that check) is left out of the members
+    (`os.path.samefile`), so it is never packed into itself. A dry run stops there; a skip
+    packs nothing. Otherwise the zip is built in the call's temp scope (deflate,
+    `ZipInfo.from_file(strict_timestamps=False)`, each file copied in chunks), moved into
+    place with `staged=`, and the temp scope discarded in a `finally`. A file that can't be
+    read is `FILE_UNREADABLE` with the readers' hints; a full disk `DISK_FULL`.
+  - Report: `scope`, `to_scope`, `path` (the zip in `to_scope`), `members` (their paths in
+    the zip; none for a skip), `member_count`, `member_bytes` (their size), `bytes` and
+    `sha256` (the zip's; a skip's are what is there, a dry run's none), `action`,
+    `classification`, `classification_override`, `dry_run`. History keeps the scalars
+    (`members` is a list, so `member_count` is there, as a read's `input_count`).
+- **Shared.** Both stage in a temp scope as `files.write` does (a `_Staging` base: create,
+  discard with a warning). `writing.disk_full` and `reading.BROKEN_HINT` are shared;
+  `sources.refuse_lake` is public for pack.
 
 ### db (`debox-db`)
 

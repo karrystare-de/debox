@@ -183,7 +183,10 @@ its level, `--if-exists`, and the source given) and reports `would_write`,
 `would_overwrite` or `would_skip`, writing nothing. A table goes into a scope with
 `s.files.write(table, to_scope="work", to_name="orders.parquet")` (Parquet or CSV; see
 `plugins/files/README.md`), which replaced `storage.write_parquet`. `debox files show raw
-2026/orders.csv` looks at a file: its kind, size and level, and a preview.
+2026/orders.csv` looks at a file: its kind, size and level, and a preview. `debox files unpack
+raw in/batch.zip --to-scope work` writes a zip's or tar's members into a scope, refusing links,
+unsafe paths, bombs and lakes before the first write; `debox files pack raw in a.csv 2026
+--to-scope work` makes `work/in.zip` of a folder's files and folders, links left out.
 
 `debox storage copy-in SCOPE SOURCE [--path P]` brings a file or folder from outside debox (a
 local folder, a network share), or from another scope (`raw:2026/a.csv`), into a scope:
@@ -1096,7 +1099,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/` | Package source: core, runtime, contracts, cli, api and the managing modules |
 | `plugins/<name>/` | One plugin per folder (`debox-<name>`), a uv workspace member; see [plugins/README.md](plugins/README.md) |
 | `plugins/dataset/` | Lake tables: Delta tables in lake scopes, written, read and versioned (`debox-dataset`) |
-| `plugins/files/` | Files into Arrow and back: CSV, JSON, JSON Lines, Parquet, Excel and XML from a scope (a file or a pattern) or from outside debox; a table written as Parquet or CSV (`files.write`); a look at a file (`files.show`) (`debox-files`) |
+| `plugins/files/` | Files into Arrow and back: CSV, JSON, JSON Lines, Parquet, Excel and XML from a scope (a file or a pattern) or from outside debox; a table written as Parquet or CSV (`files.write`); a look at a file (`files.show`); zip and tar archives unpacked and zips packed (`files.unpack`, `files.pack`) (`debox-files`) |
 | `plugins/echo/` | Test fixture plugin that proves runtime routing; never installed for users |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
 | `src/debox/dispatch/` | Handler base class (lifecycle and state), the Dispatcher, and the ticket path to runtimes: planner, grants, stand-ins, effects, the inline executor, the worker channel (`channel`, framed messages over a worker's stdin and stdout) and value files (`values`, Arrow IPC in the call's temp folder) |
