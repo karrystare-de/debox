@@ -63,6 +63,23 @@ In Python: `s.files.fetch_all(scope="raw", dir="2026", name="orders.csv")`.
   (Excel holds a file it shows, on Windows), make it readable to you, or, for a broken file,
   check it is complete and in the format its name says.
 
+### Loading a file into one table every day
+
+The types come from each day's values, so two days of one export can differ: amounts of `5`
+and `7` are `int64`, of `1.5` `decimal128(38, 1)`, of `2.25` `decimal128(38, 2)`, and a
+column with no values is text. A lake table keeps one type per column, so a later day's
+`--to` append can fail with `SCHEMA_MISMATCH`, or have its values cast to the table's types.
+For a recurring load, pin the number columns with `types` (decimals and whole numbers
+alike):
+
+```sh
+debox files fetch-all raw in/orders.csv --to sales.orders --csv '{"types": {"amount": "decimal128(18, 2)", "qty": "int64"}}'
+debox files fetch-all raw in/orders.json --to sales.orders --json-opts '{"types": {"amount": "decimal128(18, 2)", "qty": "int64"}}'
+```
+
+In Python: `s.files.fetch_all(scope="raw", dir="in", name="orders.json", to="sales.orders",
+json={"types": {"amount": "decimal128(18, 2)", "qty": "int64"}})`.
+
 ### Patterns
 
 A `NAME` with `*`, `?` or `[` reads every regular file it matches in one folder (never its
@@ -142,8 +159,8 @@ debox files fetch-all raw in/codes.csv --csv '{"delimiter": ";", "types": {"amou
 
 A `.json` file holds a list of objects, or an object with one inside (`records`, a dotted
 path: `{"records": "data.items"}`); a `.jsonl` or `.ndjson` file holds one object per line.
-Numbers never pass through a float: whole numbers are `int64` or exact decimals, decimals
-`decimal128`.
+Numbers never pass through a float: whole numbers are `int64` (`decimal128(38, 0)` past it),
+decimals `decimal128(38, widest scale)`, as CSV's.
 
 - `flatten`: `dotted` (default: nested objects become `who.name` columns, lists and empty
   objects JSON text), `struct` (Arrow structs) or `none` (one `json` text column). A key

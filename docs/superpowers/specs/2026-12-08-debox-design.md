@@ -3377,8 +3377,9 @@ Excel and XML came with Task 23b (below).
   its message (one code), `NaN` and `Infinity` kept as text, and no message quoting a value.
   Text is cast only into a column `types` sets: in a column the sample made a number or a
   bool it is `SCHEMA_DRIFT` naming its record, so `"0012"` never becomes 12. Decimals are
-  quantized at their column's precision (up to 38 digits); a value that does not fit is
-  `SCHEMA_DRIFT`. A pattern's columns are the keys of its first file with records; a later
+  `decimal128(38, widest scale)`, as CSV's *(PR 7a1 final review: a precision from the
+  day's values made each day's file a new type, so a recurring `to=` load broke)*, and
+  quantized at their column's scale; a value that does not fit is `SCHEMA_DRIFT`. A pattern's columns are the keys of its first file with records; a later
   file with another key, or without one in any record, is `SCHEMA_MISMATCH` (A3); a file of no
   records adds nothing. `dotted` refuses a key `a.b` beside a nested `a: {b}`
   (`JSON_KEY_COLLISION`); a column of lists or objects is JSON text without a warning;

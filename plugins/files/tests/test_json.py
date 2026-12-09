@@ -164,21 +164,35 @@ def test_text_in_a_numeric_column_is_found_in_a_mixed_batch():
 def test_decimals_of_29_to_38_digits_read_exactly(s):
     put(s, "w.json", '[{"a": 1234567890123456789.1234567890}, {"a": 1.5}]')
     res = ok(fetch(s, "w.json"))
-    assert res.value.schema.field("a").type == pa.decimal128(29, 10)
+    assert res.value.schema.field("a").type == pa.decimal128(38, 10)
     assert res.value.column("a").to_pylist() == [
         Decimal("1234567890123456789.1234567890"),
         Decimal("1.5000000000"),
     ]
     put(s, "big.jsonl", '{"n": 12345678901234567890123456789}\n{"n": 1}\n')
     res = ok(fetch(s, "big.jsonl"))
-    assert res.value.schema.field("n").type == pa.decimal128(29, 0)
+    assert res.value.schema.field("n").type == pa.decimal128(38, 0)
     assert res.value.column("n").to_pylist() == [Decimal("12345678901234567890123456789"), 1]
     # a later value wider than the sample's type is drift, never a crash
-    put(s, "late.jsonl", '{"n": 1.5}\n{"n": 123456789012345678901234567890123456.5}\n')
+    put(s, "late.jsonl", '{"n": 1.5}\n{"n": 12345678901234567890123456789012345678.5}\n')
     res = fetch(s, "late.jsonl", json={"sample_rows": 1})
     e = error(res)
     assert e.code == "SCHEMA_DRIFT" and "line 2" in e.message
-    never_shown(s, res, "123456789012345678901234567890123456")
+    never_shown(s, res, "12345678901234567890123456789012345678")
+
+
+def test_decimals_are_38_digits_wide_whatever_the_day_s_values(s):
+    """Only the scale comes from the values, as CSV's: two days' files of one recurring load
+    give one type, so the second day's rows append to the table the first day made."""
+    put(s, "day1.json", '[{"amount": 1.5}]')
+    put(s, "day2.json", '[{"amount": 123456.5}]')
+    for day in ("day1.json", "day2.json"):
+        assert ok(fetch(s, day)).value.schema.field("amount").type == pa.decimal128(38, 1)
+    put(s, "mixed.jsonl", '{"n": 1}\n{"n": 2.25}\n')
+    res = ok(fetch(s, "mixed.jsonl"))
+    assert res.value.schema.field("n").type == pa.decimal128(38, 2)
+    (widened,) = res.warnings
+    assert widened.message.endswith("read as decimal128(38, 2)")
 
 
 def test_columns_of_lists_and_objects_are_json_text_without_a_warning(s):

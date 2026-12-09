@@ -13,7 +13,8 @@ The columns are the keys of the first file with records; every other file of a p
 the same keys (SCHEMA_MISMATCH otherwise). The types come from the first `sample_rows`
 records (of every file read, in order); `types` sets a column's instead. Widening warns
 JSON_TYPE_WIDENED naming the column: whole numbers and decimals mixed become decimal, a whole
-number past int64 decimal, other mixes text. A key
+number past int64 decimal, other mixes text. Decimals are decimal128(38, the widest scale),
+as CSV's. A key
 first seen after the sample fails with SCHEMA_DRIFT rather than being dropped, and so does a
 value the sample's type cannot hold exactly: text in a column the sample made numeric is never
 cast ("0012" is not 12; text is cast only into a column `types` sets); a key twice in
@@ -288,20 +289,21 @@ class _Plan:
             ints = [v for v in values if _kind(v) == "int"]
             if kinds == {"int"} and all(INT64[0] <= v <= INT64[1] for v in ints):
                 return pa.int64()
+            # 38 digits, as CSV's: only the scale comes from the values, so one recurring
+            # load's days give one type (a precision from the day's values would not append)
             decimals = [Decimal(v) for v in values if v is not None]
             scale = max(0, max(-d.as_tuple().exponent for d in decimals))
             digits = max(len(d.as_tuple().digits) + d.as_tuple().exponent for d in decimals)
-            precision = max(digits, 1) + scale
-            if precision > 38:
+            if max(digits, 1) + scale > 38:
                 self._widened(name, "more than 38 digits; read as text")
                 return pa.string()
             if kinds != {"decimal"}:
                 self._widened(
                     name,
                     "whole numbers and decimals (or whole numbers past int64); read as "
-                    f"decimal128({precision}, {scale})",
+                    f"decimal128(38, {scale})",
                 )
-            return pa.decimal128(precision, scale)
+            return pa.decimal128(38, scale)
         if kinds in ({"str"}, {"nested"}):  # lists and objects are read as JSON text
             return pa.string()
         self._widened(name, f"mixed {', '.join(sorted(kinds))}; read as text")
