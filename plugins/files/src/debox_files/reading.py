@@ -37,6 +37,11 @@ FORMAT_HINT = (
     "Check that the file is complete and in the format its name says; pass format= if the "
     "extension is wrong."
 )
+# a file with no format option to pass: an archive, or what files.show looks at
+BROKEN_HINT = (
+    "Check that the file is complete and in the format its name says (a copy that stopped "
+    "part way is broken)."
+)
 
 
 class FromInput(Protocol):

@@ -8,6 +8,7 @@ from typing import Any, Literal
 from debox.core.config import Classification
 from debox.core.params import Params
 from debox.dispatch import CsvOptions, FileSource, FileTarget, ParquetOptions
+from debox.dispatch.files import IfExists
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -67,4 +68,46 @@ class ShowParams(Params):
             "positional": True,
             "complete": "scope_path",
         }
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class UnpackParams(Params):
+    """The archive files.unpack reads (on the CLI `SCOPE DIR/NAME`, split for you) and where
+    its members go: `FileTarget` without `to_name`, as each member keeps its own."""
+
+    scope: str = field(
+        metadata={
+            "help": "The storage scope holding the archive.",
+            "positional": True,
+            "complete": "scope",
+        }
+    )
+    dir: str = field(
+        default="", metadata={"help": "The folder inside the scope.", "complete": "scope_path"}
+    )
+    name: str = field(
+        metadata={
+            "help": "The archive (.zip, .tar, .tgz, .tar.gz, .tar.bz2 or .tar.xz), or DIR/NAME.",
+            "positional": True,
+            "complete": "scope_path",
+        }
+    )
+    to_scope: str = field(
+        metadata={"help": "The storage scope to unpack into.", "complete": "scope"}
+    )
+    to_dir: str = field(
+        default="",
+        metadata={"help": "The folder inside it; may use {date}, {time}, {run_id}."},
+    )
+    if_exists: IfExists = field(
+        default="fail",
+        metadata={"help": "fail, overwrite or skip a member whose file already exists."},
+    )
+    dry_run: bool = field(
+        default=False, metadata={"help": "List what would be written or skipped; write nothing."}
+    )
+    allow_classification: Classification | None = field(
+        default=None,
+        metadata={"help": "Write the members up to this level into a laxer scope, once."},
     )

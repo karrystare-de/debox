@@ -18,6 +18,7 @@ Plugin `debox-files` (import `debox_files`), module `files`.
 | `files.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `files.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
 | `files.show` | main | S0 | Look at a file in a scope: its kind, size and level, and a preview of what it holds. |
+| `files.unpack` | main | S1 | Unpack a zip or tar archive into a scope; refuses links, unsafe paths, bombs and lakes. |
 | `files.write` | main | S1 | Write the call's value, an Arrow table or stream, to a Parquet or CSV file in a scope. |
 
 ## Features

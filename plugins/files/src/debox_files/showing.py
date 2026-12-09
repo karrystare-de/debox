@@ -28,7 +28,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import CsvOptions, JsonOptions
 from debox.dispatch.files import format_of
 from debox_files.configs import FilesConfig
-from debox_files.reading import Tagged, Warn, unreadable
+from debox_files.reading import BROKEN_HINT, Tagged, Warn, unreadable
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
@@ -40,10 +40,6 @@ PEEK_BYTES = 64 * 1024  # what tells text from binary, and holds a text file's f
 TARS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz")
 UNOPENED = ("xlsx", "xml")
 OPTIONS = {"csv": CsvOptions, "json": JsonOptions, "jsonl": JsonOptions}
-BROKEN_HINT = (
-    "Check that the file is complete and in the format its name says (a copy that stopped "
-    "part way is broken)."
-)
 # a reader's own fix names options (csv={...}), which show does not take: where they go
 WITH_OPTIONS = "show reads with the default options: pass the ones it needs to {fetch}."
 

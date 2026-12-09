@@ -1,18 +1,462 @@
-"""Zip and tar archives (light: the standard library only).
+"""Zip and tar archives files.unpack reads (light: the standard library and debox's own
+checks).
 
-The ratio rule a zip's member, a workbook's part and a compressed tar are held to: a small
-file can declare members that unpack to gigabytes, so anything over `SMALL` that unpacks to
-more than `RATIO` times its packed size is refused before it is read. Each caller keeps its
-own code (`WORKBOOK_UNSAFE` for a workbook, `ARCHIVE_BOMB` for an archive).
+The ratio rule a zip's member, a workbook's part and a tar are held to: a small file can
+declare members that unpack to gigabytes, so anything over `SMALL` that unpacks to more than
+`RATIO` times its packed size is refused before it is read. Each caller keeps its own code
+(`WORKBOOK_UNSAFE` for a workbook, `ARCHIVE_BOMB` for an archive).
+
+An archive comes from outside debox, so `Archive.members` checks every member before anything
+is written, and refuses, never repairs, on the first problem:
+
+- formats `.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2`, `.tar.xz` (NOT_AN_ARCHIVE); a file
+  that is not the archive its name says, or is cut short, ARCHIVE_CORRUPT; an encrypted zip
+  member ARCHIVE_ENCRYPTED, and one compressed in a way zipfile does not read
+  ARCHIVE_FORMAT_UNSUPPORTED;
+- at most `MAX_MEMBERS` members, folders counted (ARCHIVE_TOO_MANY_MEMBERS); a link, a device
+  or a FIFO ARCHIVE_UNSAFE_MEMBER, as are two members that are one file where case does not
+  matter, and a file that another member needs as a folder;
+- a path that is absolute, names a drive, holds `..`, a backslash or an empty name
+  ARCHIVE_UNSAFE_PATH (a `.` folder is dropped: `tar -czf x.tgz .` lists `./a.csv`); a
+  folder or file name Windows refuses (`check_folder`, `safe_name`) ARCHIVE_UNSAFE_NAME; a
+  tar's members pass `tarfile.data_filter` too;
+- declared sizes: a zip member past the ratio rule, or a tar whose declared total is past it
+  against the archive's own size, ARCHIVE_BOMB; a declared total past
+  `FilesConfig.max_unpack_bytes` ARCHIVE_TOO_LARGE. A tar is listed a header at a time, so
+  its listing stops as soon as a limit is passed.
+
+`Archive.extract` then copies each member into the call's temp scope, counting its bytes: a
+member that holds more or less than its header declares is ARCHIVE_SIZE_MISMATCH, so a lying
+header stops at its declared size. Messages name the archive and members from its own
+listing (quoted, so no control character reaches a terminal), never a member's content or a
+library's message.
 """
 
 from __future__ import annotations
 
+import errno
+import lzma
+import os
+import stat
+import tarfile
+import tempfile
+import zipfile
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+from typing import IO
+
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.sizes import human_size
+from debox.dispatch.files import check_folder, safe_name
+from debox_files.reading import BROKEN_HINT, unreadable
+from debox_files.writing import disk_full
+
 RATIO = 100  # how many times its packed size a member may unpack to
 SMALL = 2**20  # members up to this size are never a bomb, however well they compress
+MAX_MEMBERS = 10_000  # an archive's members, folders counted
+CHUNK = 2**20  # bytes copied at a time
+TARS = (".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tar.xz")
+FORMATS = (".zip", *TARS)
+ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA)
+# what a broken archive raises: a bad header or end, a stream cut short, bad compression
+BROKEN = (OSError, EOFError, zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError)
+SHOWN = 120  # a member's name in a message, at most (in characters)
+# where tarfile.data_filter places a member, to judge it: any absolute folder does, as a
+# member is copied out by debox itself, never extracted by tarfile
+FILTER_ROOT = str(Path(tempfile.gettempdir()) / "debox-unpack")
+FROM_ELSEWHERE = (
+    "unpack it with your system's tool or 7-Zip, then copy the files in with debox storage "
+    "copy-in SCOPE PATH"
+)
 
 
 def expands_too_much(size: int, packed: int) -> bool:
     """Whether `size` bytes unpacked from `packed` bytes is a bomb: over `SMALL`, and more
     than `RATIO` times `packed`."""
     return size > SMALL and size > RATIO * packed
+
+
+def kind_of(name: str) -> str | None:
+    """`zip` or `tar` by the name's extension (any case), else None."""
+    lower = name.lower()
+    if lower.endswith(".zip"):
+        return "zip"
+    if lower.endswith(TARS):
+        return "tar"
+    return None
+
+
+def shown(name: str) -> str:
+    """A member's name for a message: quoted, its control characters escaped (a name from an
+    archive could hold a terminal's escape codes), and cut at `SHOWN` characters."""
+    return repr(name if len(name) <= SHOWN else name[:SHOWN] + "...")
+
+
+def _err(
+    code: str, message: str, hint: str, category: ErrorCategory = ErrorCategory.INVALID_INPUT
+) -> DeboxError:
+    return DeboxError(category, code, message, hint)
+
+
+def not_an_archive(label: str) -> DeboxError:
+    return _err(
+        "NOT_AN_ARCHIVE",
+        f"{label} is not an archive files.unpack reads",
+        f"Unpack a {', '.join(FORMATS[:-1])} or {FORMATS[-1]} file (by its extension); read a "
+        "data file with debox files fetch-all SCOPE PATH.",
+    )
+
+
+def _broken(label: str, exc: BaseException) -> DeboxError:
+    """ARCHIVE_CORRUPT naming the error's type only; a file held open or not readable is the
+    readers' ARCHIVE_UNREADABLE, with their hints."""
+    code = "ARCHIVE_UNREADABLE" if isinstance(exc, PermissionError) else "ARCHIVE_CORRUPT"
+    return unreadable(code, label, exc, BROKEN_HINT)
+
+
+@dataclass(frozen=True)
+class Member:
+    """A file in an archive: its name as the archive lists it, the path it unpacks to (`/`
+    between folders, `.` folders dropped), its declared size, and its entry."""
+
+    name: str
+    path: str
+    size: int
+    entry: zipfile.ZipInfo | tarfile.TarInfo
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """What the checks read of one entry of the listing, from a zip or a tar."""
+
+    name: str
+    kind: str  # file, folder, link or special file
+    size: int
+    packed: int | None  # a zip member's compressed size; a tar's members have none
+    encrypted: bool
+    readable: bool  # compressed in a way the library reads
+    entry: zipfile.ZipInfo | tarfile.TarInfo
+
+
+def _mode_kind(mode: int) -> str:
+    """The kind a Unix mode in a zip says; none (0) is a file, as Windows' zips store it."""
+    kind = stat.S_IFMT(mode)
+    if kind in (0, stat.S_IFREG):
+        return "file"
+    if kind == stat.S_IFDIR:
+        return "folder"
+    return "link" if kind == stat.S_IFLNK else "special file"
+
+
+def _zip_entry(info: zipfile.ZipInfo) -> _Entry:
+    kind = "folder" if info.is_dir() else _mode_kind(info.external_attr >> 16)
+    return _Entry(
+        info.filename,
+        kind,
+        info.file_size,
+        info.compress_size,
+        bool(info.flag_bits & 0x1),
+        info.compress_type in ZIP_METHODS,
+        info,
+    )
+
+
+def _tar_entry(info: tarfile.TarInfo) -> _Entry:
+    if info.isreg():
+        kind = "file"
+    elif info.isdir():
+        kind = "folder"
+    else:
+        kind = "link" if info.issym() or info.islnk() else "special file"
+    return _Entry(info.name, kind, info.size, None, False, True, info)
+
+
+class Archive:
+    """An open zip or tar: its members listed and checked, then copied out."""
+
+    def __init__(self, handle: zipfile.ZipFile | tarfile.TarFile, label: str, size: int) -> None:
+        self._handle, self.label, self.size = handle, label, size
+
+    def members(self, cap: int) -> list[Member]:
+        """The files to unpack, in the archive's order, once every entry passed the checks;
+        folders are left out (an empty one is never made). `cap` is max_unpack_bytes."""
+        try:
+            if isinstance(self._handle, zipfile.ZipFile):
+                listing = _Listing(self.label, cap, None)
+                for info in self._handle.infolist():
+                    listing.add(_zip_entry(info))
+            else:
+                listing = _Listing(self.label, cap, self.size)
+                for tar_info in self._handle:  # a header at a time: stops at the first refusal
+                    listing.add(_tar_entry(tar_info))
+        except BROKEN as exc:
+            raise _broken(self.label, exc) from None
+        return listing.files
+
+    def extract(self, files: list[Member], folder: Path) -> list[Path]:
+        """Copy each of `files` into `folder` (the call's temp scope) as 0, 1, 2, ...: no
+        name from the archive is ever a path there. The copies, in order."""
+        staged = []
+        for i, member in enumerate(files):
+            staged.append(folder / str(i))
+            self._copy(member, staged[-1])
+        return staged
+
+    def _copy(self, member: Member, path: Path) -> None:
+        """Copy `member` to `path`, counting its bytes against its declared size."""
+        copied = 0
+        try:
+            with self._open(member) as source, path.open("wb") as out:
+                while chunk := self._read(source, member):
+                    copied += len(chunk)
+                    if copied > member.size:
+                        raise _mismatch(self.label, member, "more")
+                    out.write(chunk)
+        except OSError as exc:  # the copy's own side: reading the archive raises DeboxError
+            if exc.errno == errno.ENOSPC:
+                raise disk_full(member.path) from None
+            raise
+        if copied < member.size:
+            raise _mismatch(self.label, member, "less")
+
+    def _open(self, member: Member) -> IO[bytes]:
+        label = f"{self.label}: member {shown(member.name)}"
+        try:
+            if isinstance(self._handle, zipfile.ZipFile):
+                return self._handle.open(member.entry)  # type: ignore[arg-type]
+            source = self._handle.extractfile(member.entry)  # type: ignore[arg-type]
+        except BROKEN as exc:
+            raise _broken(label, exc) from None
+        if source is None:  # checked a file when listed: the archive changed since
+            raise _broken(label, tarfile.ReadError())
+        return source
+
+    def _read(self, source: IO[bytes], member: Member) -> bytes:
+        try:
+            return source.read(CHUNK)
+        except BROKEN as exc:
+            raise _broken(f"{self.label}: member {shown(member.name)}", exc) from None
+
+
+@contextmanager
+def opened(path: Path, label: str) -> Iterator[Archive]:
+    """The archive at `path` (`label` names it in messages), by its extension. One another
+    program holds open, or that the user may not read, is ARCHIVE_UNREADABLE with the
+    readers' hints; one that is not the archive its name says ARCHIVE_CORRUPT."""
+    try:
+        file = path.open("rb")
+    except OSError as exc:
+        raise unreadable("ARCHIVE_UNREADABLE", label, exc, BROKEN_HINT) from None
+    with file:
+        try:
+            handle: zipfile.ZipFile | tarfile.TarFile
+            if kind_of(label) == "zip":
+                handle = zipfile.ZipFile(file)
+            else:  # any compression tarfile reads, whatever the extension says
+                handle = tarfile.open(fileobj=file, mode="r:*")  # noqa: SIM115 - with below
+        except BROKEN as exc:
+            raise _broken(label, exc) from None
+        with handle:
+            yield Archive(handle, label, os.fstat(file.fileno()).st_size)
+
+
+class _Listing:
+    """The checks of an archive's entries, one at a time, and the files they let through."""
+
+    def __init__(self, label: str, cap: int, size: int | None) -> None:
+        self.label, self.cap = label, cap
+        self.size = size  # a tar's own size, which its declared total is held to
+        self.count = self.total = 0
+        self.files: list[Member] = []
+        self._files: dict[str, str] = {}  # each file's key (`_key`): its name as listed
+        self._folders: dict[str, str] = {}  # each folder's key: a file listed inside it
+
+    def add(self, e: _Entry) -> None:
+        self.count += 1
+        if self.count > MAX_MEMBERS:
+            raise _err(
+                "ARCHIVE_TOO_MANY_MEMBERS",
+                f"{self.label} holds more than {MAX_MEMBERS:,} members",
+                f"Split it into archives of at most {MAX_MEMBERS:,} members, or {FROM_ELSEWHERE}.",
+            )
+        path = self._path(e)
+        if e.kind != "folder":
+            self._file(e)
+        if isinstance(e.entry, tarfile.TarInfo):
+            self._filter(e)
+        if e.kind == "folder":
+            return
+        self._unique(e.name, path)
+        self._size(e)
+        self.files.append(Member(e.name, path, e.size, e.entry))
+
+    def _path(self, e: _Entry) -> str:
+        """The relative path `e` unpacks to, every segment checked; "" for the archive's
+        own top folder (`./`)."""
+        folder = e.kind == "folder"
+        raw = e.name.rstrip("/") if folder else e.name
+        why = _unsafe(e.name, raw)
+        parts = [part for part in raw.split("/") if part != "."]
+        if why is None and not parts and not folder:
+            why = "names no file"
+        if why is not None:
+            raise _err(
+                "ARCHIVE_UNSAFE_PATH",
+                f"{self.label}: member {shown(e.name)} {why}",
+                "Unpack archives whose members have relative paths with / between names: no "
+                "`..`, drive, leading / or backslash, and no empty name. Make the archive "
+                "again from the folder that holds its files.",
+            )
+        try:
+            check_folder("/".join(parts if folder else parts[:-1]), "member")
+            if not folder and safe_name(parts[-1]) != parts[-1]:
+                raise ValueError(parts[-1])
+        except (DeboxError, ValueError):
+            raise _err(
+                "ARCHIVE_UNSAFE_NAME",
+                f"{self.label}: member {shown(e.name)} has a name Windows refuses (a reserved "
+                'name such as con or nul, one of < > : " | ? * or a control character, a '
+                "dot or a space at the end, or more than 255 bytes)",
+                "Rename it in the archive (unpack never rewrites a name), then unpack again.",
+            ) from None
+        return "/".join(parts)
+
+    def _file(self, e: _Entry) -> None:
+        """A regular file the library can read: never a link, a device or a FIFO."""
+        if e.kind != "file":
+            raise _err(
+                "ARCHIVE_UNSAFE_MEMBER",
+                f"{self.label}: member {shown(e.name)} is a {e.kind}: links and special files "
+                "are never unpacked",
+                "Make the archive again from regular files and folders: copy the file a link "
+                "points at in its place.",
+            )
+        if e.encrypted:
+            raise _err(
+                "ARCHIVE_ENCRYPTED",
+                f"{self.label}: member {shown(e.name)} is encrypted",
+                "debox does not unpack encrypted archives: unpack it with your system's tool "
+                "or 7-Zip, which ask for its password, then copy the files in with debox "
+                "storage copy-in SCOPE PATH.",
+                ErrorCategory.UNSUPPORTED,
+            )
+        if not e.readable:
+            method = getattr(e.entry, "compress_type", "?")
+            raise _err(
+                "ARCHIVE_FORMAT_UNSUPPORTED",
+                f"{self.label}: member {shown(e.name)} is compressed with a method Python's "
+                f"zipfile does not read (method {method})",
+                f"Make the archive again with deflate (any zip tool's default), or "
+                f"{FROM_ELSEWHERE}.",
+                ErrorCategory.UNSUPPORTED,
+            )
+
+    def _filter(self, e: _Entry) -> None:
+        """tarfile's own rule for data archives, after debox's: it refuses what they refuse."""
+        try:
+            tarfile.data_filter(e.entry, FILTER_ROOT)  # type: ignore[arg-type]
+        except tarfile.FilterError as exc:
+            raise _err(
+                "ARCHIVE_UNSAFE_MEMBER",
+                f"{self.label}: member {shown(e.name)} is refused by tarfile's data filter "
+                f"({type(exc).__name__})",
+                "Make the archive again from regular files and folders, with relative paths.",
+            ) from None
+
+    def _unique(self, name: str, path: str) -> None:
+        """One member per file, where case does not matter too, and no file where another
+        member needs a folder."""
+        key = _key(path)
+        other = self._files.get(key)
+        if other is not None:
+            said = (
+                f"lists {shown(name)} twice"
+                if other == name
+                else f"has {shown(other)} and {shown(name)}, one file where case does not "
+                "matter (Windows, macOS)"
+            )
+            raise self._clash(said)
+        inside = self._folders.get(key)
+        if inside is not None:
+            raise self._clash(f"has {shown(name)}, and {shown(inside)} needs it as a folder")
+        parts = key.split("/")
+        for end in range(1, len(parts)):
+            folder = "/".join(parts[:end])
+            if folder in self._files:
+                file = self._files[folder]
+                raise self._clash(f"has {shown(file)}, and {shown(name)} needs it as a folder")
+            self._folders.setdefault(folder, name)
+        self._files[key] = name
+
+    def _clash(self, said: str) -> DeboxError:
+        return _err(
+            "ARCHIVE_UNSAFE_MEMBER",
+            f"{self.label} {said}",
+            "Rename one of them in the archive, then unpack again.",
+        )
+
+    def _size(self, e: _Entry) -> None:
+        if e.packed is not None and expands_too_much(e.size, e.packed):
+            raise _bomb(
+                f"{self.label}: member {shown(e.name)} unpacks to {human_size(e.size)} from "
+                f"{human_size(e.packed)}"
+            )
+        self.total += e.size
+        if self.size is not None and expands_too_much(self.total, self.size):
+            raise _bomb(
+                f"{self.label} unpacks to {human_size(self.total)} from {human_size(self.size)}"
+            )
+        if self.total > self.cap:
+            raise _err(
+                "ARCHIVE_TOO_LARGE",
+                f"{self.label} unpacks to more than FilesConfig max_unpack_bytes allows "
+                f"({human_size(self.cap)})",
+                "Unpack a smaller archive, or raise the limit: "
+                "debox.session(files=FilesConfig(max_unpack_bytes=N)).",
+            )
+
+
+def _unsafe(name: str, raw: str) -> str | None:
+    """Why a member's path leads out of its folder, or names no file in it; None if not.
+    `raw` is the name without a folder's trailing /."""
+    if "\\" in name:
+        return "holds a backslash, which Windows reads as a folder"
+    if name.startswith("/"):
+        return "is an absolute path"
+    if PureWindowsPath(name).drive:
+        return "names a drive"
+    parts = raw.split("/")
+    if ".." in parts:
+        return "leads out of its folder (`..`)"
+    if "" in parts:
+        return "has an empty name in its path"
+    return None
+
+
+def _key(path: str) -> str:
+    """A member's path as Windows and macOS compare it (`core.paths.same_name_key` there),
+    on every system: an archive whose members differ only in case could not be unpacked on
+    those, nor copied to them once unpacked elsewhere."""
+    return path.casefold()
+
+
+def _bomb(what: str) -> DeboxError:
+    return _err(
+        "ARCHIVE_BOMB",
+        f"{what}, more than {RATIO} times",
+        "It expands far more than real data does, as a zip bomb does: nothing was unpacked. "
+        "Check where the archive came from.",
+    )
+
+
+def _mismatch(label: str, member: Member, more: str) -> DeboxError:
+    return _err(
+        "ARCHIVE_SIZE_MISMATCH",
+        f"{label}: member {shown(member.name)} holds {more} than the "
+        f"{human_size(member.size)} its header declares",
+        "The archive's listing does not match its content: it is broken or made to mislead, "
+        "and nothing was written. Make it again from the original files.",
+    )

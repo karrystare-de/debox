@@ -1,6 +1,6 @@
 """The files module's operations: `files.fetch_one`, `fetch_many` and `fetch_all` over files
-(light: each format's reader is imported when a call reads it), and `files.write` and
-`files.show`, which run in main.
+(light: each format's reader is imported when a call reads it), and `files.write`,
+`files.show` and `files.unpack`, which run in main.
 
 Main plans a read: it checks the params, finds the file (the scope's level and kind come
 with `storage.path`) and refuses a lake's files or a missing file before a runtime starts.
@@ -16,17 +16,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from debox.contracts import Issue
+from debox.contracts import Issue, Status
 from debox.core.checkout import feature_text
-from debox.core.classification import DEFAULT_LEVEL
+from debox.core.classification import DEFAULT_LEVEL, LEVELS
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox.dispatch.files import check_folder, check_outside, fill_dir_template
 from debox.dispatch.wire import to_json
-from debox_files import reading, showing, sources, writing
-from debox_files.params import ShowParams, SourceParams, WriteParams
-from debox_files.sources import Ask, Found
+from debox_files import archives, reading, showing, sources, writing
+from debox_files.archives import Member
+from debox_files.params import ShowParams, SourceParams, UnpackParams, WriteParams
+from debox_files.sources import Ask, Found, Input
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -165,7 +166,34 @@ def _default(f: dataclasses.Field[Any]) -> Any:
     return dataclasses.MISSING  # required: never equal to a value given
 
 
-class Write(Handler):
+class _Staging(Handler):
+    """An operation that makes its file (or files) in a temp scope of its own, then has
+    `storage.write_file` move each into place: the temp scope goes on every path."""
+
+    def _temp(self, request: Request) -> Mapping[str, Any]:
+        return self.context.dispatch(
+            "storage.temp_create",
+            purpose=f"{request.operation} run {request.run_id}",
+            session=self.context.dispatcher.session_id,
+        ).report
+
+    def _discard(self, scope: str) -> tuple[Issue, ...]:
+        """Remove the call's temp scope; one storage cannot remove (a file in it still open,
+        on Windows) is a warning, and the session's sweep removes it later."""
+        res = self.context.dispatch("storage.temp_discard", scope=scope, check=False)
+        problem = next(iter((*res.errors, *res.warnings)), None)
+        if problem is None:
+            return ()
+        return (
+            Issue(
+                "TEMP_NOT_REMOVED",
+                f"the call's temp scope {scope} was not removed ({problem.code})",
+                problem.hint or "The session's sweep removes it when it closes.",
+            ),
+        )
+
+
+class Write(_Staging):
     """Write the call's value, an Arrow table or stream, to a Parquet or CSV file in a scope.
 
     From Python only: `s.files.write(table, to_scope="work", to_name="orders.parquet")`. The
@@ -218,11 +246,7 @@ class Write(Handler):
             return Outcome(report=_written(p, checked, None))
         if checked["action"] == "would_skip":  # what is there stays: nothing to make
             return Outcome(report=_written(p, {**checked, "action": "skipped"}, None))
-        temp = self.context.dispatch(
-            "storage.temp_create",
-            purpose=f"{request.operation} run {request.run_id}",
-            session=self.context.dispatcher.session_id,
-        ).report
+        temp = self._temp(request)
         try:
             staged = Path(temp["path"]) / name
             rows = writing.write(stream, staged, opts)
@@ -230,21 +254,6 @@ class Write(Handler):
         finally:
             left = self._discard(temp["scope"])
         return Outcome(report=_written(p, done.report, rows), warnings=left)
-
-    def _discard(self, scope: str) -> tuple[Issue, ...]:
-        """Remove the call's temp scope; one storage cannot remove (a file in it still open,
-        on Windows) is a warning, and the session's sweep removes it later."""
-        res = self.context.dispatch("storage.temp_discard", scope=scope, check=False)
-        problem = next(iter((*res.errors, *res.warnings)), None)
-        if problem is None:
-            return ()
-        return (
-            Issue(
-                "TEMP_NOT_REMOVED",
-                f"the call's temp scope {scope} was not removed ({problem.code})",
-                problem.hint or "The session's sweep removes it when it closes.",
-            ),
-        )
 
 
 def _written(p: WriteParams, done: Mapping[str, Any], rows: int | None) -> dict[str, Any]:
@@ -289,16 +298,7 @@ class Show(Handler):
 
     def on_handle(self, request: Request) -> Outcome:
         p: ShowParams = request.params
-        source = SourceParams(scope=p.scope, dir=p.dir, name=p.name)
-        source.check()  # a name holding a folder; an empty one
-        if sources.is_pattern(source):
-            raise DeboxError(
-                ErrorCategory.INVALID_INPUT,
-                "INVALID_PARAMS",
-                f"`name` {p.name!r} is a pattern, and show looks at one file",
-                f"Name one file; to list the files it matches: debox storage search --scope "
-                f"{p.scope} --name '{p.name}'",
-            )
+        source = _one_file(p.scope, p.dir, p.name, "show looks at")
         item, level = sources.one_file(source, asker(self.context))
         look = showing.look(item, scope=p.scope, reader=reader, config=self.context.config)
         report = {
@@ -314,4 +314,225 @@ class Show(Handler):
         )
 
 
-HANDLERS = (*Read.verbs(), Write, Show)
+def _one_file(scope: str, folder: str, name: str, op: str) -> SourceParams:
+    """The one file a call in main names (show's, unpack's), checked as a read checks it:
+    a name holding a folder or none is INVALID_PARAMS, and so is a pattern."""
+    source = SourceParams(scope=scope, dir=folder, name=name)
+    source.check()  # a name holding a folder; an empty one
+    if sources.is_pattern(source):
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "INVALID_PARAMS",
+            f"`name` {name!r} is a pattern, and {op} one file",
+            f"Name one file; to list the files it matches: debox storage search --scope "
+            f"{scope} --name '{name}'",
+        )
+    return source
+
+
+class Unpack(_Staging):
+    """Unpack a zip or tar archive into a scope; refuses links, unsafe paths, bombs and lakes.
+
+    `debox files unpack raw in/batch.zip --to-scope work --to-dir 2026`. A `.zip`, `.tar`,
+    `.tgz`, `.tar.gz`, `.tar.bz2` or `.tar.xz` file; each member keeps its path under
+    `to_dir`. Archives come from outside debox, so everything that can fail does before the
+    first write: the listing (no link, device or FIFO; no path that is absolute, names a
+    drive, holds `..` or a backslash; no name Windows refuses; no two members that are one
+    file where case does not matter; at most 10,000 members; no bomb; at most
+    `FilesConfig.max_unpack_bytes` declared), then every member copied into the call's temp
+    scope (its bytes counted against its header), then storage's check of every target (the
+    scope and its level, `if_exists`). Then each member is moved into place by
+    `storage.write_file`; a failure there is PARTIAL, listing what was `written`. A lake is
+    refused, as the source and as the target. Empty folders are not made, and an archive
+    inside is written as it is. The members take the archive's level: `allow_classification`
+    lets them into a laxer scope, once. `dry_run=True` lists what would be written or
+    skipped, and writes nothing.
+    """
+
+    name = "files.unpack"
+    module = "files"
+    params_cls = UnpackParams
+    safety_tier = "S1"
+    history_keys = ("scope", "path", "to_scope", "members", "bytes", "classification", "dry_run")
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: UnpackParams = request.params
+        source = _one_file(p.scope, p.dir, p.name, "unpack reads")
+        if archives.kind_of(p.name) is None:
+            raise archives.not_an_archive(sources.relative(source))
+        now = datetime.now().astimezone()
+        folder = fill_dir_template(p.to_dir, run_id=request.run_id, now=now)
+        check_folder(folder, "to_dir")
+        # the plan, before the archive is read: the target, then the source
+        ask = asker(self.context)
+        _refuse_lake_target(ask("storage.path", scope=p.to_scope, relative=folder))
+        item, level = sources.one_file(source, ask)
+        temp: Mapping[str, Any] | None = None
+        try:
+            with archives.opened(item.path, item.label) as archive:
+                members = archive.members(self.context.config.max_unpack_bytes)
+                paths = [f"{folder}/{m.path}" if folder else m.path for m in members]
+                if p.dry_run:
+                    plan = self._check(p, members, paths, level)
+                    return self._outcome(p, item, members, plan, level)
+                temp = self._temp(request)
+                staged = archive.extract(members, Path(temp["path"]))
+            # closed first: a member may replace the archive itself (if_exists="overwrite")
+            plan = self._check(p, members, paths, level)
+            outcome = self._write(p, item, members, plan, staged, level)
+        finally:
+            left = self._discard(temp["scope"]) if temp is not None else ()
+        return dataclasses.replace(outcome, warnings=(*outcome.warnings, *left))
+
+    def _target(self, p: UnpackParams, path: str, level: Classification) -> dict[str, Any]:
+        return {
+            "scope": p.to_scope,
+            "path": path,
+            "if_exists": p.if_exists,
+            "allow_classification": p.allow_classification,
+            "classification": level,
+        }
+
+    def _check(
+        self, p: UnpackParams, members: list[Member], paths: list[str], level: Classification
+    ) -> _Plan:
+        """storage's dry run of every member's target, before the first write: the scope and
+        its level, `if_exists` (FILE_EXISTS, a skip), a file on the way (NOT_A_FOLDER)."""
+        plan = _Plan()
+        for i, path in enumerate(paths):
+            checked = self.context.dispatch(
+                "storage.write_file", dry_run=True, **self._target(p, path, level)
+            ).report
+            plan.note(checked)
+            if checked["action"] == "would_skip":
+                plan.skipped.append(checked["rel_path"])
+            else:
+                plan.writes.append((i, path))
+                plan.written.append(checked["rel_path"])
+                plan.bytes += members[i].size
+        return plan
+
+    def _write(
+        self,
+        p: UnpackParams,
+        item: Input,
+        members: list[Member],
+        plan: _Plan,
+        staged: list[Path],
+        level: Classification,
+    ) -> Outcome:
+        """Each member storage would write, moved into place. A failure once one is written
+        is PARTIAL: what was written stays, listed, for the person to keep or trash (A8)."""
+        done = _Plan(skipped=list(plan.skipped), override=plan.override)
+        for i, path in plan.writes:
+            target = self._target(p, path, level)
+            try:
+                wrote = self.context.dispatch(
+                    "storage.write_file", staged=str(staged[i]), **target
+                ).report
+            except DeboxError as exc:
+                if not done.written:
+                    raise
+                return Outcome(
+                    Status.PARTIAL,
+                    report=self._report(p, item, members, done, level),
+                    errors=(_partial(exc, p.to_scope),),
+                    classification=level,
+                )
+            done.note(wrote)
+            if wrote["action"] == "skipped":  # a file came meanwhile: if_exists="skip" keeps it
+                done.skipped.append(wrote["rel_path"])
+            else:
+                done.written.append(wrote["rel_path"])
+                done.bytes += members[i].size
+        return self._outcome(p, item, members, done, level)
+
+    def _outcome(
+        self,
+        p: UnpackParams,
+        item: Input,
+        members: list[Member],
+        plan: _Plan,
+        level: Classification,
+    ) -> Outcome:
+        return Outcome(report=self._report(p, item, members, plan, level), classification=level)
+
+    def _report(
+        self,
+        p: UnpackParams,
+        item: Input,
+        members: list[Member],
+        plan: _Plan,
+        level: Classification,
+    ) -> dict[str, Any]:
+        """Where the archive is (`scope`, `path`) and went (`to_scope`), how many files it
+        holds (`members`), the paths `written` and `skipped` in `to_scope` (or that would
+        be, in a dry run), the bytes written, and the members' level with any override."""
+        report: dict[str, Any] = {
+            "scope": p.scope,
+            "path": item.label,
+            "to_scope": p.to_scope,
+            "members": len(members),
+            "written": plan.written,
+            "skipped": plan.skipped,
+            "bytes": plan.bytes,
+            "classification": level,
+        }
+        if plan.override is not None:
+            report["classification_override"] = plan.override
+        if p.dry_run:
+            report["dry_run"] = True
+        return report
+
+
+@dataclasses.dataclass
+class _Plan:
+    """What an unpack writes and skips (paths in the target scope), the members it writes
+    (their index, and the path given to storage), their bytes, and the override storage
+    recorded for the laxest target."""
+
+    writes: list[tuple[int, str]] = dataclasses.field(default_factory=list)
+    written: list[str] = dataclasses.field(default_factory=list)
+    skipped: list[str] = dataclasses.field(default_factory=list)
+    bytes: int = 0
+    override: dict[str, str] | None = None
+
+    def note(self, report: Mapping[str, Any]) -> None:
+        """Keep the override of a write_file `report` if its scope's level is the laxest
+        yet: every member has the archive's level, so the laxest target says the most."""
+        got = report.get("classification_override")
+        if got is not None and (
+            self.override is None
+            or LEVELS.index(got["scope"]) < LEVELS.index(self.override["scope"])
+        ):
+            self.override = dict(got)
+
+
+def _refuse_lake_target(answer: Mapping[str, Any]) -> None:
+    """LAKE_FILES_REFUSED for a target folder in a lake: its files are its tables' versions,
+    which only the dataset plugin writes."""
+    if answer["kind"] == "lake":
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "LAKE_FILES_REFUSED",
+            f"{answer['scope']} is a lake: its files are the versions of its tables, which only "
+            "dataset writes",
+            "Unpack into a folder scope, then load a file into a table: debox files fetch-all "
+            "SCOPE PATH --to ALIAS.TABLE.",
+        )
+
+
+def _partial(exc: DeboxError, scope: str) -> Issue:
+    """The error that stopped an unpack once members were written, with what to do about
+    them (A8: nothing is deleted on its own)."""
+    return Issue(
+        exc.code,
+        f"{exc.message}; the members before it were written",
+        f"Trash them with debox storage trash {scope} PATH (each path in `written`), or keep "
+        "them and unpack again with --if-exists skip (if_exists='skip') once the cause is "
+        f"fixed. {exc.hint}".rstrip(),
+        exc.category,
+    )
+
+
+HANDLERS = (*Read.verbs(), Write, Show, Unpack)

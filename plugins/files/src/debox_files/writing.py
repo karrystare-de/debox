@@ -264,12 +264,17 @@ def write(stream: pa.RecordBatchReader, path: Path, opts: CsvOptions | ParquetOp
     except OSError as exc:
         if exc.errno != errno.ENOSPC:
             raise
-        raise DeboxError(
-            ErrorCategory.RESOURCE,
-            "DISK_FULL",
-            f"the disk filled up while writing {path.name}; nothing was written",
-            DISK_FULL_HINT,
-        ) from None
+        raise disk_full(path.name) from None
+
+
+def disk_full(name: str) -> DeboxError:
+    """DISK_FULL: the disk filled up while the call made `name` in its temp scope."""
+    return DeboxError(
+        ErrorCategory.RESOURCE,
+        "DISK_FULL",
+        f"the disk filled up while writing {name}; nothing was written",
+        DISK_FULL_HINT,
+    )
 
 
 def _stream(
