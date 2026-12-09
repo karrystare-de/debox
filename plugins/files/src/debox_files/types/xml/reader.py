@@ -33,7 +33,9 @@ name the file, the record and the column, never a value.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -65,6 +67,11 @@ MAX_DEPTH = 256  # no data nests deeper; a file that does would cost time and st
 UNSAFE_HINT = (
     "Export the file again without entity declarations (a DTD inside <!DOCTYPE ... [ ]>): "
     "debox never expands XML entities nor fetches outside ones."
+)
+
+# the declaration's encoding name: a letter, then letters, digits, `.`, `_` and `-`
+_DECLARED = re.compile(
+    rb"\A(?:\xef\xbb\xbf)?\s*<\?xml\s[^>]*?encoding\s*=\s*[\"']([A-Za-z][\w.-]{0,39})[\"']"
 )
 
 Row = dict[str, str | None]
@@ -180,40 +187,47 @@ def _scan(item: Input, path: _Path) -> _Scan:
 def _walk(item: Input, path: _Path, scan: _Scan | None = None) -> Iterator[tuple[int, Row]]:
     """The records of one file, numbered from 1, as rows. An element that ends outside a
     record is dropped from the tree at once, and so is each record once it is a row."""
-    from defusedxml import DefusedXmlException
-    from defusedxml.ElementTree import ParseError, iterparse
-
     names: list[str] = []  # the open elements' local names, root first
     parents: list[Any] = []  # the open elements
     places = [DOCUMENT]  # where the document and each open element stand in `records`
     depth: int | None = None  # the open record's depth, inside one
     number = 0
+    with contextlib.closing(_events(item)) as events:  # the file closes when the walk stops
+        for event, element in events:
+            if event == "start":
+                names.append(_local(element.tag))
+                parents.append(element)
+                if len(names) > MAX_DEPTH:
+                    raise _too_deep(item)
+                here = INSIDE if depth is not None else path.enter(places[-1], names[-1])
+                if scan is not None:
+                    scan.saw(names, places[-1], here, path)
+                places.append(here)
+                if depth is None and path.is_record(here):
+                    depth = len(names)
+                continue
+            if depth == len(names):
+                number += 1
+                yield number, _row(element, _Where(item, number, path))
+                depth = None
+            names.pop()
+            parents.pop()
+            places.pop()
+            if depth is None:  # nothing holds it any more
+                element.clear()
+                if parents:
+                    parents[-1].remove(element)
+
+
+def _events(item: Input) -> Iterator[tuple[str, Any]]:
+    """defusedxml's start and end events over `item`, its errors named (and only its: what
+    the walk raises passes by)."""
+    from defusedxml import DefusedXmlException
+    from defusedxml.ElementTree import ParseError, iterparse
+
     try:
         with item.path.open("rb") as file:
-            for event, element in iterparse(file, events=("start", "end")):
-                if event == "start":
-                    names.append(_local(element.tag))
-                    parents.append(element)
-                    if len(names) > MAX_DEPTH:
-                        raise _too_deep(item)
-                    here = INSIDE if depth is not None else path.enter(places[-1], names[-1])
-                    if scan is not None:
-                        scan.saw(names, places[-1], here, path)
-                    places.append(here)
-                    if depth is None and path.is_record(here):
-                        depth = len(names)
-                    continue
-                if depth == len(names):
-                    number += 1
-                    yield number, _row(element, _Where(item, number, path))
-                    depth = None
-                names.pop()
-                parents.pop()
-                places.pop()
-                if depth is None:  # nothing holds it any more
-                    element.clear()
-                    if parents:
-                        parents[-1].remove(element)
+            yield from iterparse(file, events=("start", "end"))
     except DefusedXmlException:
         raise unsafe_xml(item.label, UNSAFE_HINT) from None
     except ParseError as exc:
@@ -225,8 +239,27 @@ def _walk(item: Input, path: _Path, scan: _Scan | None = None) -> Iterator[tuple
             "Check that the file is complete XML (one root element, every tag closed); pass "
             "format= if it is another format.",
         ) from None
+    except (ValueError, LookupError):  # a multi-byte encoding, or a name Python does not know
+        raise _encoding(item) from None
     except OSError as exc:
         raise unreadable(CODE, item.label, exc) from None
+
+
+def _encoding(item: Input) -> DeboxError:
+    """XML_ENCODING_UNSUPPORTED, naming the encoding the file's declaration gives."""
+    try:
+        with item.path.open("rb") as file:
+            found = _DECLARED.match(file.read(512))
+    except OSError:
+        found = None
+    which = repr(found[1].decode("ascii")) if found else "an encoding"
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "XML_ENCODING_UNSUPPORTED",
+        f"{item.label} is in {which}, which the XML parser does not read (it reads UTF-8, "
+        "UTF-16 and encodings of one byte a character)",
+        "Save the file as UTF-8, then read it again.",
+    )
 
 
 @dataclass(frozen=True)

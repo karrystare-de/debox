@@ -256,3 +256,35 @@ def test_xml_nested_too_deep_is_refused(s):
     for records in ("//order", "//a//a/order", "a//a//order"):
         res = ok(fetch(s, "ok.xml", **xml(records=records)))
         assert res.value.to_pylist() == [{"id": "1"}], records
+
+
+def test_xml_in_an_encoding_the_parser_does_not_read_is_refused(s):
+    """The parser reads UTF-8, UTF-16 and single-byte encodings; a multi-byte one (Shift_JIS,
+    EUC-KR) or a name it does not know is refused, naming the encoding the file declares."""
+    for name, encoding, data in (
+        ("sjis.xml", "Shift_JIS", "日本".encode("shift_jis")),
+        ("kr.xml", "EUC-KR", "한".encode("euc-kr")),
+        ("bogus.xml", "x-bogus-enc", b"hunter2"),
+    ):
+        put(
+            s,
+            name,
+            f'<?xml version="1.0" encoding="{encoding}"?><orders><order><id>'.encode()
+            + data
+            + b"</id></order></orders>",
+        )
+        res = fetch(s, name, **xml(records="orders/order"))
+        e = error(res)
+        assert (e.code, e.category) == ("XML_ENCODING_UNSUPPORTED", ErrorCategory.INVALID_INPUT)
+        assert name in e.message and encoding in e.message, e.message
+        assert e.hint == "Save the file as UTF-8, then read it again."
+        never_shown(s, res, "hunter2")
+    # single-byte encodings and UTF-16 are read
+    put(
+        s,
+        "euro.xml",
+        '<?xml version="1.0" encoding="windows-1252"?><o><r>€</r></o>'.encode("cp1252"),
+    )
+    assert ok(fetch(s, "euro.xml", **xml(records="o/r"))).value.to_pylist() == [{"#text": "€"}]
+    put(s, "u16.xml", '<?xml version="1.0" encoding="UTF-16"?><o><r>é</r></o>'.encode("utf-16"))
+    assert ok(fetch(s, "u16.xml", **xml(records="o/r"))).value.to_pylist() == [{"#text": "é"}]
