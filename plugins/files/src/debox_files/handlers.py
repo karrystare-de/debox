@@ -379,7 +379,7 @@ class Unpack(_Staging):
         now = datetime.now().astimezone()
         folder = fill_dir_template(p.to_dir, run_id=request.run_id, now=now)
         check_folder(folder, "to_dir")
-        folder = "/".join(n for n in folder.split("/") if n not in ("", "."))  # out/ is out
+        folder = "/".join(filter(None, folder.split("/")))  # out/ and out// are out
         # the plan, before the archive is read: the target, then the source
         ask = asker(self.context)
         sources.refuse_lake(ask("storage.path", scope=p.to_scope, relative=folder), INTO_LAKE)

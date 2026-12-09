@@ -1091,10 +1091,11 @@ def _file_and_folder(given: dict[str, str]) -> None:
 
 def _naming(exc: DeboxError, rel: str) -> DeboxError:
     """`exc` about one file of many, its message starting with the file's path in the scope
-    (`d/c.csv: c.csv already exists`)."""
-    if exc.message.startswith(rel):
+    (`d/c.csv: c.csv already exists`; quoted when it holds a control character)."""
+    shown = rel if rel.isprintable() else repr(rel)
+    if exc.message.startswith(shown):
         return exc
-    return DeboxError(exc.category, exc.code, f"{rel}: {exc.message}", exc.hint)
+    return DeboxError(exc.category, exc.code, f"{shown}: {exc.message}", exc.hint)
 
 
 def _write_error(exc: DeboxError | OSError, rel: str) -> DeboxError:

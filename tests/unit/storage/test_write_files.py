@@ -291,7 +291,8 @@ def test_a_name_windows_refuses_or_changes_is_invalid(d, work, name, dry_run):
     assert "Rename" in e.hint
     source = {"dry_run": True} if dry_run else {"staged": str(staged)}
     e = err(write(d, ["a.csv", name], **source), "INVALID_NAME")
-    assert e.message.startswith(f"{name}: ")
+    shown = name if name.isprintable() else repr(name)  # never a raw control character
+    assert e.message.startswith(f"{shown}: ") and e.message.isprintable()
     assert tree(work) == {} and tree(staged) == {"a.csv": b"aa", "x": b"x"}
 
 
