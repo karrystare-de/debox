@@ -964,6 +964,34 @@ def test_a_dictionary_of_string_views_is_written_twice_exactly(s):
     assert back.column("v").to_pylist() == [v for v in want for _ in (1, 2)]
 
 
+@pytest.mark.parametrize(
+    ("names", "repeated"),
+    [
+        (["id", "note", "id"], "id twice"),
+        (["id", "Note", "note", "NOTE"], "Note, note and NOTE"),
+        (["id", "id", "Id", "note", "note"], "id, id and Id; note twice"),
+    ],
+    ids=["exact", "case-only", "both"],
+)
+@pytest.mark.parametrize("table", ["sales.new", "sales.kept"], ids=["first-write", "append"])
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "write"])
+def test_repeated_column_names_are_refused(s, names, repeated, table, dry_run):
+    """Delta takes `a` and `A` as one column: names repeated, exactly or in another case,
+    are refused before Delta sees the rows, and nothing is written."""
+    ok(write(s, "sales.kept", pa.table({"id": [0], "note": ["a"]})))
+    columns = [pa.array([1]) if n.casefold() == "id" else pa.array(["b"]) for n in names]
+    rows = pa.Table.from_arrays(columns, names=names)
+    e = error(write(s, table, rows, dry_run=dry_run))
+    assert (e.code, e.category) == ("DUPLICATE_COLUMNS", ErrorCategory.INVALID_INPUT)
+    assert e.message == (
+        f"the rows passed repeat column names, which Delta does not tell apart by case: "
+        f"{repeated}; {table} was not written"
+    )
+    assert e.hint == "Rename or drop one of each pair, then write again."
+    assert not (lake_folder(s) / "new").exists()
+    assert ok(s.dispatch("dataset.show", table="sales.kept")).report["rows"] == 1
+
+
 def test_no_row_values_in_history(s, tmp_path):
     results = [
         ok(write(s, "sales.orders", orders(note=SENTINEL))),

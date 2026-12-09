@@ -2839,7 +2839,11 @@ docs.
     comes before a runtime starts, a value is sent or an SQL fetch's query runs; explain
     refuses it as it refuses `MERGE_NOT_YET`), and again in the runtime.
   - A value with no columns is `NO_COLUMNS` (INVALID_INPUT, hint "Pass a table with at
-    least one column."), before Delta sees it *(PR 7a1 final review)*.
+    least one column."), before Delta sees it *(PR 7a1 final review)*. *(Final fix:)* Delta
+    takes `a` and `A` as one column, so names repeated exactly or ignoring case are
+    `DUPLICATE_COLUMNS` (INVALID_INPUT, naming each repeated name, "id twice; a and A",
+    hint "Rename or drop one of each pair, then write again."), the same for the dry run
+    and the write.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
     naming the columns, hint `--mode overwrite`. So is an append whose column does not fit the
     table's type (`columns.fits`), naming the column and both types. *(Final fix:)* A column

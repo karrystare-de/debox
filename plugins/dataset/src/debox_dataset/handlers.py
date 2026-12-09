@@ -466,15 +466,41 @@ def _no_real_write_in_a_dry_run(params: WriteParams, planner: Planner) -> None:
 
 
 def _check_columns(ref: refs.TableRef, data: pa.Table | pa.RecordBatchReader) -> None:
-    """No table can hold rows with no columns: refused here, not by Delta (whose error
-    says only that the table was not written)."""
-    if not data.schema.names:
+    """No table can hold rows with no columns, or with two columns of one name (Delta takes
+    `a` and `A` as one): refused here, not by Delta, whose error says only that the table
+    was not written, or by a pyarrow error that names no column."""
+    names = data.schema.names
+    if not names:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "NO_COLUMNS",
             f"the rows passed have no columns, so {ref.name} was not written",
             "Pass a table with at least one column.",
         )
+    if repeated := _repeated(names):
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "DUPLICATE_COLUMNS",
+            "the rows passed repeat column names, which Delta does not tell apart by case: "
+            f"{'; '.join(repeated)}; {ref.name} was not written",
+            "Rename or drop one of each pair, then write again.",
+        )
+
+
+def _repeated(names: list[str]) -> list[str]:
+    """Each name given more than once, ignoring case, in the order first given: `id twice`,
+    or `a and A` when the cases differ."""
+    groups: dict[str, list[str]] = {}
+    for name in names:
+        groups.setdefault(name.casefold(), []).append(name)
+    said = []
+    for group in (group for group in groups.values() if len(group) > 1):
+        if len(set(group)) == 1:
+            times = "twice" if len(group) == 2 else f"{len(group)} times"
+            said.append(f"{group[0]} {times}")
+        else:
+            said.append(f"{', '.join(group[:-1])} and {group[-1]}")
+    return said
 
 
 def _target(params: WriteParams) -> refs.TableRef:
