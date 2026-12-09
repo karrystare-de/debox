@@ -188,7 +188,9 @@ It streams, refuses paths inside `DEBOX_HOME` or another tenant, and copies at m
 `StorageConfig.max_copy_bytes` (10 GiB, `COPY_TOO_LARGE`). A name that exists is `FILE_EXISTS`
 unless `--if-exists overwrite` (a folder is merged, and put back as it was if the merge fails) or
 `--if-exists skip` (what is there stays, listed under `skipped`, even a file that appears while
-the prompt below waits). A merge is refused (`FILE_EXISTS`) before anything is asked or copied
+the prompt below waits or the copy runs; `files` and `bytes` count only what was copied). A
+folder that appears at the destination meanwhile is refused as one there before would be
+(`FILE_EXISTS`), or merged under `overwrite` and `skip`. A merge is refused (`FILE_EXISTS`) before anything is asked or copied
 when a folder or link sits where the source has a file, or a file where it has a folder. Nothing
 in a scope is ever a link: a folder's links are copied as the files they point at when those are
 inside it, else skipped (`skipped_links`). In a terminal, a copy of more than

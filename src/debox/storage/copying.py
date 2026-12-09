@@ -203,20 +203,42 @@ def _in_the_way(rel: Path, dest: Path, what: str, has: str) -> DeboxError:
     )
 
 
+def _there(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
 def _merge_or_rename(
-    files: Path, staged: Path, dest: Path, rels: list[Path], backup: Path, exists: bool
-) -> None:
-    """A new folder: one rename. An existing one: merge the staged files with backups of
-    what they replace, and on failure put everything back (never a half-merged folder)."""
-    if not exists:
-        _replace(staged, dest)
-        return
+    files: Path,
+    staged: Path,
+    dest: Path,
+    rels: list[Path],
+    backup: Path,
+    if_exists: IfExists,
+    refuse: Callable[[Path], None],
+) -> dict[Path, int]:
+    """A new folder: one rename. One that is there, from before the call or come since
+    (`refuse` refuses that one as copy_in refuses one there before: under `fail`, or of
+    another kind): merge the staged files with backups of what they replace, and on failure
+    put everything back (never a half-merged folder). Under `skip` a file that is there by
+    now stays as it is; those left out are returned, with their sizes."""
+    if not _there(dest):
+        try:
+            os.replace(staged, dest)
+            return {}
+        except OSError as exc:  # Windows refuses a folder renamed onto one come meanwhile (5)
+            if not _there(dest):
+                raise busy_error(exc, dest.name) or exc from exc
+    refuse(dest)
+    left: dict[Path, int] = {}
     done: list[tuple[Path, Path | None]] = []
     made: list[list[Path]] = []
     try:
         for rel in rels:
-            _check_target(dest, rel)  # checked before the copy began, and again: it may change
             target = dest / rel
+            if if_exists == "skip" and _there(target):  # come since the copy was planned
+                left[rel] = (staged / rel).stat().st_size
+                continue
+            _check_target(dest, rel)  # checked before the copy began, and again: it may change
             made.append(_mkdirs(files, target.parent))
             saved = None
             if target.exists():
@@ -230,6 +252,7 @@ def _merge_or_rename(
         for dirs in reversed(made):
             _undo_dirs(dirs)
         raise
+    return left
 
 
 def _work_dir(tenant: TenantContext, dest_parent: Path) -> Path:
@@ -360,14 +383,15 @@ def _copy_folder(
     root: Path,
     pairs: list[tuple[Path, Path]],
     dest: Path,
-    exists: bool,
+    if_exists: IfExists,
+    refuse: Callable[[Path], None],
     copier: _Copier,
     check: Callable[[Path], None],
     dirs: list[Path] | None = None,
-) -> None:
+) -> dict[Path, int]:
     """Stage every file (and every folder in `dirs`) in a private folder, `check` the staged
     copy, then put it in place (one rename for a new folder, a merge with rollback into an
-    existing one)."""
+    existing one). Returns the files `skip` left out at the merge, with their sizes."""
     made = _mkdirs(root, dest.parent)
     work = _work_dir(tenant, dest.parent)
     staged, backup = work / "s", work / "b"
@@ -377,7 +401,8 @@ def _copy_folder(
         staged.mkdir(mode=0o700)
         _stage(pairs, staged, copier, lambda: copier.copied, dirs)
         check(staged)
-        _merge_or_rename(root, staged, dest, [r for _, r in pairs], backup, exists)
+        rels = [r for _, r in pairs]
+        return _merge_or_rename(root, staged, dest, rels, backup, if_exists, refuse)
     except DeboxError as exc:
         keep = exc.code == "COPY_ROLLBACK_INCOMPLETE"  # the backup holds originals
         raise
@@ -795,6 +820,7 @@ def copy_in(
     progress = Progress(total) if total > warn_bytes / 8 else None
     copier = _Copier(source, max_bytes, hashing=move, progress=progress)
     stamps = {s: _stamp(s) for s, _ in pairs} if move else {}
+    late: dict[Path, int] = {}  # files `skip` found there only when the merge came
     if not src.is_dir():
 
         def write(tmp: Path) -> None:
@@ -816,10 +842,16 @@ def copy_in(
             if [r for _, r in now] != [r for _, r in pairs] or now_dirs != dirs:
                 raise _changed(source, folder=True)  # a file or folder came or went meanwhile
 
-        _copy_folder(tenant, root, pairs, dest, exists, copier, check, dirs)
+        def refuse(there: Path) -> None:  # a folder there now: refused as one there before
+            _check_existing(there, src, f"{rel} already exists in {scope}", if_exists)
+
+        late = _copy_folder(tenant, root, pairs, dest, if_exists, refuse, copier, check, dirs)
     if progress is not None:
         progress.finish()
-    report["bytes"] = copier.copied
+    report["bytes"] = copier.copied - sum(late.values())
+    if late:
+        report["files"] -= len(late)
+        report["skipped"] = kept + [(dest / r).relative_to(base).as_posix() for r in late]
     if not move:
         return Copied(report)
     if not src.is_dir():

@@ -674,8 +674,9 @@ def test_move_keeps_a_file_changed_after_its_check(d, tmp_path, monkeypatch):
     real_folder = copying._copy_folder
 
     def then_y_written(*args):
-        real_folder(*args)
+        late = real_folder(*args)
         _write_to(folder / "y", b"more")
+        return late
 
     monkeypatch.setattr(copying, "_copy_folder", then_y_written)
     res = d.dispatch("storage.copy_in", scope="proj", source=str(folder), mode="move")
@@ -1227,6 +1228,99 @@ def test_skip_when_the_file_appears_while_asked(make_d, tmp_path, monkeypatch):
     assert "sha256" not in rep and "original_kept" not in rep
     assert moved.read_bytes() == b"a,b\n1,2\n" and moved.stat().st_mode == mode  # untouched
     assert (files() / "proj/m.csv").read_bytes() == b"someone else's" and _no_temp_files()
+
+
+def _xyz(tmp_path) -> Path:
+    """An outside folder `f` holding x (1 byte), y (2) and z (3)."""
+    folder = tmp_path / "drop" / "f"
+    folder.mkdir(parents=True)
+    for name, data in (("x", b"1"), ("y", b"22"), ("z", b"333")):
+        (folder / name).write_bytes(data)
+    return folder
+
+
+def test_skip_keeps_a_folder_s_files_that_appear_while_asked(make_d, tmp_path, monkeypatch):
+    """A folder copied with `skip` keeps every file that is there when the merge comes,
+    not only those there before the prompt: someone else's file is never replaced, and the
+    report counts what was copied."""
+    from debox.storage import projects
+
+    d = make_d(storage=StorageConfig(copy_warn_bytes=1))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    folder = _xyz(tmp_path)
+    there = files() / "proj/f"
+    there.mkdir()
+    (there / "x").write_bytes(b"old x")
+
+    def appears(where: Path) -> None:
+        def ask(question: str) -> str:
+            where.mkdir(exist_ok=True)
+            (where / "y").write_bytes(b"someone else's")
+            return "y"
+
+        monkeypatch.setattr(projects, "interactive", lambda: True)
+        monkeypatch.setattr(projects, "ask", ask)
+
+    appears(there)
+    args = {"scope": "proj", "source": str(folder), "if_exists": "skip"}
+    rep = ok(d.dispatch("storage.copy_in", **args))
+    assert (rep["files"], rep["bytes"], rep["skipped"]) == (1, 3, ["f/x", "f/y"])
+    assert _tree(there) == {"x": b"old x", "y": b"someone else's", "z": b"333"}
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
+    # a folder that is not there when asked, but is by the merge, is merged the same way
+    appears(files() / "proj/g")
+    rep = ok(d.dispatch("storage.copy_in", **args, path="g"))
+    assert (rep["files"], rep["bytes"], rep["skipped"]) == (2, 4, ["g/y"])
+    assert _tree(files() / "proj/g") == {"x": b"1", "y": b"someone else's", "z": b"333"}
+
+
+def test_a_folder_that_appears_while_asked_is_refused_as_one_there_before(
+    make_d, tmp_path, monkeypatch
+):
+    """Under `fail`, a folder that appears at the destination while the prompt waits, or
+    between the last look and the rename (Windows refuses that rename as access denied,
+    error 5), is FILE_EXISTS as a folder there before the call is, never RESOURCE_BUSY."""
+    import os
+
+    from debox.storage import projects
+
+    d = make_d(storage=StorageConfig(copy_warn_bytes=1))
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    folder = _xyz(tmp_path)
+    there = files() / "proj/f"
+
+    def appears(question: str) -> str:
+        there.mkdir()
+        (there / "theirs").write_bytes(b"someone else's")
+        return "y"
+
+    monkeypatch.setattr(projects, "interactive", lambda: True)
+    monkeypatch.setattr(projects, "ask", appears)
+    args = {"scope": "proj", "source": str(folder)}
+    late = err(d.dispatch("storage.copy_in", **args), "FILE_EXISTS")
+    _terminal(monkeypatch, None)  # refused before it asks, as the folder is there now
+    before = err(d.dispatch("storage.copy_in", **args), "FILE_EXISTS")
+    assert (late.message, late.hint) == (before.message, before.hint)
+    assert _tree(there) == {"theirs": b"someone else's"}
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
+    real = os.replace
+
+    def comes_first(a, b, *rest, **kw):  # the folder comes just before the rename
+        if Path(b) == files() / "proj/g" and Path(a).is_dir():
+            Path(b).mkdir()
+            exc = PermissionError(errno.EACCES, "Access is denied")
+            exc.winerror = 5  # what Windows says of a folder renamed onto a folder
+            raise exc
+        return real(a, b, *rest, **kw)
+
+    _terminal(monkeypatch, "y")
+    monkeypatch.setattr(os, "replace", comes_first)
+    raced = err(d.dispatch("storage.copy_in", **args, path="g"), "FILE_EXISTS")
+    monkeypatch.setattr(os, "replace", real)  # not undo(): that also drops DEBOX_HOME
+    before = err(d.dispatch("storage.copy_in", **args, path="g"), "FILE_EXISTS")
+    assert (raced.message, raced.hint) == (before.message, before.hint)
+    assert list((files() / "proj/g").iterdir()) == []
+    assert list((debox_home() / "tenants/acme/temp/copy").iterdir()) == []
 
 
 def test_merge_refusal_comes_before_the_prompt(make_d, tmp_path, monkeypatch):

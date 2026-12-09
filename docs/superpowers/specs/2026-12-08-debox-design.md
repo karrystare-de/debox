@@ -2210,7 +2210,12 @@ mode="copy", confirm=False, dry_run=False)`.
   every storage write; `--overwrite` on the CLI points at `--if-exists overwrite`. A folder with
   `overwrite` is merged (put back as it was if the merge fails); with `skip` its existing files
   stay and are listed in `skipped`, as does a file that appears while the prompt waits
-  (`write_atomic` says `skipped`: `files: 0`, nothing deleted). Every target of a merge is
+  (`write_atomic` says `skipped`: `files: 0`, nothing deleted) or, in a folder, before the
+  merge reaches it (the merge looks at each target again under `skip`, and `files`, `bytes`
+  and `skipped` count what it did). A destination folder that appears meanwhile is refused
+  under `fail` with the `FILE_EXISTS` a folder there before gets (Windows refuses the rename
+  onto it as access denied, which is never reported as `RESOURCE_BUSY`), and merged under
+  `overwrite` and `skip`. Every target of a merge is
   checked before the prompt and in a dry run: a folder or link where the source has a file, or a
   file or link where it has a folder, is `FILE_EXISTS` before anyone is asked (the merge checks
   again, for what changes meanwhile). `StorageConfig.max_unpack_bytes` is renamed
