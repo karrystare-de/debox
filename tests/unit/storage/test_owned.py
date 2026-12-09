@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 from debox.contracts import Status
@@ -113,7 +111,7 @@ def test_non_owner_write_refused_with_hint(d):
     ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake"))
     e = err(d.dispatch("storage.path", scope="lakes/sales", write=True), "LAKE_READ_ONLY")
     assert "debox dataset write" in e.hint
-    # write_file / write_parquet refuse owned scopes and lakes for every caller
+    # write_file refuses owned scopes and lakes for every caller
     e = err(
         as_(d, "pipeline", "storage.write_file", b"x", scope="pipeline", path="a.txt"),
         "SCOPE_OWNED",
@@ -213,8 +211,6 @@ def test_overwrite_needs_flag(d):
     ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
     e = err(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt"), "FILE_EXISTS")
     assert "--if-exists overwrite" in e.hint and "a-2.txt" in e.hint
-    table = pa.table({"x": [1]})
-    err(d.dispatch("storage.write_parquet", table, scope="work", path="a.txt"), "FILE_EXISTS")
     assert (files() / "work" / "a.txt").read_bytes() == b"one"
     ok(d.dispatch("storage.write_file", b"two", scope="work", path="a.txt", if_exists="overwrite"))
     assert (files() / "work" / "a.txt").read_bytes() == b"two"
@@ -242,64 +238,36 @@ def test_busy_target_is_resource_busy(d, monkeypatch):
     assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt"]
 
 
-def test_write_parquet_table_and_batches(d):
-    ok(d.dispatch("storage.create", scope="work"))
-    table = pa.table({"id": [1, 2, 3], "name": ["a", "b", "c"]})
-    got = ok(d.dispatch("storage.write_parquet", table, scope="work", path="t/one.parquet"))
-    target = files() / "work" / "t" / "one.parquet"
-    assert got["path"] == str(target) and got["rows"] == 3
-    assert got["size"] == target.stat().st_size > 0
-    assert pq.read_table(target).equals(table)
-
-    pulled = []
-
-    def batches():
-        for i in range(3):
-            pulled.append(i)
-            yield pa.record_batch({"id": [i, i + 10]})
-
-    reader = pa.RecordBatchReader.from_batches(pa.schema({"id": pa.int64()}), batches())
-    got = ok(d.dispatch("storage.write_parquet", reader, scope="work", path="two.parquet"))
-    assert got["rows"] == 6 and pulled == [0, 1, 2]
-    assert pq.read_table(files() / "work" / "two.parquet").num_rows == 6
-
-    e = err(d.dispatch("storage.write_parquet", scope="work", path="x.parquet"), "INVALID_PARAMS")
-    assert "Python" in e.hint
-    err(d.dispatch("storage.write_parquet", b"x", scope="work", path="x"), "INVALID_PARAMS")
-
-
 # -- classification -------------------------------------------------------------------
 
 
-def test_write_parquet_classification_blocked_and_override_recorded(d):
+def test_write_classification_blocked_and_override_recorded(d):
+    """The value's level is its producer's (`classification`, a child dispatch's param), or
+    internal for a user's own; a laxer scope takes it only with allow_classification, and
+    the override is recorded. files.write's table is a user's own (plugins/files)."""
     ok(d.dispatch("storage.create", scope="open", classification="public"))
-    table = pa.table({"x": [1]})
 
     def write(**kw):
-        return as_(d, "dataset", "storage.write_parquet", table, scope="open", **kw)
+        return as_(d, "dataset", "storage.write_file", b"x", scope="open", **kw)
 
-    e = err(write(path="a.parquet", classification="confidential"), "CLASSIFICATION_BLOCKED")
+    e = err(write(path="a.bin", classification="confidential"), "CLASSIFICATION_BLOCKED")
     assert "allow_classification=confidential" in e.hint
     assert "debox storage mark open --classification confidential" in e.hint
     err(
-        write(path="a.parquet", classification="confidential", allow_classification="internal"),
+        write(path="a.bin", classification="confidential", allow_classification="internal"),
         "CLASSIFICATION_BLOCKED",
     )
-    assert not (files() / "open" / "a.parquet").exists()
-    got = ok(
-        write(path="a.parquet", classification="confidential", allow_classification="restricted")
-    )
+    assert not (files() / "open" / "a.bin").exists()
+    got = ok(write(path="a.bin", classification="confidential", allow_classification="restricted"))
     assert got["classification_override"] == {
         "value": "confidential",
         "scope": "public",
         "allowed": "restricted",
     }
-    assert "classification_override" not in ok(write(path="b.parquet", classification="public"))
+    assert "classification_override" not in ok(write(path="b.bin", classification="public"))
 
     # a user's own value counts as internal: stricter than public
-    err(
-        d.dispatch("storage.write_parquet", table, scope="open", path="c"), "CLASSIFICATION_BLOCKED"
-    )
+    err(d.dispatch("storage.write_file", b"x", scope="open", path="c"), "CLASSIFICATION_BLOCKED")
     ok(
         d.dispatch(
             "storage.write_file", b"x", scope="open", path="c", allow_classification="internal"
@@ -315,8 +283,8 @@ def test_write_parquet_classification_blocked_and_override_recorded(d):
     ok(d.dispatch("storage.create", scope="vault/pub", classification="public"))
     ok(d.dispatch("storage.create", scope="plain"))
     restricted = {"classification": "restricted"}
-    ok(as_(d, "dataset", "storage.write_parquet", table, scope="vault/pub", path="x", **restricted))
-    ok(d.dispatch("storage.write_parquet", table, scope="plain", path="x"))
+    ok(as_(d, "dataset", "storage.write_file", b"x", scope="vault/pub", path="x", **restricted))
+    ok(d.dispatch("storage.write_file", b"x", scope="plain", path="x"))
     confidential = {"classification": "confidential"}
     res = as_(d, "dataset", "storage.write_file", b"x", scope="plain", path="y", **confidential)
     err(res, "CLASSIFICATION_BLOCKED")
@@ -378,7 +346,7 @@ def test_symlinked_scope_folder_cannot_reach_owned_scopes(d, tmp_path):
 def test_module_gets_no_write_path_on_user_scope(d):
     ok(d.dispatch("storage.create", scope="work"))
     e = err(as_(d, "dataset", "storage.path", scope="work", write=True), "SCOPE_NOT_OWNED")
-    assert "storage.write_file" in e.hint and "storage.write_parquet" in e.hint
+    assert "storage.write_file" in e.hint and "files.write" in e.hint
     assert ok(as_(d, "dataset", "storage.path", scope="work"))["path"]  # reading is fine
     assert ok(d.dispatch("storage.path", scope="work", write=True))["path"]  # the user may
 
@@ -437,30 +405,11 @@ def test_path_reports_deepest_level_and_kind(d):
     assert scope_level("secret", "open") == "confidential"
 
 
-def test_value_stream_failure_is_typed_and_cleaned_up(d):
-    ok(d.dispatch("storage.create", scope="work"))
-
-    def batches():
-        yield pa.record_batch({"id": [1]})
-        raise RuntimeError("source went away: secret=hunter2")
-
-    reader = pa.RecordBatchReader.from_batches(pa.schema({"id": pa.int64()}), batches())
-    res = d.dispatch("storage.write_parquet", reader, scope="work", path="t/x.parquet")
-    e = err(res, "VALUE_STREAM_FAILED")
-    assert e.category == "INVALID_INPUT" and "RuntimeError" in e.message
-    assert "hunter2" not in e.message + e.hint and "data source" in e.hint
-    assert list((files() / "work").iterdir()) == []
-
-
 def test_write_needs_a_file_name(d):
     ok(d.dispatch("storage.create", scope="work"))
     for path in ("", ".", "a/.."):
         e = err(d.dispatch("storage.write_file", b"x", scope="work", path=path), "INVALID_PARAMS")
         assert "file name" in e.hint
-    err(
-        d.dispatch("storage.write_parquet", pa.table({"x": [1]}), scope="work", path=""),
-        "INVALID_PARAMS",
-    )
 
 
 def test_write_file_reports_where_size_and_hash(d, tmp_path):
@@ -476,8 +425,6 @@ def test_write_file_reports_where_size_and_hash(d, tmp_path):
         d.dispatch("storage.write_file", b"zz", scope="work", path="a/b.bin", if_exists="overwrite")
     )
     assert got["sha256"] == hashlib.sha256(b"zz").hexdigest() and "source" not in got
-    table = pa.table({"x": [1]})  # only write_file hashes: others would re-read what they wrote
-    assert "sha256" not in ok(d.dispatch("storage.write_parquet", table, scope="work", path="p"))
 
 
 def test_from_file_streams_and_reports_overwrite(d, tmp_path, monkeypatch):
@@ -493,10 +440,6 @@ def test_from_file_streams_and_reports_overwrite(d, tmp_path, monkeypatch):
     assert got["action"] == "written" and got["size"] == 3
     got = ok(d.dispatch("storage.write_file", b"zz", scope="work", path="a", if_exists="overwrite"))
     assert got["action"] == "overwritten"
-    table = pa.table({"x": [1]})
-    assert ok(d.dispatch("storage.write_parquet", table, scope="work", path="p"))["action"] == (
-        "written"
-    )
 
 
 def test_ensure_module_scope_is_hidden():
@@ -576,9 +519,8 @@ def test_facade_takes_value_for_write_ops():
     from debox.api import facade_for
 
     facade = facade_for(MODULE, lambda *a, **k: (a, k))["storage"]
-    param = inspect.signature(facade.write_parquet).parameters["value"]
+    param = inspect.signature(facade.write_file).parameters["value"]
     assert param.default is None and param.kind is inspect.Parameter.KEYWORD_ONLY
-    assert "value" in inspect.signature(facade.write_file).parameters
     assert "value" not in inspect.signature(facade.create).parameters
     assert facade.write_file(value=b"x", scope="s", path="p") == (
         ("storage.write_file",),
@@ -886,15 +828,3 @@ def test_write_file_dry_run_checks_everything_writes_nothing(d, tmp_path):
     assert got["action"] == "would_write" and src.exists()
     err(write(d, scope="work", path="s.bin", staged=str(tmp_path), dry_run=True), "NOT_STAGED")
     assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt", "dir"]
-
-
-def test_write_parquet_skip_reports_no_rows(d):
-    ok(d.dispatch("storage.create", scope="work"))
-    table = pa.table({"a": [1, 2, 3]})
-    ok(d.dispatch("storage.write_parquet", table, scope="work", path="t.parquet"))
-    got = ok(
-        d.dispatch("storage.write_parquet", table, scope="work", path="t.parquet", if_exists="skip")
-    )
-    assert got["action"] == "skipped" and got["size"] > 0 and "rows" not in got
-    made = ok(d.dispatch("storage.write_parquet", table, scope="work", path="u.parquet"))
-    assert made["rows"] == 3

@@ -649,9 +649,9 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   scope's bytes), `list`, `mark`, `rename`, `move`, `trash`, `restore`, `gc` (empties the
   trash);
 - `mkdir`;
-- `write_file` (bytes, or a staged file; see "`storage.write_file`");
-- `write_parquet` (an Arrow table or batches), until the files plugin replaces it with
-  `files.write`;
+- `write_file` (bytes, or a staged file; see "`storage.write_file`"; `dry_run=True` checks
+  the target and writes nothing). An Arrow table is written by `files.write`, which replaced
+  `storage.write_parquet` (the old name says so: `MOVED_OPERATIONS`);
 - `path` (resolve for reading; `write=True` only for the owner), `search`;
 - `copy_in` (from another scope or an outside path into a scope; see "Files from outside
   debox");
@@ -789,7 +789,7 @@ after it.
 - **Runtime:** a managed environment for execution only, changed only through `runtimes`
   commands (see "Runtimes").
 - **Data flow:** data goes into a project through `storage.copy_in` or `files.write` (which
-  replaces `storage.write_parquet`). Main reads a project's results through `storage.path` and
+  replaced `storage.write_parquet`). Main reads a project's results through `storage.path` and
   `storage.list`, or `files.fetch_*` of a file. A project has no route back.
 - **Strict separation *(owner)*.** Environment operations refuse a `project` (`NOT_A_RUNTIME`),
   and `storage.run`, `storage.notebook`, `storage.approve_secrets` and the Makefile operations
@@ -1931,9 +1931,11 @@ Maintenance operations, list size, recent runs, completion.
 | **Managing modules** (tenants, vault, runs, artifacts, notebook) | Hold the catalogs: who, which secrets, what ran, what exists | process data |
 
 What follows from it *(call)*:
-- **`storage.write_parquet` moves to `files.write`.** Turning Arrow into a Parquet file is
-  processing. Storage keeps `storage.write_file`, which takes bytes or a staged file. The move
-  happens when the files plugin is built; until then the existing operation stays.
+- **`storage.write_parquet` moved to `files.write`.** Turning Arrow into a Parquet file is
+  processing. Storage keeps `storage.write_file`, which takes bytes or a staged file. The
+  move came with the files plugin (Task 24a): the old name is gone, and the Dispatcher, the
+  CLI and the facade all answer it with "storage.write_parquet moved: use files.write"
+  (`MOVED_OPERATIONS` in `dispatch/dispatcher.py`, read before close names).
 - **Kits never pick paths.** debox gives a kit its input and output paths, and storage moves
   the outputs into place.
 
@@ -3361,7 +3363,7 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
   - `show(scope, dir, name)` (S0): kind, size, members, and a preview for text, CSV, JSON and
     Parquet (pyarrow is in main). It was `inspect`.
   - `write(value, format="parquet", csv={}, parquet={}, +FileTarget)` (S1): Arrow → a file.
-    It replaces `storage.write_parquet` *(call: storage only manages files)*. pyarrow is in
+    It replaced `storage.write_parquet` *(call: storage only manages files)*. pyarrow is in
     main, so a notebook's table never travels to a runtime to be saved.
   - `pack(scope, dir, names, +FileTarget)` (S1). `to_name` is the archive's name.
   - `unpack(scope, dir, name, to_scope, to_dir="", if_exists="fail", dry_run=False)` (S1):

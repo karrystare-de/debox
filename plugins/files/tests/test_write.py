@@ -308,3 +308,24 @@ def test_a_failed_move_into_place_leaves_no_temp_scope(s, work, monkeypatch):
     assert e.code == "RESOURCE_BUSY"
     assert (work / "a.parquet").read_bytes() == before
     assert sorted(p.name for p in work.iterdir()) == ["a.parquet"] and temp_scopes(s) == []
+
+
+def test_storage_write_parquet_removed(s, work, cli):
+    """storage.write_parquet moved to files.write (it could only write Parquet, from Python):
+    the Dispatcher, the CLI and the facade each send a person there, not to the close name
+    storage.write_file, which takes bytes."""
+    moved = "storage.write_parquet moved: use files.write (s.files.write(table, ...))"
+    res = s.dispatch("storage.write_parquet", ORDERS, scope="work", path="a.parquet")
+    e = error(res)
+    assert e.code == "UNKNOWN_OPERATION" and e.hint == moved
+    assert list(work.iterdir()) == []
+    code, out, err = cli("storage", "write-parquet", "work", "a.parquet")
+    assert code == 2 and f"hint: {moved}" in err
+    code, out, err = cli("storage", "write_parquet", "work", "a.parquet")
+    assert code == 2 and f"hint: {moved}" in err
+    with pytest.raises(AttributeError) as raised:
+        s.storage.write_parquet  # noqa: B018
+    assert str(raised.value) == moved
+    assert "write_parquet" not in dir(s.storage)
+    with pytest.raises(AttributeError, match="did you mean 'write_file'"):
+        s.storage.write_fil  # noqa: B018 (any other name still gets the close one)

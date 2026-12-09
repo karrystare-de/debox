@@ -130,7 +130,7 @@ class PathParams(Params):
         default=False,
         metadata={
             "help": "A path to write to: the owner in its scope, you in your scopes "
-            "(modules write user scopes with write_file / write_parquet)."
+            "(modules write user scopes with write_file)."
         },
     )
 
@@ -148,7 +148,7 @@ class MkdirParams(Params):
 
 
 @dataclass(frozen=True, kw_only=True)
-class WriteParams(Params):
+class WriteFileParams(Params):
     scope: str = field(metadata=_SCOPE)
     path: str = field(metadata=_PATH)
     if_exists: IfExists = field(
@@ -161,10 +161,6 @@ class WriteParams(Params):
     classification: Classification | None = field(
         default=None, metadata={"help": "The value's level (from its producer).", "internal": True}
     )
-
-
-@dataclass(frozen=True, kw_only=True)
-class WriteFileParams(WriteParams):
     from_file: str | None = field(
         default=None, metadata={"help": "Local file whose bytes to write (CLI input)."}
     )
@@ -691,53 +687,16 @@ class Mkdir(_Storage):
         return scopes.mkdir(files, path)
 
 
-class _Write(_Storage):
-    takes_value = True
-    hashes = False  # whether the report carries the sha256 of the file
-
-    def run(self, cat, files, p, r):
-        writer, report = self.prepare(p, r, cat)
-        path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
-        if path == scopes.folder(files, p.scope):
-            raise _invalid(
-                f"{p.path!r} is the scope folder itself",
-                "Give a file name inside the scope, e.g. raw/data.parquet.",
-            )
-        level = p.classification or "internal"  # a user's own value counts as internal
-        override = scopes.check_classification(cat, name, level, p.allow_classification)
-        if getattr(p, "dry_run", False):
-            return _dry_run(files, path, p, report, override)
-        restore = getattr(writer, "restore", None)  # a staged file goes back if the write fails
-        action = scopes.write_atomic(files, path, p.if_exists, writer, restore)
-        if action == "skipped":  # say what is there, not what was refused
-            report.pop("rows", None)
-            if self.hashes:
-                report["sha256"] = scopes.sha256_of(path)
-        report.update(
-            path=str(path),
-            scope=p.scope,
-            rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
-            size=path.stat().st_size,
-            action=action,
-        )
-        if override:
-            report["classification_override"] = override
-        return report
-
-    def prepare(
-        self, p: Any, r: Request, cat: StorageCatalog
-    ) -> tuple[Callable[[Path], None] | None, dict[str, Any]]:
-        """The writer of the bytes and the report so far; checking the source given. A dry
-        run with no source has no writer."""
-        raise NotImplementedError
-
-
 # what a dry run says a write would do
 _WOULD = {"written": "would_write", "overwritten": "would_overwrite", "skipped": "would_skip"}
 
 
 def _dry_run(
-    files: Path, path: Path, p: Any, report: dict[str, Any], override: dict[str, str] | None
+    files: Path,
+    path: Path,
+    p: WriteFileParams,
+    report: dict[str, Any],
+    override: dict[str, str] | None,
 ) -> dict[str, Any]:
     """A write's report once its checks passed, with nothing written: the action it would
     take (`if_exists` decides it, and fails, as the write does); a skip says what is there."""
@@ -756,14 +715,45 @@ def _dry_run(
     return report
 
 
-class WriteFile(_Write):
+class WriteFile(_Storage):
     """Write bytes to a file in a scope (atomic; refuses owned scopes and lakes)."""
 
     name = "storage.write_file"
     params_cls = WriteFileParams
-    hashes = True
+    takes_value = True
 
-    def prepare(self, p, r, cat):
+    def run(self, cat, files, p, r):
+        writer, report = self.prepare(p, r, cat)
+        path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
+        if path == scopes.folder(files, p.scope):
+            raise _invalid(
+                f"{p.path!r} is the scope folder itself",
+                "Give a file name inside the scope, e.g. raw/data.parquet.",
+            )
+        level = p.classification or "internal"  # a user's own value counts as internal
+        override = scopes.check_classification(cat, name, level, p.allow_classification)
+        if p.dry_run:
+            return _dry_run(files, path, p, report, override)
+        restore = getattr(writer, "restore", None)  # a staged file goes back if the write fails
+        action = scopes.write_atomic(files, path, p.if_exists, writer, restore)
+        if action == "skipped":  # say what is there, not what was refused
+            report["sha256"] = scopes.sha256_of(path)
+        report.update(
+            path=str(path),
+            scope=p.scope,
+            rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
+            size=path.stat().st_size,
+            action=action,
+        )
+        if override:
+            report["classification_override"] = override
+        return report
+
+    def prepare(
+        self, p: WriteFileParams, r: Request, cat: StorageCatalog
+    ) -> tuple[Callable[[Path], None] | None, dict[str, Any]]:
+        """The writer of the bytes and the report so far; checking the source given. A dry
+        run with no source has no writer."""
         data = r.value
         if p.staged is not None:
             return self.move_staged(cat, p, r)
@@ -838,54 +828,6 @@ class _MoveStaged:
 
     def restore(self, tmp: Path) -> None:
         os.replace(tmp, self.src)
-
-
-class WriteParquet(_Write):
-    """Write an Arrow table or batch stream as Parquet (atomic; streams batches)."""
-
-    name = "storage.write_parquet"
-    params_cls = WriteParams
-
-    def prepare(self, p, r, cat):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
-        if not hasattr(r.value, "__arrow_c_stream__"):
-            raise _invalid(
-                "write_parquet needs an Arrow table or record batch reader",
-                "Call it from Python with value=table (pyarrow, polars or any Arrow stream); "
-                "on the CLI write a file instead: debox storage write_file SCOPE PATH "
-                "--from-file FILE",
-            )
-        value = r.value
-        if isinstance(value, pa.Table):
-            reader = value.to_reader()
-        elif isinstance(value, pa.RecordBatchReader):
-            reader = value  # as is: a producer's own error type survives
-        else:  # polars and other Arrow streams
-            reader = pa.RecordBatchReader.from_stream(value)
-        report = {"rows": 0}
-
-        def write(tmp: Path) -> None:
-            with pq.ParquetWriter(tmp, reader.schema) as w:
-                batches = iter(reader)
-                while True:
-                    try:
-                        batch = next(batches)
-                    except StopIteration:
-                        break
-                    except Exception as exc:  # the producer's error; its text may hold data
-                        raise DeboxError(
-                            ErrorCategory.INVALID_INPUT,
-                            "VALUE_STREAM_FAILED",
-                            f"reading the value failed ({type(exc).__name__})",
-                            "The value's data source failed while reading; fix or re-run "
-                            "what produced it, then retry.",
-                        ) from None
-                    w.write_batch(batch)
-                    report["rows"] += batch.num_rows
-
-        return write, report
 
 
 class Trash(_Storage):
@@ -1687,7 +1629,6 @@ HANDLERS = (
     ResolvePath,
     Mkdir,
     WriteFile,
-    WriteParquet,
     Trash,
     Restore,
     TrashList,

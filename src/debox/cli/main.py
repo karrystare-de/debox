@@ -35,7 +35,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import FieldInfo, check_cli, describe, list_type, pairs_type, parse
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.dispatch import OperationInfo, missing_value
+from debox.dispatch import OperationInfo, missing_value, moved_hint
 from debox.dispatch.files import split_dir_name
 from debox.session import Session, operations, session
 
@@ -54,8 +54,13 @@ class Parser(argparse.ArgumentParser):
         hint = f"Run: {self.prog} --help"
         m = re.search(r"invalid choice: '([^']*)' \(choose from (.*)\)", message)
         if m and not message.startswith("argument -"):  # a sub-command: its name is no value
+            group = self.prog.split()[-1]  # `debox storage`: the operation's group
+            moved = moved_hint(f"{group}.{m[1].replace('-', '_')}")
             near = difflib.get_close_matches(m[1], re.findall(r"[\w.-]+", m[2]), n=1)
-            hint = (f"Did you mean `{near[0]}`? " if near else "") + hint
+            if moved is not None:  # where it went, not a close name
+                hint = moved
+            elif near:
+                hint = f"Did you mean `{near[0]}`? {hint}"
         raise ArgError(_without_values(message), hint)
 
 
@@ -73,7 +78,6 @@ def _without_values(message: str) -> str:
 # Flags an operation used to take, with what to pass now: (operation, old flag) -> new flag.
 RENAMED_FLAGS = {
     ("storage.write_file", "--overwrite"): "--if-exists overwrite",
-    ("storage.write_parquet", "--overwrite"): "--if-exists overwrite",
     ("storage.copy_in", "--overwrite"): "--if-exists overwrite",
 }
 

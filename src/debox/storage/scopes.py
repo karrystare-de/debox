@@ -454,7 +454,7 @@ def gate(
 ) -> tuple[Path, str]:  # fmt: skip
     """The path for `rel` in `scope` and its real name, refused inside an owned scope or
     lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
-    caller) a user scope; modules write into user scopes through write_file/write_parquet.
+    caller) a user scope; modules write into user scopes through write_file.
     A runtime or the package store takes writes only with `env_write`, which only storage's
     own environment operations set (never a param), and then only for the `runtimes` module
     (the owner check passes for it there; nothing else changes). A temp scope takes writes
@@ -482,7 +482,8 @@ def gate(
             ErrorCategory.PERMISSION,
             "SCOPE_NOT_OWNED",
             f"{scope} is a user scope; the {caller} module gets write paths only in its own",
-            "Write into user scopes with storage.write_file / storage.write_parquet.",
+            "Write into user scopes with storage.write_file (bytes, or a staged file), or "
+            "files.write for an Arrow table.",
         )
     return path, name
 

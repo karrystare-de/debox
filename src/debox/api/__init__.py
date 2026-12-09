@@ -13,7 +13,7 @@ from debox.api.errors import OperationError, checked
 from debox.api.rows import Item, Rows, shape_of
 from debox.contracts import DispatchResult
 from debox.core.params import describe
-from debox.dispatch import ModuleSpec, opens_cursor
+from debox.dispatch import ModuleSpec, moved_hint, opens_cursor
 
 __all__ = [
     "Cursor",
@@ -65,6 +65,9 @@ class Facade:
         return "\n".join(lines)
 
     def __getattr__(self, name: str) -> Any:
+        moved = moved_hint(f"{self.__dict__.get('_group')}.{name}")
+        if moved is not None:  # where it went, not a close name
+            raise AttributeError(moved)
         near = difflib.get_close_matches(name, self.__dict__.get("_names", []), n=1)
         raise AttributeError(
             f"{self._group} has no operation {name!r}"
