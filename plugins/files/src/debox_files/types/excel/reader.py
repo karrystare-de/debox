@@ -27,13 +27,15 @@ never cast. Messages name the file, the sheet, the row and the column, never a v
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import itertools
+import re
+import warnings
 import zipfile
 import zlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import datetime, time
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
@@ -42,7 +44,6 @@ from debox.dispatch import ExcelOptions
 from debox.dispatch.files import MAX_COLUMN
 from debox_files.configs import FilesConfig
 from debox_files.reading import (
-    INT64,
     Tagged,
     Warn,
     chunks,
@@ -54,12 +55,11 @@ from debox_files.reading import (
 from debox_files.sources import Input, xls_refused
 from debox_files.types.excel import package
 from debox_files.types.excel.cells import (
-    EXACT,
     MISFIT,
     NS,
     Merges,
+    column_type,
     convert,
-    kind,
     letters,
     row_number,
     text,
@@ -70,6 +70,9 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
 SAMPLE = 10_000  # the data rows the column types are taken from
+BLOCK = 256  # the rows taken from openpyxl under one catch of its warnings
+# openpyxl's warning for a date serial out of range, which goes on to quote the value
+_DATE_SERIAL = re.compile(r"Cell (\$?[A-Z]{1,3}\$?\d+) is marked as a date")
 OLE2 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # how an Excel 97-2003 (.xls) file starts
 CODE = "EXCEL_UNREADABLE"
 RESAVE = "Open the workbook in Excel or LibreOffice and save it again, then read the new file."
@@ -134,6 +137,8 @@ class _Table:
                     yield _Row(index, number, tuple(values[i] for i in order))
                 if sheet.ignored:
                     self._ignored(sheet)
+                if sheet.bad_dates:
+                    self._bad_dates(sheet)
 
     def _renamed(self, sheet: _Sheet) -> None:
         if sheet.renamed:
@@ -146,6 +151,19 @@ class _Table:
                     "in the workbook.",
                 )
             )
+
+    def _bad_dates(self, sheet: _Sheet) -> None:
+        many = len(sheet.bad_dates) > 1
+        self.warn(
+            Issue(
+                "EXCEL_DATE_OUT_OF_RANGE",
+                f"{sheet.where}: {len(sheet.bad_dates)} cell{'s' if many else ''} formatted as "
+                f"a date hold{'' if many else 's'} a number past Excel's dates (the first "
+                f"{sheet.bad_dates[0]}), read as the error #VALUE!",
+                "Format the cells as numbers in the workbook to read their numbers, or correct "
+                "the dates.",
+            )
+        )
 
     def _ignored(self, sheet: _Sheet) -> None:
         row, column = sheet.first_ignored or (0, 0)
@@ -169,46 +187,17 @@ class _Table:
         )
 
     def _type(self, name: str, values: list[Any]) -> pa.DataType:
-        import pyarrow as pa
-
-        present = [v for v in values if v is not None]
-        kinds = {kind(v) for v in present}
-        if not kinds:
-            return pa.string()
-        if kinds == {"bool"}:
-            return pa.bool_()
-        if kinds == {"int"}:
-            if all(INT64[0] <= v <= INT64[1] for v in present):
-                return pa.int64()
-            return self._widened(name, "whole numbers past int64")
-        if kinds <= {"int", "float"}:
-            if any(isinstance(v, int) and abs(v) > EXACT for v in present):
-                return self._widened(name, "decimals, and whole numbers too long for a double")
-            return pa.float64()
-        if kinds <= {"date", "datetime"}:
-            if all(not isinstance(v, datetime) or v.time() == time(0) for v in present):
-                return pa.date32()
-            return pa.timestamp("us")
-        if kinds == {"time"}:
-            return pa.time64("us")
-        if kinds == {"duration"}:
-            return pa.duration("us")
-        if kinds != {"str"}:
-            return self._widened(name, f"mixed {', '.join(sorted(kinds))}")
-        return pa.string()
-
-    def _widened(self, name: str, what: str) -> pa.DataType:
-        import pyarrow as pa
-
-        self.warn(
-            Issue(
-                "EXCEL_TYPE_WIDENED",
-                f"`{name}`: {what}; read as text",
-                "To read it as another type, make every value in the column that kind in the "
-                "workbook.",
+        found, widened = column_type(values)
+        if widened is not None:
+            self.warn(
+                Issue(
+                    "EXCEL_TYPE_WIDENED",
+                    f"`{name}`: {widened}; read as text",
+                    "To read it as another type, make every value in the column that kind in "
+                    "the workbook.",
+                )
             )
-        )
-        return pa.string()
+        return found
 
     def batch(self, rows: list[_Row], schema: pa.Schema) -> pa.RecordBatch:
         """The rows, all from one workbook, as a batch of `schema`."""
@@ -255,6 +244,8 @@ class _Sheet:
         self.first_ignored: tuple[int, int] | None = None  # (row, column) of the first
         self._book: Any = None
         self._stream: Any = None
+        self._rows: Generator[tuple[Any, ...]] = (row for row in ())  # openpyxl's, in blocks
+        self.bad_dates: list[str] = []  # cells holding a date serial out of range
 
     @property
     def where(self) -> str:
@@ -273,6 +264,7 @@ class _Sheet:
         self._close()
 
     def _close(self) -> None:
+        self._rows.close()
         if self._stream is not None:
             self._stream.close()
         if self._book is not None:
@@ -289,9 +281,10 @@ class _Sheet:
             package.check(self._file, self.item.label, self.limits)  # before it costs memory
             self._file.seek(0)
             # a file object: openpyxl would refuse a path whose extension it does not know
-            self._book = openpyxl.load_workbook(
-                self._file, read_only=True, data_only=True, keep_vba=False, keep_links=False
-            )
+            with self._quiet():
+                self._book = openpyxl.load_workbook(
+                    self._file, read_only=True, data_only=True, keep_vba=False, keep_links=False
+                )
         except _failures() as exc:
             raise self._failure(exc) from None
         sheet = self._pick(self._book.worksheets)
@@ -306,6 +299,7 @@ class _Sheet:
             max_col=self.last_col,
             values_only=True,
         )
+        self._rows = self._blocks()
         self._header()
         width = len(self.names)
         bad = [(r, c) for r, c in unsaved if self.first_col <= c < self.first_col + width]
@@ -393,7 +387,7 @@ class _Sheet:
         return number >= self.header_row and (self.last_row is None or number <= self.last_row)
 
     def _header(self) -> None:
-        header = self._next()
+        header = next(self._rows, None)
         cells = self.merges.fill(self.header_row, list(header or ()))
         texts = [None if v is None else text(v).strip() or None for v in cells]
         named = [i for i, t in enumerate(texts) if t is not None]
@@ -412,7 +406,7 @@ class _Sheet:
         and the first `skip_rows` are left out, and cells right of the header counted."""
         width = len(self.names)
         for number in itertools.count(self.header_row + 1):
-            raw = self._next()
+            raw = next(self._rows, None)
             if raw is None:
                 return
             values = self.merges.fill(number, list(raw))
@@ -426,11 +420,30 @@ class _Sheet:
             if any(v is not None for v in row):
                 yield number, row
 
-    def _next(self) -> tuple[Any, ...] | None:
-        try:
-            return next(self._stream, None)
-        except _failures() as exc:
-            raise self._failure(exc) from None
+    def _blocks(self) -> Generator[tuple[Any, ...]]:
+        """openpyxl's rows, taken BLOCK at a time under one catch of its warnings."""
+        while True:
+            with self._quiet():
+                try:
+                    block = list(itertools.islice(self._stream, BLOCK))
+                except _failures() as exc:
+                    raise self._failure(exc) from None
+            if not block:
+                return
+            yield from block
+
+    @contextlib.contextmanager
+    def _quiet(self) -> Iterator[None]:
+        """openpyxl's warnings, caught: some quote a cell's value, and a runtime's stderr
+        reaches a notebook. A date serial out of range is kept by its cell, for
+        EXCEL_DATE_OUT_OF_RANGE; the others (styles, extensions it drops) say nothing about
+        the data read."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            yield
+        for warning in caught:
+            if found := _DATE_SERIAL.match(str(warning.message)):
+                self.bad_dates.append(found[1])
 
     def _failure(self, exc: BaseException) -> DeboxError:
         """XML_UNSAFE when defusedxml refused a part of the workbook (openpyxl wraps it),

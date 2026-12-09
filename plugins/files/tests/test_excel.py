@@ -5,6 +5,7 @@ file, the sheet, the row and the column, never a cell's value."""
 from __future__ import annotations
 
 import json
+import warnings
 import zipfile
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -298,3 +299,22 @@ def test_a_broken_deflate_stream_is_unreadable(s, monkeypatch):
     book(s, "e.xlsx", [["id"], [1]])
     monkeypatch.setattr(openpyxl, "load_workbook", ended)
     assert error(fetch(s, "e.xlsx")).code == "EXCEL_UNREADABLE"
+
+
+def test_openpyxl_s_warnings_never_show_a_value(s, capfd):
+    """openpyxl warns with a cell's value in the text (a date serial out of range), and a
+    runtime's stderr reaches a notebook: its warnings are caught, and that one becomes an
+    EXCEL_DATE_OUT_OF_RANGE warning naming the sheet and the cell."""
+
+    def as_dates(wb, ws):
+        ws["B2"].number_format = ws["B3"].number_format = "yyyy-mm-dd"
+
+    book(s, "d.xlsx", [["id", "when"], [1, date(2026, 1, 2)], [2, 987654321987]], extra=as_dates)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = ok(fetch(s, "d.xlsx"))
+    assert [str(w.message) for w in caught if "987654321987" in str(w.message)] == []
+    assert "987654321987" not in capfd.readouterr().err
+    (out_of_range,) = [w for w in res.warnings if w.code == "EXCEL_DATE_OUT_OF_RANGE"]
+    assert "d.xlsx, sheet Data" in out_of_range.message and "B3" in out_of_range.message
+    never_shown(s, res, "987654321987")

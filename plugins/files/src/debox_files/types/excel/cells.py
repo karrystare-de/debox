@@ -131,6 +131,36 @@ def text(value: Any) -> str:
     return str(value)
 
 
+def column_type(values: list[Any]) -> tuple[pa.DataType, str | None]:
+    """The type of a column holding `values` (a sample), and why it is text when the values
+    are of kinds no one type holds (None otherwise)."""
+    import pyarrow as pa
+
+    present = [v for v in values if v is not None]
+    kinds = {kind(v) for v in present}
+    if not kinds or kinds == {"str"}:
+        return pa.string(), None
+    if kinds == {"bool"}:
+        return pa.bool_(), None
+    if kinds == {"int"}:
+        if all(INT64[0] <= v <= INT64[1] for v in present):
+            return pa.int64(), None
+        return pa.string(), "whole numbers past int64"
+    if kinds <= {"int", "float"}:
+        if any(isinstance(v, int) and abs(v) > EXACT for v in present):
+            return pa.string(), "decimals, and whole numbers too long for a double"
+        return pa.float64(), None
+    if kinds <= {"date", "datetime"}:
+        if all(not isinstance(v, datetime) or v.time() == time(0) for v in present):
+            return pa.date32(), None
+        return pa.timestamp("us"), None
+    if kinds == {"time"}:
+        return pa.time64("us"), None
+    if kinds == {"duration"}:
+        return pa.duration("us"), None
+    return pa.string(), f"mixed {', '.join(sorted(kinds))}"
+
+
 def convert(value: Any, type_: pa.DataType) -> Any:
     """`value` as a value of `type_`, or MISFIT when the type cannot hold it exactly: text is
     never read as a number, nor a date with a time of day as a day."""
