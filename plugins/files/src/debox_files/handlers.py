@@ -35,6 +35,7 @@ READERS = {
     "jsonl": ("json", "read_lines"),
     "parquet": ("parquet", "read"),
     "xlsx": ("excel", "read"),
+    "xml": ("xml", "read"),
 }
 
 
@@ -73,9 +74,11 @@ class Read(FetchHandler):
         if params.outside is not None:
             check_outside(planner.context.tenant, params.outside)  # where, then what
             fmt = sources.readable(params.source_format())  # before anything is copied
+            sources.options(params, fmt)
             planner.stage(params.outside)
         else:
             fmt = sources.in_scope(params, planner.ask).format
+            sources.options(params, fmt)
         extra = sources.FEATURES.get(fmt)
         if extra is not None:  # the packages that read it, which main never installs
             planner.feature(feature_text(cls.module, [extra]))
@@ -87,7 +90,7 @@ class Read(FetchHandler):
             found = sources.staged(params, context.tenant.temp)
         else:
             found = sources.in_scope(params, asker(context))
-        self._found, self._options = found, params.options(found.format)
+        self._found, self._options = found, sources.options(params, found.format)
         self._warnings.extend(found.warnings)
         size = context.config.fetch_size
         tagged = reader(found.format)(found.inputs, self._options, size, self._warnings.append)
@@ -122,15 +125,23 @@ class Read(FetchHandler):
 
 
 def _changed(options: Config | None) -> dict[str, Any]:
-    """The options given that differ from their defaults, as JSON."""
+    """The options given that differ from their defaults, as JSON; one without a default
+    (XML's `records`) always."""
     if options is None:
         return {}
-    default = type(options)()
     return {
         f.name: to_json(getattr(options, f.name))
         for f in dataclasses.fields(options)
-        if getattr(options, f.name) != getattr(default, f.name)
+        if getattr(options, f.name) != _default(f)
     }
+
+
+def _default(f: dataclasses.Field[Any]) -> Any:
+    if f.default is not dataclasses.MISSING:
+        return f.default
+    if f.default_factory is not dataclasses.MISSING:
+        return f.default_factory()
+    return dataclasses.MISSING  # required: never equal to a value given
 
 
 HANDLERS = (*Read.verbs(),)

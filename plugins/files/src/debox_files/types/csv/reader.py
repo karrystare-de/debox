@@ -24,7 +24,6 @@ column and the row, never a value.
 from __future__ import annotations
 
 import codecs
-import difflib
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -33,8 +32,19 @@ from typing import TYPE_CHECKING, Any
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import CsvOptions
-from debox.dispatch.files import TYPE_NAMES, arrow_type
-from debox_files.reading import Tagged, Warn, column_names, same_columns, unreadable
+from debox.dispatch.files import arrow_type
+from debox_files.reading import (
+    CastFailed,
+    Tagged,
+    Warn,
+    cast_failed,
+    cast_text,
+    casts,
+    column_names,
+    no_typed_column,
+    same_columns,
+    unreadable,
+)
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
@@ -43,8 +53,6 @@ if TYPE_CHECKING:
 CHUNK = 1 << 20  # bytes decoded at a time while checking the encoding
 BLOCK = 1 << 20  # bytes pyarrow parses at a time
 BLANK = " \t\r\n﻿"  # what an empty file may still hold
-TRUE = ("true", "t", "yes", "1")
-FALSE = ("false", "f", "no", "0")
 DELIMITERS = (",", ";", "\t", "|")
 # what every (trimmed) value of a column of each kind looks like, any case
 _STAMP = r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?"
@@ -303,11 +311,11 @@ class _Stats:
             self.digits = max(self.digits, _widest(values, r"^-?0*(\d*).*$", r"\1"))
             self.scale = max(self.scale, _widest(values, r"^[^.]*\.?", ""))
         if "int" in self.kinds and self.fits_int64:
-            self.fits_int64 = _casts(values, pa.int64())
+            self.fits_int64 = casts(values, pa.int64())
         if self.kinds & {"timestamp", "timestamptz", "time"}:
             self.nanos = self.nanos or _any(values, r"\.\d{7}")
         for kind, type_ in self._checked().items():  # the values must be real dates and times
-            if kind in self.kinds and not _casts(values, type_):
+            if kind in self.kinds and not casts(values, type_):
                 self.kinds.discard(kind)
 
     def _checked(self) -> dict[str, pa.DataType]:
@@ -348,14 +356,7 @@ def _plan(files: Sequence[_File], options: CsvOptions, warn: Warn) -> dict[str, 
     names = files[0].names
     for name in options.types:
         if name not in names:
-            near = difflib.get_close_matches(name, names, n=1)
-            raise DeboxError(
-                ErrorCategory.INVALID_INPUT,
-                "COLUMN_NOT_FOUND",
-                f"{files[0].item.label} has no column `{name}`, which csv types names",
-                (f"Did you mean `{near[0]}`? " if near else "")
-                + f"Its columns: {', '.join(names)}.",
-            )
+            raise no_typed_column(files[0].item.label, name, names, "csv")
     stats = {n: _Stats() for n in names if n not in options.types}
     if stats:
         for file in files:
@@ -387,70 +388,22 @@ def _plan(files: Sequence[_File], options: CsvOptions, warn: Warn) -> dict[str, 
 def _cast(item: Input, row: int, batch: pa.RecordBatch, schema: pa.Schema) -> pa.RecordBatch:
     """The text batch as `schema`; CSV_CAST_FAILED names the column and the row."""
     import pyarrow as pa
-    import pyarrow.compute as pc
 
     arrays = []
     for target, column in zip(schema, batch.columns, strict=True):
         if pa.types.is_string(target.type):
             arrays.append(column)
             continue
-        values = column if _textual(target.type) else pc.utf8_trim_whitespace(column)
         try:
-            arrays.append(convert(values, target.type))
-        except pa.ArrowNotImplementedError:
-            raise _cast_failed(item, target, "text cannot be read as that type") from None
-        except pa.ArrowException:
-            at = row + _first_bad(values, target.type)
-            raise _cast_failed(item, target, f"row {at} holds a value that is not one") from None
+            arrays.append(cast_text(column, target.type))
+        except CastFailed as failed:
+            what = (
+                "text cannot be read as that type"
+                if failed.at is None
+                else f"row {row + failed.at} holds a value that is not one"
+            )
+            raise cast_failed("CSV_CAST_FAILED", item.label, target, what, "csv") from None
     return pa.RecordBatch.from_arrays(arrays, schema=schema)
-
-
-def convert(values: pa.Array, type_: pa.DataType) -> pa.Array:
-    """Text `values` as `type_`: pyarrow's cast, with this reader's booleans and times of day.
-    Raises an ArrowException when a value does not fit."""
-    import pyarrow as pa
-    import pyarrow.compute as pc
-
-    if pa.types.is_boolean(type_):
-        lower = pc.utf8_lower(values)
-        true = pc.is_in(lower, value_set=pa.array(TRUE))
-        false = pc.is_in(lower, value_set=pa.array(FALSE))
-        if pc.any(pc.and_(pc.is_valid(values), pc.invert(pc.or_(true, false)))).as_py():
-            raise pa.ArrowInvalid("a value is not a boolean")
-        return pc.if_else(true, True, pc.if_else(false, False, pa.scalar(None, pa.bool_())))
-    if pa.types.is_time(type_):  # pyarrow casts no text to a time: read it as one on 1970-01-01
-        stamps = pc.binary_join_element_wise("1970-01-01T", values, "")
-        return pc.cast(pc.cast(stamps, pa.timestamp(type_.unit)), type_)
-    return pc.cast(values, type_)
-
-
-def _first_bad(values: pa.Array, type_: pa.DataType) -> int:
-    """The index of the first value that does not cast (the whole array does not)."""
-    good, bad = 0, len(values)  # values[:good] casts, values[:bad] does not
-    while bad - good > 1:
-        middle = (good + bad) // 2
-        if _casts(values.slice(0, middle), type_):
-            good = middle
-        else:
-            bad = middle
-    return bad - 1
-
-
-def _casts(values: pa.Array, type_: pa.DataType) -> bool:
-    import pyarrow as pa
-
-    try:
-        convert(values, type_)
-    except pa.ArrowException:
-        return False
-    return True
-
-
-def _textual(type_: pa.DataType) -> bool:
-    import pyarrow as pa
-
-    t = pa.types
-    return t.is_large_string(type_) or t.is_binary(type_) or t.is_large_binary(type_)
 
 
 def _all(values: pa.Array, pattern: str) -> bool:
@@ -596,14 +549,4 @@ def _empty(message: str, hint: str = "") -> DeboxError:
         "CSV_EMPTY",
         message,
         hint or "Check that the file was written completely: a CSV file starts with its header.",
-    )
-
-
-def _cast_failed(item: Input, target: pa.Field, what: str) -> DeboxError:
-    return DeboxError(
-        ErrorCategory.INVALID_INPUT,
-        "CSV_CAST_FAILED",
-        f"{item.label}, column `{target.name}` as {target.type}: {what}",
-        f"Read the column as text: csv={{'types': {{{target.name!r}: 'string'}}}}, or fix the "
-        f"file. Types text can become: {', '.join(TYPE_NAMES)}.",
     )

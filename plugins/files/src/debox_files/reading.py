@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.dispatch.files import TYPE_NAMES
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
@@ -163,4 +164,105 @@ def unsafe_xml(label: str, hint: str) -> DeboxError:
         f"{label} declares XML entities or refers to an outside resource, which are never "
         "read: they can expand without limit or read other files",
         hint,
+    )
+
+
+# -- text into a type (CSV, and the columns XML's `types` names) -------------------------
+
+TRUE = ("true", "t", "yes", "1")
+FALSE = ("false", "f", "no", "0")
+
+
+class CastFailed(Exception):
+    """Text that does not cast: `at` is the index of the first value that does not fit, or
+    None when no text casts to the type at all."""
+
+    def __init__(self, at: int | None) -> None:
+        super().__init__(at)
+        self.at = at
+
+
+def cast_text(column: pa.Array, type_: pa.DataType) -> pa.Array:
+    """Text `column` as `type_`, each value trimmed first (unless the type keeps text as it
+    is: binary, large_string): pyarrow's cast, with true/false, t/f, yes/no and 1/0 as
+    booleans and times of day as times. CastFailed names the first value that does not fit."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    values = column if _keeps_text(type_) else pc.utf8_trim_whitespace(column)
+    try:
+        return _cast(values, type_)
+    except pa.ArrowNotImplementedError:
+        raise CastFailed(None) from None
+    except pa.ArrowException:
+        raise CastFailed(_first_bad(values, type_)) from None
+
+
+def casts(values: pa.Array, type_: pa.DataType) -> bool:
+    """Whether every one of text `values` casts to `type_` as `cast_text` casts it."""
+    import pyarrow as pa
+
+    try:
+        _cast(values, type_)
+    except pa.ArrowException:
+        return False
+    return True
+
+
+def _cast(values: pa.Array, type_: pa.DataType) -> pa.Array:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if pa.types.is_boolean(type_):
+        lower = pc.utf8_lower(values)
+        true = pc.is_in(lower, value_set=pa.array(TRUE))
+        false = pc.is_in(lower, value_set=pa.array(FALSE))
+        if pc.any(pc.and_(pc.is_valid(values), pc.invert(pc.or_(true, false)))).as_py():
+            raise pa.ArrowInvalid("a value is not a boolean")
+        return pc.if_else(true, True, pc.if_else(false, False, pa.scalar(None, pa.bool_())))
+    if pa.types.is_time(type_):  # pyarrow casts no text to a time: read it as one on 1970-01-01
+        stamps = pc.binary_join_element_wise("1970-01-01T", values, "")
+        return pc.cast(pc.cast(stamps, pa.timestamp(type_.unit)), type_)
+    return pc.cast(values, type_)
+
+
+def _first_bad(values: pa.Array, type_: pa.DataType) -> int:
+    """The index of the first value that does not cast (the whole array does not)."""
+    good, bad = 0, len(values)  # values[:good] casts, values[:bad] does not
+    while bad - good > 1:
+        middle = (good + bad) // 2
+        if casts(values.slice(0, middle), type_):
+            good = middle
+        else:
+            bad = middle
+    return bad - 1
+
+
+def _keeps_text(type_: pa.DataType) -> bool:
+    import pyarrow as pa
+
+    t = pa.types
+    return t.is_large_string(type_) or t.is_binary(type_) or t.is_large_binary(type_)
+
+
+def cast_failed(code: str, label: str, field: pa.Field, what: str, block: str) -> DeboxError:
+    """`code` (CSV_CAST_FAILED, XML_CAST_FAILED) for a column `types` set: the file, the
+    column, its type and where (`what`), never the value."""
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        code,
+        f"{label}, column `{field.name}` as {field.type}: {what}",
+        f"Read the column as text: {block}={{'types': {{{field.name!r}: 'string'}}}}, or fix "
+        f"the file. Types text can become: {', '.join(TYPE_NAMES)}.",
+    )
+
+
+def no_typed_column(label: str, name: str, names: Sequence[str], block: str) -> DeboxError:
+    """COLUMN_NOT_FOUND for a column `types` names that the file has not, with the close one."""
+    near = difflib.get_close_matches(name, names, n=1)
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "COLUMN_NOT_FOUND",
+        f"{label} has no column `{name}`, which {block} types names",
+        (f"Did you mean `{near[0]}`? " if near else "") + f"Its columns: {', '.join(names)}.",
     )

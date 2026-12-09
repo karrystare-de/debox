@@ -87,11 +87,15 @@ def test_outside_folder_is_refused(s, tmp_path):
 
 
 def test_outside_format_is_checked_before_copying(s, tmp_path):
+    """What the format needs is checked before anything is copied: an XML file's records, a
+    file's format, an Excel 97-2003 workbook."""
     source = tmp_path / "feed.xml"
     source.write_bytes(b"<a/>")
-    assert error(s.dispatch("files.fetch_all", outside=str(source))).code == (
-        "FORMAT_NOT_SUPPORTED"
-    )
+    e = error(s.dispatch("files.fetch_all", outside=str(source)))
+    assert e.code == "INVALID_PARAMS" and "records" in e.message
+    source = tmp_path / "old.xls"
+    source.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    assert error(s.dispatch("files.fetch_all", outside=str(source))).code == "XLS_NOT_SUPPORTED"
     source = tmp_path / "notes.txt"
     source.write_text("x", encoding="utf-8")
     assert error(s.dispatch("files.fetch_all", outside=str(source))).code == "FORMAT_REQUIRED"

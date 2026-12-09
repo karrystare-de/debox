@@ -223,6 +223,61 @@ def test_excel_range_and_header_row_are_not_both_given():
     assert e.value.code == "INVALID_CONFIG" and "first row" in e.value.hint
 
 
+@pytest.mark.parametrize(
+    ("records", "steps"),
+    [
+        ("orders/order", ((False, "orders"), (False, "order"))),
+        ("/orders/order", ((False, "orders"), (False, "order"))),
+        ("//order", ((True, "order"),)),
+        ("//orders/order", ((True, "orders"), (False, "order"))),
+        ("orders//order", ((False, "orders"), (True, "order"))),
+        ("o:orders/o:order", ((False, "orders"), (False, "order"))),  # namespaces left out
+        (" Bestellungen/Größe ", ((False, "Bestellungen"), (False, "Größe"))),
+        ("a.b/c-d/_e", ((False, "a.b"), (False, "c-d"), (False, "_e"))),
+    ],
+)
+def test_xml_records_is_a_path_of_element_names(records, steps):
+    assert XmlOptions(records=records).steps() == steps
+
+
+@pytest.mark.parametrize(
+    ("records", "why"),
+    [
+        ("orders/order[1]", "predicate"),
+        ("orders/order[@id='7']", "predicate"),
+        ("orders/@id", "attribute"),
+        ("orders/*", "wildcard"),
+        ("orders/../order", "relative"),
+        ("orders/text()", "function"),
+        ("child::order", "axis"),
+        ("orders/order | x", "not an element name"),
+        ("orders/", "ends with /"),
+        ("orders///order", "ends with /"),
+        ("//", "ends with /"),
+        ("", "ends with /"),
+    ],
+)
+def test_xml_records_refuses_what_is_not_a_path_of_names(records, why):
+    with pytest.raises(DeboxError) as e:
+        XmlOptions(records=records)
+    assert (e.value.code, e.value.category) == (
+        "XML_RECORDS_UNSUPPORTED",
+        ErrorCategory.UNSUPPORTED,
+    )
+    assert why in e.value.message and "orders/order" in (e.value.hint or "")
+    with pytest.raises(DeboxError) as e:  # refused while a call is checked, before it runs
+        FileSource(scope="s", name="a.xml", xml={"records": records}).check()
+    assert e.value.code == "XML_RECORDS_UNSUPPORTED"
+
+
+def test_xml_types_name_arrow_types():
+    assert XmlOptions(records="a/b").types == {}
+    assert XmlOptions(records="a/b", types={"id": "int64"}).types == {"id": "int64"}
+    with pytest.raises(DeboxError) as e:
+        XmlOptions(records="a/b", types={"id": "int46"})
+    assert e.value.code == "INVALID_PARAMS" and "int64" in e.value.hint
+
+
 def test_xlsm_workbooks_are_excel():
     assert format_of("book.xlsm") == "xlsx" and format_of("BOOK.XLSM") == "xlsx"
     assert FileSource(scope="s", name="b.xlsm", excel={"sheet": 0}).options() == ExcelOptions(
@@ -1048,6 +1103,7 @@ def test_download_targets_defers_the_write_with_the_level():
         CsvOptions(types={"amount": "decimal128(10, 2)"}),
         ExcelOptions(skip_rows=3),
         XmlOptions(records="//row"),
+        XmlOptions(records="orders/order", types={"id": "int64"}),
         ParquetOptions(compression="snappy"),
     ],
 )

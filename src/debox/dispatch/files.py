@@ -305,9 +305,68 @@ class JsonOptions(Config):
         _check_types("JsonOptions", self.types)
 
 
+_XML_NAME = re.compile(r"(?:[^\W\d][\w.-]*:)?([^\W\d][\w.-]*)")  # a prefix is left out
+_XML_PATH_HINT = (
+    "Use a path of element names: orders/order (from the root) or //order (at any depth); "
+    "a record's attributes are read as its @name columns."
+)
+
+
 @dataclass(frozen=True, kw_only=True)
 class XmlOptions(Config):
-    records: str  # the XPath of the repeating element
+    """XML. `records`: the element that repeats, one row each, as a path of element names
+    from the root (`orders/order`) or at any depth (`//order`), namespaces left out (an XPath
+    with only names and slashes). `types` sets a column's type; otherwise values are text."""
+
+    records: str
+    types: Mapping[str, str] = field(default_factory=dict)  # as CsvOptions.types
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.steps()
+        _check_types("XmlOptions", self.types)
+
+    def steps(self) -> tuple[tuple[bool, str], ...]:
+        """`records` as steps: (whether any depth may come before the step, its local name).
+        XML_RECORDS_UNSUPPORTED for what is not a path of element names."""
+        any_depth = self.records.strip().startswith("//")
+        body = self.records.strip().removeprefix("//" if any_depth else "/")
+        steps: list[tuple[bool, str]] = []
+        for part in body.split("/"):
+            if part == "" and not any_depth:  # `a//b`: any depth before b
+                any_depth = True
+                continue
+            match = _XML_NAME.fullmatch(part.strip())
+            if match is None:
+                raise _records_unsupported(self.records, part)
+            steps.append((any_depth, match[1]))
+            any_depth = False
+        if any_depth or not steps:
+            raise _records_unsupported(self.records, "")
+        return tuple(steps)
+
+
+def _records_unsupported(records: str, part: str) -> DeboxError:
+    reasons = (
+        ("[", "a predicate ([...]) is not read"),
+        ("@", "an attribute is not a record"),
+        ("*", "a wildcard is not read"),
+        ("::", "an axis is not read"),
+        ("(", "a function is not read"),
+    )
+    if part == "":
+        why = "it ends with / (or has /// in it)"
+    elif part.strip() in (".", ".."):
+        why = f"`{part.strip()}`: a relative step is not read"
+    else:
+        found = next((why for mark, why in reasons if mark in part), "not an element name")
+        why = f"`{part.strip()}`: {found}"
+    return DeboxError(
+        ErrorCategory.UNSUPPORTED,
+        "XML_RECORDS_UNSUPPORTED",
+        f"XmlOptions.records {records!r}: {why}",
+        _XML_PATH_HINT,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)

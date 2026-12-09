@@ -3,6 +3,8 @@ the file column, and the refusals made while planning (a lake's files, a missing
 
 from __future__ import annotations
 
+from typing import get_args
+
 import pyarrow as pa
 import pytest
 from plugins.files.tests.files_helpers import (
@@ -15,8 +17,10 @@ from plugins.files.tests.files_helpers import (
     put_parquet,
 )
 
-from debox.core.errors import ErrorCategory
-from debox_files.handlers import Read
+from debox.core.errors import DeboxError, ErrorCategory
+from debox.dispatch.files import FileFormat
+from debox_files import sources
+from debox_files.handlers import READERS, Read
 from debox_files.params import SourceParams
 
 ORDERS = pa.table({"id": pa.array([1, 2, 3], pa.int64()), "note": ["a", "b", "c"]})
@@ -77,11 +81,14 @@ def test_a_folder_is_not_a_file(s):
     assert "name='*.csv'" in e.hint
 
 
-def test_formats_this_plugin_cannot_read_yet(s):
-    put(s, "feed.xml", b"<a/>")
-    e = error(fetch(s, "feed.xml"))
-    assert e.code == "FORMAT_NOT_SUPPORTED"
-    assert e.category == ErrorCategory.UNSUPPORTED
+def test_every_file_format_has_a_reader():
+    """Every format FileSource names is read here, by a reader under types/; a format added to
+    FileFormat without one is FORMAT_NOT_SUPPORTED while planning, not a crash in a runtime."""
+    assert set(sources.READABLE) == set(get_args(FileFormat)) == set(READERS)
+    with pytest.raises(DeboxError) as e:
+        sources.readable("zip")
+    assert e.value.code == "FORMAT_NOT_SUPPORTED"
+    assert e.value.category == ErrorCategory.UNSUPPORTED
 
 
 def test_unreadable_parquet_names_the_file_never_its_content(s):

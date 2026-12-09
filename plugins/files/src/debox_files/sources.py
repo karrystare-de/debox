@@ -19,7 +19,7 @@ from typing import Any, get_args
 
 from debox.contracts import Issue
 from debox.core.classification import strictest
-from debox.core.config import Classification
+from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch.files import FileFormat, format_of, staged_name
 from debox_files.params import SourceParams
@@ -27,9 +27,9 @@ from debox_files.params import SourceParams
 # a read-only question to main: `planner.ask` while planning, the ticket's answer in a runtime
 Ask = Callable[..., Mapping[str, Any]]
 
-READABLE = ("csv", "json", "jsonl", "parquet", "xlsx")  # the formats this plugin reads
+READABLE = ("csv", "json", "jsonl", "parquet", "xlsx", "xml")  # the formats this plugin reads
 # the plugin's extra a format needs in the runtime, beyond pyarrow (`files[excel]`)
-FEATURES = {"xlsx": "excel"}
+FEATURES = {"xlsx": "excel", "xml": "xml"}
 
 
 @dataclass(frozen=True)
@@ -108,6 +108,18 @@ def xls_refused(label: str) -> DeboxError:
         f"{label}: files does not read Excel 97-2003 workbooks (.xls)",
         "Open it in Excel or LibreOffice and save it as .xlsx, then read that file.",
     )
+
+
+def options(params: SourceParams, fmt: str) -> Config | None:
+    """The options of format `fmt`, checked (main does it while planning, so a mistake is
+    refused before a runtime starts): an XML read must name its records."""
+    if fmt == "xml" and isinstance(params.xml, Mapping) and "records" not in params.xml:
+        raise _invalid(
+            "an XML file is read one record per row, and xml `records` names none",
+            "Name the element that repeats: xml={'records': 'orders/order'} from the root, "
+            "or xml={'records': '//order'} at any depth.",
+        )
+    return params.options(fmt)
 
 
 def readable(fmt: str) -> str:
