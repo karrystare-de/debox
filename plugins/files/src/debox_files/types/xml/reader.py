@@ -40,6 +40,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import XmlOptions
 from debox.dispatch.files import arrow_type
@@ -90,13 +91,17 @@ def read(inputs: Sequence[Input], options: XmlOptions, config: FilesConfig, warn
 
     path = _Path(options.steps(), options.records.strip())
     scans = [_scan(item, path) for item in inputs]
+    _left_out(inputs, scans, path, warn)
     found = [i for i, scan in enumerate(scans) if scan.count]
     names: list[str] = list(scans[found[0]].names) if found else []
     for index in found[1:]:
         same_columns(inputs[found[0]], inputs[index], names, list(scans[index].names))
     schema = _schema(names, options, inputs[found[0]].label if found else "")
     records = (
-        _Record(index, number, row) for index in found for number, row in _walk(inputs[index], path)
+        _Record(index, number, row)
+        for index in found
+        for number, row in _walk(inputs[index], path)
+        if row  # a record with nothing in it is not a row
     )
     for chunk in chunks(records, config.fetch_size):
         yield chunk[0].index, _batch(inputs[chunk[0].index], chunk, schema)
@@ -146,24 +151,31 @@ class _Path:
 
 @dataclass
 class _Scan:
-    """What the first pass over a file found: how many records, their columns in the order
-    first seen, and (until a record is found) whether the records' parent is there and holds
-    any element, and the paths of the elements seen and how often."""
+    """What the first pass over a file found: how many records hold something, their columns
+    in the order first seen, the records that hold nothing, and (until a record is found)
+    whether the records' parent is there and holds any element, and the paths of the elements
+    seen and how often."""
 
     count: int = 0
     names: dict[str, None] = field(default_factory=dict)
+    empty: int = 0  # records with no attribute, element or text
+    first_empty: int | None = None
     parent: bool = False
     crowded: bool = False  # a parent of the records holds an element (that is not one)
     paths: dict[str, int] = field(default_factory=dict)
 
     @property
+    def records(self) -> int:
+        return self.count + self.empty
+
+    @property
     def empty_list(self) -> bool:
         """No record, and the records' parent is there and holds no element: `<orders/>`."""
-        return not self.count and self.parent and not self.crowded
+        return not self.records and self.parent and not self.crowded
 
     def saw(self, names: Sequence[str], parent: _At, here: _At, path: _Path) -> None:
         """An element opened: `names` down to it, where its parent and it stand."""
-        if self.count:
+        if self.records:
             return
         key = "/".join(names)
         if key in self.paths:
@@ -176,12 +188,35 @@ class _Scan:
 
 def _scan(item: Input, path: _Path) -> _Scan:
     scan = _Scan()
-    for _, row in _walk(item, path, scan):
-        scan.count += 1
-        scan.names.update(dict.fromkeys(row))
-    if not scan.count and not scan.empty_list:
+    for number, row in _walk(item, path, scan):
+        if row:
+            scan.count += 1
+            scan.names.update(dict.fromkeys(row))
+        else:
+            scan.empty += 1
+            scan.first_empty = scan.first_empty or number
+    if not scan.records and not scan.empty_list:
         raise _not_found(item, path, scan)
     return scan
+
+
+def _left_out(inputs: Sequence[Input], scans: Sequence[_Scan], path: _Path, warn: Warn) -> None:
+    """XML_RECORDS_EMPTY, counting the records that hold nothing, which are not rows."""
+    count = sum(scan.empty for scan in scans)
+    if not count:
+        return
+    first = next(i for i, scan in enumerate(scans) if scan.empty)
+    many = count > 1
+    warn(
+        Issue(
+            "XML_RECORDS_EMPTY",
+            f"{count} record{'s' if many else ''} <{path.last}> hold{'' if many else 's'} "
+            f"nothing (no attribute, element or text) and {'were' if many else 'was'} left "
+            f"out (the first: {inputs[first].label}, record {scans[first].first_empty})",
+            "They have no value to read. If the values are elsewhere, check that records "
+            "names the element that repeats with them.",
+        )
+    )
 
 
 def _walk(item: Input, path: _Path, scan: _Scan | None = None) -> Iterator[tuple[int, Row]]:

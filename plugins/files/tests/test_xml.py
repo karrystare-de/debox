@@ -288,3 +288,22 @@ def test_xml_in_an_encoding_the_parser_does_not_read_is_refused(s):
     assert ok(fetch(s, "euro.xml", **xml(records="o/r"))).value.to_pylist() == [{"#text": "€"}]
     put(s, "u16.xml", '<?xml version="1.0" encoding="UTF-16"?><o><r>é</r></o>'.encode("utf-16"))
     assert ok(fetch(s, "u16.xml", **xml(records="o/r"))).value.to_pylist() == [{"#text": "é"}]
+
+
+def test_xml_records_with_nothing_in_them_are_left_out_with_a_warning(s):
+    """A record with no attribute, child or text has no value to read: it is not a row, and
+    XML_RECORDS_EMPTY counts them rather than losing them silently."""
+    put(s, "e.xml", "<orders><order/><order/><order></order></orders>")
+    res = ok(fetch(s, "e.xml", **xml(records="orders/order")))
+    assert res.value.num_rows == 0
+    (empty,) = [w for w in res.warnings if w.code == "XML_RECORDS_EMPTY"]
+    assert "3 records" in empty.message and "e.xml" in empty.message and "<order>" in empty.message
+    put(s, "some.xml", "<orders><order><id>1</id></order><order/><order> </order></orders>")
+    res = ok(fetch(s, "some.xml", **xml(records="orders/order")))
+    assert res.value.to_pylist() == [{"id": "1"}]
+    (empty,) = [w for w in res.warnings if w.code == "XML_RECORDS_EMPTY"]
+    assert "2 records" in empty.message and "record 2" in empty.message
+    # an element with nothing in it inside a record is a null, not an empty record
+    put(s, "nulls.xml", "<orders><order><id/></order></orders>")
+    res = ok(fetch(s, "nulls.xml", **xml(records="orders/order")))
+    assert res.value.to_pylist() == [{"id": None}] and res.warnings == ()
