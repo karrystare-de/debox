@@ -33,6 +33,16 @@ from debox_files.writing import disk_full
 CHUNK = 2**20
 NAMED = 10  # links a warning names, then how many more
 FILE_HINT = "Check that the file can be read (open or copy it), then pack again."
+CHANGED_HINT = "It changed while it was packed; pack again once nothing is writing to it."
+# Opening a file to pack never follows a link swapped in after the walk, nor waits on a FIFO,
+# where the OS can say so (POSIX); O_BINARY keeps Windows from translating line ends.
+READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_BINARY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+NOFOLLOW_REFUSED = {errno.ELOOP, errno.EMLINK}  # O_NOFOLLOW on a link: Linux and macOS, BSD
 
 
 @dataclass(frozen=True)
@@ -311,17 +321,19 @@ def build(files: Sequence[Packed], path: Path, *, folder: str) -> list[Packed]:
 
 
 def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> bool:
-    """`item` added to `archive`, or False when the file open is not the one the walk saw
-    (one the walk could not stat is stat'ed now). Its entry is made from the open file's
-    own stat, never from its path."""
-    # shortcut: a file swapped for a link (or another file) after the walk is caught once it
-    # is open, by its (st_dev, st_ino); opening it still follows the link, so a FIFO swapped
-    # in would block the open: open with O_NOFOLLOW | O_NONBLOCK if anything but the user
-    # can change files under files/.
+    """`item` added to `archive`: exactly the `size` bytes the walk measured (and held to
+    unpack's rules), FILE_CHANGED when it holds more or fewer by then. False when the file
+    open is not the one the walk saw (one the walk could not stat is stat'ed now). Its
+    entry's time and mode come from the open file's own stat, never from its path."""
+    # shortcut: Windows has no O_NOFOLLOW, so there the open follows a link swapped in
+    # after the walk; the (st_dev, st_ino) check leaves it out before a byte is read. (A
+    # FIFO can't be put in a folder there.)
     try:
         key = item.key or _identity(os.lstat(item.path))
-        source = item.path.open("rb")
+        source = _open(item.path)
     except OSError as exc:
+        if exc.errno in NOFOLLOW_REFUSED:
+            return False  # a link swapped in after the walk
         raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
     with source:
         st = os.fstat(source.fileno())
@@ -329,13 +341,46 @@ def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> bool:
             return False
         info = zipfile.ZipInfo(item.name, _stamp(st.st_mtime))
         info.external_attr = (st.st_mode & 0xFFFF) << 16
-        info.file_size = st.st_size
-        info.compress_type = _method(source, st.st_size, label)
+        info.file_size = item.size
+        info.compress_type = _method(source, item.size, label)
         _rewind(source, label)
-        with archive.open(info, "w") as out:
-            while chunk := _read(source, label):
-                out.write(chunk)
+        with archive.open(info, "w", force_zip64=item.size > zipfile.ZIP64_LIMIT) as out:
+            _copy(source, out, item.size, label)
     return True
+
+
+def _open(path: Path) -> IO[bytes]:
+    """`path` opened to read with READ_FLAGS: a FIFO opens without waiting, a link not at
+    all (POSIX)."""
+    fd = os.open(path, READ_FLAGS)
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _copy(source: IO[bytes], out: IO[bytes], size: int, label: str) -> None:
+    """Exactly `size` bytes of `source` into `out`: FILE_CHANGED when it ends sooner or holds
+    more, since a zip of other bytes than those measured may break unpack's rules."""
+    left = size
+    while left:
+        chunk = _read(source, label, min(CHUNK, left))
+        if not chunk:
+            raise _changed(label, size)
+        out.write(chunk)
+        left -= len(chunk)
+    if _read(source, label, 1):
+        raise _changed(label, size)
+
+
+def _changed(label: str, size: int) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.CONFLICT,
+        "FILE_CHANGED",
+        f"{label} changed while it was packed: it held {size:,} bytes when it was measured",
+        CHANGED_HINT,
+    )
 
 
 def _stamp(mtime: float) -> tuple[int, ...]:
@@ -356,10 +401,10 @@ def _method(source: IO[bytes], size: int, label: str) -> int:
     compresses as data does is read a few per cent of the way, one that passes RATIO whole."""
     squeeze = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
     packed = read = 0
-    while chunk := _read(source, label):
+    while read < size and (chunk := _read(source, label, min(CHUNK, size - read))):
         read += len(chunk)
         packed += len(squeeze.compress(chunk))
-        if packed * RATIO >= max(size, read):
+        if packed * RATIO >= size:
             return zipfile.ZIP_DEFLATED
     packed += len(squeeze.flush())
     return zipfile.ZIP_STORED if read > RATIO * packed else zipfile.ZIP_DEFLATED
@@ -372,8 +417,8 @@ def _rewind(source: IO[bytes], label: str) -> None:
         raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
 
 
-def _read(source: IO[bytes], label: str) -> bytes:
+def _read(source: IO[bytes], label: str, size: int = CHUNK) -> bytes:
     try:
-        return source.read(CHUNK)
+        return source.read(size)
     except OSError as exc:
         raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None

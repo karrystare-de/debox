@@ -964,20 +964,74 @@ def test_pack_skips_a_file_swapped_after_the_walk(s, work, monkeypatch):
     put(s, "in/a.csv", SECRET)
     put(s, "in/b.csv", b"id\n2\n")
     other = put(s, "elsewhere.csv", b"not walked")
-    real = Path.open
+    real = packing._open
 
-    def open_(self, mode="r", *args, **kwargs):
-        if self.name == "b.csv" and mode == "rb" and other.exists():
-            os.replace(other, self)  # the swap, between the walk and the read
-        return real(self, mode, *args, **kwargs)
+    def open_(path):
+        if path.name == "b.csv" and other.exists():
+            os.replace(other, path)  # the swap, between the walk and the read
+        return real(path)
 
-    monkeypatch.setattr(Path, "open", open_)
+    monkeypatch.setattr(packing, "_open", open_)
     res = ok(pack(s, "in", "a.csv", "b.csv"))
     assert res.report["members"] == ["a.csv"] and res.report["member_count"] == 1
     assert res.report["member_bytes"] == len(SECRET)
     (w,) = res.warnings
     assert (w.code, w.message) == ("LINK_SKIPPED", "skipped 1 link (or special files): in/b.csv")
     assert listed(work / "in.zip") == ["a.csv"]
+
+
+@pytest.mark.parametrize("swap", ["fifo", "link"])
+def test_pack_skips_a_fifo_or_link_swapped_in_without_opening_through_it(
+    s, work, monkeypatch, tmp_path, swap
+):
+    """A FIFO or a link swapped in for a file after the walk: a FIFO opens without blocking
+    (O_NONBLOCK), a link not at all (O_NOFOLLOW; Windows has none, and there the open
+    file's identity gives it away), and either is left out with the warning."""
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/b.csv", b"id\n2\n")
+    (tmp_path / "x.csv").write_bytes(b"theirs")
+    if swap == "fifo" and not hasattr(os, "mkfifo"):
+        pytest.skip("a FIFO is POSIX's")
+    if swap == "link":
+        try:
+            (tmp_path / "probe").symlink_to(tmp_path / "x.csv")
+        except OSError:
+            pytest.skip("this account can't make links")
+    real = packing._open
+
+    def open_(path):
+        if path.name == "b.csv" and path.is_file() and not path.is_symlink():
+            path.unlink()
+            if swap == "fifo":
+                os.mkfifo(path)  # nobody ever writes to it: a blocking open would hang
+            else:
+                path.symlink_to(tmp_path / "x.csv")
+        return real(path)
+
+    monkeypatch.setattr(packing, "_open", open_)
+    res = ok(pack(s, "in", "a.csv", "b.csv"))
+    assert res.report["members"] == ["a.csv"] and res.warnings[0].code == "LINK_SKIPPED"
+
+
+@pytest.mark.parametrize("change", ["grows", "shrinks"])
+def test_pack_refuses_a_file_that_changes_while_it_is_packed(s, work, monkeypatch, change):
+    """Pack copies exactly the bytes it measured (and held to unpack's rules): a file that
+    grows or shrinks meanwhile is FILE_CHANGED, and no zip is written."""
+    path = put(s, "in/a.csv", SECRET)
+    put(s, "in/b.csv", SECRET)
+    real = packing._method
+
+    def method(source, size, label):
+        got = real(source, size, label)
+        if label.endswith("a.csv"):  # another writer, between the measure and the copy
+            with path.open("r+b") as other:
+                other.truncate(len(SECRET) * 3 if change == "grows" else 3)
+        return got
+
+    monkeypatch.setattr(packing, "_method", method)
+    e = refused(s, pack(s, "in", "a.csv", "b.csv"), "FILE_CHANGED", work)
+    assert e.category is ErrorCategory.CONFLICT and "in/a.csv" in e.message
+    assert e.hint == "It changed while it was packed; pack again once nothing is writing to it."
 
 
 def test_pack_walks_a_deep_tree_without_recursion(tmp_path):

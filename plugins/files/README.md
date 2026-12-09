@@ -244,7 +244,8 @@ On the CLI, Tab completes `dir`, then each name as an entry of it.
 - A link, a Windows junction or a special file is never followed: it is left out, and a
   `LINK_SKIPPED` warning names it. Copy what it points at into place to pack it. A file
   swapped for a link (or another file) while pack runs is left out the same way: once
-  open, it is not the file pack found.
+  open, it is not the file pack found. A file that grows or shrinks while pack copies it is
+  `FILE_CHANGED`, and no zip is written: pack again once nothing is writing to it.
 - A lake is refused (`LAKE_FILES_REFUSED`), as `dir`'s scope and inside a folder named:
   its files are its tables' versions, deleted rows included.
 - The zip takes the strictest level of what it holds: a file's scope's, and for a folder

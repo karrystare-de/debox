@@ -3879,11 +3879,18 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     followed: it is left out, and one `LINK_SKIPPED` warning names them (the first 10). The
     walk keeps `(st_dev, st_ino)` of each file's `os.lstat` (a `DirEntry`'s stat has no
     inode on Windows); once a file is open, `os.fstat` must match, or it was swapped (a link
-    swapped in) and is left out with the same warning (fix round 1). Its zip entry is made
-    from that `fstat`, never from the path. The walk keeps its own stack, so no tree is too
-    deep for it. Shortcut: opening still follows a link, so a FIFO swapped in would block
-    the open; `O_NOFOLLOW | O_NONBLOCK` opens if anything but the user can change files
-    under `files/`.
+    swapped in) and is left out with the same warning (fix round 1). On POSIX a file is
+    opened with `O_NONBLOCK | O_NOFOLLOW` (fix round 2): a FIFO swapped in opens without
+    waiting and fails the `fstat` check, a link swapped in does not open (`ELOOP`) and is
+    left out the same way. Its zip entry's time and mode come from that `fstat`, never from
+    the path. The walk keeps its own stack, so no tree is too deep for it. Shortcut:
+    Windows has no `O_NOFOLLOW`, so there the open follows a link swapped in; the `fstat`
+    check leaves it out before a byte is read (and a FIFO can't be put in a folder there).
+  - Pack copies exactly the bytes it measured, the size the listing rules held it to (fix
+    round 2), and opens each member with `force_zip64` from that size. A file that holds
+    more or fewer by then is `FILE_CHANGED` (CONFLICT) naming it, hint "It changed while it
+    was packed; pack again once nothing is writing to it.": no zip is written, and the temp
+    scope goes.
   - A lake is refused: as `dir`'s scope (the sources' `LAKE_FILES_REFUSED`), and inside a
     folder named (the lakes under `dir`'s scope, from `storage.list(kind="lake", under=)`,
     by their folders' real paths).

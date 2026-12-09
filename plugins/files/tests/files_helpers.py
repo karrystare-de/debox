@@ -69,8 +69,10 @@ READ_IT = "Make the file readable to you, then read it again."
 def cannot_open(monkeypatch, name: str, winerror: int | None) -> None:
     """Opening the file `name` fails: with `winerror` 32 as Windows says of a file another
     program holds open, or with errno 13 alone as a file the user may not read. The readers
-    open through Path.open (and read_bytes), and Parquet through pyarrow."""
+    open through Path.open (and read_bytes), pack through os.open, and Parquet through
+    pyarrow."""
     import errno
+    import os
     import pathlib
 
     import pyarrow.parquet as pq
@@ -81,12 +83,17 @@ def cannot_open(monkeypatch, name: str, winerror: int | None) -> None:
             exc.winerror = winerror
         raise exc
 
-    real_open, real_parquet = pathlib.Path.open, pq.ParquetFile
+    real_open, real_os_open, real_parquet = pathlib.Path.open, os.open, pq.ParquetFile
 
     def open_(self, *args, **kw):
         if self.name == name:
             refuse()
         return real_open(self, *args, **kw)
+
+    def os_open(path, *args, **kw):
+        if pathlib.Path(path).name == name:
+            refuse()
+        return real_os_open(path, *args, **kw)
 
     def parquet(source, *args, **kw):
         if pathlib.Path(source).name == name:
@@ -94,4 +101,5 @@ def cannot_open(monkeypatch, name: str, winerror: int | None) -> None:
         return real_parquet(source, *args, **kw)
 
     monkeypatch.setattr(pathlib.Path, "open", open_)
+    monkeypatch.setattr(os, "open", os_open)
     monkeypatch.setattr(pq, "ParquetFile", parquet)
