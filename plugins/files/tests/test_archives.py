@@ -653,6 +653,26 @@ def test_a_member_into_a_lake_inside_the_target_is_refused_before_any_write(s, w
     refused(s, unpack(s, "in/batch.zip"), "LAKE_READ_ONLY", work, before)
 
 
+@pytest.mark.parametrize(
+    ("scope", "params", "code"),
+    [
+        ("work/lk", {"kind": "lake"}, "LAKE_READ_ONLY"),
+        ("work/pub", {"classification": "public"}, "CLASSIFICATION_BLOCKED"),
+    ],
+)
+def test_a_member_named_as_a_scope_whose_folder_is_gone_is_refused(s, work, scope, params, code):
+    """A lake or a laxer scope whose folder was deleted by hand: a member named as it is
+    refused as write_file refuses it, not written in its place."""
+    import shutil
+
+    ok(s.dispatch("storage.create", scope=scope, **params))
+    leaf = scope.rpartition("/")[2]
+    shutil.rmtree(work / leaf)
+    put(s, "in/batch.zip", zipped({"a.csv": SECRET, leaf: SECRET}))
+    for dry_run in (True, False):
+        refused(s, unpack(s, "in/batch.zip", dry_run=dry_run), code, work)
+
+
 def test_unpack_takes_the_archive_s_level(s, work):
     """Each member is written at the archive's level: a laxer scope takes it only with
     allow_classification, recorded as the override."""

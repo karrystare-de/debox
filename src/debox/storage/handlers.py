@@ -998,9 +998,12 @@ class _Places:
     """Where each file of a write_files call goes: its path, its real name under files/ and
     its level's override, from the gate and the level check. Both judge a file by its folder
     (the scope holding it, its owner, a link on the way, another tenant), so they run once
-    per folder: once per file took 4 ms on Windows, 8 s for 2,000 files. A file that is
-    itself a link, or whose last name is not a plain one (`..`, a drive, a backslash, a
-    trailing dot or space that Windows drops), takes the whole gate."""
+    per folder: once per file took 4 ms on Windows, 8 s for 2,000 files. A file takes the
+    whole gate where its own name could change the answer: when that name is a scope's (a
+    lake or a nested scope, its folder there or deleted by hand), when the file is itself a
+    link, or when its last name is not a plain one (`..`, a drive, a backslash, a trailing
+    dot or space that Windows drops). So a call refuses exactly what write_file would for
+    each name."""
 
     def __init__(
         self,
@@ -1014,6 +1017,8 @@ class _Places:
         self.level = p.classification or "internal"  # a user's own value counts as internal
         self.lower = case_insensitive(files)
         self.folders: dict[str, tuple[Path, str, dict[str, str] | None]] = {}
+        # every scope's name, read once: the gate looks a name up row by row
+        self.scopes = {row["name"] for row in cat.rows("SELECT name FROM scopes")}
 
     def __call__(self, rel: str) -> tuple[Path, str, dict[str, str] | None]:
         parent, _, leaf = rel.rpartition("/")
@@ -1021,9 +1026,9 @@ class _Places:
             if parent not in self.folders:
                 self.folders[parent] = self.whole(parent)
             where, real, got = self.folders[parent]
-            path = where / leaf
-            if not (os.path.islink(path) or os.path.isjunction(path)):
-                return path, f"{real}/{leaf.lower() if self.lower else leaf}", got
+            path, name = where / leaf, f"{real}/{leaf.lower() if self.lower else leaf}"
+            if not (name in self.scopes or os.path.islink(path) or os.path.isjunction(path)):
+                return path, name, got
         return self.whole(rel)
 
     def whole(self, rel: str) -> tuple[Path, str, dict[str, str] | None]:

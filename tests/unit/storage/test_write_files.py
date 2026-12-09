@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
 from tests.unit.storage.storage_helpers import (  # noqa: F401 (pytest fixtures)
+    as_,
     d_fixture,
     err,
     files,
@@ -168,6 +171,87 @@ def test_a_lake_or_an_owned_scope_inside_the_target_is_refused(d, work):
     e = err(write(d, ["a.csv", "sales/b.csv"], staged=str(staged)), "LAKE_READ_ONLY")
     assert e.message.startswith("sales/b.csv: ")
     assert tree(work) == before
+
+
+def _lake(d, work, tmp_path):
+    ok(d.dispatch("storage.create", scope="work/lk", kind="lake"))
+
+
+def _lake_gone(d, work, tmp_path):
+    """A lake row whose folder was deleted by hand."""
+    _lake(d, work, tmp_path)
+    shutil.rmtree(work / "lk")
+
+
+def _laxer_gone(d, work, tmp_path):
+    """A public scope inside the (internal) target, its folder deleted by hand."""
+    ok(d.dispatch("storage.create", scope="work/pub", classification="public"))
+    shutil.rmtree(work / "pub")
+
+
+def _owned(d, work, tmp_path):
+    ok(as_(d, "pipeline", "storage.ensure_module_scope", module="pipeline"))
+
+
+def _link_out(d, work, tmp_path):
+    """`work/out`, a link to a folder outside the scope (a junction where links need a
+    privilege)."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (work / "out").symlink_to(outside, target_is_directory=True)
+        return
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("this account can't make links")
+    import _winapi
+
+    _winapi.CreateJunction(str(outside), str(work / "out"))
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "real"])
+@pytest.mark.parametrize(
+    ("scope", "name", "setup"),
+    [
+        ("work", "lk", _lake_gone),
+        ("work", "lk/a.csv", _lake_gone),
+        ("work", "lk", _lake),
+        ("work", "lk/a.csv", _lake),
+        ("work", "pub", _laxer_gone),
+        ("work", "pub/a.csv", _laxer_gone),
+        ("pipeline", "a.csv", _owned),
+        ("work", "out", _link_out),
+        ("work", "out/a.csv", _link_out),
+    ],
+)
+def test_write_files_refuses_what_write_file_refuses(
+    d, work, tmp_path, scope, name, setup, dry_run
+):
+    """However the folders lie, write_files refuses each name exactly as write_file would
+    (the gate runs once per folder, never skipping a scope a name lands on), and writes
+    nothing."""
+    setup(d, work, tmp_path)
+    before = tree(files())
+    level = {"classification": "internal", "dry_run": dry_run}
+    one = call(
+        d,
+        "storage.write_file",
+        scope=scope,
+        path=name,
+        staged=None if dry_run else str(stage(d, {name: b"x"}) / name),
+        **level,
+    )
+    many = call(
+        d,
+        "storage.write_files",
+        scope=scope,
+        names=[name],
+        staged=None if dry_run else str(stage(d, {name: b"x"})),
+        **level,
+    )
+    assert one.status is Status.FAILED and many.status is Status.FAILED
+    assert [e.code for e in many.errors] == [e.code for e in one.errors]
+    assert tree(files()) == before
 
 
 def test_dry_run_reports_each_action_and_needs_no_staged_files(d, work):
