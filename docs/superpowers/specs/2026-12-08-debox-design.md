@@ -3882,8 +3882,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     inode on Windows); once a file is open, `os.fstat` must match, or it was swapped (a link
     swapped in) and is left out with the same warning (fix round 1). On POSIX a file is
     opened with `O_NONBLOCK | O_NOFOLLOW` (fix round 2): a FIFO swapped in opens without
-    waiting and fails the `fstat` check, a link swapped in does not open (`ELOOP`) and is
-    left out the same way. Its zip entry's time and mode come from that `fstat`, never from
+    waiting and fails the `fstat` check (which wants a regular file as well as the walk's
+    `(st_dev, st_ino)`: on ext4 a FIFO made where the file was deleted takes its inode;
+    fix round 3), a link swapped in does not open (`ELOOP`) and is left out the same way. Its zip entry's time and mode come from that `fstat`, never from
     the path. The walk keeps its own stack, so no tree is too deep for it. Shortcut:
     Windows has no `O_NOFOLLOW`, so there the open follows a link swapped in; the `fstat`
     check leaves it out before a byte is read (and a FIFO can't be put in a folder there).

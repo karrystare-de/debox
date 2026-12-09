@@ -14,6 +14,7 @@ import hashlib
 import inspect
 import io
 import os
+import stat
 import sys
 import tarfile
 import zipfile
@@ -1015,6 +1016,35 @@ def test_pack_skips_a_fifo_or_link_swapped_in_without_opening_through_it(
     monkeypatch.setattr(packing, "_open", open_)
     res = ok(pack(s, "in", "a.csv", "b.csv"))
     assert res.report["members"] == ["a.csv"] and res.warnings[0].code == "LINK_SKIPPED"
+
+
+def test_pack_skips_a_fifo_that_took_the_file_s_inode(s, work, monkeypatch):
+    """On ext4 a FIFO made where a file was just deleted reuses its inode, so its
+    (st_dev, st_ino) match the walk's: what is open is not a regular file, so it is left
+    out as swapped (not read, which would fail the pack). Faked through the open file's
+    fstat, so it runs everywhere."""
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/b.csv", b"id,n\n2\n")
+    real_open, real_fstat, fifo = packing._open, os.fstat, []
+
+    def open_(path):
+        source = real_open(path)
+        if path.name == "b.csv":
+            fifo.append(source.fileno())
+        return source
+
+    def fstat(fd):
+        st = real_fstat(fd)
+        if fd in fifo:  # once: the number is free again when the file closes
+            fifo.remove(fd)
+            return os.stat_result((stat.S_IFIFO | 0o644, *tuple(st)[1:]))
+        return st
+
+    monkeypatch.setattr(packing, "_open", open_)
+    monkeypatch.setattr(os, "fstat", fstat)
+    res = ok(pack(s, "in", "a.csv", "b.csv"))
+    assert res.report["members"] == ["a.csv"] and res.warnings[0].code == "LINK_SKIPPED"
+    assert listed(work / "in.zip") == ["a.csv"]
 
 
 @pytest.mark.parametrize("change", ["grows", "shrinks"])

@@ -14,6 +14,7 @@ import difflib
 import errno
 import fnmatch
 import os
+import stat
 import time
 import zipfile
 import zlib
@@ -322,9 +323,10 @@ def build(files: Sequence[Packed], path: Path, *, folder: str) -> list[Packed]:
 
 def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> bool:
     """`item` added to `archive`: exactly the `size` bytes the walk measured (and held to
-    unpack's rules), FILE_CHANGED when it holds more or fewer by then. False when the file
-    open is not the one the walk saw (one the walk could not stat is stat'ed now). Its
-    entry's time and mode come from the open file's own stat, never from its path."""
+    unpack's rules), FILE_CHANGED when it holds more or fewer by then. False when what is
+    open is not the regular file the walk saw (one the walk could not stat is stat'ed
+    now). Its entry's time and mode come from the open file's own stat, never from its
+    path."""
     # shortcut: Windows has no O_NOFOLLOW, so there the open follows a link swapped in
     # after the walk; the (st_dev, st_ino) check leaves it out before a byte is read. (A
     # FIFO can't be put in a folder there.)
@@ -337,7 +339,8 @@ def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> bool:
         raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
     with source:
         st = os.fstat(source.fileno())
-        if _identity(st) != key:
+        # a FIFO made where the file was deleted takes its inode on ext4: same identity
+        if not stat.S_ISREG(st.st_mode) or _identity(st) != key:
             return False
         info = zipfile.ZipInfo(item.name, _stamp(st.st_mtime))
         info.external_attr = (st.st_mode & 0xFFFF) << 16
