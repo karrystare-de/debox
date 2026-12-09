@@ -283,13 +283,70 @@ def test_a_wrong_type_for_a_list_field_shows_the_list_form():
     class Q(Params):
         keys: typing.Sequence[str]
         ids: tuple[int, ...] = ()
+        names: frozenset[str] = frozenset()
 
     with pytest.raises(DeboxError) as e:
         parse(Q, {"keys": "id"})
-    assert 'Set `keys` to a list, e.g. `keys=["id"]`' in e.value.hint
+    assert 'Set `keys` to a list or tuple of str, e.g. `keys=["id"]`' in e.value.hint
     with pytest.raises(DeboxError) as e:
         parse(Q, {"keys": ["id"], "ids": "7"})
-    assert "Set `ids` to a list, e.g. `ids=[1]`" in e.value.hint
+    assert "Set `ids` to a list or tuple of int, e.g. `ids=[1]`" in e.value.hint
+    with pytest.raises(DeboxError) as e:  # a list is no set: the hint does not offer one
+        parse(Q, {"keys": ["id"], "names": ["id"]})
+    assert e.value.hint.startswith("Set `names` to a frozenset of str.")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Tuples(Params):
+    columns: tuple[str, ...] | None = None
+    ids: tuple[int, ...] = ()
+    pair: tuple[str, int] | None = None
+
+
+def test_a_list_is_taken_for_a_tuple_field():
+    """A Python caller passes a list where the field is a tuple (a notebook's
+    `columns=["id"]`). It was refused with a hint to pass the list it was given; it is
+    taken as the tuple, so the params stay hashable."""
+    got = parse(Tuples, {"columns": ["id"], "ids": [1, 2], "pair": ["a", 1]})
+    assert (got.columns, got.ids, got.pair) == (("id",), (1, 2), ("a", 1))
+    assert hash(got) == hash(Tuples(columns=("id",), ids=(1, 2), pair=("a", 1)))
+    assert parse(Tuples, {"ids": []}).ids == ()
+
+
+@pytest.mark.parametrize(
+    ("raw", "message", "hint"),
+    [
+        (
+            {"ids": ["s3cret"]},
+            "`ids`: expected tuple[int, ...], got list of str",
+            "Set `ids` to a list or tuple of int, e.g. `ids=[1]`.",
+        ),
+        (
+            {"columns": [1, "s3cret"]},
+            "`columns`: expected tuple[str, ...] | None, got list of int, str",
+            'Set `columns` to a list or tuple of str, e.g. `columns=["id"]`.',
+        ),
+        (
+            {"pair": ["s3cret"]},
+            "`pair`: expected tuple[str, int] | None, got list of str",
+            'Set `pair` to a list or tuple of 2 values (str, int), e.g. `pair=["id", 1]`.',
+        ),
+        (
+            {"ids": "s3cret"},
+            "`ids`: expected tuple[int, ...], got str",
+            "Set `ids` to a list or tuple of int, e.g. `ids=[1]`.",
+        ),
+    ],
+)
+def test_a_wrong_value_for_a_tuple_field_is_refused_naming_its_shape(raw, message, hint):
+    """A list is right for a tuple field, so its refusal names what the items must be: never
+    "expected tuple, got list" with a hint to pass a list. No value is echoed."""
+    with pytest.raises(DeboxError) as e:
+        parse(Tuples, raw)
+    assert e.value.code == "INVALID_PARAMS"
+    assert message in e.value.message
+    assert e.value.hint.startswith(hint)
+    assert "s3cret" not in e.value.message + e.value.hint
 
 
 def test_a_list_field_of_mappings_or_other_things_does_not_show_a_string_example():
@@ -300,7 +357,9 @@ def test_a_list_field_of_mappings_or_other_things_does_not_show_a_string_example
 
     with pytest.raises(DeboxError) as e:
         parse(Q, {"rules": "id"})
-    assert 'Set `rules` to a list, e.g. `rules=[{"key": "value"}]`' in e.value.hint
+    assert 'Set `rules` to a list of dict[str, Any], e.g. `rules=[{"key": "value"}]`' in (
+        e.value.hint
+    )
     assert '["id"]' not in e.value.hint
     with pytest.raises(DeboxError) as e:
         parse(Q, {"rules": [{"a": 1}], "tags": "x"})

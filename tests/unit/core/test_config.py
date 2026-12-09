@@ -129,6 +129,22 @@ def test_from_dict_takes_a_json_list_for_a_tuple_field():
     assert e.value.code == "INVALID_CONFIG"
 
 
+def test_a_list_is_taken_for_a_tuple_field_however_the_config_is_built():
+    """Built in Python (`CsvOptions(null_values=["", "NA"])`) or replaced, as from JSON: a
+    list where the field is a tuple is taken as the tuple, so the config stays hashable."""
+    assert Outer(tags=["a", "b"]).tags == ("a", "b")
+    assert Outer().replace(tags=["c"]).tags == ("c",)
+    assert hash(Outer(tags=["a"])) == hash(Outer(tags=("a",)))
+
+
+def test_a_list_of_wrong_items_for_a_tuple_field_is_refused_naming_its_shape():
+    with pytest.raises(DeboxError) as e:
+        Outer(tags=["a", 1])
+    assert e.value.code == "INVALID_CONFIG"
+    assert "Outer.tags: expected tuple[str, ...], got list of int, str" in e.value.message
+    assert e.value.hint == 'Set `tags` to a list or tuple of str, e.g. `tags=["id"]`.'
+
+
 @dataclass(frozen=True, kw_only=True)
 class Needs(Config):
     service: str

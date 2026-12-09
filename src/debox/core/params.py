@@ -11,7 +11,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from debox.core.config import Config, _hint, _hints, _name, check_type
+from debox.core.config import (
+    Config,
+    _hint,
+    _hints,
+    _name,
+    check_type,
+    list_as_tuple,
+    mismatch,
+)
 from debox.core.errors import DeboxError, ErrorCategory
 
 _TRUE = {"true", "yes", "1"}
@@ -325,12 +333,11 @@ def parse[P: Params](
         else:
             if from_cli and isinstance(value, str | list):
                 value = cli_value(value, hints[key])
+            value = list_as_tuple(value, hints[key])
             if check_type(value, hints[key]):
                 values[key] = value
             else:
-                problems.append(
-                    f"`{key}`: expected {_name(hints[key])}, got {type(value).__name__}"
-                )
+                problems.append(f"`{key}`: {mismatch(value, hints[key])}")
                 fixes.append(_cli_hint(key, hints[key]) if from_cli else "")
                 fixes[-1] = fixes[-1] or _hint(value, hints[key], key)
     for name in allowed:
