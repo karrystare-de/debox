@@ -204,7 +204,10 @@ class Write(DatasetHandler):
         return dataclasses.replace(
             written,
             report={**written.report, "verdicts": [v.to_dict() for v in verdicts]},
-            warnings=tuple(_contract_warning(found.ref, v) for v in warned_rules(verdicts)),
+            warnings=(
+                *written.warnings,
+                *(_contract_warning(found.ref, v) for v in warned_rules(verdicts)),
+            ),
             metrics={**written.metrics, **verdict_counts(verdicts)},
             classification=level,
         )
@@ -235,8 +238,10 @@ class Write(DatasetHandler):
         # the table's artifact, touched by a real write (`@last`); a new table's joins the
         # call when main applies its deferred register
         touched = (artifact,) if artifact is not None and not p.dry_run else ()
+        cut = done.truncated
         return Outcome(
             report=report,
+            warnings=(_truncated_warning(found.ref, cut),) if cut else (),
             metrics={"rows": done.rows, "batches": done.batches},
             artifacts=touched,
         )
@@ -305,6 +310,19 @@ def _contract_failed(
         ),
         metrics=verdict_counts(verdicts),
         classification=level,
+    )
+
+
+def _truncated_warning(ref: refs.TableRef, cut: Mapping[str, int]) -> Issue:
+    """TIMESTAMP_TRUNCATED: Delta keeps timestamps to the microsecond, so a write cuts what
+    is below it, the one change it makes to a value; each column and how many values."""
+    counts = ", ".join(f"{n} value{'s' * (n != 1)} of {column}" for column, n in cut.items())
+    return Issue(
+        "TIMESTAMP_TRUNCATED",
+        f"{ref.name} keeps timestamps to the microsecond, so the sub-microsecond part was cut "
+        f"from {counts}",
+        "Nothing to do if microseconds are enough; to keep the nanoseconds, write them as an "
+        "integer column of their own as well.",
     )
 
 

@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from debox.core.errors import DeboxError, ErrorCategory
+
 if TYPE_CHECKING:
     import pyarrow as pa
 
@@ -24,18 +26,14 @@ def stored(type_: pa.DataType) -> pa.DataType:
     """The type Delta keeps for a column of `type_`, as a first write makes it; `type_`
     itself when Delta keeps it as it is, or has none for it (a decimal256 of more than 38
     digits, float16, time, duration: deltalake refuses those)."""
+    return _retyped(type_, _kept)
+
+
+def _kept(type_: pa.DataType) -> pa.DataType:
+    """`stored` for a type outside lists, maps, structs and dictionaries."""
     import pyarrow as pa
 
     t = pa.types
-    if t.is_dictionary(type_):
-        return stored(type_.value_type)
-    if t.is_struct(type_):
-        return pa.struct([field.with_type(stored(field.type)) for field in type_])
-    if t.is_map(type_):
-        item = type_.item_field.with_type(stored(type_.item_type))
-        return pa.map_(stored(type_.key_type), item, keys_sorted=type_.keys_sorted)
-    if _is_list(type_):
-        return pa.list_(type_.value_field.with_type(stored(type_.value_type)))
     if t.is_timestamp(type_):
         return pa.timestamp("us", "UTC" if type_.tz else None)
     if t.is_unsigned_integer(type_):
@@ -49,6 +47,24 @@ def stored(type_: pa.DataType) -> pa.DataType:
     if t.is_decimal(type_) and not t.is_decimal128(type_) and type_.precision <= MAX_DIGITS:
         return pa.decimal128(type_.precision, type_.scale)
     return type_
+
+
+def _retyped(type_: pa.DataType, leaf: Callable[[pa.DataType], pa.DataType]) -> pa.DataType:
+    """`type_` with `leaf` applied to each type in it that is not a list, map, struct or
+    dictionary; a dictionary becomes its values' type, and every kind of list a plain one."""
+    import pyarrow as pa
+
+    t = pa.types
+    if t.is_dictionary(type_):
+        return _retyped(type_.value_type, leaf)
+    if t.is_struct(type_):
+        return pa.struct([field.with_type(_retyped(field.type, leaf)) for field in type_])
+    if t.is_map(type_):
+        item = type_.item_field.with_type(_retyped(type_.item_type, leaf))
+        return pa.map_(_retyped(type_.key_type, leaf), item, keys_sorted=type_.keys_sorted)
+    if _is_list(type_):
+        return pa.list_(type_.value_field.with_type(_retyped(type_.value_type, leaf)))
+    return leaf(type_)
 
 
 def fits(given: pa.DataType, column: pa.DataType) -> bool:
@@ -165,13 +181,9 @@ def _unview(values: pa.Array) -> pa.Array:
         children = [_unview(child) for child in values.flatten()]
         fields = [field.with_type(child.type) for field, child in zip(type_, children, strict=True)]
         return pa.StructArray.from_arrays(children, fields=fields, mask=mask)
-    if pa.types.is_map(type_):  # no kernel flattens a map: its entries, by its offsets
-        ends = values.offsets
-        first, last = ends[0].as_py(), ends[-1].as_py()
-        entries = values.values.slice(first, last - first)
-        offsets = pc.subtract(ends, first)
-        keys, items = _unview(entries.field(0)), _unview(entries.field(1))
-        return pa.MapArray.from_arrays(offsets, keys, items, mask=mask)
+    if pa.types.is_map(type_):
+        offsets, keys, items = _map_parts(values)
+        return pa.MapArray.from_arrays(offsets, _unview(keys), _unview(items), mask=mask)
     lengths = pc.fill_null(pc.list_value_length(values), 0)
     zero = pa.array([0], pa.int32())
     offsets = pa.concat_arrays([zero, pc.cumulative_sum(lengths).cast(pa.int32())])
@@ -180,12 +192,68 @@ def _unview(values: pa.Array) -> pa.Array:
     return pa.ListArray.from_arrays(offsets, inner, type=listed, mask=mask)
 
 
+def _map_parts(values: pa.MapArray) -> tuple[pa.Array, pa.Array, pa.Array]:
+    """A map array's offsets (from 0), keys and items: no kernel flattens a map."""
+    import pyarrow.compute as pc
+
+    ends = values.offsets
+    first, last = ends[0].as_py(), ends[-1].as_py()
+    entries = values.values.slice(first, last - first)
+    return pc.subtract(ends, first), entries.field(0), entries.field(1)
+
+
+def _nanos(type_: pa.DataType) -> bool:
+    import pyarrow as pa
+
+    return pa.types.is_timestamp(type_) and type_.unit == "ns"
+
+
+def _micros(type_: pa.DataType) -> pa.DataType:
+    import pyarrow as pa
+
+    return pa.timestamp("us", type_.tz) if _nanos(type_) else type_
+
+
+def _as_decimal(type_: pa.DataType) -> pa.DataType:
+    import pyarrow as pa
+
+    return pa.decimal128(MAX_DIGITS, 0) if pa.types.is_integer(type_) else type_
+
+
+def _sub_micros(values: pa.Array) -> int:
+    """How many ns timestamps in `values` (also in its lists, maps and structs) have a part
+    below the microsecond."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    type_ = values.type
+    if _nanos(type_):
+        ns = values.cast(pa.int64())
+        whole = pc.multiply(pc.divide(ns, 1000), 1000)
+        return pc.sum(pc.not_equal(ns, whole)).as_py() or 0
+    if pa.types.is_dictionary(type_):
+        return _sub_micros(values.dictionary_decode())
+    if pa.types.is_struct(type_):
+        return sum(_sub_micros(child) for child in values.flatten())
+    if pa.types.is_map(type_):
+        _, keys, items = _map_parts(values)
+        return _sub_micros(keys) + _sub_micros(items)
+    return _sub_micros(values.flatten()) if _is_list(type_) else 0
+
+
 class Fit:
     """The types new rows are written as, and each batch cast to them: for a column the
     table has (an append), the table's own type; otherwise the type Delta keeps for it
-    (`stored`). The cast is safe: a value that would change fails it."""
+    (`stored`). Nothing changes on the way in, unseen:
 
-    def __init__(self, given: pa.Schema, current: pa.Schema | None) -> None:
+    - a null in a column the table requires is NULL_IN_REQUIRED_COLUMN;
+    - a timestamp's part below the microsecond is cut, as Delta keeps no less, and counted
+      in `truncated` (TIMESTAMP_TRUNCATED), the one change a write makes;
+    - any other value the safe cast would change is VALUE_DOES_NOT_FIT.
+
+    Neither error holds the value: pyarrow's message does, so it is never used."""
+
+    def __init__(self, table: str, given: pa.Schema, current: pa.Schema | None) -> None:
         import pyarrow as pa
 
         theirs = {} if current is None else {field.name: field.type for field in current}
@@ -194,19 +262,69 @@ class Fit:
             for field in given
         ]
         self.schema: pa.Schema = pa.schema(fields, metadata=given.metadata)
+        self.table = table
+        required = () if current is None else [f.name for f in current if not f.nullable]
+        self.required = frozenset(required)
+        self.truncated: dict[str, int] = {}
+
+    def require(self, rows: pa.Table | pa.RecordBatch, *, every: bool) -> None:
+        """NULL_IN_REQUIRED_COLUMN when a column the table requires has a null in `rows`;
+        `every` when they are all the rows, so the count is theirs."""
+        for name in sorted(self.required):
+            indices = rows.schema.get_all_field_indices(name)
+            nulls = sum(rows.column(i).null_count for i in indices)
+            if nulls:
+                raise _null_in_required(self.table, name, nulls, every=every)
 
     def __call__(self, batch: pa.RecordBatch) -> pa.RecordBatch:
         import pyarrow as pa
 
+        self.require(batch, every=False)
         if batch.schema.equals(self.schema):
             return batch
         columns = [
-            self._column(values, field.type)
-            for values, field in zip(batch.columns, self.schema, strict=True)
+            self._column(field.name, values, to.type)
+            for values, field, to in zip(batch.columns, batch.schema, self.schema, strict=True)
         ]
         return pa.RecordBatch.from_arrays(columns, schema=self.schema)
 
-    def _column(self, values: pa.Array, to: pa.DataType) -> pa.Array:
-        if values.type.equals(to):
+    def _column(self, name: str, values: pa.Array, to: pa.DataType) -> pa.Array:
+        import pyarrow as pa
+
+        given = values.type
+        if given.equals(to):
             return values
-        return _unview(values).cast(to, safe=True)
+        values = _unview(values)
+        if _holds(values.type, _nanos):
+            cut = _sub_micros(values)
+            if cut:
+                self.truncated[name] = self.truncated.get(name, 0) + cut
+            values = values.cast(_retyped(values.type, _micros), safe=False)
+        try:
+            if _holds(values.type, pa.types.is_integer) and _holds(to, pa.types.is_decimal):
+                # pyarrow refuses int64 into decimal128(38, 20) outright, even for 5
+                values = values.cast(_retyped(values.type, _as_decimal), safe=True)
+            return values.cast(to, safe=True)
+        except pa.ArrowInvalid:
+            raise _does_not_fit(self.table, name, given, to) from None
+
+
+def _does_not_fit(table: str, column: str, given: pa.DataType, to: pa.DataType) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "VALUE_DOES_NOT_FIT",
+        f"a value in {column} ({given}) doesn't fit {table}'s {to} column; nothing was written",
+        "Write it as a wider type (for a file, its `types` option), or replace the table with "
+        "--mode overwrite.",
+    )
+
+
+def _null_in_required(table: str, column: str, nulls: int, *, every: bool) -> DeboxError:
+    rows = f"{nulls} row has" if nulls == 1 else f"{nulls} rows have"
+    return DeboxError(
+        ErrorCategory.INVALID_INPUT,
+        "NULL_IN_REQUIRED_COLUMN",
+        f"{table}'s {column} column is required, and {'' if every else 'at least '}{rows} "
+        "none; nothing was written",
+        f"Fill or drop the rows with no {column}, or replace the table with --mode overwrite.",
+    )

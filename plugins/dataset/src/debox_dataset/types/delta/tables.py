@@ -9,11 +9,11 @@ from __future__ import annotations
 import contextlib
 import shutil
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
@@ -23,6 +23,7 @@ from debox_dataset.types.delta.columns import Fit, fits
 if TYPE_CHECKING:
     import pyarrow as pa
 
+T = TypeVar("T")
 RUN_ID_KEY = "debox.run_id"  # the commit's custom metadata: which debox run wrote it
 # The write lock (`refs.WRITE_LOCK`) lives in the table's folder. Delta never reads it (a
 # reader reads only the files the log names), and vacuum, deltalake's and Spark's, skips
@@ -36,6 +37,8 @@ class Written:
     version: int
     rows: int
     batches: int
+    # each column whose timestamps lost their part below the microsecond: how many did
+    truncated: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -210,9 +213,12 @@ def dry_run(
     return Written(checked.version, *count(data, batch_rows, checked.fit))
 
 
-def count(data: pa.Table | pa.RecordBatchReader, batch_rows: int, fit: Fit) -> tuple[int, int]:
-    """The rows and the batches a write would pass to deltalake, read through once and cast
-    to the types they are written as."""
+def count(
+    data: pa.Table | pa.RecordBatchReader, batch_rows: int, fit: Fit
+) -> tuple[int, int, dict[str, int]]:
+    """The rows and the batches a write would pass to deltalake, and the timestamps it would
+    cut, read through once and cast to the types they are written as (`Fit`), so a value
+    the write would refuse is refused here too."""
     pieces = _Pieces(data, batch_rows, fit)
     try:
         for _ in pieces:
@@ -221,7 +227,7 @@ def count(data: pa.Table | pa.RecordBatchReader, batch_rows: int, fit: Fit) -> t
         if pieces.failed is None:  # not the producer: a bug, reported by its type
             raise
         raise _stream_failed(pieces.failed) from None
-    return pieces.rows, pieces.batches
+    return pieces.rows, pieces.batches, dict(fit.truncated)
 
 
 def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) -> Checked:
@@ -230,14 +236,14 @@ def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) ->
     table's (`check_append`); then the rows' types are tried on an empty copy of the table in
     `scratch`, where deltalake refuses missing and extra columns."""
     if not exists(found):
-        return Checked(0, Fit(schema, None))
+        return Checked(0, Fit(found.ref.name, schema, None))
     dl = deltalake()
     table = open_table(found)
     if mode != "append":
-        return Checked(table.version() + 1, Fit(schema, None))
+        return Checked(table.version() + 1, Fit(found.ref.name, schema, None))
     current = table.to_pyarrow_dataset().schema
     check_append(found, current, schema)
-    fit = Fit(schema, current)
+    fit = Fit(found.ref.name, schema, current)
     probe = Path(tempfile.mkdtemp(prefix="probe-", dir=scratch))
     try:
         dl.write_deltalake(str(probe), current.empty_table())
@@ -291,7 +297,7 @@ def write(
         if table is not None and mode == "append":  # deltalake casts what does not fit
             current = table.to_pyarrow_dataset().schema
             check_append(found, current, data.schema)
-        pieces.fit = Fit(data.schema, current)
+        pieces.fit = Fit(found.ref.name, data.schema, current)
         reader = pa.RecordBatchReader.from_batches(pieces.fit.schema, iter(pieces))
         dl.write_deltalake(
             str(found.path) if table is None else table,
@@ -319,7 +325,7 @@ def write(
             "--mode overwrite; if it repeats, report it with the run id.",
         ) from None
     written = dl.DeltaTable(str(found.path)) if table is None else table
-    return Written(written.version(), pieces.rows, pieces.batches)
+    return Written(written.version(), pieces.rows, pieces.batches, dict(pieces.fit.truncated))
 
 
 @contextlib.contextmanager
@@ -515,8 +521,9 @@ def _differences(current: pa.Schema, given: pa.Schema) -> str:
 
 class _Pieces:
     """The value's batches cut to at most `size` rows each, counted, and cast by `fit` to
-    the types they are written as (as they are when it is None). A producer that fails is
-    kept in `failed`: deltalake reports it in its own words, which can hold values."""
+    the types they are written as (as they are when it is None). A producer that fails, or
+    a value the cast refuses, is kept in `failed`: deltalake reports it in its own words,
+    which can hold values."""
 
     def __init__(self, data: pa.Table | pa.RecordBatchReader, size: int, fit: Fit | None) -> None:
         self._source: Iterable[pa.RecordBatch] = data
@@ -530,6 +537,8 @@ class _Pieces:
         import pyarrow as pa
 
         source = self._source
+        if self.fit is not None and isinstance(source, pa.Table):
+            self._fitted(lambda: self.fit.require(source, every=True))  # the count is theirs
         batches = iter(source.to_batches() if isinstance(source, pa.Table) else source)
         while True:
             try:
@@ -543,4 +552,12 @@ class _Pieces:
                 piece = batch.slice(start, self._size)
                 self.rows += piece.num_rows
                 self.batches += 1
-                yield piece if self.fit is None else self.fit(piece)
+                yield piece if self.fit is None else self._fitted(lambda p=piece: self.fit(p))
+
+    def _fitted(self, cast: Callable[[], T]) -> T:
+        """`cast()`, its refusal kept in `failed` for the writer's caller to raise."""
+        try:
+            return cast()
+        except DeboxError as exc:
+            self.failed = exc
+            raise

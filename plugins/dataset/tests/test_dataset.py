@@ -783,6 +783,121 @@ def test_a_contract_write_refuses_a_lossy_append_too(s):
     assert ok(s.dispatch("dataset.show", table="sales.t")).report["version"] == 0
 
 
+def unchanged_and_unseen(s, table: str, res, value: str, rows: int | None) -> None:
+    """The write failed with nothing written (`rows` None: no table was made), and `value`
+    is in no result, no run history and no catalog."""
+    if rows is None:
+        assert error(s.dispatch("dataset.show", table=table)).code == "TABLE_NOT_FOUND"
+    else:
+        assert ok(s.dispatch("dataset.show", table=table)).report["rows"] == rows
+    assert value not in res.to_json() and value not in repr(res)
+    home = Path(os.environ["DEBOX_HOME"])
+    catalogs = [p for p in home.rglob("*.sqlite*") if p.is_file()]
+    assert catalogs and all(value.encode() not in p.read_bytes() for p in catalogs)
+
+
+VALUE_HINT = (
+    "Write it as a wider type (for a file, its `types` option), or replace the table with "
+    "--mode overwrite."
+)
+
+
+def test_a_value_too_large_for_its_column_is_refused_and_named_by_its_type(s):
+    """Each batch is cast to the table's types with a safe cast, so no value changes on its
+    way in: one that does not fit is VALUE_DOES_NOT_FIT, from the dry run and the write,
+    naming the column and both types, never the value."""
+    huge = 2**63 + 5
+    rows = pa.table({"v": pa.array([1, huge], pa.uint64())})
+    for dry_run in (True, False):
+        res = write(s, "sales.u", rows, dry_run=dry_run)
+        e = error(res)
+        assert (e.code, e.category) == ("VALUE_DOES_NOT_FIT", ErrorCategory.INVALID_INPUT)
+        assert e.message == (
+            "a value in v (uint64) doesn't fit sales.u's int64 column; nothing was written"
+        )
+        assert e.hint == VALUE_HINT
+        unchanged_and_unseen(s, "sales.u", res, str(huge), None)
+
+    most = 2**63 - 1
+    ok(write(s, "sales.d", pa.table({"v": pa.array([decimal.Decimal(1)], pa.decimal128(38, 20))})))
+    for dry_run in (True, False):
+        res = write(s, "sales.d", pa.table({"v": pa.array([most])}), dry_run=dry_run)
+        assert error(res).message == (
+            "a value in v (int64) doesn't fit sales.d's decimal128(38, 20) column; "
+            "nothing was written"
+        )
+        unchanged_and_unseen(s, "sales.d", res, str(most), 1)
+    ok(write(s, "sales.d", pa.table({"v": pa.array([5])})))  # through decimal128(38, 0)
+    back = ok(read(s, "sales.d")).value.column("v").to_pylist()
+    assert sorted(back) == [decimal.Decimal(1), decimal.Decimal("5." + "0" * 20)]
+
+    wide = "123456789012345678901234567890123456"  # 36 whole digits: the column holds 34
+    ok(write(s, "sales.w", pa.table({"v": pa.array([decimal.Decimal(1)], pa.decimal128(38, 4))})))
+    given = pa.table({"v": pa.array([decimal.Decimal(f"{wide}.5")], pa.decimal256(38, 2))})
+    res = write(s, "sales.w", given)
+    assert error(res).message == (
+        "a value in v (decimal256(38, 2)) doesn't fit sales.w's decimal128(38, 4) column; "
+        "nothing was written"
+    )
+    unchanged_and_unseen(s, "sales.w", res, wide, 1)
+
+
+def test_an_older_table_s_signed_column_takes_unsigned_values_that_fit(s):
+    """Before Delta's types were chosen here, deltalake made an int8 column of uint8 rows.
+    Such a column takes uint8 values up to 127, and refuses a larger one."""
+    import deltalake
+
+    folder = lake_folder(s) / "old"
+    deltalake.write_deltalake(str(folder), pa.table({"v": pa.array([7], pa.uint8())}))
+    made = pa.schema(deltalake.DeltaTable(str(folder)).schema().to_arrow())
+    assert made.field("v").type == pa.int8()
+    ok(write(s, "sales.old", pa.table({"v": pa.array([100], pa.uint8())})))
+    res = write(s, "sales.old", pa.table({"v": pa.array([200], pa.uint8())}))
+    assert error(res).message == (
+        "a value in v (uint8) doesn't fit sales.old's int8 column; nothing was written"
+    )
+    assert sorted(ok(read(s, "sales.old")).value.column("v").to_pylist()) == [7, 100]
+
+
+def test_a_null_in_a_required_column_is_refused_by_the_dry_run_and_the_write(s):
+    required = pa.schema([pa.field("id", pa.int64(), nullable=False), ("note", pa.string())])
+    ok(write(s, "sales.t", pa.table({"id": [1], "note": ["a"]}, schema=required)))
+    rows = pa.table({"id": pa.array([2, None, None]), "note": ["b", "c", "d"]})
+    for dry_run in (True, False):
+        e = error(write(s, "sales.t", rows, dry_run=dry_run))
+        assert (e.code, e.category) == ("NULL_IN_REQUIRED_COLUMN", ErrorCategory.INVALID_INPUT)
+        assert (
+            e.message
+            == "sales.t's id column is required, and 2 rows have none; nothing was written"
+        )
+        assert e.hint == (
+            "Fill or drop the rows with no id, or replace the table with --mode overwrite."
+        )
+    assert ok(s.dispatch("dataset.show", table="sales.t")).report["rows"] == 1
+    ok(write(s, "sales.t", rows.filter(pa.compute.is_valid(rows.column("id")))))
+
+
+def test_a_timestamp_s_nanoseconds_are_cut_with_a_warning(s):
+    """Delta keeps microseconds: a timestamp's sub-microsecond part is the one change the
+    write makes, on a first write and on an append, with TIMESTAMP_TRUNCATED naming each
+    column and how many values lost it (the dry run's report says so too)."""
+    at = pa.array([NS + 1_001, NS + 2_000, None, NS + 3_999], pa.timestamp("ns"))
+    rows = pa.table({"id": pa.array([1, 2, 3, 4]), "at": at, "end": at})
+    for version in (0, 1):
+        for dry_run in (True, False):
+            res = ok(write(s, "sales.t", rows, dry_run=dry_run))
+            assert res.report["version"] == version
+            (w,) = res.warnings
+            assert (w.code, w.message) == (
+                "TIMESTAMP_TRUNCATED",
+                "sales.t keeps timestamps to the microsecond, so the sub-microsecond part was "
+                "cut from 2 values of at, 2 values of end",
+            )
+    back = ok(read(s, "sales.t")).value.sort_by("id").column("at").cast(pa.int64())
+    micros = [NS // 1000 + 1, NS // 1000 + 2, None, NS // 1000 + 3]
+    assert back.to_pylist() == [m for m in micros for _ in (1, 2)]
+
+
 def test_no_row_values_in_history(s, tmp_path):
     results = [
         ok(write(s, "sales.orders", orders(note=SENTINEL))),
@@ -794,13 +909,11 @@ def test_no_row_values_in_history(s, tmp_path):
     # text for an int64 column: refused by its type, before deltalake sees the value
     refused = write(s, "sales.orders", orders(1).set_column(0, "id", pa.array([SENTINEL])))
     assert error(refused).code == "SCHEMA_MISMATCH"
-    # a value too large for its column, of a type that fits it: deltalake's message holds it
+    # a value too large for its column, of a type that fits it: pyarrow's message holds it
     big = "3141592653589793238462643383279502884"
     ok(write(s, "sales.amounts", pa.table({"amount": dec("1.50", 2)})))
     failed = write(s, "sales.amounts", pa.table({"amount": dec(f"{big}.1", 1)}))
-    e = error(failed)
-    assert (e.code, e.category) == ("TABLE_NOT_WRITTEN", ErrorCategory.EXTERNAL)
-    assert "debox dataset show sales.amounts" in e.hint
+    assert error(failed).code == "VALUE_DOES_NOT_FIT"
     for res in (*results, refused, failed):
         for value in (SENTINEL, big):
             assert value not in res.to_json() and value not in repr(res)

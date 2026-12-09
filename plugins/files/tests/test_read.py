@@ -284,6 +284,43 @@ def test_a_pandas_style_parquet_file_loads_into_one_table_every_day(s):
     assert back.column("note").to_pylist() == ["a", "a"]
 
 
+def test_a_day_s_amount_too_large_for_the_table_is_refused_unseen(s):
+    """Monday's 1.25 makes decimal128(38, 2); Tuesday's amount has 37 whole digits, which its
+    own decimal128(38, 1) holds and the table's column does not: VALUE_DOES_NOT_FIT, by type
+    only, and the table keeps Monday's row."""
+    ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+    big = "1234567890123456789012345678901234567"
+    put(s, "in/mon.csv", "id,amount\n1,1.25\n")
+    put(s, "in/tue.csv", f"id,amount\n2,{big}.5\n")
+    ok(fetch(s, "in/mon.csv", to="sales.t"))
+    res = fetch(s, "in/tue.csv", to="sales.t")
+    e = error(res)
+    assert (e.code, e.message) == (
+        "VALUE_DOES_NOT_FIT",
+        "a value in amount (decimal128(38, 1)) doesn't fit sales.t's decimal128(38, 2) "
+        "column; nothing was written",
+    )
+    assert "its `types` option" in e.hint
+    never_shown(s, res, big)
+    shown = ok(s.dispatch("dataset.show", table="sales.t")).report
+    assert (shown["version"], shown["rows"]) == (0, 1)
+
+
+def test_a_csv_s_nanoseconds_are_cut_with_a_warning_the_fetch_passes_on(s):
+    """Seven fraction digits make the column ns; Delta keeps us, so the write cuts the rest
+    and says so, and fetch_all(to=) passes the warning on."""
+    ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+    put(s, "in/at.csv", "id,at\n1,2025-12-06 12:00:00.0000011\n2,2025-12-06 12:00:00.0000020\n")
+    res = ok(fetch(s, "in/at.csv", to="sales.at"))
+    (w,) = [w for w in res.warnings if w.code == "TIMESTAMP_TRUNCATED"]
+    assert w.message == (
+        "sales.at keeps timestamps to the microsecond, so the sub-microsecond part was cut "
+        "from 1 value of at"
+    )
+    back = ok(s.dispatch("dataset.fetch_all", table="sales.at")).value.sort_by("id")
+    assert [t.microsecond for t in back.column("at").to_pylist()] == [1, 2]
+
+
 def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):
     """JSON `[]`, an empty JSON Lines file and XML whose records' parent is empty hold no
     records, so no columns: fetch_all(to=) writes nothing and says so (NO_RECORDS), into a
