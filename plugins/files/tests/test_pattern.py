@@ -113,7 +113,15 @@ def test_pattern_without_extension_needs_format(s):
     put(s, "y/a_2.csv", "id\n2\n")
     assert ok(fetch(s, "y/a_*")).report["format"] == "csv"
     put(s, "y/a_3.json", '[{"id": 3}]')
-    assert error(fetch(s, "y/a_*")).code == "FORMAT_MIXED"
+    e = error(fetch(s, "y/a_*"))
+    assert e.code == "FORMAT_MIXED"
+    assert e.message == "the pattern y/a_* matches .csv and .json files"
+    put(s, "y/a_4", "id\n4\n")
+    put(s, "y/a_5.XLSX", b"PK")
+    e = error(fetch(s, "y/a_*"))
+    assert e.message == (
+        "the pattern y/a_* matches .csv, .json and .xlsx files, and files with no extension"
+    )
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="case-insensitive matching is Windows'")

@@ -242,6 +242,21 @@ def _matching(folder: Path, pattern: str) -> tuple[list[str], int]:
     return sorted(names), links
 
 
+def _kinds(names: list[str]) -> str:
+    """The kinds of file in `names`, by extension: `.csv and .xlsx files`, and `files with
+    no extension` (five extensions at most, then how many more)."""
+    suffixes = sorted({PurePosixPath(n).suffix.lower() for n in names})
+    named = [s for s in suffixes if s]
+    shown = named[:5] + ([f"{len(named) - 5} more"] if len(named) > 5 else [])
+    text = ""
+    if shown:
+        text = " and ".join([", ".join(shown[:-1]), shown[-1]]) if len(shown) > 1 else shown[0]
+        text += " files"
+    if "" in suffixes:
+        text += f"{', and ' if text else ''}files with no extension"
+    return text
+
+
 def _pattern_format(params: SourceParams, names: list[str]) -> str:
     """A pattern's format: `format`, the pattern's extension, or its files' if they agree."""
     named = params.format or format_of(str(params.name))
@@ -250,7 +265,7 @@ def _pattern_format(params: SourceParams, names: list[str]) -> str:
     found = {format_of(n) for n in names}
     if len(found) > 1:
         raise _invalid(
-            f"the files {_relative(params)} matches have different formats",
+            f"the pattern {_relative(params)} matches {_kinds(names)}",
             "Narrow the pattern to one kind of file (e.g. orders_*.csv), or pass format=.",
             "FORMAT_MIXED",
         )

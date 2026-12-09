@@ -42,7 +42,8 @@ def test_a_pattern_mixing_excel_and_xml_is_format_mixed(s):
     put(s, "mix/feed_2.xlsx", b"PK")  # refused while planning, before it is opened
     for res in (fetch(s, "mix/feed_*"), explain(s, scope="raw", dir="mix", name="feed_*")):
         e = error(res)
-        assert e.code == "FORMAT_MIXED" and "mix/feed_*" in e.message
+        assert e.code == "FORMAT_MIXED"
+        assert e.message == "the pattern mix/feed_* matches .xlsx and .xml files"
 
 
 def test_xml_records_path_reads_rows(s):
