@@ -379,6 +379,7 @@ class Unpack(_Staging):
         now = datetime.now().astimezone()
         folder = fill_dir_template(p.to_dir, run_id=request.run_id, now=now)
         check_folder(folder, "to_dir")
+        folder = "/".join(n for n in folder.split("/") if n not in ("", "."))  # out/ is out
         # the plan, before the archive is read: the target, then the source
         ask = asker(self.context)
         sources.refuse_lake(ask("storage.path", scope=p.to_scope, relative=folder), INTO_LAKE)
@@ -390,8 +391,8 @@ class Unpack(_Staging):
                 if not members:
                     return _empty(self._report(p, item, members, {}, level))
                 checked = self._write_files(p, folder, members, level, dry_run=True)
-                skipped = set(checked["skipped"])
-                writes = [m for m in members if _target(folder, m) not in skipped]
+                action = checked["actions"]  # storage's word on each member's path
+                writes = [m for m in members if action[_target(folder, m)] != "would_skip"]
                 if p.dry_run or not writes:  # a dry run, or every member is skipped
                     checked["bytes"] = sum(m.size for m in writes)
                     return self._outcome(p, item, members, checked, level)

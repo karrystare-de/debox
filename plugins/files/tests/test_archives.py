@@ -535,6 +535,33 @@ def test_an_existing_target_fails_before_any_member_is_written(s, work, monkeypa
     assert (work / "b.csv").read_bytes() == SECRET
 
 
+@pytest.mark.parametrize("to_dir", ["out/", "out//"])
+def test_a_to_dir_ending_in_a_slash_is_the_same_folder(s, work, monkeypatch, to_dir):
+    """`out/` and `out//` are `out`: a member storage skips is not counted, extracted or
+    written again, and is listed once."""
+    put(s, "in/batch.zip", zipped({"a.csv": SECRET, "d/b.csv": b"b"}))
+    (work / "out").mkdir()
+    (work / "out" / "a.csv").write_bytes(b"mine")
+    dry = ok(unpack(s, "in/batch.zip", to_dir=to_dir, if_exists="skip", dry_run=True)).report
+    assert (dry["written"], dry["skipped"], dry["bytes"]) == (["out/d/b.csv"], ["out/a.csv"], 1)
+    extracted: list[str] = []
+    real = archives.Archive.extract
+
+    def extract(self, members, folder_):
+        extracted.extend(m.path for m in members)
+        return real(self, members, folder_)
+
+    monkeypatch.setattr(archives.Archive, "extract", extract)
+    got = ok(unpack(s, "in/batch.zip", to_dir=to_dir, if_exists="skip")).report
+    assert extracted == ["d/b.csv"]
+    assert (got["written"], got["skipped"], got["bytes"]) == (["out/d/b.csv"], ["out/a.csv"], 1)
+    assert tree(work / "out") == {"a.csv": b"mine", "d/b.csv": b"b"}
+    extracted.clear()  # every member there now: nothing extracted, each listed once
+    got = ok(unpack(s, "in/batch.zip", to_dir=to_dir, if_exists="skip")).report
+    assert extracted == [] and got["written"] == []
+    assert got["skipped"] == ["out/a.csv", "out/d/b.csv"]
+
+
 def test_a_member_through_a_file_fails_before_any_member_is_written(s, work):
     (work / "d").write_bytes(b"a file")
     put(s, "in/batch.zip", zipped({"a.csv": SECRET, "d/b.csv": SECRET}))

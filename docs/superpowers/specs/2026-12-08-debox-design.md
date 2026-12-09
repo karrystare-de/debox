@@ -3832,7 +3832,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   4. `storage.write_files(dry_run=True)` of every member's path under `to_dir` (scope,
      level, `if_exists`: `FILE_EXISTS`, a skip; `NOT_A_FOLDER`; `LAKE_READ_ONLY` for a path
      into a lake inside the target), before anything is copied out. A dry run stops here,
-     with no temp scope; so does a call whose every member is skipped;
+     with no temp scope; so does a call whose every member is skipped. Its `actions` say
+     which members to write: storage's word on each path, with `to_dir` normalized once
+     after `check_folder` (`out/` and `out//` are `out`; fix round 2);
   5. every member to write copied into the call's temp scope at its path (checked by the
      listing, and again by storage where it lands), its bytes counted against its header:
      more or fewer is `ARCHIVE_SIZE_MISMATCH`; a full disk `DISK_FULL`. The archive is
