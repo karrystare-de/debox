@@ -298,7 +298,10 @@ class Fit:
     (`stored`). Nothing changes on the way in, unseen:
 
     - a null in a column the table requires, or in a struct field it requires where the
-      struct is there, is NULL_IN_REQUIRED_COLUMN, named by its path (`s.t.x`);
+      struct is there, is NULL_IN_REQUIRED_COLUMN, named by its path (`s.t.x`); with no
+      table to append to (a first write, an overwrite), what the rows' own schema requires,
+      as the table will (deltalake would keep such a struct as a null one, its other
+      fields lost);
     - a timestamp's part below the microsecond is cut, as Delta keeps no less, and counted
       in `truncated` (TIMESTAMP_TRUNCATED), the one change a write makes;
     - any other value the safe cast would change is VALUE_DOES_NOT_FIT.
@@ -320,18 +323,20 @@ class Fit:
         ]
         self.schema: pa.Schema = pa.schema(fields, metadata=given.metadata)
         self.table = table
-        required = () if current is None else _required(current)
+        self.own = current is None  # the rows' own schema is the table's
+        required = _required(given if current is None else current)
         self.required: tuple[tuple[str, ...], ...] = tuple(sorted(required))
         self.truncated: dict[str, int] = {}
 
     def require(self, rows: pa.Table | pa.RecordBatch, *, every: bool) -> None:
         """NULL_IN_REQUIRED_COLUMN when a column or struct field the table requires has a
-        null in `rows`; `every` when they are all the rows, so the count is theirs."""
+        null in `rows` (with no table, their own schema's); `every` when they are all the
+        rows, so the count is theirs."""
         for path in self.required:
             indices = rows.schema.get_all_field_indices(path[0])
             nulls = sum(_missing(rows.column(i), path[1:]) for i in indices)
             if nulls:
-                raise _null_in_required(self.table, path, nulls, every=every)
+                raise _null_in_required(self.table, path, nulls, every=every, own=self.own)
 
     def __call__(self, batch: pa.RecordBatch) -> pa.RecordBatch:
         import pyarrow as pa
@@ -434,14 +439,27 @@ def _missing(values: pa.Array | pa.ChunkedArray, path: tuple[str, ...]) -> int:
     return pc.sum(pc.and_(pc.is_null(child), pc.is_valid(parent))).as_py() or 0
 
 
-def _null_in_required(table: str, path: tuple[str, ...], nulls: int, *, every: bool) -> DeboxError:
+def _null_in_required(
+    table: str, path: tuple[str, ...], nulls: int, *, every: bool, own: bool
+) -> DeboxError:
+    """`own` when the rows' own schema requires the value (a first write, an overwrite):
+    replacing the table would not help, the schema would."""
     rows = f"{nulls} row has" if nulls == 1 else f"{nulls} rows have"
+    counted = f"{'' if every else 'at least '}{rows} none"
     name = ".".join(path)
     kind = "column" if len(path) == 1 else "field"
+    if own:
+        return DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "NULL_IN_REQUIRED_COLUMN",
+            f"the rows' own schema requires their {name} {kind}, and {counted}; nothing was "
+            f"written to {table}",
+            f"Fill or drop the rows with no {name}, or make {name} nullable in the schema of "
+            "the rows you write.",
+        )
     return DeboxError(
         ErrorCategory.INVALID_INPUT,
         "NULL_IN_REQUIRED_COLUMN",
-        f"{table}'s {name} {kind} is required, and {'' if every else 'at least '}{rows} "
-        "none; nothing was written",
+        f"{table}'s {name} {kind} is required, and {counted}; nothing was written",
         f"Fill or drop the rows with no {name}, or replace the table with --mode overwrite.",
     )

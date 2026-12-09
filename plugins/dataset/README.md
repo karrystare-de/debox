@@ -89,7 +89,9 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
   - a value that does not fit its column is `VALUE_DOES_NOT_FIT`, which names the column and
     both types, never the value;
   - a null in a required column is `NULL_IN_REQUIRED_COLUMN`, and so is a null in a
-    struct's required field where the struct is there, named by its path (`s.t.x`);
+    struct's required field where the struct is there, named by its path (`s.t.x`). On a
+    first write or an overwrite, what the rows' own schema requires is checked the same
+    way: Delta would keep such a struct as a null one, losing its other fields;
   - the one change made is to a timestamp's part below the microsecond, which Delta cannot
     keep: it is cut, with a `TIMESTAMP_TRUNCATED` warning naming each column and how many
     values.

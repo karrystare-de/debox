@@ -903,6 +903,47 @@ def test_a_null_in_a_struct_s_required_field_is_refused_by_the_dry_run_and_the_w
     assert [row and row["t"] and row["t"]["x"] for row in back] == [1, 2, 3, None, 5, None]
 
 
+REQUIRED_X = pa.struct([pa.field("x", pa.int64(), nullable=False), ("y", pa.int64())])
+
+
+@pytest.mark.parametrize(
+    ("rows", "path", "kind"),
+    [
+        (
+            pa.table({"s": pa.array([{"x": 1, "y": 1}, {"x": None, "y": 2}], REQUIRED_X)}),
+            "s.x",
+            "field",
+        ),
+        (
+            pa.table({"id": [1, None]}, schema=pa.schema([pa.field("id", pa.int64(), False)])),
+            "id",
+            "column",
+        ),
+    ],
+    ids=["struct-field", "column"],
+)
+def test_rows_missing_what_their_own_schema_requires_are_refused(s, rows, path, kind):
+    """A first write or an overwrite takes its columns from the rows, so a null where the
+    rows' own schema requires a value is refused, as an append's is. deltalake would keep
+    such a struct as a null struct, its other fields lost, or fail without a name."""
+    ok(write(s, "sales.kept", pa.table({"v": ["a"]})))
+    for table, mode in (("sales.new", "append"), ("sales.kept", "overwrite")):
+        for dry_run in (True, False):
+            e = error(write(s, table, rows, mode=mode, dry_run=dry_run))
+            assert (e.code, e.category) == ("NULL_IN_REQUIRED_COLUMN", ErrorCategory.INVALID_INPUT)
+            assert e.message == (
+                f"the rows' own schema requires their {path} {kind}, and 1 row has none; "
+                f"nothing was written to {table}"
+            )
+            assert e.hint == (
+                f"Fill or drop the rows with no {path}, or make {path} nullable in the "
+                "schema of the rows you write."
+            )
+    assert not (lake_folder(s) / "new").exists()
+    shown = ok(s.dispatch("dataset.show", table="sales.kept")).report
+    assert (shown["version"], shown["rows"]) == (0, 1)
+
+
 def test_a_timestamp_s_nanoseconds_are_cut_with_a_warning(s):
     """Delta keeps microseconds: a timestamp's sub-microsecond part is the one change the
     write makes, on a first write and on an append, with TIMESTAMP_TRUNCATED naming each

@@ -3608,6 +3608,13 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
       field by field into the table's fields, because pyarrow's cast refuses a required
       field that holds a null under a null struct, which a Parquet file puts there. Lists
       and maps are cast whole, so a null in a required list item stays `VALUE_DOES_NOT_FIT`.
+      *(Final fix, part 5:)* With no table to append to (a first write, an overwrite), the
+      rows' own schema says what is required, and the same check runs on it. deltalake
+      stored a struct whose required field was null as a null struct, its other fields lost
+      with no warning, and failed a top-level null unnamed (`TABLE_NOT_WRITTEN`). The
+      message there is "the rows' own schema requires their s.x field, and 1 row has none;
+      nothing was written to <table>", hint "Fill or drop the rows with no s.x, or make s.x
+      nullable in the schema of the rows you write.": replacing the table would not help.
     - A timestamp's part below the microsecond is the one change made: Delta keeps no less,
       and a file (a SQL Server `datetime2(7)` export) has no other way in. It is cut and
       counted, and the warning `TIMESTAMP_TRUNCATED` names each column and how many values,
