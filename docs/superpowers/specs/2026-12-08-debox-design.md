@@ -2883,6 +2883,12 @@ docs.
     Arrow error, or the bare `Exception` deltalake 1.7 raises). Anything else is a bug: the
     Dispatcher's `UNEXPECTED_ERROR`, which names its type. A value that does not cast never
     reaches deltalake: the write's own cast refuses it first (`VALUE_DOES_NOT_FIT`).
+    *(Final fix:)* deltalake makes a table's folder before it reads a row, so a first write
+    that fails would leave an empty folder, which the doctor calls `STRAY_ENTRY`. The write
+    notes whether the folder was there; on any failure it removes the folder only if this
+    write made it, no Delta log is in it, and it is empty (`_remove_made`, as `write_lock`
+    does). A folder that holds a file stays: it may be a concurrent first write's, so a
+    large first write that fails after deltalake flushed part files leaves them.
 - **Reads.** `dataset.fetch_*(table)` are the built fetch verbs; their report is the `table`
   and the `version` read, and `source_classification` gives them the lake's level.
   `dataset.show(table)` reports `table`, `lake`, `scope`, `version`, `rows`, `files`, `bytes`,

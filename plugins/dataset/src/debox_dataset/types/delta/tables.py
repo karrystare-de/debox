@@ -292,10 +292,13 @@ def write(
     The version reported is the one this write committed, also when another writer commits
     to the table at the same time: deltalake moves the DeltaTable it writes through to its
     own commit. A table's first write has no DeltaTable to pass, so it reads the version
-    again, and a writer racing that first write can make it a later one."""
+    again, and a writer racing that first write can make it a later one. deltalake makes the
+    table's folder before it reads a row, so a first write that fails removes it again
+    (`_remove_made`)."""
     import pyarrow as pa
 
     dl = deltalake()
+    made = not found.path.exists()
     pieces = _Pieces(data, batch_rows, None)
     extra = {"schema_mode": "overwrite"} if mode == "overwrite" else {}
     table = None
@@ -314,8 +317,10 @@ def write(
             **extra,
         )
     except DeboxError:
+        _remove_made(found, made)
         raise
     except Exception as exc:  # deltalake's text can hold values: report the type only
+        _remove_made(found, made)
         if pieces.failed is not None:
             raise _stream_failed(pieces.failed) from None
         if not _from_the_writer(exc):
@@ -387,7 +392,10 @@ def table_gone(found: Located) -> DeboxError:
 
 
 def _remove_made(found: Located, made: bool) -> None:
-    """The folder `write_lock` made, if it is still empty (nothing was written)."""
+    """The table folder a write (or `write_lock`) made, once it is over, if nothing was
+    written: no Delta log in it, and empty. A folder that was there, or that holds a file
+    (a concurrent first write's), is left: debox never removes what it may not have
+    written."""
     if made and not exists(found):
         with contextlib.suppress(OSError):
             found.path.rmdir()

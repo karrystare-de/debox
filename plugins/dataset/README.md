@@ -93,8 +93,9 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
     keep: it is cut, with a `TIMESTAMP_TRUNCATED` warning naming each column and how many
     values.
 
-  A dry run gives the same verdict on types and values. `mode="overwrite"` replaces the
-  columns, types too.
+  A dry run gives the same verdict on types and values. A refused first write leaves no
+  table folder behind (deltalake makes it before it reads a row, so the write removes it
+  when it is still empty). `mode="overwrite"` replaces the columns, types too.
 - **A write needs columns.** A value with none (a file of no records read into a table)
   is `NO_COLUMNS`, before Delta sees it: pass a table with at least one column. Delta
   takes `a` and `A` as one column, so names repeated exactly or in another case (a CSV

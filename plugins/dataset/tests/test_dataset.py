@@ -992,6 +992,26 @@ def test_repeated_column_names_are_refused(s, names, repeated, table, dry_run):
     assert ok(s.dispatch("dataset.show", table="sales.kept")).report["rows"] == 1
 
 
+def test_a_refused_first_write_leaves_no_folder_and_a_refused_append_removes_nothing(s):
+    """deltalake makes a table's folder before it reads a row: a first write refused while
+    it reads (VALUE_DOES_NOT_FIT) removes the folder it made, so the doctor finds nothing
+    stray. A folder that was there before, and a table refused an append, keep all."""
+    lake = lake_folder(s)
+    too_big = pa.table({"v": pa.array([2**63 + 5], pa.uint64())})
+    assert error(write(s, "sales.u64", too_big)).code == "VALUE_DOES_NOT_FIT"
+    assert not (lake / "u64").exists()
+    assert [w.code for w in ok(s.dispatch("dataset.doctor")).warnings] == []
+
+    (lake / "kept").mkdir()  # made by hand: not this write's to remove
+    assert error(write(s, "sales.kept", too_big)).code == "VALUE_DOES_NOT_FIT"
+    assert (lake / "kept").is_dir()
+
+    ok(write(s, "sales.t", pa.table({"v": pa.array([1], pa.int64())})))
+    before = sorted(p.relative_to(lake) for p in (lake / "t").rglob("*"))
+    assert error(write(s, "sales.t", too_big)).code == "VALUE_DOES_NOT_FIT"
+    assert sorted(p.relative_to(lake) for p in (lake / "t").rglob("*")) == before
+
+
 def test_no_row_values_in_history(s, tmp_path):
     results = [
         ok(write(s, "sales.orders", orders(note=SENTINEL))),
