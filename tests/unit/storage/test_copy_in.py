@@ -1533,6 +1533,25 @@ def test_a_folder_holding_a_name_windows_refuses_is_invalid(d, tmp_path, mode, d
     assert (src / "ok.csv").exists()
 
 
+@pytest.mark.parametrize("skipped", ["node_modules", ".git", ".debox-work"])
+def test_a_copy_checks_no_name_in_a_folder_it_leaves_out(d, tmp_path, skipped):
+    """A copy leaves SKIP_DIRS and copy_in's own staging folders out, so their names are
+    not checked: a Linux project with node_modules/aux.js still copies (a move takes
+    everything, so it checks them all)."""
+    src = tmp_path / "proj"
+    (src / skipped).mkdir(parents=True)
+    (src / "ok.csv").write_bytes(b"1")
+    (src / skipped / "aux.js").write_bytes(b"2")
+    ok(d.dispatch("storage.create", scope="work"))
+    args = {"scope": "work", "source": str(src), "path": "in"}
+    ok(d.dispatch("storage.copy_in", **args, dry_run=True))
+    ok(d.dispatch("storage.copy_in", **args))
+    assert sorted(p.name for p in (files() / "work/in").iterdir()) == ["ok.csv"]
+    moved = {**args, "path": "moved", "mode": "move"}
+    e = err(d.dispatch("storage.copy_in", **moved), "INVALID_NAME")
+    assert e.message.startswith(f"moved/{skipped}/aux.js: ")
+
+
 def test_staging_into_a_temp_scope_keeps_the_file_s_own_name(d, tmp_path):
     """A temp scope holds a call's copy of an outside file under the name the file system
     gave it, for the call to read: no write lands in a scope from there, so the name rule

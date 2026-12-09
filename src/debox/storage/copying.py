@@ -25,7 +25,7 @@ from debox.core.tenant import TenantContext, case_insensitive
 from debox.dispatch.files import IfExists
 from debox.storage import projects
 from debox.storage.fsutil import remove_tree
-from debox.storage.reading import WORK_PREFIX, _inside, _walk
+from debox.storage.reading import SKIP_DIRS, WORK_PREFIX, _inside, _walk
 from debox.storage.scopes import (
     Cat,
     _err,
@@ -787,12 +787,18 @@ class Copied:
     warnings: tuple[Issue, ...] = ()
 
 
-def _check_entry_names(rel: str, src: Path) -> None:
+def _check_entry_names(rel: str, src: Path, *, everything: bool) -> None:
     """INVALID_NAME, before anything is listed for the copy, for a file or folder name the
     folder `src` holds that Windows refuses or would change (`check_names`), named by its
     path under the target `rel`. The names come from the folder's own listing: Windows
-    can't open `b.csv ` by its plain path, so the copy's walk would leave it out unsaid."""
+    can't open `b.csv ` by its plain path, so the copy's walk would leave it out unsaid.
+    A copy leaves out what `_walk` prunes (SKIP_DIRS, staging folders), so their names are
+    not checked; a move takes `everything`."""
     for here, folders, names in os.walk(src):
+        if not everything:
+            folders[:] = [
+                x for x in folders if x not in SKIP_DIRS and not x.startswith(WORK_PREFIX)
+            ]
         for name in (*folders, *names):
             try:
                 check_names(name)
@@ -829,7 +835,7 @@ def copy_in(
     if get(cat, scope)["kind"] != "temp":
         check_names(rel)
         if src.is_dir():
-            _check_entry_names(rel, src)
+            _check_entry_names(rel, src, everything=mode == "move")
     move = mode == "move"
     renamable = False
     dirs: list[Path] = []  # a move's folders: empty ones are kept
