@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from debox.core import locks
 from debox.core.errors import DeboxError, ErrorCategory
 from debox_dataset.refs import DELTA_LOG, WRITE_LOCK, Located, table_not_found
+from debox_dataset.types.delta.columns import Fit, fits
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -28,7 +29,6 @@ RUN_ID_KEY = "debox.run_id"  # the commit's custom metadata: which debox run wro
 # every name that starts with `_` as it skips `_delta_log`, so it is never taken for data or
 # removed while held. The writer removes it when it is done.
 LOCK_WAIT_S = 60.0  # how long a write waits for another one's lock before TABLE_BUSY
-MAX_DIGITS = 38  # decimal128's most digits, and Delta's: such a column cannot widen
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,15 @@ class Written:
     version: int
     rows: int
     batches: int
+
+
+@dataclass(frozen=True)
+class Checked:
+    """A write's schema check passed: the version it would make, and the types its rows are
+    written as (`Fit`)."""
+
+    version: int
+    fit: Fit
 
 
 def deltalake() -> Any:
@@ -194,16 +203,17 @@ def dry_run(
     batch_rows: int,
     scratch: Path,
 ) -> Written:
-    """What a write would make (version, rows, batches), writing nothing to the table. An
-    append to an existing table is first tried on an empty copy of it in `scratch`, so a
-    dry run gives SCHEMA_MISMATCH exactly when the write would."""
-    version = check_schema(found, data.schema, mode, scratch)
-    return Written(version, *count(data, batch_rows))
+    """What a write would make (version, rows, batches), writing nothing to the table. The
+    schema is checked as a write checks it (`check_schema`), and every batch is cast as a
+    write casts it, so a dry run fails exactly when the write would."""
+    checked = check_schema(found, data.schema, mode, scratch)
+    return Written(checked.version, *count(data, batch_rows, checked.fit))
 
 
-def count(data: pa.Table | pa.RecordBatchReader, batch_rows: int) -> tuple[int, int]:
-    """The rows and the batches a write would pass to deltalake, read through once."""
-    pieces = _Pieces(data, batch_rows)
+def count(data: pa.Table | pa.RecordBatchReader, batch_rows: int, fit: Fit) -> tuple[int, int]:
+    """The rows and the batches a write would pass to deltalake, read through once and cast
+    to the types they are written as."""
+    pieces = _Pieces(data, batch_rows, fit)
     try:
         for _ in pieces:
             pass
@@ -214,28 +224,30 @@ def count(data: pa.Table | pa.RecordBatchReader, batch_rows: int) -> tuple[int, 
     return pieces.rows, pieces.batches
 
 
-def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) -> int:
+def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) -> Checked:
     """SCHEMA_MISMATCH unless rows of `schema` can be written with `mode`; the version the
-    write would make. An append's columns must fit the table's (`check_append`), then it is
-    tried on an empty copy of the table in `scratch`: deltalake refuses missing and extra
-    columns there."""
+    write would make, and the types it writes them as. An append's columns must fit the
+    table's (`check_append`); then the rows' types are tried on an empty copy of the table in
+    `scratch`, where deltalake refuses missing and extra columns."""
     if not exists(found):
-        return 0
+        return Checked(0, Fit(schema, None))
     dl = deltalake()
     table = open_table(found)
-    if mode == "append":
-        current = table.to_pyarrow_dataset().schema
-        check_append(found, current, schema)
-        probe = Path(tempfile.mkdtemp(prefix="probe-", dir=scratch))
-        try:
-            dl.write_deltalake(str(probe), current.empty_table())
-            dl.write_deltalake(str(probe), schema.empty_table(), mode="append")
-        except dl.exceptions.SchemaMismatchError:
-            raise schema_mismatch(found, current, schema) from None
-        finally:
-            # nothing to keep: the call's temp folder goes when the call ends, with any rest
-            shutil.rmtree(probe, ignore_errors=True)
-    return table.version() + 1
+    if mode != "append":
+        return Checked(table.version() + 1, Fit(schema, None))
+    current = table.to_pyarrow_dataset().schema
+    check_append(found, current, schema)
+    fit = Fit(schema, current)
+    probe = Path(tempfile.mkdtemp(prefix="probe-", dir=scratch))
+    try:
+        dl.write_deltalake(str(probe), current.empty_table())
+        dl.write_deltalake(str(probe), fit.schema.empty_table(), mode="append")
+    except dl.exceptions.SchemaMismatchError:
+        raise schema_mismatch(found, current, schema) from None
+    finally:
+        # nothing to keep: the call's temp folder goes when the call ends, with any rest
+        shutil.rmtree(probe, ignore_errors=True)
+    return Checked(table.version() + 1, fit)
 
 
 def check_append(found: Located, current: pa.Schema, given: pa.Schema) -> None:
@@ -243,79 +255,6 @@ def check_append(found: Located, current: pa.Schema, given: pa.Schema) -> None:
     name: deltalake would cast it to the table's type, also when that changes its values."""
     if any(not fits(field.type, type_) for field, type_ in _shared(current, given)):
         raise schema_mismatch(found, current, given)
-
-
-def fits(given: pa.DataType, column: pa.DataType) -> bool:
-    """Whether every value of type `given` is kept as it is in a column of type `column`.
-
-    The same type fits, and an all-null column fits any. Otherwise only a widening does: an
-    integer into a wider one of its sign, or an unsigned one into a strictly wider signed
-    one; a float into a float as wide or wider; a decimal (an integer is a decimal of its
-    whole digits: int64 has 19) into one with at least its scale and its whole digits; text
-    into text and bytes into bytes, whatever their size; a timestamp into one of its unit
-    and zone, or of any zone when both have one (the same instant: Delta keeps UTC);
-    dictionaries, lists, maps and structs whose parts fit. No integer fits a float (a float
-    holds 24 or 53 bits of one).
-
-    A decimal column of `MAX_DIGITS` cannot be widened, so it takes a decimal of a smaller
-    scale or an integer even when its whole digits are fewer: a value too large for it fails
-    the write, which writes nothing, instead of being changed."""
-    import pyarrow as pa
-
-    t = pa.types
-    if given.equals(column) or t.is_null(given):
-        return True
-    if t.is_dictionary(given):
-        return fits(given.value_type, column)
-    if t.is_integer(given) and t.is_integer(column):
-        if t.is_signed_integer(given) == t.is_signed_integer(column):
-            return column.bit_width >= given.bit_width
-        return t.is_signed_integer(column) and column.bit_width > given.bit_width
-    if t.is_floating(given) and t.is_floating(column):
-        return column.bit_width >= given.bit_width
-    if t.is_decimal(column) and (t.is_decimal(given) or t.is_integer(given)):
-        whole, scale = _digits(given)
-        room = column.precision - column.scale >= whole or column.precision == MAX_DIGITS
-        return column.scale >= scale and room
-    if t.is_timestamp(given) and t.is_timestamp(column):
-        zones = given.tz == column.tz or bool(given.tz and column.tz)
-        return given.unit == column.unit and zones
-    return _fits_alike(given, column)
-
-
-def _fits_alike(given: pa.DataType, column: pa.DataType) -> bool:
-    """`fits` for text and bytes (the same kind, whatever its size) and for the nested
-    types (whose parts fit)."""
-    import pyarrow as pa
-
-    t = pa.types
-    text = (t.is_string, t.is_large_string)
-    data = (t.is_binary, t.is_large_binary)
-    for kind in (text, data):
-        if any(is_(given) for is_ in kind) and any(is_(column) for is_ in kind):
-            return True
-    if t.is_map(given) and t.is_map(column):
-        return fits(given.key_type, column.key_type) and fits(given.item_type, column.item_type)
-    lists = (t.is_list, t.is_large_list)
-    if any(is_(given) for is_ in lists) and any(is_(column) for is_ in lists):
-        return fits(given.value_type, column.value_type)
-    if t.is_struct(given) and t.is_struct(column):
-        theirs = {f.name: f.type for f in column}
-        return {f.name for f in given} == set(theirs) and all(
-            fits(f.type, theirs[f.name]) for f in given
-        )
-    return False
-
-
-def _digits(type_: pa.DataType) -> tuple[int, int]:
-    """A decimal's whole digits and scale; an integer's whole digits (the most its values
-    have) and 0."""
-    import pyarrow as pa
-
-    if pa.types.is_integer(type_):
-        signed = pa.types.is_signed_integer(type_)
-        return len(str(2 ** (type_.bit_width - signed))), 0
-    return type_.precision - type_.scale, type_.scale
 
 
 def _shared(current: pa.Schema, given: pa.Schema) -> list[tuple[pa.Field, pa.DataType]]:
@@ -343,14 +282,17 @@ def write(
     import pyarrow as pa
 
     dl = deltalake()
-    pieces = _Pieces(data, batch_rows)
-    reader = pa.RecordBatchReader.from_batches(data.schema, iter(pieces))
+    pieces = _Pieces(data, batch_rows, None)
     extra = {"schema_mode": "overwrite"} if mode == "overwrite" else {}
     table = None
     try:
         table = _existing(found)  # in the try: a damaged log is TABLE_NOT_WRITTEN, as before
+        current = None
         if table is not None and mode == "append":  # deltalake casts what does not fit
-            check_append(found, table.to_pyarrow_dataset().schema, data.schema)
+            current = table.to_pyarrow_dataset().schema
+            check_append(found, current, data.schema)
+        pieces.fit = Fit(data.schema, current)
+        reader = pa.RecordBatchReader.from_batches(pieces.fit.schema, iter(pieces))
         dl.write_deltalake(
             str(found.path) if table is None else table,
             reader,
@@ -497,7 +439,7 @@ def _spool(data: pa.RecordBatchReader, path: Path, batch_rows: int) -> None:
     VALUE_STREAM_FAILED (or its own DeboxError), as in a write."""
     import pyarrow.parquet as pq
 
-    pieces = _Pieces(data, batch_rows)
+    pieces = _Pieces(data, batch_rows, None)  # staged as they are: the contract reads them
     try:
         with pq.ParquetWriter(str(path), data.schema) as out:
             for piece in pieces:
@@ -572,12 +514,14 @@ def _differences(current: pa.Schema, given: pa.Schema) -> str:
 
 
 class _Pieces:
-    """The value's batches cut to at most `size` rows each, counted. A producer that fails
-    is kept in `failed`: deltalake reports it in its own words, which can hold values."""
+    """The value's batches cut to at most `size` rows each, counted, and cast by `fit` to
+    the types they are written as (as they are when it is None). A producer that fails is
+    kept in `failed`: deltalake reports it in its own words, which can hold values."""
 
-    def __init__(self, data: pa.Table | pa.RecordBatchReader, size: int) -> None:
+    def __init__(self, data: pa.Table | pa.RecordBatchReader, size: int, fit: Fit | None) -> None:
         self._source: Iterable[pa.RecordBatch] = data
         self._size = size
+        self.fit = fit
         self.rows = 0
         self.batches = 0
         self.failed: BaseException | None = None
@@ -599,4 +543,4 @@ class _Pieces:
                 piece = batch.slice(start, self._size)
                 self.rows += piece.num_rows
                 self.batches += 1
-                yield piece
+                yield piece if self.fit is None else self.fit(piece)

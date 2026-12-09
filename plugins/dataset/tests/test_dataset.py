@@ -570,16 +570,20 @@ def dec(text: str, scale: int) -> pa.Array:
         (pa.array([1.5]), pa.array([7], pa.int64()), "amount (int64 for double)"),
         (pa.array([True]), pa.array([2], pa.int64()), "amount (int64 for bool)"),
         (pa.array([5], pa.int64()), pa.array(["7"]), "amount (string for int64)"),
-        (pa.array([5], pa.int8()), pa.array([200], pa.uint8()), "amount (uint8 for int8)"),
-        (
-            pa.array([1], pa.timestamp("us")),
-            pa.array([1_000_000_001], pa.timestamp("ns")),
-            "amount (timestamp[ns] for timestamp[us])",
-        ),
         (
             pa.array([1], pa.timestamp("us")),
             pa.array([1], pa.timestamp("us", tz="UTC")),
             "amount (timestamp[us, tz=UTC] for timestamp[us])",
+        ),
+        (
+            pa.array([1], pa.timestamp("us", tz="UTC")),
+            pa.array([1], pa.timestamp("ns")),
+            "amount (timestamp[ns] for timestamp[us, tz=UTC])",
+        ),
+        (
+            dec("1.50", 2),
+            pa.array([decimal.Decimal("2.5")], pa.decimal256(76, 2)),
+            "amount (decimal256(76, 2) for decimal128(38, 2))",
         ),
         (
             pa.array([decimal.Decimal("1.5")], pa.decimal128(10, 2)),
@@ -591,6 +595,11 @@ def dec(text: str, scale: int) -> pa.Array:
             pa.array([[1.5]], pa.list_(pa.float64())),
             "amount (list<item: double> for list<element: int64>)",
         ),
+        (
+            pa.array([[1]], pa.list_(pa.int32())),
+            pa.array([[2]], pa.list_(pa.int64())),
+            "amount (list<item: int64> for list<element: int32>)",
+        ),
     ],
     ids=[
         "decimal-into-int64",
@@ -601,11 +610,12 @@ def dec(text: str, scale: int) -> pa.Array:
         "int64-into-double",
         "int64-into-bool",
         "string-into-int64",
-        "uint8-into-int8",
-        "ns-into-us",
         "tz-into-naive",
+        "naive-into-tz",
+        "decimal256-over-38-digits",
         "int64-into-few-digits",
         "list-of-doubles-into-ints",
+        "list-of-int64-into-int32",
     ],
 )
 def test_an_append_that_would_change_a_value_is_refused(s, table, given, named):
@@ -631,7 +641,11 @@ def test_an_append_that_would_change_a_value_is_refused(s, table, given, named):
         (pa.array([5], pa.int64()), pa.array([7], pa.uint32()), [5, 7]),
         (pa.array([5], pa.int16()), pa.array([7], pa.int8()), [5, 7]),
         (dec("1.50", 2), dec("2.5", 1), [decimal.Decimal("1.50"), decimal.Decimal("2.50")]),
-        (dec("1.5", 1), pa.array([decimal.Decimal("2.5")], pa.decimal128(10, 1)), None),
+        (
+            dec("1.5", 1),
+            pa.array([decimal.Decimal("2.5")], pa.decimal128(10, 1)),
+            [decimal.Decimal("1.5"), decimal.Decimal("2.5")],
+        ),
         (pa.array([1.5]), pa.array([2.5], pa.float32()), [1.5, 2.5]),
         (pa.array(["a"]), pa.array(["b"], pa.large_string()), ["a", "b"]),
         (pa.array(["a"]), pa.array(["b"]).dictionary_encode(), ["a", "b"]),
@@ -644,12 +658,18 @@ def test_an_append_that_would_change_a_value_is_refused(s, table, given, named):
         (
             pa.array([1], pa.timestamp("us", tz="UTC")),
             pa.array([2], pa.timestamp("us", tz="Europe/Paris")),
-            None,
+            [dt.datetime(1970, 1, 1, 0, 0, 0, us, tzinfo=dt.UTC) for us in (1, 2)],
         ),
         (
             pa.array([[1]], pa.list_(pa.int64())),
             pa.array([[2]], pa.large_list(pa.int32())),
             [[1], [2]],
+        ),
+        (pa.array([5], pa.int8()), pa.array([100], pa.uint8()), [5, 100]),
+        (
+            dec("1.50", 2),
+            pa.array([decimal.Decimal("3.5")], pa.decimal64(10, 1)),
+            [decimal.Decimal("1.50"), decimal.Decimal("3.50")],
         ),
     ],
     ids=[
@@ -665,6 +685,8 @@ def test_an_append_that_would_change_a_value_is_refused(s, table, given, named):
         "int64-into-decimal",
         "zone-into-utc",
         "large-list",
+        "uint8-into-an-older-int8-column",
+        "decimal64",
     ],
 )
 def test_an_append_that_widens_without_loss_is_written(s, table, given, back):
@@ -674,8 +696,81 @@ def test_an_append_that_widens_without_loss_is_written(s, table, given, back):
     assert ok(write(s, "sales.t", rows)).report["version"] == 1
     got = ok(read(s, "sales.t")).value.sort_by("id")
     assert got.schema.field("amount").type == table.type  # the table keeps its type
-    if back is not None:
-        assert got.column("amount").to_pylist() == back
+    assert got.column("amount").to_pylist() == back
+
+
+NS = 1_765_022_400_000_000_000  # 2025-12-06 12:00 UTC, in nanoseconds
+
+
+@pytest.mark.parametrize(
+    ("given", "kept"),
+    [
+        (pa.array([NS, NS + 1_000], pa.timestamp("ns")), pa.timestamp("us")),
+        (pa.array([NS], pa.timestamp("ns", tz="UTC")), pa.timestamp("us", tz="UTC")),
+        (pa.array([NS // 10**6], pa.timestamp("ms")), pa.timestamp("us")),
+        (pa.array([NS // 10**9], pa.timestamp("s", tz="Europe/Paris")), pa.timestamp("us", "UTC")),
+        (pa.array([200, 255, 7], pa.uint8()), pa.int16()),
+        (pa.array([40_000], pa.uint16()), pa.int32()),
+        (pa.array([3_000_000_000], pa.uint32()), pa.int64()),
+        (pa.array([5, 1], pa.uint64()), pa.int64()),
+        (pa.array(["a", "b"], pa.string_view()), pa.string()),
+        (pa.array(["a"], pa.large_string()), pa.string()),
+        (pa.array([b"a"], pa.binary_view()), pa.binary()),
+        (pa.array([b"ab"], pa.binary(2)), pa.binary()),
+        (pa.array([dt.date(2026, 1, 1)], pa.date64()), pa.date32()),
+        (pa.array([[1, 2], []], pa.large_list(pa.int64())), pa.list_(pa.int64())),
+        (pa.array([[1]], pa.list_view(pa.int64())), pa.list_(pa.int64())),
+        (pa.array([[1, 2]], pa.list_(pa.int64(), 2)), pa.list_(pa.int64())),
+        (pa.array([decimal.Decimal("2.5")], pa.decimal64(10, 1)), pa.decimal128(10, 1)),
+        (pa.array([decimal.Decimal("2.5")], pa.decimal256(20, 1)), pa.decimal128(20, 1)),
+        (
+            pa.array(
+                [{"t": NS, "u": 200}], pa.struct([("t", pa.timestamp("ns")), ("u", pa.uint8())])
+            ),
+            pa.struct([("t", pa.timestamp("us")), ("u", pa.int16())]),
+        ),
+        (
+            pa.array([[("k", 200)]], pa.map_(pa.large_string(), pa.uint8())),
+            pa.map_(pa.string(), pa.int16()),
+        ),
+    ],
+    ids=[
+        "ns",
+        "ns-utc",
+        "ms",
+        "s-paris",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "string-view",
+        "large-string",
+        "binary-view",
+        "fixed-size-binary",
+        "date64",
+        "large-list",
+        "list-view",
+        "fixed-size-list",
+        "decimal64",
+        "decimal256",
+        "struct",
+        "map",
+    ],
+)
+def test_the_rows_a_first_write_took_append_again_unchanged(s, given, kept):
+    """A first write keeps each column as Delta stores it (ns timestamps in us, any zone in
+    UTC, uint8 as int16, views, large and fixed types as plain ones), and an append takes
+    those same rows again: the values read back are the rows' own, twice."""
+    rows = pa.table({"id": pa.array(range(len(given)), pa.int64()), "v": given})
+    assert ok(write(s, "sales.t", rows)).report["version"] == 0
+    assert ok(write(s, "sales.t", rows, dry_run=True)).report["version"] == 1
+    assert ok(write(s, "sales.t", rows)).report["version"] == 1
+    back = ok(read(s, "sales.t")).value.sort_by([("id", "ascending")])
+    assert back.schema.field("v").type.equals(kept)
+    # a safe cast refuses a changed value; pyarrow casts a list view wrong, so not one
+    view = pa.types.is_list_view(given.type)
+    exact = given.to_pylist() if view else given.cast(kept, safe=True).to_pylist()
+    assert back.column("v").to_pylist() == [value for value in exact for _ in (1, 2)]
 
 
 def test_a_contract_write_refuses_a_lossy_append_too(s):

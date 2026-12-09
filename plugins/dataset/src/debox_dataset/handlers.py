@@ -175,7 +175,7 @@ class Write(DatasetHandler):
             if not p.dry_run:
                 held.enter_context(delta.write_lock(found))
             there = delta.exists(found)
-            version = delta.check_schema(found, rows.schema, p.mode, temp)
+            checked = delta.check_schema(found, rows.schema, p.mode, temp)
             try:
                 current, verdicts = duckdb_engine().contract(
                     found,
@@ -192,7 +192,8 @@ class Write(DatasetHandler):
             if failed_rules(verdicts):
                 return _contract_failed(p, found.ref, current, verdicts, level)
             if p.dry_run:
-                done = delta.Written(version, *delta.count(rows.rows(), batch_rows))
+                counted = delta.count(rows.rows(), batch_rows, checked.fit)
+                done = delta.Written(checked.version, *counted)
             elif there and not delta.exists(found):  # a new table here would lack the contract
                 raise delta.table_gone(found)
             else:

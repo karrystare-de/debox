@@ -259,6 +259,31 @@ def test_a_day_s_file_whose_column_would_lose_its_values_is_refused(s):
     assert back.column("amount").to_pylist() == [decimal.Decimal("5.0"), decimal.Decimal("1.5")]
 
 
+def test_a_pandas_style_parquet_file_loads_into_one_table_every_day(s):
+    """pandas writes ns timestamps, uint8 and large strings, which Delta keeps as us, int16
+    and string: the second day's file, of the same types, appends with its values kept."""
+    ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+    ns = 1_765_022_400_000_001_000  # a whole microsecond
+    day = pa.table(
+        {
+            "at": pa.array([ns], pa.timestamp("ns")),
+            "qty": pa.array([200], pa.uint8()),
+            "note": pa.array(["a"], pa.large_string()),
+        }
+    )
+    put_parquet(s, "in/mon.parquet", day)
+    put_parquet(s, "in/tue.parquet", day)
+    ok(fetch(s, "in/mon.parquet", to="sales.daily"))
+    assert ok(fetch(s, "in/tue.parquet", to="sales.daily")).report["written"]["version"] == 1
+    back = ok(s.dispatch("dataset.fetch_all", table="sales.daily")).value.select(
+        ["at", "qty", "note"]
+    )
+    assert [str(f.type) for f in back.schema] == ["timestamp[us]", "int16", "string"]
+    assert back.column("at").cast(pa.int64()).to_pylist() == [ns // 1000] * 2
+    assert back.column("qty").to_pylist() == [200, 200]
+    assert back.column("note").to_pylist() == ["a", "a"]
+
+
 def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):
     """JSON `[]`, an empty JSON Lines file and XML whose records' parent is empty hold no
     records, so no columns: fetch_all(to=) writes nothing and says so (NO_RECORDS), into a
