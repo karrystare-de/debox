@@ -54,3 +54,15 @@ def test_a_single_file_s_format_is_asked_for_in_a_terminal(s, cli, monkeypatch):
     code, out, err = cli("files", "fetch-all", "raw", "x/export")
     assert code == 0, err
     assert len(asked) == 1 and asked[0].startswith("format")
+
+
+def test_xml_options_pass_as_json(s, cli):
+    """The README's form: --xml '{...}'."""
+    put(s, "in/feed.xml", '<feed><day><order id="7"><amount>5.50</amount></order></day></feed>')
+    options = {"records": "//order", "types": {"@id": "int64", "amount": "decimal128(10, 2)"}}
+    code, out, err = cli(
+        "files", "fetch-all", "raw", "in/feed.xml", "--xml", json.dumps(options), "--json"
+    )
+    assert code == 0, err
+    result = json.loads(out)
+    assert result["report"]["options"] == options and result["metrics"]["rows"] == 1

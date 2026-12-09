@@ -1,5 +1,5 @@
-"""debox-files: files into Arrow. CSV, JSON, JSON Lines and Parquet files read from a storage
-scope or from outside debox, through the fetch verbs."""
+"""debox-files: files into Arrow. CSV, JSON, JSON Lines, Parquet, Excel and XML files read
+from a storage scope or from outside debox, through the fetch verbs."""
 
 from __future__ import annotations
 

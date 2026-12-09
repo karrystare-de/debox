@@ -4,6 +4,7 @@ file, the sheet, the row and the column, never a cell's value."""
 
 from __future__ import annotations
 
+import json
 import zipfile
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -263,3 +264,14 @@ def test_entity_expansion_in_a_workbook_is_refused(s, member):
     assert (e.code, e.category) == ("XML_UNSAFE", ErrorCategory.INVALID_INPUT)
     assert "lol.xlsx" in e.message and "Excel or LibreOffice" in e.hint
     never_shown(s, res, "hunter2", "lolz")
+
+
+def test_excel_options_pass_as_json(s, cli):
+    """The README's form: --excel '{...}'."""
+    book(s, "in/sales.xlsx", [["skip"], [], [None, "id", "n"], [None, 1, "a"]], title="Q1")
+    options = {"sheet": "q1", "range": "B3:C500"}
+    code, out, err = cli(
+        "files", "fetch-all", "raw", "in/sales.xlsx", "--excel", json.dumps(options), "--json"
+    )
+    assert code == 0, err
+    assert json.loads(out)["report"]["options"] == options

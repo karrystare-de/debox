@@ -2165,9 +2165,11 @@ Each format has a frozen options class in `debox.dispatch`, passed per call the 
 `oracle={...}`. At least:
 - `csv`: `delimiter=","`, `quote='"'`, `header=True`, `encoding="utf-8"`, `skip_rows=0`,
   `null_values=("",)`;
-- `excel`: `sheet=None` (the first), `header_row=1`, `range=None`;
+- `excel`: `sheet=None` (the first; a name, or a position from 0), `header_row=1`,
+  `range=None` (`B2:F100`, its first row the header; not with `header_row`), `skip_rows=0`;
 - `json`: `records=None`, the path to the list of records inside the document;
-- `xml`: `records`, the XPath of the repeating element;
+- `xml`: `records` (required), the repeating element as a path of element names
+  (`orders/order`, or `//order` at any depth), and `types={}`;
 - `parquet` (writing only): `compression="zstd"`.
 
 An option block that doesn't apply (an `excel` block for a CSV) is refused with
@@ -3263,8 +3265,8 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
   `StorageConfig.max_copy_bytes` (renamed from `max_unpack_bytes` in Task 22), so the two never
   share a name.
 - **In a runtime:** `fetch_*(+FileSource)`. Internal or outside file → Arrow.
-  - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` with `files[excel]`; XML
-    with `files[xml]`. JSON, JSON Lines and Parquet are main's old `file.ingest` readers; the
+  - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` and `.xlsm` with
+    `files[excel]`; XML with `files[xml]` (see "Settled when it was built (Task 23b)"). JSON, JSON Lines and Parquet are main's old `file.ingest` readers; the
     old CSV reader was DuckDB, which files may not import, so CSV is rewritten on
     `pyarrow.csv` with the old reader's guarantees (see "Settled when it was built (Task
     23a)").
@@ -3292,7 +3294,7 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
 
 `files.fetch_one`, `fetch_many` and `fetch_all` over `SourceParams(FileSource)`, which adds
 `classification`, a level only a calling operation sets. CSV, JSON, JSON Lines and Parquet;
-`.xlsx` and `.xml` are `FORMAT_NOT_SUPPORTED` until their readers land (Task 23b).
+Excel and XML came with Task 23b (below).
 
 - **Where.** `storage.path`'s read answer says `scope` (the deepest scope holding the path),
   its `kind`, its own `scope_level`, and `level`: the strictest of that scope and every child
@@ -3358,6 +3360,61 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
   report), and the rows are a metric.
 - **Wiring.** `modules.FIRST_PARTY = ("dataset", "files")`; the light-main test blocks each
   plugin's non-`run` extras (openpyxl, defusedxml) while importing its light part.
+
+#### Settled when it was built (Task 23b)
+
+Excel and XML, each behind its feature: `sources.FEATURES` maps `xlsx` to `excel` and `xml`
+to `xml`, and the read plans `files[excel]` or `files[xml]` (from `format`, the extension or
+the pattern's files), so main never installs openpyxl and a runtime installs what the call
+plans. openpyxl and defusedxml are imported in `types/excel/` and `types/xml/` only, where
+they are used. Every XML parse, a workbook's included, goes through defusedxml: a document
+that declares entities or refers to an outside one is `XML_UNSAFE`, never expanded or
+fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `unsafe_xml` and
+the text casts CSV and XML use (`cast_text`, `cast_failed`, `no_typed_column`).
+
+- **Excel.** The old reader ported, on openpyxl in read-only, data-only mode, with its own
+  pass over the sheet's XML (defusedxml `iterparse`, a row at a time) for formulas with no
+  saved value (`FORMULA_NOT_CACHED`) and merged areas (`EXCEL_MERGED_CELLS`, the top-left
+  value filled in). `.xlsm` is read as data; `.xls` is `XLS_NOT_SUPPORTED`, by its extension
+  while planning and by its first bytes in the runtime. `sheet` is a name (any case) or a
+  position from 0; a wrong one is `SHEET_NOT_FOUND` with the close name and the sheets.
+  `range` and `header_row` together are `INVALID_CONFIG` (a range's first row is its header).
+  Changed from the old reader, each named in the plugin's README:
+  - the header's cells, up to the last one that is not empty, are the columns; cells right of
+    them are counted in an `EXCEL_CELLS_IGNORED` warning (the old reader dropped them
+    silently);
+  - types come from a sample (10,000 rows, every workbook in order) and a later value the
+    type cannot hold exactly is `SCHEMA_DRIFT` naming the sheet, row and column (the old
+    reader truncated a time of day into a date column);
+  - times are `time64[us]` and durations `duration[us]` (the old reader made them text, with
+    a wrong mixed-type warning); `EXCEL_TYPE_WIDENED` is one code naming the column;
+  - a text formula saved as empty (`t="str"`, empty `<v>`) is a value, not
+    `FORMULA_NOT_CACHED`.
+- **XML** (G28). `records` is a path of local names (`orders/order`; `//order` or
+  `feed//order` for any depth); a bare `order` is the root's, and `RECORD_PATH_NOT_FOUND`'s
+  hint offers `//order`. A predicate, attribute, wildcard, axis or function is
+  `XML_RECORDS_UNSUPPORTED`, refused by `XmlOptions` itself. `records` is required: a read
+  without it is `INVALID_PARAMS` while planning (`sources.options`), with the block to pass.
+  The path is followed one element at a time (each open element keeps the steps matched up
+  to it), so a match costs the same at any depth; elements nested more than 256 deep are
+  `XML_TOO_DEEP`, which bounds the stack a record's columns take. Records do not nest.
+  - Columns: a child's text (`amount`), its attributes (`amount/@unit`), its children
+    (`customer/name`), the record's attributes (`@id`), and text beside elements or a record
+    of text alone (`#text`); namespaces left out. An element twice in one record, or two
+    attributes of one local name, is `XML_REPEATED_ELEMENT`; its hint gives the `records`
+    that reads a row per repeat.
+  - Each file is read twice, streaming both times: first every file for its columns and its
+    refusals (so a file that breaks a rule gives no row), then the rows, a batch at a time,
+    holding one record. Values are text; `types` casts as CSV does (`XML_CAST_FAILED` names
+    the record; an unknown column is `COLUMN_NOT_FOUND`).
+  - A pattern's columns are the first file with records' (A3, `SCHEMA_MISMATCH`). A file
+    whose records' parent is there and holds no element (`<orders/>`) reads no rows; a
+    parent holding other elements is how a typo in the last step looks, so it is
+    `RECORD_PATH_NOT_FOUND`, with the close path and the elements that repeat. Broken XML is
+    `XML_UNREADABLE` with its line and column.
+  - Measured on this machine: 200,000 records (18 MB) in 7 s, both passes, typed or not.
+- **Report.** `options` lists the options given that differ from their defaults, and
+  always `records`, which has none.
 
 ### db (`debox-db`)
 

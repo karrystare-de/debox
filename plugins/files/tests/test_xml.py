@@ -36,6 +36,15 @@ def test_xml_plans_xml_feature(s, tmp_path):
         assert report["features"] == ["files", "files[xml]"], params
 
 
+def test_a_pattern_mixing_excel_and_xml_is_format_mixed(s):
+    """Each needs its own feature and options, so one pattern never reads both."""
+    put(s, "mix/feed_1.xml", ORDERS)
+    put(s, "mix/feed_2.xlsx", b"PK")  # refused while planning, before it is opened
+    for res in (fetch(s, "mix/feed_*"), explain(s, scope="raw", dir="mix", name="feed_*")):
+        e = error(res)
+        assert e.code == "FORMAT_MIXED" and "mix/feed_*" in e.message
+
+
 def test_xml_records_path_reads_rows(s):
     put(s, "o.xml", ORDERS)
     res = ok(fetch(s, "o.xml", **xml(records="orders/order")))

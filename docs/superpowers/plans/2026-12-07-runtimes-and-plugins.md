@@ -1534,7 +1534,7 @@ Test: `plugins/files/tests/test_fetch.py`.
     `outside` is `internal`, and the hint points to `storage.copy_in` for repeated reads.
   - **`files.fetch_all(..., to=table)`** replaces the old `dataset.ingest`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_fetch_csv_with_options`.
   - `test_pattern_reads_in_name_order_with_file_column`.
   - `test_pattern_schema_mismatch_names_file`.
@@ -1544,8 +1544,9 @@ Test: `plugins/files/tests/test_fetch.py`.
   - `test_xlsx_plans_excel_feature`.
   - `test_fetch_all_to_lake`.
   - `test_other_tenant_path_refused`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files -q`, then commit
-  `Add the files plugin: reading files into Arrow`.
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files -q`, then commit
+  `Add the files plugin: reading files into Arrow` (built as Tasks 23a and 23b, below, with
+  their own commits).
 - [x] Task 23a (the pre-flight's split; scope in `task-23a-scope.md`): the plugin and its
   wiring (`modules.FIRST_PARTY`, the light-main test blocking each plugin's feature extras),
   `storage.path`'s `scope`, `kind` and `level`, the option classes' `types`, `flatten`,
@@ -1556,7 +1557,11 @@ Test: `plugins/files/tests/test_fetch.py`.
   plugin and wire it into main`, `Read CSV, JSON and JSON Lines files into Arrow`, `Read
   outside files and patterns, and write them to the lake`, `Document the files plugin's
   readers`.
-- [ ] Task 23b: the Excel and XML readers, and `test_xlsx_plans_excel_feature`.
+- [x] Task 23b (scope in `task-23b-scope.md`): the Excel and XML readers behind the `excel`
+  and `xml` features, `XmlOptions.records` as a path of element names (G28) with `types`,
+  every XML parse through defusedxml (G30), and `test_xlsx_plans_excel_feature`. Commits:
+  `Read Excel workbooks into Arrow`, `Read XML records into Arrow`, `Document the Excel and
+  XML readers`.
 
 ### Task 24: files `show`, `write`, `pack`, `unpack`; retire `storage.write_parquet`
 
