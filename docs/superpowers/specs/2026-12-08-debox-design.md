@@ -415,7 +415,8 @@ debox code a module or plugin may import.
 - **`debox.core.config`:**
   - `Config` is a frozen `kw_only` dataclass base, validated in `__post_init__`; field types
     are checked against their annotations. A bad value is `INVALID_CONFIG` when the config is
-    made.
+    made. A list is taken for a tuple field (`CsvOptions(null_values=["", "NA"])`, or JSON
+    through `from_dict`) and stored as the tuple, so the config stays hashable.
   - `ModuleConfig(Config)` adds `scope: str | None` and `catalog: str | None`.
   - `ConnectorConfig(Config)` is the base for engine configs.
 - **`debox.core.params`:**
@@ -428,7 +429,11 @@ debox code a module or plugin may import.
     another operation's params) and, in kits, `file`.
   - `parse(cls, raw: Mapping) -> Params` refuses unknown, missing and wrongly typed keys with
     `INVALID_PARAMS`. It coerces only CLI strings for `int`/`float`/`bool`
-    (`parse(..., from_cli=True)`).
+    (`parse(..., from_cli=True)`). From any caller, a list is taken for a tuple field
+    (`columns=["id"]` for `tuple[str, ...]`) and made the tuple. A refusal names the field's
+    whole type and what was given, with its items' types (`expected tuple[int, ...], got list
+    of str`); the hint says what holds the values and what each one is, with an example
+    (`Set ids to a list or tuple of int, e.g. ids=[1]`). Values are never echoed.
   - `sanitize` drops secret fields and every bind value before a run is stored.
 - **`debox.core.tenant`:**
   - `TenantContext(name, root, environment, archived)`, frozen, with `catalog_path(module)`,
