@@ -11,7 +11,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 from debox.contracts import Issue
@@ -21,7 +21,7 @@ from debox.core.classification import LEVELS
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.paths import LAKE_TOML, other_tenant_error
-from debox.core.tenant import path_in_other_tenant
+from debox.core.tenant import case_insensitive, path_in_other_tenant
 from debox.dispatch import SESSION_CALLER, Handler, Outcome, Request
 from debox.dispatch.files import IfExists
 from debox.storage import copying, envgc, envs, projects, reading, scopes, temp, trash
@@ -920,21 +920,20 @@ class WriteFiles(_Storage):
     ) -> tuple[list[_Target], dict[str, str] | None]:
         """Every target checked, in order, with the override of the laxest scope: each file
         has the one level, so the laxest target says the most."""
-        level = p.classification or "internal"  # a user's own value counts as internal
         base = scopes.folder(files, p.scope)
+        place = _Places(self, cat, files, p, r)
         targets: list[_Target] = []
         given: dict[str, str] = {}  # real name under files/ -> the path given for it
         override = None
         for name in p.names:
             rel = f"{p.dir.rstrip('/')}/{name}" if p.dir else name
             try:
-                path, real = scopes.gate(cat, self.context.tenant, files, p.scope, rel, r.caller)
+                path, real, got = place(rel)
                 if not name or path == base:
                     raise _invalid(
                         f"{rel!r} is the folder `dir` names, not a file in it",
                         "Give each file's path under `dir`, e.g. data/a.csv.",
                     )
-                got = scopes.check_classification(cat, real, level, p.allow_classification)
                 action = scopes.write_action(path, p.if_exists)
             except DeboxError as exc:
                 raise _naming(exc, rel) from None
@@ -993,6 +992,58 @@ class WriteFiles(_Storage):
         if problem is not None:
             report[PARTIAL] = [problem]
         return report
+
+
+class _Places:
+    """Where each file of a write_files call goes: its path, its real name under files/ and
+    its level's override, from the gate and the level check. Both judge a file by its folder
+    (the scope holding it, its owner, a link on the way, another tenant), so they run once
+    per folder: once per file took 4 ms on Windows, 8 s for 2,000 files. A file that is
+    itself a link, or whose last name is not a plain one (`..`, a drive, a backslash, a
+    trailing dot or space that Windows drops), takes the whole gate."""
+
+    def __init__(
+        self,
+        handler: WriteFiles,
+        cat: StorageCatalog,
+        files: Path,
+        p: WriteFilesParams,
+        r: Request,
+    ) -> None:
+        self.handler, self.cat, self.files, self.p, self.r = handler, cat, files, p, r
+        self.level = p.classification or "internal"  # a user's own value counts as internal
+        self.lower = case_insensitive(files)
+        self.folders: dict[str, tuple[Path, str, dict[str, str] | None]] = {}
+
+    def __call__(self, rel: str) -> tuple[Path, str, dict[str, str] | None]:
+        parent, _, leaf = rel.rpartition("/")
+        if _plain(rel, leaf):
+            if parent not in self.folders:
+                self.folders[parent] = self.whole(parent)
+            where, real, got = self.folders[parent]
+            path = where / leaf
+            if not (os.path.islink(path) or os.path.isjunction(path)):
+                return path, f"{real}/{leaf.lower() if self.lower else leaf}", got
+        return self.whole(rel)
+
+    def whole(self, rel: str) -> tuple[Path, str, dict[str, str] | None]:
+        """The gate and the level check of `rel` itself."""
+        p, tenant = self.p, self.handler.context.tenant
+        path, real = scopes.gate(self.cat, tenant, self.files, p.scope, rel, self.r.caller)
+        got = scopes.check_classification(self.cat, real, self.level, p.allow_classification)
+        return path, real, got
+
+
+def _plain(rel: str, leaf: str) -> bool:
+    """Whether `leaf`, the last name of the relative path `rel`, is a plain file name in its
+    folder, as the gate would find it."""
+    return not (
+        rel.startswith("/")
+        or PureWindowsPath(rel).anchor
+        or leaf in ("", ".", "..")
+        or any(c in leaf for c in "\\:")
+        or leaf[-1] in ". "
+    )
 
 
 def _files_report(

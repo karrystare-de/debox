@@ -753,6 +753,10 @@ facades leave it out.
   `INVALID_PARAMS`. Then each staged file to write must be inside `staged` (`NOT_STAGED`;
   `staged` itself must be a folder of a temp scope of the session) and exist
   (`FILE_NOT_FOUND`). A refusal names the file's path in the scope; nothing is written.
+  The gate and the level judge a file by its folder (the scope holding it, its owner, a
+  link on the way, another tenant), so they run once per folder: once per file took 4 ms on
+  Windows, 8 s for 2,000 files. A file that is itself a link, or whose last name is not a
+  plain one (`..`, a drive, a backslash, a trailing dot or space), takes the whole gate.
 - **Then each file is moved into place** by `write_atomic` with `write_file`'s staged mover
   (the hash left out: the report has none). A failure once a file is written is `PARTIAL`:
   the error keeps its code and category (a plain `OSError` is `WRITE_FAILED`), its message

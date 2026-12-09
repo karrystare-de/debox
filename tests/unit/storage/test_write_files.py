@@ -132,8 +132,42 @@ def test_a_link_out_of_the_scope_writes_nothing(d, work, tmp_path):
         pytest.skip("this account can't make links")
     staged = stage(d, {"a.csv": b"aa", "out/b.csv": b"bbb"})
     e = err(write(d, ["a.csv", "out/b.csv"], staged=str(staged)), "PATH_OUTSIDE_SCOPE")
-    assert "'out/b.csv'" in e.message
+    assert e.message.startswith("out/b.csv: ") and "'out' is a link" in e.hint
     assert not (work / "a.csv").exists() and list(outside.iterdir()) == []
+
+
+def test_a_file_that_is_a_link_out_of_the_scope_writes_nothing(d, work, tmp_path):
+    """The gate runs once per folder; a file that is itself a link is judged on its own."""
+    (tmp_path / "x.csv").write_bytes(b"theirs")
+    try:
+        (work / "out.csv").symlink_to(tmp_path / "x.csv")
+    except OSError:
+        pytest.skip("this account can't make links")
+    staged = stage(d, {"a.csv": b"aa", "out.csv": b"mine"})
+    names = ["a.csv", "out.csv"]
+    e = err(write(d, names, staged=str(staged), if_exists="overwrite"), "PATH_OUTSIDE_SCOPE")
+    assert "'out.csv'" in e.message
+    assert (tmp_path / "x.csv").read_bytes() == b"theirs" and not (work / "a.csv").exists()
+
+
+@pytest.mark.parametrize(
+    "name", ["/abs.csv", "C:/x.csv", "C:x.csv", "../x.csv", "d/../../x.csv", "d/..", "."]
+)
+def test_a_name_out_of_the_scope_writes_nothing(d, work, name):
+    staged = stage(d, {"a.csv": b"aa"})
+    res = write(d, ["a.csv", name], dir="in", staged=str(staged))
+    assert res.status is Status.FAILED
+    assert res.errors[0].code in ("PATH_OUTSIDE_SCOPE", "INVALID_PARAMS", "NOT_STAGED")
+    assert tree(work) == {} and tree(staged) == {"a.csv": b"aa"}
+
+
+def test_a_lake_or_an_owned_scope_inside_the_target_is_refused(d, work):
+    ok(d.dispatch("storage.create", scope="work/sales", kind="lake"))
+    before = tree(work)  # the lake's lake.toml
+    staged = stage(d, {"a.csv": b"aa", "sales/b.csv": b"b"})
+    e = err(write(d, ["a.csv", "sales/b.csv"], staged=str(staged)), "LAKE_READ_ONLY")
+    assert e.message.startswith("sales/b.csv: ")
+    assert tree(work) == before
 
 
 def test_dry_run_reports_each_action_and_needs_no_staged_files(d, work):
