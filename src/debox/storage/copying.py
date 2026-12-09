@@ -138,12 +138,15 @@ def _total(pairs: list[tuple[Path, Path]]) -> int:
 
 def _too_large(source: str, total: int | None, max_bytes: int, *, folder: bool) -> DeboxError:
     """COPY_TOO_LARGE: `source` holds `total` bytes, or grew past `max_bytes` while it was
-    copied (`total` None). A folder can be copied a part at a time; a file cannot."""
-    limit = human_size(max_bytes)
-    if total is None:
+    copied (`total` None). A folder can be copied a part at a time; a file cannot. Sizes are
+    rounded (2.0 KiB) unless the two would read the same: then both are in bytes."""
+    limit, held = human_size(max_bytes), None if total is None else human_size(total)
+    if held == limit:
+        limit, held = f"{max_bytes:,} B", f"{total:,} B"
+    if held is None:
         message = f"{source} grew past the {limit} copy limit while it was copied"
     else:
-        message = f"{source} holds {human_size(total)}, over the {limit} copy limit"
+        message = f"{source} holds {held}, over the {limit} copy limit"
     session = "debox.session(storage=StorageConfig(max_copy_bytes=N))"
     hint = (
         f"Copy a smaller folder, or raise StorageConfig.max_copy_bytes ({session})."

@@ -104,6 +104,18 @@ def test_size_guard(make_d, tmp_path):
     )
 
 
+def test_a_size_just_over_the_limit_is_given_in_bytes(make_d, tmp_path):
+    """2049 B and 2048 B both read 2.0 KiB: rounded, the message would say a file of the
+    limit's size is over it, so both are given in bytes."""
+    d = make_d(storage=StorageConfig(max_copy_bytes=2048))
+    one = tmp_path / "one.csv"
+    one.write_bytes(b"x" * 2049)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    e = err(d.dispatch("storage.copy_in", scope="proj", source=str(one)), "COPY_TOO_LARGE")
+    assert e.message == f"{one} holds 2,049 B, over the 2,048 B copy limit"
+    assert e.hint.startswith("Raise StorageConfig.max_copy_bytes (2,048 B now) above")
+
+
 @POSIX
 def test_links_out_of_the_source_not_followed(d, tmp_path):
     outside = tmp_path / "outside.txt"

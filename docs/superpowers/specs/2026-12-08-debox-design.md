@@ -2288,7 +2288,9 @@ mode="copy", confirm=False, dry_run=False)`.
   scope it says why, never the scope's id: `Copy SOURCE (3.4 GiB) into this call's temp
   folder, to read it? [y/N]` *(PR 7a1 final review)*.
 - **The cap.** `COPY_TOO_LARGE` gives sizes as people read them, `SOURCE holds 12.3 GiB,
-  over the 10.0 GiB copy limit` (or `grew past the ... copy limit while it was copied`); a
+  over the 10.0 GiB copy limit` (or `grew past the ... copy limit while it was copied`).
+  When the two would read the same, both are in bytes: `holds 10,737,418,241 B, over the
+  10,737,418,240 B copy limit`, never "10.0 GiB, over the 10.0 GiB" *(PR 7a1 final fix)*. A
   folder's hint says to copy a smaller folder or raise `StorageConfig.max_copy_bytes`, a
   file's names that limit and its value to raise *(PR 7a1 final review)*.
 - **Dry run** runs the same checks, asks nothing, moves nothing, and reports `dry_run`, `files`,
