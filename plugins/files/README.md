@@ -171,8 +171,9 @@ debox files unpack raw in/export.tar.gz --to-scope work --if-exists skip
 
 In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="work")`.
 
-- Formats, by the extension: `.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2` and `.tar.xz` (a
-  tar's compression is read whatever its extension says). Each member keeps its path under
+- Formats, by the extension: `.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tbz`, `.tbz2`, `.tar.bz2`,
+  `.txz` and `.tar.xz` (a tar's compression is read whatever its extension says), the
+  archives `show` looks inside. Each member keeps its path under
   `to_dir`. Empty folders are not made, and an archive inside is written as it is.
 - An archive comes from outside debox, so everything that can fail does before the first
   member is written: the listing is checked (it stops at the first problem, below), then

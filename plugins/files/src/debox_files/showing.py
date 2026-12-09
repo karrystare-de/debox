@@ -14,10 +14,8 @@ instead of a preview, as its kind and size are still known.
 from __future__ import annotations
 
 import codecs
-import lzma
 import tarfile
 import zipfile
-import zlib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -27,6 +25,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import CsvOptions, JsonOptions
 from debox.dispatch.files import format_of
+from debox_files import archives
 from debox_files.configs import FilesConfig
 from debox_files.reading import BROKEN_HINT, Tagged, Warn, unreadable
 from debox_files.sources import Input
@@ -37,22 +36,12 @@ if TYPE_CHECKING:
 PREVIEW_ROWS = 20  # rows, or a text file's lines
 MEMBERS_SHOWN = 1_000  # an archive's members listed; `members_total` counts them all
 PEEK_BYTES = 64 * 1024  # what tells text from binary, and holds a text file's first lines
-TARS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz")
 UNOPENED = ("xlsx", "xml")
 OPTIONS = {"csv": CsvOptions, "json": JsonOptions, "jsonl": JsonOptions}
 # a reader's own fix names options (csv={...}), which show does not take: where they go
 WITH_OPTIONS = "show reads with the default options: pass the ones it needs to {fetch}."
 
 Reader = Callable[[tuple[Input, ...], Any, FilesConfig, Warn], Tagged]
-# what a broken archive raises: a bad header or end, a stream cut short, bad compression
-ARCHIVE_ERRORS = (
-    OSError,
-    EOFError,
-    zipfile.BadZipFile,
-    tarfile.TarError,
-    zlib.error,
-    lzma.LZMAError,
-)
 
 
 @dataclass(frozen=True)
@@ -68,12 +57,7 @@ class Look:
 
 def kind_by_name(name: str) -> str | None:
     """The kind a file's extension names: a read's format, `zip` or `tar`; else None."""
-    lower = name.lower()
-    if lower.endswith(TARS):
-        return "tar"
-    if lower.endswith(".zip"):
-        return "zip"
-    return format_of(name)
+    return archives.kind_of(name) or format_of(name)
 
 
 def look(item: Input, *, scope: str, reader: Callable[[str], Reader], config: FilesConfig) -> Look:
@@ -161,7 +145,7 @@ def _archive(item: Input, kind: str) -> Look:
                 total += 1
                 if len(shown) < MEMBERS_SHOWN:
                     shown.append(member)
-    except ARCHIVE_ERRORS as exc:
+    except archives.BROKEN as exc:
         raise unreadable("ARCHIVE_UNREADABLE", item.label, exc, BROKEN_HINT) from None
     return Look(kind, {"members": shown, "members_total": total})
 

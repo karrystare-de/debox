@@ -330,21 +330,29 @@ def _one_file(scope: str, folder: str, name: str, op: str) -> SourceParams:
     return source
 
 
+# why unpack refuses a lake as its target, and what to do instead
+INTO_LAKE = (
+    "its files are the versions of its tables, which only dataset writes",
+    "Unpack into a folder scope, then load a file into a table: debox files fetch-all SCOPE "
+    "PATH --to ALIAS.TABLE.",
+)
+
+
 class Unpack(_Staging):
     """Unpack a zip or tar archive into a scope; refuses links, unsafe paths, bombs and lakes.
 
     `debox files unpack raw in/batch.zip --to-scope work --to-dir 2026`. A `.zip`, `.tar`,
-    `.tgz`, `.tar.gz`, `.tar.bz2` or `.tar.xz` file; each member keeps its path under
-    `to_dir`. Archives come from outside debox, so everything that can fail does
-    before the first write: the listing (no link, device or FIFO; no path that is absolute,
-    names a drive, holds `..` or a backslash; no name Windows refuses; no two members that
-    are one file where case does not matter; at most 10,000 members; no bomb; at most
-    `FilesConfig.max_unpack_bytes` declared; a tar that ends as a tar), then storage's check
-    of every target (the scope and its level, `if_exists`), then every member copied into
-    the call's temp scope (its bytes counted against its header). Then storage moves them
-    into place in one call; a failure there is PARTIAL, listing what was `written`. A lake
-    is refused, as the source and as the target. Empty folders are not made, and an archive
-    inside is written as it is. The members take the archive's level:
+    `.tgz`, `.tar.gz`, `.tbz`, `.tbz2`, `.tar.bz2`, `.txz` or `.tar.xz` file; each member
+    keeps its path under `to_dir`. Archives come from outside debox, so everything that can
+    fail does before the first write: the listing (no link, device or FIFO; no path that is
+    absolute, names a drive, holds `..` or a backslash; no name Windows refuses; no two
+    members that are one file where case does not matter; at most 10,000 members; no bomb;
+    at most `FilesConfig.max_unpack_bytes` declared; a tar that ends as a tar), then
+    storage's check of every target (the scope and its level, `if_exists`), then every
+    member copied into the call's temp scope (its bytes counted against its header). Then
+    storage moves them into place in one call; a failure there is PARTIAL, listing what was
+    `written`. A lake is refused, as the source and as the target. Empty folders are not
+    made, and an archive inside is written as it is. The members take the archive's level:
     `allow_classification` lets them into a laxer scope, once. `dry_run=True` lists what
     would be written or skipped, and copies nothing out.
     """
@@ -373,7 +381,7 @@ class Unpack(_Staging):
         check_folder(folder, "to_dir")
         # the plan, before the archive is read: the target, then the source
         ask = asker(self.context)
-        _refuse_lake_target(ask("storage.path", scope=p.to_scope, relative=folder))
+        sources.refuse_lake(ask("storage.path", scope=p.to_scope, relative=folder), INTO_LAKE)
         item, level = sources.one_file(source, ask)
         temp: Mapping[str, Any] | None = None
         try:
@@ -494,20 +502,6 @@ def _empty(report: dict[str, Any]) -> Outcome:
         "folder is never made.",
     )
     return Outcome(report=report, warnings=(warning,), classification=report["classification"])
-
-
-def _refuse_lake_target(answer: Mapping[str, Any]) -> None:
-    """LAKE_FILES_REFUSED for a target folder in a lake: its files are its tables' versions,
-    which only the dataset plugin writes."""
-    if answer["kind"] == "lake":
-        raise DeboxError(
-            ErrorCategory.INVALID_INPUT,
-            "LAKE_FILES_REFUSED",
-            f"{answer['scope']} is a lake: its files are the versions of its tables, which only "
-            "dataset writes",
-            "Unpack into a folder scope, then load a file into a table: debox files fetch-all "
-            "SCOPE PATH --to ALIAS.TABLE.",
-        )
 
 
 class Pack(_Staging):

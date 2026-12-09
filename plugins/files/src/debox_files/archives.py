@@ -9,7 +9,7 @@ declare members that unpack to gigabytes, so anything over `SMALL` that unpacks 
 An archive comes from outside debox, so `Archive.members` checks every member before anything
 is written, and refuses, never repairs, on the first problem:
 
-- formats `.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2`, `.tar.xz` (NOT_AN_ARCHIVE); a file
+- formats `.zip` and `TARS` (NOT_AN_ARCHIVE); a file
   that is not the archive its name says, or is cut short, ARCHIVE_CORRUPT, as is a tar whose
   last member is not followed by its end (a block of zeros); an encrypted zip
   member ARCHIVE_ENCRYPTED, and one compressed in a way zipfile does not read
@@ -61,19 +61,24 @@ MAX_MEMBERS = 10_000  # an archive's members, folders counted
 CHUNK = 2**20  # bytes copied at a time
 BLOCK = 512  # a tar's block: its end is at least one block of zeros
 END_READ = 2**20  # what is read of a tar past its last member, to check its end
-TARS = (".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tar.xz")
+# every name a tar goes by (files.show's too): opened with `r:*`, whatever it says
+TARS = (".tar", ".tgz", ".tar.gz", ".tbz", ".tbz2", ".tar.bz2", ".txz", ".tar.xz")
 FORMATS = (".zip", *TARS)
 ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA)
 # what a broken archive raises: a bad header or end, a stream cut short, bad compression
 BROKEN = (OSError, EOFError, zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError)
 SHOWN = 120  # a member's name in a message, at most (in characters)
-# where tarfile.data_filter places a member, to judge it: any absolute folder does, as a
-# member is copied out by debox itself, never extracted by tarfile
-FILTER_ROOT = str(Path(tempfile.gettempdir()) / "debox-unpack")
 FROM_ELSEWHERE = (
     "unpack it with your system's tool or 7-Zip, then copy the files in with debox storage "
     "copy-in SCOPE PATH"
 )
+
+
+def filter_root() -> str:
+    """Where tarfile.data_filter places a member, to judge it: any absolute folder does, as
+    a member is copied out by debox itself, never extracted by tarfile. Asked for when a tar
+    is listed, never at import."""
+    return str(Path(tempfile.gettempdir()) / "debox-unpack")
 
 
 def expands_too_much(size: int, packed: int) -> bool:
@@ -408,7 +413,7 @@ class _Listing:
     def _filter(self, e: _Entry) -> None:
         """tarfile's own rule for data archives, after debox's: it refuses what they refuse."""
         try:
-            tarfile.data_filter(e.entry, FILTER_ROOT)  # type: ignore[arg-type]
+            tarfile.data_filter(e.entry, filter_root())  # type: ignore[arg-type]
         except tarfile.FilterError as exc:
             raise _err(
                 "ARCHIVE_UNSAFE_MEMBER",

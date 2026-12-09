@@ -114,6 +114,25 @@ def capped(**limits: int):
         yield s
 
 
+def test_show_and_unpack_know_one_list_of_archives():
+    """One TARS, one BROKEN: show looks inside every archive unpack unpacks."""
+    from debox_files import showing
+
+    assert not hasattr(showing, "TARS") and not hasattr(showing, "ARCHIVE_ERRORS")
+    for ext in archives.TARS:
+        assert showing.kind_by_name(f"a{ext}") == "tar" == archives.kind_of(f"a{ext.upper()}")
+    assert {".tbz2", ".txz"} <= set(archives.TARS)
+
+
+def test_the_tar_filter_s_folder_is_found_when_needed(tmp_path, monkeypatch):
+    """Not at import: importing the plugin asks the system for nothing."""
+    import tempfile
+
+    assert not hasattr(archives, "FILTER_ROOT")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    assert archives.filter_root() == str(tmp_path / "debox-unpack")
+
+
 def test_one_ratio_rule_for_archives_and_workbooks():
     """A member over 1 MiB that unpacks to more than 100 times its packed size is a bomb,
     in an archive and in a workbook alike; a smaller one never is."""
@@ -380,7 +399,10 @@ def test_unpack_case_duplicates_refused(s, work):
         ("b.tgz", "w:gz"),
         ("b.tar.gz", "w:gz"),
         ("b.tar.bz2", "w:bz2"),
+        ("b.tbz2", "w:bz2"),
+        ("b.tbz", "w:bz2"),
         ("b.TAR.XZ", "w:xz"),
+        ("b.txz", "w:xz"),
     ],
 )
 def test_unpack_tar_round_trip(s, work, name, mode):

@@ -3786,9 +3786,11 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   `SMALL = 2**20` and `expands_too_much(size, packed)`: more than `SMALL` and more than
   `RATIO` times `packed`. The workbook guard (`types/excel/package.py`) imports it; the codes
   stay each caller's (`WORKBOOK_UNSAFE`, `ARCHIVE_BOMB`).
-- **`files.unpack`.** Formats by the extension: `.zip`, `.tar`, `.tgz`, `.tar.gz`,
-  `.tar.bz2`, `.tar.xz` (a tar opened with `r:*`, whatever its extension says), else
-  `NOT_AN_ARCHIVE`. The order:
+- **`files.unpack`.** Formats by the extension: `.zip` and `archives.TARS` (`.tar`, `.tgz`,
+  `.tar.gz`, `.tbz`, `.tbz2`, `.tar.bz2`, `.txz`, `.tar.xz`; a tar opened with `r:*`,
+  whatever its extension says), else `NOT_AN_ARCHIVE`. `files.show` uses the same `TARS`
+  and the same `archives.BROKEN` (fix round 1: show had its own lists, with `.tbz2` and
+  `.txz` that unpack refused). The order:
   1. the params, then the target (`storage.path` of `to_scope`/`to_dir`: a lake is
      `LAKE_FILES_REFUSED`, a missing scope `SCOPE_NOT_FOUND`), then the source (found as
      `files.show` finds it: `LAKE_FILES_REFUSED`, `FILE_NOT_FOUND` with close names), before
@@ -3896,7 +3898,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     and zeros 0.28 s (read once to measure, then stored) against 0.25 s deflated.
 - **Shared.** Both stage in a temp scope as `files.write` does (a `_Staging` base: create,
   discard with a warning). `writing.disk_full` and `reading.BROKEN_HINT` are shared;
-  `sources.refuse_lake` is public for pack.
+  `sources.refuse_lake` is public for pack, and unpack's target refusal is it too, with its
+  own reason and hint. tarfile's data filter is given `archives.filter_root()`, found when
+  a tar is listed, never at import.
 
 ### db (`debox-db`)
 

@@ -185,17 +185,24 @@ def one_file(params: SourceParams, ask: Ask) -> tuple[Input, Classification]:
     return _one(params, answer)
 
 
-def refuse_lake(answer: Mapping[str, Any]) -> None:
+READ_LAKE = (
+    "its files are the versions of its tables, deleted rows included until they are vacuumed",
+    "Read the table instead: debox dataset fetch-all ALIAS.TABLE (debox dataset tables lists "
+    "them).",
+)
+
+
+def refuse_lake(answer: Mapping[str, Any], why: tuple[str, str] = READ_LAKE) -> None:
     """LAKE_FILES_REFUSED when `storage.path`'s `answer` is in a lake: its files are its
-    tables' versions (files.pack refuses packing them too)."""
+    tables' versions. `why` is the message's reason and the hint: a read's by default
+    (files.pack's too); files.unpack's target gives its own."""
     if answer["kind"] == "lake":
+        reason, hint = why
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "LAKE_FILES_REFUSED",
-            f"{answer['scope']} is a lake: its files are the versions of its tables, deleted "
-            "rows included until they are vacuumed",
-            "Read the table instead: debox dataset fetch-all ALIAS.TABLE (debox dataset tables "
-            "lists them).",
+            f"{answer['scope']} is a lake: {reason}",
+            hint,
         )
 
 
