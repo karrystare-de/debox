@@ -37,11 +37,13 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import JsonOptions
 from debox.dispatch.files import arrow_type
 from debox_files.configs import FilesConfig
-from debox_files.reading import INT64, Tagged, Warn, chunks, same_columns
+from debox_files.reading import INT64, Tagged, Warn, chunks, same_columns, unreadable
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
     import pyarrow as pa
+
+CODE = "JSON_UNREADABLE"  # a JSON or JSON Lines file that can't be read as JSON, or opened
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,11 @@ def _read(
 
 
 def _lines(index: int, item: Input, options: JsonOptions, plan: _Plan) -> Iterator[_Record]:
-    with item.path.open("rb") as file:
+    try:
+        file = item.path.open("rb")
+    except OSError as exc:
+        raise unreadable(CODE, item.label, exc) from None
+    with file:
         for number, raw in enumerate(file, 1):
             line = raw.removeprefix(codecs.BOM_UTF8) if number == 1 else raw
             try:
@@ -110,16 +116,20 @@ def _lines(index: int, item: Input, options: JsonOptions, plan: _Plan) -> Iterat
 
 def _document(index: int, item: Input, options: JsonOptions, plan: _Plan) -> Iterator[_Record]:
     try:
-        document = plan.loads(item.path.read_bytes().decode("utf-8-sig"))
+        data = item.path.read_bytes()
+    except OSError as exc:
+        raise unreadable(CODE, item.label, exc) from None
+    try:
+        document = plan.loads(data.decode("utf-8-sig"))
     except UnicodeDecodeError:
         raise _bad(
-            "JSON_UNREADABLE",
+            CODE,
             f"{item.label} is not UTF-8 text",
             "JSON files are UTF-8: save it as UTF-8 and read it again.",
         ) from None
     except json.JSONDecodeError as exc:
         raise _bad(
-            "JSON_UNREADABLE",
+            CODE,
             f"{item.label} is not JSON: line {exc.lineno}, column {exc.colno} breaks it",
             "Check the file is complete; a JSON Lines file is read with format='jsonl'.",
         ) from None

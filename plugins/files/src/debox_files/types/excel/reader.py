@@ -252,7 +252,10 @@ class _Sheet:
         return f"{self.item.label}, sheet {self.title}"
 
     def __enter__(self) -> _Sheet:
-        self._file = self.item.path.open("rb")
+        try:
+            self._file = self.item.path.open("rb")
+        except OSError as exc:
+            raise unreadable(CODE, self.item.label, exc) from None
         try:
             self._open()
         except BaseException:

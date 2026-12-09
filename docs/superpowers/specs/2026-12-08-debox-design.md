@@ -3468,6 +3468,15 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
 - **`FORMAT_MIXED`** names the kinds of file a pattern matched, by extension: "the pattern
   y/a_* matches .csv and .json files" (and "files with no extension").
 
+#### Settled in the final review (PR 7a1)
+
+- **A file a reader can't open.** Every reader maps an error opening its file to its own
+  `*_UNREADABLE` (`reading.unreadable`, the error's type only): a file another program holds
+  open (`debox.core.paths.held_open`, as storage tells it) is RESOURCE, hint "Close the
+  program that has it open (Excel holds a file it shows), then read it again."; any other
+  permission error PERMISSION, hint "Make the file readable to you, then read it again.";
+  anything else keeps the hint about a broken file or a wrong format.
+
 ### db (`debox-db`)
 
 Ported from `git show dc3289409f21:src/debox/modules/database/`.

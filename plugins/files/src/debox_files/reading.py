@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.paths import held_open
 from debox.dispatch.files import TYPE_NAMES
 from debox_files.sources import Input
 
@@ -27,6 +28,15 @@ if TYPE_CHECKING:
 Warn = Callable[[Issue], None]
 Tagged = Iterator[tuple[int, "pa.RecordBatch"]]
 INT64 = (-(2**63), 2**63 - 1)  # the whole numbers int64 holds
+# what `unreadable` says to do: about a file held open, one the user may not read, or else
+HELD_OPEN_HINT = (
+    "Close the program that has it open (Excel holds a file it shows), then read it again."
+)
+NOT_READABLE_HINT = "Make the file readable to you, then read it again."
+FORMAT_HINT = (
+    "Check that the file is complete and in the format its name says; pass format= if the "
+    "extension is wrong."
+)
 
 
 class FromInput(Protocol):
@@ -147,17 +157,18 @@ def _mismatch(message: str) -> DeboxError:
 def unreadable(code: str, label: str, exc: BaseException) -> DeboxError:
     """A file the reader could not read: the exception's type only, never its message (a
     parser's message can quote the file's content). A type named only `error` is named with
-    its module (`zlib.error`)."""
+    its module (`zlib.error`). The hint says what to do: close the program that holds the
+    file open (`held_open`, as storage tells it), make it readable, or check its format."""
     kind = type(exc).__name__
     if kind == "error":
         kind = f"{type(exc).__module__}.error"
-    return DeboxError(
-        ErrorCategory.INVALID_INPUT,
-        code,
-        f"{label} could not be read ({kind})",
-        "Check that the file is complete and in the format its name says; pass format= "
-        "if the extension is wrong.",
-    )
+    if held_open(exc):
+        category, hint = ErrorCategory.RESOURCE, HELD_OPEN_HINT
+    elif isinstance(exc, PermissionError):
+        category, hint = ErrorCategory.PERMISSION, NOT_READABLE_HINT
+    else:
+        category, hint = ErrorCategory.INVALID_INPUT, FORMAT_HINT
+    return DeboxError(category, code, f"{label} could not be read ({kind})", hint)
 
 
 def unsafe_xml(label: str, hint: str) -> DeboxError:

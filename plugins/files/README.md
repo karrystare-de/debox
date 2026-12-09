@@ -54,6 +54,11 @@ In Python: `s.files.fetch_all(scope="raw", dir="2026", name="orders.csv")`.
   rows included. Read a table with `debox dataset fetch-all sales.orders`.
 - `--columns` picks and orders the columns; a wrong name is `COLUMN_NOT_FOUND` with the close
   one. `--add-file-column NAME` adds a text column with each row's file (`dir/name`).
+- A file that can't be read is the reader's own code (`CSV_UNREADABLE`, `JSON_UNREADABLE`,
+  `PARQUET_UNREADABLE`, `EXCEL_UNREADABLE`, `XML_UNREADABLE`), naming the file and the
+  error's type, never its text. The hint says what to do: close the program that has it open
+  (Excel holds a file it shows, on Windows), make it readable to you, or, for a broken file,
+  check it is complete and in the format its name says.
 
 ### Patterns
 
