@@ -1,7 +1,7 @@
 [project]
 name = "debox-files"
 version = "0.1.0"
-description = "Files into Arrow: CSV, JSON, JSON Lines, Parquet, Excel and XML, from a scope or from outside debox."
+description = "Files into Arrow and back: read CSV, JSON, JSON Lines, Parquet, Excel and XML; write Parquet or CSV; look at a file; pack and unpack zip and tar archives."
 requires-python = ">=3.12,<3.13"
 dependencies = ["debox"]
 
@@ -18,9 +18,9 @@ debox = { workspace = true }
 
 [tool.debox]
 title = "Files"
-summary = "Read files into Arrow: CSV, JSON, JSON Lines, Parquet, Excel and XML, from a scope or from outside debox."
+summary = "Read files into Arrow (CSV, JSON, JSON Lines, Parquet, Excel and XML, from a scope or from outside debox), write a table as Parquet or CSV, look at a file, and pack or unpack zip and tar archives."
 module = "files"
-tags = ["files", "csv", "json", "parquet", "excel", "xml"]
+tags = ["files", "csv", "json", "parquet", "excel", "xml", "zip", "tar"]
 
 [tool.debox.features]
 run = "nothing more: CSV, JSON, JSON Lines and Parquet are read with pyarrow, which debox has"

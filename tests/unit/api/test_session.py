@@ -119,6 +119,26 @@ def test_rows_repr_html_escapes():
     assert "name" in repr(rows) and "<b>&" in repr(rows)
 
 
+def test_a_previewed_report_shows_its_table_after_it():
+    """`Previewed` (an operation that previews, files.show): the report, then the table,
+    escaped in HTML; `to_arrow()` is the table; with none it is the report alone."""
+    import pyarrow as pa
+
+    from debox.api import Previewed
+
+    table = pa.table({"name": ["<b>", "y"]})
+    got = Previewed({"kind": "csv"}, preview=table)
+    assert repr(got) == "kind: csv\n\nname\n<b>\ny" and got.to_arrow() is table
+    assert got.kind == "csv" and dict(got) == {"kind": "csv"}
+    html = got._repr_html_()
+    assert html.count("<table>") == 2 and "&lt;b&gt;" in html and "<b>" not in html
+    empty = Previewed({"kind": "csv"}, preview=table.slice(0, 0))
+    assert repr(empty) == "kind: csv\n\nname\n(no rows)"
+    alone = Previewed({"kind": "zip"})
+    assert repr(alone) == "kind: zip" and alone.to_arrow() is None
+    assert alone._repr_html_().count("<table>") == 1
+
+
 def test_rows_to_arrow_and_pandas():
     rows = Rows([{"a": 1, "b": "x"}, {"a": 2, "b": "y"}])
     assert rows.to_arrow().num_rows == 2

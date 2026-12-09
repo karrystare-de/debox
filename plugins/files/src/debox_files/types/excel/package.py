@@ -6,8 +6,9 @@ row is read. zipfile never returns more of a part than the size the package decl
 so the declared sizes bound what openpyxl can read:
 
 - a part over 1 MiB that expands more than 100 times is WORKBOOK_UNSAFE (spreadsheet XML
-  compresses about ten times), and so is a `[Content_Types].xml` over 16 MiB (it is parsed
-  whole, below; a workbook's is a few KiB);
+  compresses about ten times; the rule is the archives' own, `archives.expands_too_much`),
+  and so is a `[Content_Types].xml` over 16 MiB (it is parsed whole, below; a workbook's is
+  a few KiB);
 - parts that declare more than `FilesConfig.max_unpack_bytes` in all, or shared strings that
   declare more than `max_shared_strings_bytes`, are WORKBOOK_TOO_LARGE. The shared strings
   are found where openpyxl finds them, by their content type in `[Content_Types].xml`, so a
@@ -23,10 +24,9 @@ from typing import IO
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.sizes import human_size
+from debox_files.archives import RATIO, expands_too_much
 from debox_files.configs import FilesConfig
 
-RATIO = 100  # how many times its zipped size a part may unpack to
-SMALL = 2**20  # parts up to this size are never a bomb, however well they compress
 CONTENT_TYPES = "[Content_Types].xml"
 # read whole to find the shared strings: a few KiB in any workbook, so a declared size past
 # this is refused before a byte of it is read
@@ -45,7 +45,7 @@ def check(file: IO[bytes], label: str, limits: FilesConfig) -> None:
     with zipfile.ZipFile(file) as z:
         parts = z.infolist()
         for part in parts:
-            if part.file_size > SMALL and part.file_size > RATIO * part.compress_size:
+            if expands_too_much(part.file_size, part.compress_size):
                 raise DeboxError(
                     ErrorCategory.INVALID_INPUT,
                     "WORKBOOK_UNSAFE",

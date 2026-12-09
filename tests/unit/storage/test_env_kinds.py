@@ -206,19 +206,12 @@ def test_runtimes_trashes_a_path_inside_a_runtime(d):
     assert not (files() / "runtimes" / "dev" / "runtime.toml").exists()
 
 
-def test_write_parquet_into_a_runtime_is_env_managed(d):
-    import pyarrow as pa
-
+def test_a_dry_run_write_into_a_runtime_is_env_managed(d):
+    """A dry run checks what the write would (files.write asks it before reading a row)."""
     make_envs(d)
-    table = pa.table({"a": [1]})
-    err(
-        d.dispatch("storage.write_parquet", table, scope="runtimes/dev", path="a.parquet"),
-        "ENV_MANAGED",
-    )
-    err(
-        as_(d, "runtimes", "storage.write_parquet", table, scope="runtimes/dev", path="a.parquet"),
-        "ENV_MANAGED",
-    )
+    params = {"scope": "runtimes/dev", "path": "a.parquet", "dry_run": True}
+    err(d.dispatch("storage.write_file", **params), "ENV_MANAGED")
+    err(as_(d, "runtimes", "storage.write_file", **params), "ENV_MANAGED")
 
 
 def test_migration_keeps_a_lake_and_the_trash():

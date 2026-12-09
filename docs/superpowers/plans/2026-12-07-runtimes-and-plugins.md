@@ -529,8 +529,9 @@ fake `vault` and a fake `storage` module).
   - **`safe_name(raw: str) -> str`:**
     - keeps the last path segment;
     - replaces `<>:"/\|?*` and control characters with `_`;
-    - refuses with `INVALID_NAME` a name that is empty, reserved (`con prn aux nul com1-9
-      lpt1-9`, any case, any extension) or longer than 255.
+    - refuses with `INVALID_NAME` a name that is empty, reserved (Windows' device names,
+      any case, any extension: the one list, `debox.core.names.WINDOWS_RESERVED`) or longer
+      than 255.
   - **Planner helpers:**
     - `fetch_targets(params)`: when `to` is set, `child("dataset.write", table=to, mode=mode,
       keys=keys)`.
@@ -1582,10 +1583,14 @@ Test: `plugins/files/tests/test_write.py`, `test_archives.py`.
   (S1):**
   - refuses zip-slip;
   - enforces `max_unpack_bytes`;
-  - writes each member through `storage.write_file`;
+  - writes its members through `storage.write_files`, one check of every target and one
+    write of them all;
   - lakes are refused.
+- **`storage.write_files(scope, names, dir="", staged, if_exists, allow_classification,
+  classification, dry_run)` (hidden; modules call it):** many staged files in one call,
+  every target checked before the first write; a failure once one is written is `PARTIAL`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_write_parquet_via_storage`.
   - `test_write_csv_options`.
   - `test_write_classification_blocked_and_override_recorded`.
@@ -1596,9 +1601,9 @@ Test: `plugins/files/tests/test_write.py`, `test_archives.py`.
   - `test_unpack_into_lake_refused`.
   - `test_pack_unpack_round_trip`.
   - `test_storage_write_parquet_removed`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files tests/unit/storage -q`,
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files tests/unit/storage -q`,
   then commit `Add files write, show, pack and unpack; retire storage.write_parquet`.
-- [ ] Step 6: Open **PR 7a**, in two parts: **PR 7a1** (Tasks 22 and 23: `copy_in`, the files
+- [x] Step 6: Open **PR 7a**, in two parts: **PR 7a1** (Tasks 22 and 23: `copy_in`, the files
   plugin's readers, and the lake-table write fixes its review found) and **PR 7a2** (Task 24).
 
 ### Task 25: The db plugin: engines, connector schema, probe, list, show

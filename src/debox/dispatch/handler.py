@@ -162,6 +162,9 @@ class Handler(ABC):
     value_required: ClassVar[str | None] = None
     # True: `Session.run` returns the in-process value (an Arrow table, a Cursor), not Rows/Item
     returns_value: ClassVar[bool] = False
+    # True: the value is a small table that goes with the report (files.show's preview); the
+    # CLI prints it after the report and --json adds its rows, as it does a fetch's
+    previews: ClassVar[bool] = False
     # True: a call leaves a cursor open (a module's fetch_many); its run ends when it closes
     opens_cursor: ClassVar[bool] = False
     recorded: ClassVar[bool] = True  # False: kept out of run history (reads of the history)

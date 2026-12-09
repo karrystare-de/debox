@@ -628,7 +628,7 @@ def test_csv_block_with_a_json_list_from_the_cli(file_plugin, capsys):
     assert json.loads(out)["report"]["options"]["null_values"] == ["", "NA"]
 
 
-@pytest.mark.parametrize("op", ["write-file", "write-parquet", "write_file", "copy-in"])
+@pytest.mark.parametrize("op", ["write-file", "write_file", "copy-in", "copy_in"])
 def test_renamed_flag_points_at_its_replacement(capsys, acme, op):
     code, _, err = run(capsys, "storage", op, "work", "a.csv", "--overwrite")
     assert code == 2 and "Did you mean `--if-exists overwrite`?" in err
@@ -991,3 +991,24 @@ def test_a_failed_call_leaves_a_cursors_bookkeeping_off_stdout(capsys):
     out, _ = capsys.readouterr()
     assert "verdicts" in out or "rule" in out
     assert "cursor" not in out and "done" not in out
+
+
+def test_a_preview_prints_after_the_report_and_joins_the_json(capsys):
+    """A handler that `previews` (files.show) has a small table that goes with its report:
+    plain output shows the report, a blank line, then the table; --json adds its rows as
+    `value`, JSON-safe as a fetch's."""
+    import decimal
+
+    import pyarrow as pa
+
+    from debox.cli.render import render
+    from debox.contracts import DispatchResult, Status
+
+    result = DispatchResult("R", "x.show", Status.SUCCESS, report={"kind": "csv", "bytes": 9})
+    table = pa.table({"amount": pa.array([decimal.Decimal("1.50")], pa.decimal128(5, 2))})
+    assert render(result, as_json=False, fields=[], preview=table) == 0
+    out, _ = capsys.readouterr()
+    assert out == "kind: csv\nbytes: 9\n\namount\n1.50\n"
+    render(result, as_json=True, fields=[], preview=table)
+    data = json.loads(capsys.readouterr().out)
+    assert data["report"] == {"kind": "csv", "bytes": 9} and data["value"] == [{"amount": "1.50"}]

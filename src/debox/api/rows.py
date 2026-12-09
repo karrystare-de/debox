@@ -106,6 +106,37 @@ class Item(Mapping[str, Any]):
         return _html_table(["key", "value"], [[k, v] for k, v in self._data.items()])
 
 
+class Previewed(Item):
+    """A report that comes with a preview table (`files.show`): a notebook shows the report,
+    then the table; `to_arrow()` gives the table (None when the call made none)."""
+
+    def __init__(self, data: Mapping[str, Any], result: Any = None, preview: Any = None) -> None:
+        super().__init__(data, result)
+        self._preview = preview  # a pyarrow.Table, or None
+
+    def to_arrow(self) -> Any:
+        """The preview as a `pyarrow.Table`, or None when there is none."""
+        return self._preview
+
+    def __repr__(self) -> str:
+        report = super().__repr__()
+        if self._preview is None:
+            return report
+        rows = self._preview.to_pylist()
+        table = text_table(rows) if rows else "  ".join(self._preview.column_names) + "\n(no rows)"
+        return f"{report}\n\n{table}"
+
+    def _repr_html_(self) -> str:
+        report = super()._repr_html_()
+        if self._preview is None:
+            return report
+        rows = self._preview.to_pylist()
+        shown = rows[:HTML_ROWS]
+        body = [[r.get(c) for c in self._preview.column_names] for r in shown]
+        table = _html_table(self._preview.column_names, body, len(rows) - len(shown))
+        return f"{report}\n{table}"
+
+
 class Rows(Sequence[dict[str, Any]]):
     """A list of records with table views for notebooks, Arrow and pandas."""
 

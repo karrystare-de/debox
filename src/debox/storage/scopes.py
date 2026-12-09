@@ -19,8 +19,16 @@ from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
-from debox.core.paths import LAKE_TOML, OS_LITTER, held_open, other_tenant_error
+from debox.core.paths import (
+    LAKE_TOML,
+    LONG_PATHS_HINT,
+    OS_LITTER,
+    held_open,
+    other_tenant_error,
+    path_too_long,
+)
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
+from debox.dispatch.files import WINDOWS_NAME_RULE, safe_name
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import SURROGATE, LakeConfig, ProjectConfig, lake_toml
@@ -53,13 +61,17 @@ def _now() -> str:
 
 def check_scope(name: str) -> str:
     parts = name.split("/")
-    bad = [p for p in parts if not SEGMENT.fullmatch(p) or is_reserved(p)]
+    # a trailing dot passes the rule, but Windows drops it: the folder would be another name
+    bad = [p for p in parts if not SEGMENT.fullmatch(p) or is_reserved(p) or p.endswith(".")]
     if bad or len(parts) > MAX_DEPTH:
-        fix = "/".join(s for s in map(slug, parts) if s).split("/")[:MAX_DEPTH]
+        fixed = (slug(p).rstrip(".") for p in parts)
+        fix = "/".join(s for s in fixed if s).split("/")[:MAX_DEPTH]
         if not bad:
             why = f"{len(parts)} segments deep"
         elif is_reserved(bad[0]):
             why = f"segment {bad[0]!r} is a Windows reserved name"
+        elif SEGMENT.fullmatch(bad[0]):
+            why = f"segment {bad[0]!r} ends in a dot, which Windows drops"
         else:
             why = f"segment {bad[0]!r} breaks the rule"
         raise _err(
@@ -67,7 +79,7 @@ def check_scope(name: str) -> str:
             "INVALID_NAME",
             f"scope name {name!r} is not allowed: {why}",
             f"Scope names are up to {MAX_DEPTH} '/'-separated segments matching {SEGMENT_RULE}, "
-            "and no Windows reserved names (con, nul, aux, com1...)"
+            "not ending in a dot, and no Windows reserved names (con, nul, aux, com1...)"
             + (f"; try {'/'.join(fix)!r}" if any(fix) else "")
             + ".",
         )
@@ -170,14 +182,21 @@ def _check_inside(files: Path, path: Path) -> None:
 
 
 def _mkdirs(files: Path, path: Path) -> list[Path]:
-    """Make path and its missing parents at 0700; returns what it made, outermost first."""
+    """Make path and its missing parents at 0700; returns what it made, outermost first.
+    One that can't be made (a path too long) leaves none of them behind."""
     _check_inside(files, path)
     rel = path.relative_to(files)
     chain = [*(files / p for p in reversed(rel.parents) if p != Path(".")), path]
     made = [p for p in chain if not p.exists()]
-    for p in made:
-        p.mkdir(mode=0o700)
-        p.chmod(0o700)  # mkdir's mode is masked by umask
+    done: list[Path] = []
+    try:
+        for p in made:
+            p.mkdir(mode=0o700)
+            done.append(p)
+            p.chmod(0o700)  # mkdir's mode is masked by umask
+    except BaseException:
+        _undo_dirs(done)
+        raise
     return made
 
 
@@ -422,6 +441,34 @@ def _outside(rel: str, link: Path | None = None) -> DeboxError:
     )
 
 
+NAME_HINT = f"Rename it: {WINDOWS_NAME_RULE}."
+
+
+def check_names(rel: str) -> None:
+    """INVALID_NAME for a name in the path `rel` that Windows refuses, or would write under
+    another name (`safe_name` changes or refuses it): a forbidden character (`:` makes a
+    stream, `?`, a control character), a backslash, a trailing dot or space, a device name,
+    more than 255 bytes. Every write checks this first, on every platform, so such a name
+    never reaches the file system (`nul` or a NUL character would fail there with no code).
+    A path that leaves the scope (absolute, a drive, `..`) is the gate's to refuse."""
+    if Path(rel).is_absolute() or PureWindowsPath(rel).anchor:
+        return
+    for segment in rel.split("/"):
+        if segment in ("", ".", ".."):
+            continue
+        try:
+            same = safe_name(segment) == segment
+        except DeboxError as exc:  # nothing left once its ending is dropped, reserved, too long
+            raise _err(exc.category, "INVALID_NAME", exc.message, NAME_HINT) from None
+        if not same:
+            raise _err(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_NAME",
+                f"the name {segment!r} has a character or an ending Windows does not allow",
+                NAME_HINT,
+            )
+
+
 def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:
     """`rel` inside the scope's folder: its path, and the name of its real location under
     files/ (`a/b/c`) for owner and scope lookups. Links are followed, so a scope folder
@@ -454,7 +501,7 @@ def gate(
 ) -> tuple[Path, str]:  # fmt: skip
     """The path for `rel` in `scope` and its real name, refused inside an owned scope or
     lake. With `write_path` (storage.path) an owner gets its own scope, and the user (no
-    caller) a user scope; modules write into user scopes through write_file/write_parquet.
+    caller) a user scope; modules write into user scopes through write_file.
     A runtime or the package store takes writes only with `env_write`, which only storage's
     own environment operations set (never a param), and then only for the `runtimes` module
     (the owner check passes for it there; nothing else changes). A temp scope takes writes
@@ -482,7 +529,8 @@ def gate(
             ErrorCategory.PERMISSION,
             "SCOPE_NOT_OWNED",
             f"{scope} is a user scope; the {caller} module gets write paths only in its own",
-            "Write into user scopes with storage.write_file / storage.write_parquet.",
+            "Write into user scopes with storage.write_file (bytes, or a staged file), or "
+            "files.write for an Arrow table.",
         )
     return path, name
 
@@ -555,6 +603,7 @@ def list_entries(tenant: TenantContext, files: Path, scope: str, prefix: str) ->
 
 
 def mkdir(files: Path, path: Path) -> dict[str, Any]:
+    _no_file_on_the_way(path)
     if path.exists() and not path.is_dir():
         raise _err(
             ErrorCategory.CONFLICT,
@@ -571,38 +620,28 @@ def write_atomic(
     if_exists: str,
     write: Callable[[Path], None],
     restore: Callable[[Path], None] | None = None,
+    *,
+    many: bool = False,
 ) -> Literal["written", "overwritten", "skipped"]:
     """Stage `write` in a temp file next to `path`, then os.replace it into place. An
     existing file is an error (`fail`), replaced (`overwrite`) or kept, with `write` never
     called (`skip`); a folder is always an error. On a case-insensitive volume a file whose
     name differs only in case exists, because the volume says so. When `write` moved its
     source in (a staged file), `restore(tmp)` gives it back if the final replace fails; if
-    that fails too, the staged data stays in the temp file rather than be deleted."""
-    if path.is_dir() or (path.exists() and if_exists == "fail"):
-        stem, suffix = path.stem, path.suffix
-        free = _free(stem, lambda n: path.with_name(n + suffix).exists())
-        names = ", ".join(n + suffix for n in free)
-        raise _err(
-            ErrorCategory.CONFLICT,
-            "FILE_EXISTS",
-            f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
-            (
-                ""
-                if path.is_dir()
-                else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
-                "--if-exists skip to keep it, or "
-            )
-            + f"use a free name: {names}.",
-        )
-    if path.exists() and if_exists == "skip":
-        return "skipped"
+    that fails too, the staged data stays in the temp file rather than be deleted. A path
+    longer than the system allows (Windows' long paths off) is PATH_TOO_LONG, and no folder
+    made for it stays. `many`: one file of write_files' (`write_action`)."""
+    action = write_action(path, if_exists, many=many)
+    if action == "skipped":
+        return action
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
     # for no-overwrite writes if two writers ever share a scope.
-    overwrote = path.exists()
-    made = _mkdirs(files, path.parent)
-    tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+    made: list[Path] = []
+    # not `.NAME.ID.tmp`: a name near the 255-byte limit would leave its temp file none
+    tmp = path.with_name(f".{new_id()}.tmp")
     wrote = False
     try:
+        made = _mkdirs(files, path.parent)
         write(tmp)
         wrote = True
         os.replace(tmp, path)
@@ -618,8 +657,91 @@ def write_atomic(
         _undo_dirs(made)
         if busy := busy_error(exc, path.name):
             raise busy from exc
+        if too_long := too_long_error(exc, path.name, tmp):
+            raise too_long from exc
         raise
-    return "overwritten" if overwrote else "written"
+    return action
+
+
+def too_long_error(exc: BaseException, name: str, *paths: Path) -> DeboxError | None:
+    """PATH_TOO_LONG when `exc` failed because a path is longer than the system allows
+    (`core.paths.path_too_long`: a deep folder while Windows' long paths are off): `name` is
+    the file being written, `paths` the paths it made (the error's own are judged too)."""
+    if not isinstance(exc, OSError):
+        return None
+    named = [p for p in (*paths, exc.filename, exc.filename2) if isinstance(p, str | os.PathLike)]
+    if not (path_too_long(exc) or any(path_too_long(exc, p) for p in named)):
+        return None
+    return _err(
+        ErrorCategory.RESOURCE,
+        "PATH_TOO_LONG",
+        f"{name} can't be written: its path is longer than the system allows",
+        LONG_PATHS_HINT,
+    )
+
+
+def write_action(
+    path: Path, if_exists: str, *, many: bool = False
+) -> Literal["written", "overwritten", "skipped"]:
+    """What a write to `path` does with `if_exists`, as `write_atomic` (and a dry run) decide
+    it: FILE_EXISTS for a folder, and for a file with `fail`; a file is `skipped` with `skip`
+    and `overwritten` with `overwrite`. NOT_A_FOLDER when a folder of the path is a file.
+    One file's FILE_EXISTS offers free names; `many` files' (write_files: each at its own
+    path, so none can take another name) say `if_exists` or an empty folder instead."""
+    _no_file_on_the_way(path)
+    if path.is_dir() or (path.exists() and if_exists == "fail"):
+        folder = path.is_dir()
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "FILE_EXISTS",
+            f"{path.name} already exists" + (" as a folder" if folder else ""),
+            _exists_hint(path, folder, many),
+        )
+    if not path.exists():
+        return "written"
+    return "skipped" if if_exists == "skip" else "overwritten"
+
+
+# what FILE_EXISTS tells write_files, whose files each keep their own path
+MANY_EXIST_HINT = (
+    "Pass if_exists='overwrite' to replace it or if_exists='skip' to keep it, or write into an "
+    "empty folder."
+)
+MANY_FOLDER_HINT = (
+    "A file can't replace a folder: move the folder out of the way, or write into an empty folder."
+)
+
+
+def _exists_hint(path: Path, folder: bool, many: bool) -> str:
+    if many:
+        return MANY_FOLDER_HINT if folder else MANY_EXIST_HINT
+    stem, suffix = path.stem, path.suffix
+    free = _free(stem, lambda n: path.with_name(n + suffix).exists())
+    names = ", ".join(n + suffix for n in free)
+    keep = (
+        ""
+        if folder
+        else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
+        "--if-exists skip to keep it, or "
+    )
+    return f"{keep}use a free name: {names}."
+
+
+def _no_file_on_the_way(path: Path) -> None:
+    """NOT_A_FOLDER when the nearest part of `path` that exists is a file (`a.txt` for
+    `a.txt/deeper/b.txt`): nothing can be made inside it. The message names the rest of the
+    path, from that file on (`deeper/b.txt`)."""
+    for parent in path.parents:
+        if parent.exists():
+            if parent.is_dir():
+                return
+            inside = path.relative_to(parent).as_posix()
+            raise _err(
+                ErrorCategory.CONFLICT,
+                "NOT_A_FOLDER",
+                f"{parent.name} is a file, not a folder: {inside} can't go inside it",
+                f"Pick another folder for it, or move the file {parent.name} out of the way first.",
+            )
 
 
 def sha256_of(path: Path) -> str:
@@ -640,11 +762,14 @@ def not_this_session(message: str) -> DeboxError:
     )
 
 
-def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
-    """`staged` as a file inside a temp scope's folder, else NOT_STAGED. Judged on the
-    resolved path (links followed), so no link or `..` leads out of the temp scope. The
-    scope must belong to `session` (its row's session, not the module it was made for: the
-    plugin that writes the file is not the executor that made the scope)."""
+def _in_temp(
+    cat: Cat, tenant: TenantContext, staged: str, session: str, what: str, depth: int
+) -> Path:
+    """`staged` resolved, at least `depth` parts inside the temp root (1: a temp scope's own
+    folder), in a temp scope of `session`, else NOT_STAGED. Judged on the resolved path
+    (links followed), so no link or `..` leads out of the temp scope. The scope's row's
+    session decides, not the module it was made for: the plugin that writes the files is not
+    the executor that made the scope."""
     try:
         path = Path(staged).resolve()
         rel = path.relative_to(temp_root(tenant).resolve())
@@ -652,7 +777,7 @@ def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> P
         rel = None
     row = (
         rel
-        and len(rel.parts) > 1
+        and len(rel.parts) >= depth
         and cat.one(
             "SELECT name, session_id FROM scopes WHERE kind = 'temp' AND name = ?", (rel.parts[0],)
         )
@@ -661,12 +786,54 @@ def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> P
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "NOT_STAGED",
-            "`staged` is not a file inside a temp scope",
+            f"`staged` is not a {what} inside a temp scope",
             "A runtime call stages its files in its temp scope (its `temp` folder); copy "
             "anything else in with --from-file instead.",
         )
     if row["session_id"] != session:
         raise not_this_session(f"temp scope {row['name']} belongs to another session")
+    return path
+
+
+def staged_folder(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
+    """`staged` as a folder of a temp scope of `session` (its own folder counts), resolved,
+    else NOT_STAGED (storage.write_files)."""
+    path = _in_temp(cat, tenant, staged, session, "folder", 1)
+    if not path.is_dir():
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            "`staged` is not a folder",
+            "Stage the files in a folder of the call's temp scope, each at its name, and pass "
+            "that folder.",
+        )
+    return path
+
+
+def staged_in(folder: Path, name: str) -> Path:
+    """The file `name` in `folder` (from staged_folder), judged on its resolved path, so no
+    link or `..` leads out of the folder: NOT_STAGED, or FILE_NOT_FOUND when it is missing."""
+    path = Path(os.path.realpath(folder / name))
+    if not os.path.normcase(path).startswith(os.path.normcase(folder) + os.sep):
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            f"the staged file {name!r} is not inside `staged`",
+            "Give each name as a path inside the staged folder, without '..' or a link out of it.",
+        )
+    if not path.is_file():
+        raise _err(
+            ErrorCategory.NOT_FOUND,
+            "FILE_NOT_FOUND",
+            f"the staged file {name!r} does not exist",
+            "Stage each file to write at its name in the staged folder before writing them.",
+        )
+    return path
+
+
+def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
+    """`staged` as a file inside a temp scope's folder of `session`, else NOT_STAGED."""
+    path = _in_temp(cat, tenant, staged, session, "file", 2)
     if path.is_dir():
         raise _err(
             ErrorCategory.INVALID_INPUT,

@@ -35,7 +35,7 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.params import FieldInfo, check_cli, describe, list_type, pairs_type, parse
 from debox.core.tenant import debox_home, resolve_tenant
-from debox.dispatch import OperationInfo, missing_value
+from debox.dispatch import OperationInfo, missing_value, moved_hint
 from debox.dispatch.files import split_dir_name
 from debox.session import Session, operations, session
 
@@ -54,8 +54,13 @@ class Parser(argparse.ArgumentParser):
         hint = f"Run: {self.prog} --help"
         m = re.search(r"invalid choice: '([^']*)' \(choose from (.*)\)", message)
         if m and not message.startswith("argument -"):  # a sub-command: its name is no value
+            group = self.prog.split()[-1]  # `debox storage`: the operation's group
+            moved = moved_hint(f"{group}.{m[1].replace('-', '_')}")
             near = difflib.get_close_matches(m[1], re.findall(r"[\w.-]+", m[2]), n=1)
-            hint = (f"Did you mean `{near[0]}`? " if near else "") + hint
+            if moved is not None:  # where it went, not a close name
+                hint = moved
+            elif near:
+                hint = f"Did you mean `{near[0]}`? {hint}"
         raise ArgError(_without_values(message), hint)
 
 
@@ -73,7 +78,6 @@ def _without_values(message: str) -> str:
 # Flags an operation used to take, with what to pass now: (operation, old flag) -> new flag.
 RENAMED_FLAGS = {
     ("storage.write_file", "--overwrite"): "--if-exists overwrite",
-    ("storage.write_parquet", "--overwrite"): "--if-exists overwrite",
     ("storage.copy_in", "--overwrite"): "--if-exists overwrite",
 }
 
@@ -326,11 +330,12 @@ def _read_secrets(raw: dict, fields: list[FieldInfo]) -> dict:
 
 
 def _split_file_name(raw: dict, fields: list[FieldInfo]) -> dict:
-    """A `FileSource` takes its file as one `DIR/NAME` argument: split at the last `/` into
-    `dir` and `name`, unless `--dir` was given too."""
+    """A file in a scope (`scope`, `dir` and `name`: a `FileSource`, files.show's params) is
+    one `DIR/NAME` argument: split at the last `/` into `dir` and `name`, unless `--dir` was
+    given too."""
     names = {f.name for f in fields}
     name = raw.get("name")
-    if {"scope", "dir", "name", "outside"} <= names and "dir" not in raw and "/" in (name or ""):
+    if {"scope", "dir", "name"} <= names and "dir" not in raw and "/" in (name or ""):
         folder, leaf = split_dir_name(name)
         if not folder or not leaf:
             raise DeboxError(
@@ -615,7 +620,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = dataclasses.replace(result, warnings=(TENANT_IGNORED, *result.warnings))
         if info.returns_value:
             return _fetched(active, result, args.json, fields)
-        return render(result, as_json=args.json, fields=fields)
+        preview = result.value if info.previews and result.ok else None
+        return render(result, as_json=args.json, fields=fields, preview=preview)
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130

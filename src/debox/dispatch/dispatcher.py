@@ -50,6 +50,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Protocol
 
 from debox.contracts import DispatchResult, Issue, Status
@@ -205,6 +206,7 @@ class OperationInfo:
     returns_value: bool = False  # a fetch: the value (a table) is the result
     opens_cursor: bool = False  # fetch_many: the value is a cursor's first batch
     value_required: str | None = None  # the handler's hint: it needs a value (never the CLI's)
+    previews: bool = False  # the value is a preview table shown after the report
 
 
 def operation_info(h: type[Handler]) -> OperationInfo:
@@ -221,6 +223,7 @@ def operation_info(h: type[Handler]) -> OperationInfo:
         h.returns_value,
         h.opens_cursor,
         h.value_required,
+        h.previews,
     )
 
 
@@ -246,6 +249,24 @@ def _child_only(cls: type[Handler]) -> DeboxError:
         f"{cls.name} is run by debox itself when it needs to, not called directly",
         f"Nothing to do here. See what you can run: debox {cls.module} --help",
     )
+
+
+# operations that moved to another name, with the one to use: an old name says where it
+# went before any close name is guessed (storage.write_file is close to write_parquet, and
+# takes bytes, not a table)
+MOVED_OPERATIONS: Mapping[str, str] = MappingProxyType({"storage.write_parquet": "files.write"})
+# how to call the new name from Python, where it takes its data first
+_CALLED = {"files.write": "s.files.write(table, ...)"}
+
+
+def moved_hint(operation: str) -> str | None:
+    """Where `operation` went, if it moved (`MOVED_OPERATIONS`): the hint the Dispatcher, the
+    CLI and the facade give it; None for any other name."""
+    to = MOVED_OPERATIONS.get(operation)
+    if to is None:
+        return None
+    called = _CALLED.get(to)
+    return f"{operation} moved: use {to}" + (f" ({called})" if called else "")
 
 
 def missing_value(operation: str, hint: str | None) -> DeboxError:
@@ -619,6 +640,14 @@ class Dispatcher:
     def _unknown(self, operation: str, caller: str | None) -> DeboxError:
         if self._grants is not None:  # a runtime has only what the ticket needs
             return not_granted(caller or self._grants.module, operation)
+        moved = moved_hint(operation)
+        if moved is not None:
+            return _err(
+                ErrorCategory.NOT_FOUND,
+                "UNKNOWN_OPERATION",
+                f"unknown operation {operation!r}",
+                moved,
+            )
         mod = operation.split(".")[0]
         names = sorted(self._ops)
         mods = sorted({n.split(".")[0] for n in names})

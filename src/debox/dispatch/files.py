@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.names import RESERVED_TEXT, is_reserved
 from debox.core.params import Params
 from debox.core.paths import tenant_area
 from debox.dispatch.wire import folder_grantable
@@ -61,17 +62,16 @@ _BLOCK_FORMATS: dict[str, tuple[str, ...]] = {  # option block -> formats it app
 _BLOCK_OF = {f: block for block, formats in _BLOCK_FORMATS.items() for f in formats}
 _DIR_PLACEHOLDERS = ("date", "time", "run_id")
 _NAME_PLACEHOLDERS = (*_DIR_PLACEHOLDERS, "name", "stem", "ext")
-_RESERVED = {
-    "con",
-    "prn",
-    "aux",
-    "nul",
-    *(f"com{i}" for i in range(1, 10)),
-    *(f"lpt{i}" for i in range(1, 10)),
-}
 _BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 MAX_NAME = 255
+# Windows' rule for a file or folder name, in the one wording every hint gives it (storage's
+# writes, `check_folder`, files' to_name, unpack's members): `safe_name` and storage's
+# `check_names` refuse, or would change, any name that breaks it
+WINDOWS_NAME_RULE = (
+    'no \\ < > : " | ? * or control characters, no dot or space at the end, none of '
+    f"{RESERVED_TEXT} (in any case, with any extension), and at most {MAX_NAME} bytes"
+)
 
 
 def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxError:
@@ -580,11 +580,10 @@ def safe_name(raw: str) -> str:
             "Give a plain file name, e.g. to_name='orders.csv'.",
             "INVALID_NAME",
         )
-    if name.split(".")[0].rstrip().lower() in _RESERVED:
+    if is_reserved(name):
         raise _invalid(
             f"{name!r} is a reserved name on Windows",
-            "Pick another name: con, prn, aux, nul, com1-9 and lpt1-9 are refused in any case "
-            "and with any extension.",
+            f"Pick another name: {RESERVED_TEXT} are refused in any case and with any extension.",
             "INVALID_NAME",
         )
     size = len(name.encode("utf-8"))  # file systems limit bytes, not characters
@@ -620,11 +619,14 @@ def fill_dir_template(to_dir: str, *, run_id: str, now: datetime) -> str:
     return _fill(to_dir, _when(now, run_id), "to_dir")
 
 
-def fill_name_template(to_name: str, *, source_name: str, run_id: str, now: datetime) -> str:
+def fill_name_template(to_name: str, *, source_name: str | None, run_id: str, now: datetime) -> str:
     """`to_name` with the folder placeholders and the source's `{name}`, `{stem}` and `{ext}`
-    (with its dot) filled in. The result still goes through `safe_name`."""
-    source = PurePosixPath(source_name)
-    values = {**_when(now, run_id), "name": source.name, "stem": source.stem, "ext": source.suffix}
+    (with its dot) filled in; a file with no source (`files.write` writes a value) has only
+    the folder ones. The result still goes through `safe_name`."""
+    values = _when(now, run_id)
+    if source_name is not None:
+        source = PurePosixPath(source_name)
+        values |= {"name": source.name, "stem": source.stem, "ext": source.suffix}
     return _fill(to_name, values, "to_name")
 
 
@@ -733,13 +735,29 @@ def check_folder(folder: str, what: str) -> None:
             f"drive or leading `/`, e.g. {what}='orders/2026'.",
         )
     for segment in filter(None, folder.split("/")):
-        if safe_name(segment) != segment:
+        why = _folder_name_problem(segment)
+        if why is not None:
             raise _invalid(
-                f"the folder name {segment!r} has characters or an ending Windows does not allow",
-                'Rename the folder: no < > : " | ? * or control characters, and no dot or '
-                "space at the end.",
+                f"the folder name {segment!r} in {what} {why}",
+                f"Rename the folder: {WINDOWS_NAME_RULE}; e.g. {what}='orders/2026'.",
                 "INVALID_NAME",
             )
+
+
+def _folder_name_problem(segment: str) -> str | None:
+    """Why `safe_name` would change or refuse a folder's name, in folder words; its own
+    messages and hints speak of a file and `to_name`."""
+    try:
+        fixed = safe_name(segment)
+    except DeboxError:
+        if is_reserved(segment.rstrip(" .")):
+            return "is a reserved name on Windows"
+        if len(segment.encode("utf-8")) > MAX_NAME:
+            return f"is longer than {MAX_NAME} bytes"
+        return "names no folder"
+    if fixed != segment:
+        return "has characters or an ending Windows does not allow"
+    return None
 
 
 def plan_download_targets(

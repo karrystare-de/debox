@@ -107,21 +107,32 @@ _CURSOR_KEYS = ("cursor", "done")  # what the Dispatcher adds to a cursor call's
 
 
 def render(
-    result: DispatchResult, *, as_json: bool, fields: list[FieldInfo], value: Any = None
+    result: DispatchResult,
+    *,
+    as_json: bool,
+    fields: list[FieldInfo],
+    value: Any = None,
+    preview: Any = None,
 ) -> int:
     """Print a result. `value` is a fetched table: plain output shows it instead of the
-    report, and JSON adds its rows as `value` (readers ignore fields they do not know)."""
+    report, and JSON adds its rows as `value` (readers ignore fields they do not know). A
+    `preview` table goes with the report (files.show): plain output shows it after the
+    report, and JSON adds its rows as `value` too."""
+    table = value if value is not None else preview
     if as_json:
-        if value is None:
+        if table is None:
             print(result.to_json())
         else:
-            data = {**result.to_dict(), "value": value.to_pylist()}
+            data = {**result.to_dict(), "value": table.to_pylist()}
             print(json.dumps(data, indent=2, default=str))
         return exit_code(result)
     if value is not None:
         print(table_text(value))
     elif result.ok and result.report:
         print(plain(result.report, result.executor_keys))
+        if preview is not None:
+            print()  # a blank line between the report and the preview
+            print(table_text(preview))
     else:
         # a failed call keeps what its handler reported (a quality check's verdicts), not the
         # keys an executor adds to say how it ran, nor a cursor's bookkeeping (it means

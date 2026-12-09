@@ -6,6 +6,7 @@ from debox.dispatch.dispatcher import (
     EXECUTOR_HISTORY_KEYS,
     HISTORY_TEXT_MAX,
     MAX_DEPTH,
+    MOVED_OPERATIONS,
     SESSION_CALLER,
     Dispatcher,
     NullRunStore,
@@ -15,6 +16,7 @@ from debox.dispatch.dispatcher import (
     debugging,
     in_call,
     missing_value,
+    moved_hint,
     operation_info,
 )
 from debox.dispatch.executor import Executor, RuntimeCall, cursor_not_found
@@ -57,6 +59,7 @@ __all__ = [
     "EXECUTOR_HISTORY_KEYS",
     "HISTORY_TEXT_MAX",
     "MAX_DEPTH",
+    "MOVED_OPERATIONS",
     "SESSION_CALLER",
     "BufferedRunStore",
     "ConnectorSchema",
@@ -103,6 +106,7 @@ __all__ = [
     "fill_name_template",
     "in_call",
     "missing_value",
+    "moved_hint",
     "not_granted",
     "opens_cursor",
     "operation_info",

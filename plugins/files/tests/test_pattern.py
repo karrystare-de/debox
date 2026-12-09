@@ -116,6 +116,67 @@ def test_no_match_suggests_close_names(s):
     assert e.code == "FILE_NOT_FOUND"
 
 
+def test_a_file_named_as_given_wins_over_a_pattern(s):
+    """A name holding `[` (`*`, `?`) is the file that has exactly that name, when one does:
+    `Invoice [2026-01].csv` is common. Otherwise it is a pattern, and one that matches nothing
+    says `[` starts one and `[[]` matches a literal `[`."""
+    put(s, "in/report [final].csv", "id\n1\n")
+    put(s, "in/report a.csv", "id\n2\n")
+    put(s, "in/report b.csv", "id\n3\n")
+    res = ok(fetch(s, "in/report [final].csv"))
+    assert res.value.column("id").to_pylist() == [1]
+    assert [i["path"] for i in res.report["inputs"]] == ["in/report [final].csv"]
+    res = ok(fetch(s, "in/report [ab].csv"))  # no file has that name: a pattern
+    assert res.value.column("id").to_pylist() == [2, 3]
+    assert ok(fetch(s, "in/report [[]final].csv")).value.column("id").to_pylist() == [1]
+    e = error(fetch(s, "in/report [final].cvs"))
+    assert e.code == "FILE_NOT_FOUND" and "in/report [final].cvs" in e.message
+    assert "`report [final].csv`" in e.hint
+    assert "`[` starts a pattern" in e.hint and "`[[]` matches a literal `[`" in e.hint
+    # the file's level is its folder's scope's, as a pattern's is
+    ok(s.dispatch("storage.create", scope="raw/hr", classification="confidential"))
+    put(s, "hr/pay [1].csv", "id\n1\n")
+    assert ok(fetch(s, "hr/pay [1].csv")).classification == "confidential"
+
+
+def test_a_link_named_as_given_is_not_followed(s, tmp_path):
+    """Storage gates a name holding `[` at its folder only, so the file that has exactly
+    that name wins only when it is a regular file, as a pattern reads: a link there (here to
+    a file outside the scope) is never followed, by fetch, show or unpack."""
+    import zipfile
+
+    outside = tmp_path / "outside.csv"
+    outside.write_text("id,secret\n99,hunter2\n", encoding="utf-8")
+    with zipfile.ZipFile(tmp_path / "outside.zip", "w") as z:
+        z.writestr("secret.csv", "id,secret\n99,hunter2\n")
+    put(s, "in/report 1.csv", "id\n1\n")
+    try:
+        os.symlink(outside, folder(s) / "in" / "report [1].csv")
+        os.symlink(tmp_path / "outside.zip", folder(s) / "in" / "pack [1].zip")
+    except OSError:
+        pytest.skip("this account can't make links")
+    res = fetch(s, "in/report [1].csv")  # the pattern: report 1.csv, never the link
+    assert ok(res).value.column("id").to_pylist() == [1]
+    never_shown(s, res, "hunter2")
+    for op, name in (("files.show", "report [1].csv"), ("files.unpack", "pack [1].zip")):
+        args = {"to_scope": "raw"} if op == "files.unpack" else {}
+        res = s.dispatch(op, scope="raw", dir="in", name=name, **args)
+        e = error(res)
+        assert e.code == "INVALID_PARAMS", op  # a pattern, and they take one file
+        assert e.hint.startswith(f"{name!r} is a link, never followed for a name holding ")
+        never_shown(s, res, "hunter2")
+    assert not (folder(s) / "secret.csv").exists()
+
+
+def test_a_close_name_is_never_the_name_given(s):
+    from debox_files.params import SourceParams
+    from debox_files.sources import not_found
+
+    given = SourceParams(scope="raw", name="report [final].csv")
+    e = not_found(given, "report [final].csv", ["report [final].csv", "report [final].cvs"])
+    assert e.hint.startswith("Did you mean `report [final].cvs`? ")
+
+
 def test_pattern_skips_dotfiles_folders_and_links(s):
     put(s, "d/a.csv", "id\n1\n")
     put(s, "d/.hidden.csv", "id\n2\n")

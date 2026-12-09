@@ -22,9 +22,30 @@ def test_a_segment_that_breaks_the_rule(bad):
     assert not names.SEGMENT.fullmatch(bad)
 
 
-@pytest.mark.parametrize("reserved", ["con", "CON", "nul.txt", "com1", "lpt9.log"])
+NEW_DEVICES = ["com0", "lpt0", "com¹", "com²", "com³", "lpt¹", "lpt²", "lpt³"]
+MORE_DEVICES = ["conin$", "conout$", "clock$"]
+
+
+@pytest.mark.parametrize(
+    "reserved",
+    ["con", "CON", "nul.txt", "com1", "lpt9.log", "con .txt", *NEW_DEVICES, *MORE_DEVICES]
+    + ["COM0.csv", "Lpt³.tar.gz", "CONIN$", "conout$.txt", "Clock$"],
+)
 def test_windows_reserved_names(reserved):
     assert names.is_reserved(reserved)
+
+
+@pytest.mark.parametrize("fine", ["com10", "lpt", "com", "com¹0", "console", "clock", "nul_"])
+def test_names_near_a_reserved_one_are_fine(fine):
+    assert not names.is_reserved(fine)
+
+
+def test_one_list_of_windows_device_names():
+    """Every device name Windows refuses, in one list core and dispatch both use."""
+    from debox.dispatch import files
+
+    assert set(NEW_DEVICES + MORE_DEVICES) <= names.WINDOWS_RESERVED
+    assert not hasattr(files, "_RESERVED")
 
 
 @pytest.mark.parametrize(

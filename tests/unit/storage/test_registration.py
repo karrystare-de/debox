@@ -254,3 +254,14 @@ def test_gc_and_mark_of_a_runtime_have_no_artifact_warnings(rs):
     assert got.status is Status.SUCCESS and not got.warnings, got.warnings
     assert len(got.report["emptied"]) == 2
     assert rs.dispatch("artifacts.find", name="work").report["artifacts"] == []
+
+
+def test_write_file_history_tells_a_dry_run_from_the_write(s):
+    """Run history keeps write_file's `action` and `dry_run`, nothing else of its report."""
+    ok(s.dispatch("storage.create", scope="work"))
+    dry = s.dispatch("storage.write_file", b"x", scope="work", path="a.txt", dry_run=True)
+    real = s.dispatch("storage.write_file", b"x", scope="work", path="a.txt")
+    summaries = [
+        ok(s.dispatch("runs.show", run_id=r.run_id))["result"]["summary"] for r in (dry, real)
+    ]
+    assert summaries == [{"action": "would_write", "dry_run": True}, {"action": "written"}]

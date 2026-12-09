@@ -37,6 +37,11 @@ FORMAT_HINT = (
     "Check that the file is complete and in the format its name says; pass format= if the "
     "extension is wrong."
 )
+# a file with no format option to pass: an archive, or what files.show looks at
+BROKEN_HINT = (
+    "Check that the file is complete and in the format its name says (a copy that stopped "
+    "part way is broken)."
+)
 
 
 class FromInput(Protocol):
@@ -180,11 +185,14 @@ def _mismatch(message: str, cause: str = "") -> DeboxError:
     )
 
 
-def unreadable(code: str, label: str, exc: BaseException) -> DeboxError:
+def unreadable(
+    code: str, label: str, exc: BaseException, broken_hint: str = FORMAT_HINT
+) -> DeboxError:
     """A file the reader could not read: the exception's type only, never its message (a
     parser's message can quote the file's content). A type named only `error` is named with
     its module (`zlib.error`). The hint says what to do: close the program that holds the
-    file open (`held_open`, as storage tells it), make it readable, or check its format."""
+    file open (`held_open`, as storage tells it), make it readable, or else `broken_hint`
+    (check its format)."""
     kind = type(exc).__name__
     if kind == "error":
         kind = f"{type(exc).__module__}.error"
@@ -193,7 +201,7 @@ def unreadable(code: str, label: str, exc: BaseException) -> DeboxError:
     elif isinstance(exc, PermissionError):
         category, hint = ErrorCategory.PERMISSION, NOT_READABLE_HINT
     else:
-        category, hint = ErrorCategory.INVALID_INPUT, FORMAT_HINT
+        category, hint = ErrorCategory.INVALID_INPUT, broken_hint
     return DeboxError(category, code, f"{label} could not be read ({kind})", hint)
 
 

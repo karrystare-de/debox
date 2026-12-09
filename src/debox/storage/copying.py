@@ -25,7 +25,7 @@ from debox.core.tenant import TenantContext, case_insensitive
 from debox.dispatch.files import IfExists
 from debox.storage import projects
 from debox.storage.fsutil import remove_tree
-from debox.storage.reading import WORK_PREFIX, _inside, _walk
+from debox.storage.reading import SKIP_DIRS, WORK_PREFIX, _inside, _walk
 from debox.storage.scopes import (
     Cat,
     _err,
@@ -34,6 +34,7 @@ from debox.storage.scopes import (
     _undo_dirs,
     busy_error,
     check_classification,
+    check_names,
     deepest_scope,
     folder,
     gate,
@@ -786,6 +787,26 @@ class Copied:
     warnings: tuple[Issue, ...] = ()
 
 
+def _check_entry_names(rel: str, src: Path, *, everything: bool) -> None:
+    """INVALID_NAME, before anything is listed for the copy, for a file or folder name the
+    folder `src` holds that Windows refuses or would change (`check_names`), named by its
+    path under the target `rel`. The names come from the folder's own listing: Windows
+    can't open `b.csv ` by its plain path, so the copy's walk would leave it out unsaid.
+    A copy leaves out what `_walk` prunes (SKIP_DIRS, staging folders), so their names are
+    not checked; a move takes `everything`."""
+    for here, folders, names in os.walk(src):
+        if not everything:
+            folders[:] = [
+                x for x in folders if x not in SKIP_DIRS and not x.startswith(WORK_PREFIX)
+            ]
+        for name in (*folders, *names):
+            try:
+                check_names(name)
+            except DeboxError as exc:
+                where = f"{rel.rstrip('/')}/{Path(here, name).relative_to(src).as_posix()}"
+                raise _err(exc.category, exc.code, f"{where}: {exc.message}", exc.hint) from None
+
+
 def copy_in(
     cat: Cat,
     tenant: TenantContext,
@@ -808,13 +829,19 @@ def copy_in(
     `warn_bytes` asks first in a terminal (unless `confirm`); `dry_run` checks everything
     and reports the size."""
     src, level, area = _source(cat, tenant, files, source)
+    rel = path or src.name
+    # A temp scope keeps an outside file's copy under the name its file system gave it, for
+    # the call to read: nothing is written into a scope from there.
+    if get(cat, scope)["kind"] != "temp":
+        check_names(rel)
+        if src.is_dir():
+            _check_entry_names(rel, src, everything=mode == "move")
     move = mode == "move"
     renamable = False
     dirs: list[Path] = []  # a move's folders: empty ones are kept
     if move:
         _check_move(get(cat, scope), src, source, area, if_exists)
         pairs, dirs, renamable = _move_listing(src, source)
-    rel = path or src.name
     dest, name = gate(cat, tenant, files, scope, rel, caller, temp_ok=True)
     root = root_of(tenant, files, get(cat, scope))  # a temp scope's folder is under temp/
     base = folder(root, scope)

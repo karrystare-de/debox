@@ -346,6 +346,12 @@ no value (`VALUE_REQUIRED`) before planning it, and the CLI refuses it before pr
 `debox <module> <op>` never asks for params or starts a runtime for nothing. A child call is
 not refused: its caller hands the value over.
 
+An operation that returns a small table to go with its report (`files.show`'s preview) puts
+it in its outcome's `value` and sets `previews = True`: the CLI prints the table after the
+report (`--json` adds its rows as `value`), and a notebook gets a `Previewed`, which shows the
+report, then the table, and gives it with `to_arrow()`. A fetch, whose value *is* the result,
+sets `returns_value` instead.
+
 ## Tests
 
 - Unit tests live in `plugins/<name>/tests/` and use fake drivers: no network, no database.

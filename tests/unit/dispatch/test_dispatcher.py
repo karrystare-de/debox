@@ -365,6 +365,23 @@ def test_unknown_operation_and_module_suggest():
     assert "`a.echo`" in e.hint
 
 
+def test_a_moved_operation_says_where_it_went(monkeypatch):
+    """An operation that moved (MOVED_OPERATIONS) names its new home before any close name:
+    the Dispatcher's hint, and the facade's."""
+    from debox.api import Facade
+    from debox.dispatch import dispatcher, moved_hint
+
+    monkeypatch.setattr(dispatcher, "MOVED_OPERATIONS", {"a.old_echo": "a.echo"})
+    assert moved_hint("a.old_echo") == "a.old_echo moved: use a.echo"
+    assert moved_hint("a.echo") is None
+    e = err(make().dispatch("a.old_echo"))
+    assert e.code == "UNKNOWN_OPERATION" and e.hint == "a.old_echo moved: use a.echo"
+    facade = Facade("a", {"echo": lambda **kw: kw})
+    with pytest.raises(AttributeError, match="^a.old_echo moved: use a.echo$"):
+        facade.old_echo  # noqa: B018
+    assert moved_hint("storage.write_parquet") is None  # patched away: the map is read live
+
+
 def test_dispatch_depth_guard():
     e = err(make().dispatch("a.loop"))
     assert e.code == "DISPATCH_TOO_DEEP" and e.category is ErrorCategory.INTERNAL

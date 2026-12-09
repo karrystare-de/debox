@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from debox.core.errors import DeboxError
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.tenant import TenantContext
 from debox.runtimes import locks
 
@@ -129,8 +129,11 @@ def test_lock_folder_is_the_runtimes_folder_in_the_tenants_temp(tmp_path):
     where = locks.folder(tenant, "default")
     assert where == locks.LockFolder(tenant.temp, "default")
     assert where.path == tmp_path / "acme" / "temp" / "runtimes" / "default"
-    with pytest.raises(ValueError):
-        locks.folder(tenant, "../x")
+    for bad in ("../x", "com0"):  # never a path; a device name, as every runtime name check
+        with pytest.raises(DeboxError) as refused:
+            locks.folder(tenant, bad)
+        assert refused.value.code == "INVALID_NAME"
+        assert refused.value.category == ErrorCategory.INVALID_INPUT
     # no tenant folder: nothing is made above the tenant's temp folder
     with pytest.raises(DeboxError) as caught:
         locks.for_use(where, wait_s=0.1)

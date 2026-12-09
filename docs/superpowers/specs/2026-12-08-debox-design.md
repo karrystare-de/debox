@@ -424,9 +424,11 @@ debox code a module or plugin may import.
   - Allowed field types are `str`, `int`, `float`, `bool`, `None`, `Literal`,
     `Sequence`/`Mapping` of those, and nested `Config`.
   - Field help lives in `field(metadata={"help": ...})`. Other metadata keys used here:
-    `secret` (never recorded), `complete` (`"profile"`, `"scope"`, `"operation"`: what the
-    shell completes, and `"profile"` is also planned automatically), `params_of` (a dict of
-    another operation's params) and, in kits, `file`.
+    `secret` (never recorded), `unrecorded` (run history keeps how many items, as
+    `"<2 not recorded>"`, never the items: `storage.write_files`' `names`; None stays
+    None), `complete` (`"profile"`, `"scope"`, `"operation"`: what the shell completes, and
+    `"profile"` is also planned automatically), `params_of` (a dict of another operation's
+    params) and, in kits, `file`.
   - `parse(cls, raw: Mapping) -> Params` refuses unknown, missing and wrongly typed keys with
     `INVALID_PARAMS`. It coerces only CLI strings for `int`/`float`/`bool`
     (`parse(..., from_cli=True)`). From any caller, a list is taken for a tuple field
@@ -434,7 +436,8 @@ debox code a module or plugin may import.
     whole type and what was given, with its items' types (`expected tuple[int, ...], got list
     of str`); the hint says what holds the values and what each one is, with an example
     (`Set ids to a list or tuple of int, e.g. ids=[1]`). Values are never echoed.
-  - `sanitize` drops secret fields and every bind value before a run is stored.
+  - `sanitize` drops secret fields and every bind value before a run is stored, and keeps an
+    `unrecorded` field as its count.
 - **`debox.core.tenant`:**
   - `TenantContext(name, root, environment, archived)`, frozen, with `catalog_path(module)`,
     `files_root`, `temp`.
@@ -641,8 +644,17 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   - `project_state`: scope, scaffold commit, approved secrets (name → vault profile), last
     snapshot.
 - **Scope names** are `/`-separated segments matching `^[a-z0-9][a-z0-9_.-]{0,99}$`, at most 8
-  deep. Windows reserved names are refused. Projects, lakes, runtimes and stores are sealed:
-  they hold no child scopes and can't be nested.
+  deep. Windows reserved names are refused (`core.names.WINDOWS_RESERVED`, the one list
+  `dispatch.files.safe_name` uses too: `con`, `prn`, `aux`, `nul`, `com0`-`com9`,
+  `com¹`-`com³`, `lpt0`-`lpt9`, `lpt¹`-`lpt³`, `conin$`, `conout$` and `clock$`, in any case
+  and with any extension), and so is a new name (create, rename, move, restore as) with a
+  segment ending in a dot, which Windows drops (fix round 3). The one list covers every
+  name debox makes a folder or a file of: scope, tenant, dataset table
+  (`debox_dataset.refs`), runtime (`runtimes.common.check_name`, a runtime's lock folder
+  included) and environment names (`core.tenant.check_name`), each refused as
+  `INVALID_NAME`. A name made before the list grew (`com0`) is refused as well, never let
+  through (final fix round). Projects, lakes, runtimes and
+  stores are sealed: they hold no child scopes and can't be nested.
 - **Who creates each kind.** The owner creates `folder`, `project` and `lake` scopes. Only the
   `runtimes` module creates `runtime` and `store` scopes, and only storage creates `temp`
   scopes; a top-level `storage.create` of either is refused with `KIND_RESERVED` (see
@@ -654,9 +666,18 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   scope's bytes), `list`, `mark`, `rename`, `move`, `trash`, `restore`, `gc` (empties the
   trash);
 - `mkdir`;
-- `write_file` (bytes, or a staged file; see "`storage.write_file`");
-- `write_parquet` (an Arrow table or batches), until the files plugin replaces it with
-  `files.write`;
+- **One name rule for every write** (fix rounds 2 and 3): `write_file`, `write_files`,
+  `mkdir` and `copy_in` run each name of the target path through `scopes.check_names`
+  (`safe_name`) before anything else, dry runs included: `INVALID_NAME`. `copy_in` checks
+  every file and folder name a copied folder holds too, from the folder's own listing
+  (Windows can't open `b.csv ` by its plain path, so the copy's walk would leave it out),
+  and names it by its path under the target. A copy into a temp scope (`planner.stage`)
+  keeps an outside file's own name: nothing is written into a scope from there.
+- `write_file` (bytes, or a staged file; see "`storage.write_file`"; `dry_run=True` checks
+  the target and writes nothing). An Arrow table is written by `files.write`, which replaced
+  `storage.write_parquet` (the old name says so: `MOVED_OPERATIONS`);
+- `write_files` (hidden, for modules: many staged files in one call; see
+  "`storage.write_files`");
 - `path` (resolve for reading; `write=True` only for the owner), `search`;
 - `copy_in` (from another scope or an outside path into a scope; see "Files from outside
   debox");
@@ -719,8 +740,81 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
 - It takes bytes, or `staged`: a file inside a temp scope, moved into place with `os.replace`
   (`NOT_STAGED` for any other path). Large files are never held in memory.
 - `if_exists` is `fail` (`FILE_EXISTS`, listing the files), `overwrite` or `skip`.
+- A path whose nearest existing part is a file (`a.txt/b.txt`) is `NOT_A_FOLDER` (CONFLICT),
+  in the write, its dry run (`write_action` decides both) and `storage.mkdir`.
+- Every name in the path goes through `safe_name` first (`scopes.check_names`, fix round 2):
+  one it changes or refuses is `INVALID_NAME`, on every platform. That is a character
+  Windows forbids (`b.csv:stream` writes a stream, `b?.csv`, a NUL), a backslash, a trailing
+  dot or space (Windows drops it), a device name (`nul`, `com0.txt`; the one list in
+  `core/names.py`) or more than 255 bytes. Before, `nul` and a NUL character failed in the
+  file system as `UNEXPECTED_ERROR`. `..`, a drive and an absolute path stay the gate's
+  (`PATH_OUTSIDE_SCOPE`). The hint says the rule in the one wording
+  (`dispatch.files.WINDOWS_NAME_RULE`, final fix round) that `check_folder`'s hint, a file
+  `to_name`'s (`files.write`, `files.pack`) and `ARCHIVE_UNSAFE_NAME`'s hint give too.
+- A path longer than the system allows (`core.paths.path_too_long`: winerror 206, or 3 for
+  a path of 260 characters or more while Windows' long paths are off; `ENAMETOOLONG`) is
+  `PATH_TOO_LONG` (RESOURCE) with `LONG_PATHS_HINT`, whether making a folder, writing the
+  file or moving a staged one in fails (`write_atomic`, final fix round; before, it was
+  `UNEXPECTED_ERROR`). No folder made for it stays: `_mkdirs` undoes what it made when one
+  fails. Core can't tell whether long paths are on, so a dry run says `would_write`.
 - Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action` (`written`,
   `overwritten` or `skipped`). A skipped file reports what is on disk.
+- `dry_run=True` (Task 24a) runs the gate, the level check and `if_exists`, and the source
+  given (a missing `from_file`, text for bytes, a `staged` path outside a temp scope), then
+  writes nothing: `action` is `would_write`, `would_overwrite` or `would_skip` (with the
+  `size` and `sha256` of what is there), or it fails as the write would. With no source it
+  checks the target alone, which is how `files.write` asks before it reads a row.
+- Run history keeps `action` and `dry_run` (fix round 1), so a dry run's child run reads
+  apart from the write in `debox runs show` and `runs list --where dry_run=true`.
+
+### `storage.write_files`
+
+Many staged files in one call (Task 24b fix round 1: `files.unpack` made two `write_file`
+child runs per member, 4,002 for 2,000 members). Hidden: modules call it, the CLI and the
+facades leave it out.
+- Params: `scope`, `names` (each file's path under `dir`), `dir=""`, `staged` (internal: a
+  folder in the caller's temp scope holding each file at its name, needed unless
+  `dry_run`), `if_exists`, `allow_classification`, `classification` (internal) and
+  `dry_run`.
+- **Every target is checked before the first write**, with `write_file`'s own code: the
+  names (`INVALID_NAME`, `write_file`'s `check_names`), the gate (an owned scope
+  `SCOPE_OWNED`, a lake `LAKE_READ_ONLY`, a link out of the scope `PATH_OUTSIDE_SCOPE`), the
+  level (`CLASSIFICATION_BLOCKED`), `write_action` (`FILE_EXISTS`,
+  `NOT_A_FOLDER`, a skip). Each file keeps its own path, so `FILE_EXISTS` offers no free
+  names (final fix round): its hint names `if_exists` ('overwrite' or 'skip') and writing
+  into an empty folder, or, for a folder in a file's place (which no `if_exists` passes),
+  moving the folder or writing into an empty one. Two names for one file (`x/../a.csv`, or `A.CSV` where case does
+  not matter, by the gate's real name) and a name that is a file and a folder of another are
+  `INVALID_PARAMS`. Then each staged file to write must be inside `staged` (`NOT_STAGED`;
+  `staged` itself must be a folder of a temp scope of the session) and exist
+  (`FILE_NOT_FOUND`). A refusal names the file's path in the scope; nothing is written.
+  The gate and the level judge a file by its folder (the scope holding it, its owner, a
+  link on the way, another tenant), so they run once per folder: once per file took 4 ms on
+  Windows, 8 s for 2,000 files. A file takes the whole gate where its own name could change
+  the answer: when the name is a scope's (a lake or a nested scope, whether its folder is
+  there or was deleted by hand; the scope names are read once per call), when the file is
+  itself a link, or when its last name is not a plain one (`..`, a drive). So a call refuses
+  exactly what `write_file` would for each name (fix round 2; a test compares the two).
+  Shortcut (fix round 3, in `_Places`' docstring): the scope set and the per-folder
+  results are taken once per call, so a scope created, deleted, re-levelled or made a lake
+  during a long call is not seen. Upgrade if another writer can change scopes during a
+  call: a cheap fingerprint of the scopes taken with them and compared just before the
+  moves, re-gating every file if it changed.
+- **Then each file is moved into place** by `write_atomic` with `write_file`'s staged mover
+  (the hash left out: the report has none). A failure once a file is written is `PARTIAL`:
+  the error keeps its code and category (a plain `OSError` is `WRITE_FAILED`), its message
+  adds "N files before it were written", and its hint starts "Trash them with debox storage
+  trash SCOPE PATH (each path in `written`), or keep them and run the call again with
+  --if-exists skip". Nothing is deleted (A8). A failure before any write is the error as it
+  is; a path too long is `PATH_TOO_LONG`, as for `write_file`.
+- `dry_run=True` runs every check (and the staged files', when `staged` is given) and writes
+  nothing; `actions` maps each path to `would_write`, `would_overwrite` or `would_skip`.
+- Report: `scope`, `written` and `skipped` (paths in the scope as given, `dir/name`, so a
+  caller finds its own; a dry run's would-be),
+  `written_count`, `skipped_count`, `bytes` (written; none in a dry run),
+  `classification_override` (the laxest target's: every file has the one level), `dry_run`.
+  Run history keeps the counts, `bytes` and `dry_run`; the params row keeps `names` as
+  `"<N not recorded>"` (the `unrecorded` metadata), never the names.
 
 ### Temp scopes *(owner)*
 
@@ -794,7 +888,7 @@ after it.
 - **Runtime:** a managed environment for execution only, changed only through `runtimes`
   commands (see "Runtimes").
 - **Data flow:** data goes into a project through `storage.copy_in` or `files.write` (which
-  replaces `storage.write_parquet`). Main reads a project's results through `storage.path` and
+  replaced `storage.write_parquet`). Main reads a project's results through `storage.path` and
   `storage.list`, or `files.fetch_*` of a file. A project has no route back.
 - **Strict separation *(owner)*.** Environment operations refuse a `project` (`NOT_A_RUNTIME`),
   and `storage.run`, `storage.notebook`, `storage.approve_secrets` and the Makefile operations
@@ -851,7 +945,8 @@ after it.
   contract, and `artifacts` (the ids the operation touched).
 - The Dispatcher writes through the `RunStore` protocol that `runs` implements, injected when
   the session is built.
-- **Params are sanitized** before storing: secret fields and every bind value are dropped.
+- **Params are sanitized** before storing: secret fields and every bind value are dropped,
+  and an `unrecorded` field (a batch's names) is kept as how many it holds.
 - **History keys.** A handler names report keys that run history keeps (`history_keys`). A
   runtime call also keeps `runtime`, `installed` and `ticket_id`, never the ticket.
 - **Operations:** `runs.list`, `runs.show`, `runs.recent`. `runs.list --where KEY=VALUE`
@@ -1936,9 +2031,11 @@ Maintenance operations, list size, recent runs, completion.
 | **Managing modules** (tenants, vault, runs, artifacts, notebook) | Hold the catalogs: who, which secrets, what ran, what exists | process data |
 
 What follows from it *(call)*:
-- **`storage.write_parquet` moves to `files.write`.** Turning Arrow into a Parquet file is
-  processing. Storage keeps `storage.write_file`, which takes bytes or a staged file. The move
-  happens when the files plugin is built; until then the existing operation stays.
+- **`storage.write_parquet` moved to `files.write`.** Turning Arrow into a Parquet file is
+  processing. Storage keeps `storage.write_file`, which takes bytes or a staged file. The
+  move came with the files plugin (Task 24a): the old name is gone, and the Dispatcher, the
+  CLI and the facade all answer it with "storage.write_parquet moved: use files.write"
+  (`MOVED_OPERATIONS` in `dispatch/dispatcher.py`, read before close names).
 - **Kits never pick paths.** debox gives a kit its input and output paths, and storage moves
   the outputs into place.
 
@@ -3363,16 +3460,21 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
     already in. A notebook reading a CSV pays for a worker start; measure it along with the
     warm-worker question (see "Left to the builder").
 - **In main:**
-  - `show(scope, dir, name)` (S0): kind, size, members, and a preview for text, CSV, JSON and
-    Parquet (pyarrow is in main). It was `inspect`.
+  - `show(scope, dir, name)` (S0): kind, size, level, members, and a preview for text, CSV,
+    JSON and Parquet (pyarrow is in main). It was `inspect`. See "Settled when it was built
+    (Task 24a)".
   - `write(value, format="parquet", csv={}, parquet={}, +FileTarget)` (S1): Arrow → a file.
-    It replaces `storage.write_parquet` *(call: storage only manages files)*. pyarrow is in
+    It replaced `storage.write_parquet` *(call: storage only manages files)*. pyarrow is in
     main, so a notebook's table never travels to a runtime to be saved.
-  - `pack(scope, dir, names, +FileTarget)` (S1). `to_name` is the archive's name.
-  - `unpack(scope, dir, name, to_scope, to_dir="", if_exists="fail", dry_run=False)` (S1):
-    `FileTarget` without `to_name`, because members keep their names. It guards against
-    zip-slip and the size limit, writes each member through `storage.write_file`, and storage
-    refuses lakes.
+  - `pack(scope, dir, names, allow_classification=None, +FileTarget)` (S1): a zip of files,
+    folders and patterns in `dir`. `to_name` is the archive's name, ending in `.zip`. See
+    "Settled when it was built (Task 24b)".
+  - `unpack(scope, dir, name, to_scope, to_dir="", if_exists="fail", dry_run=False,
+    allow_classification=None)` (S1): `FileTarget` without `to_name`, because members keep
+    their names. A zip or tar; every hostile case (a path out of its folder, a link, a bomb,
+    a lying header, a name Windows refuses, two names one file where case does not matter)
+    fails before the first write, the members are written through one
+    `storage.write_files`, and lakes are refused. See "Settled when it was built (Task 24b)".
 - **Large files.** `storage.write_file` accepts a staged file as well as bytes, so large files
   are never held in memory.
 
@@ -3393,7 +3495,13 @@ Excel and XML came with Task 23b (below).
   close names and the `debox storage search` that lists the folder.
 - **Patterns.** `name` with `*`, `?` or `[` is one folder's regular files, matched with
   `fnmatch` (case follows the platform), sorted by code point; dotfiles, `*.part`, folders and
-  links are left out (`LINKS_SKIPPED` counts links). The plan lists them, so explain fails as
+  links are left out (`LINKS_SKIPPED` counts links). A file that has exactly that name wins
+  (`Invoice [2026-01].csv`), in fetch, show, unpack and pack alike: the read asks for the
+  folder (main and the runtime ask the same), then looks for the file in it. Storage gated
+  the folder only, so the file wins only when it is a regular file, as a pattern reads: a
+  link with that name is never followed (show and unpack say it is a link). A `[` name that
+  finds nothing says `[` starts a pattern and `[[]` matches a literal `[`; a close name is
+  never the name given. The plan lists them, so explain fails as
   the run would. The format is `format`, the pattern's extension or the files' own
   (`FORMAT_MIXED`, `FORMAT_REQUIRED`; the CLI asks for the format in a terminal and runs the
   call again). The files must share their column names (order may differ: each is put in the
@@ -3539,6 +3647,96 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
 - **`FORMAT_MIXED`** names the kinds of file a pattern matched, by extension: "the pattern
   y/a_* matches .csv and .json files" (and "files with no extension").
 
+#### Settled when it was built (Task 24a)
+
+`files.write` and `files.show`, in main; `storage.write_parquet` retired.
+
+- **`files.write(value, format="parquet"|"csv", csv=, parquet=, allow_classification=,
+  +FileTarget)`** (S1). `WriteParams(FileTarget)` makes `to_name` required: a value has no
+  name to take, so `fill_name_template(source_name=None)` fills only `{date}`, `{time}` and
+  `{run_id}`. A name holding a folder is `INVALID_PARAMS` (put it in `to_dir`), one
+  `safe_name` would change is `INVALID_NAME`, and an extension naming another format is
+  `INVALID_PARAMS` with the right name (`format` decides; an extension no format claims is
+  kept). The value is a Table, a RecordBatch, a RecordBatchReader (as it is, so a
+  producer's own error type survives) or any Arrow stream; anything else is
+  `INVALID_PARAMS`, and none at all `VALUE_REQUIRED` (the CLI's answer too).
+  - **CSV** maps `delimiter`, `header` and the first `null_values` (written for a null)
+    onto `pyarrow.csv.CSVWriter`. `encoding` is `utf-8`, or `utf-8-sig`, which writes a BOM
+    first (A10). pyarrow quotes with `"` only, and `skip_rows` and `types` are for reading,
+    so all three are refused with a hint, as are a delimiter of `"` or a line end and a null
+    string holding one, which pyarrow would write into a broken file without a word.
+  - **Parquet** `compression` is checked against the codecs pyarrow writes (`none`,
+    `snappy`, `gzip`, `brotli`, `lz4`, `lz4_raw`, `zstd`, if built in), any case, with the
+    close name. The other format's option block is refused.
+  - **A column the format cannot hold** (CSV: a list, a struct, a map; Parquet: a union) is
+    `TYPE_NOT_WRITABLE` naming each such column, found by opening a writer on an empty
+    buffer per column before a row is read.
+  - **Order** *(call)*: the call's checks, then `storage.write_file(dry_run=True)` as a
+    child, then the write. A refused write, and a skipped one, read no row of the value (a
+    stream stays unread), and a dry run stops there and makes no temp scope. Otherwise the
+    file is made in a temp scope (`storage.temp_create`, the call's session), moved into
+    place by `storage.write_file(staged=)`, and the temp scope discarded in a `finally` on
+    every path (one storage can't remove is a `TEMP_NOT_REMOVED` warning; the session's
+    sweep takes it later).
+  - A value that fails while it is read is `VALUE_STREAM_FAILED` (INVALID_INPUT), naming the
+    error's type only, as `storage.write_parquet` said it.
+  - *(Fix round 1:)* A CSV refuses bytes (`binary`, `large_binary`, `fixed_size_binary`,
+    `binary_view`) up front: `VALUE_NOT_WRITABLE`, hint "Write it as Parquet, or cast the
+    column to text first.". A batch the writer still refuses (`ArrowInvalid`,
+    `ArrowNotImplementedError`: an interval in a CSV) is `VALUE_NOT_WRITABLE` too, naming
+    the first column refused when each is written alone to a scratch buffer ("a value in
+    `gap` can't be written as csv; nothing was written"), else "the value"; pyarrow's text is
+    never used. Parquet refuses its types when the writer opens (`TYPE_NOT_WRITABLE`), so a
+    Parquet write meets this rarely; its hint is "Cast the column to a type Parquet holds
+    first.". A full disk (`ENOSPC`) is `DISK_FULL` (RESOURCE), hint "Free space on the
+    disk that holds DEBOX_HOME, then write again.". The temp scope goes on each path. A
+    `ChunkedArray` (an Arrow stream of arrays) is `INVALID_PARAMS`, as any non-table is.
+  - The report: `scope`, `path` (in the scope), `format`, `rows` (not for a skip),
+    `bytes`, `sha256`, `action`, `classification` (`internal`: a user's own value) and
+    `classification_override`. History keeps them but the override.
+  - The facade's `write` takes the table first (`FilesFacade`, the module's `facade`
+    hook): `s.files.write(table, to_scope="work", to_name="orders.parquet")`. The hints say
+    `s.files.write(...)`, the session spelling every other hint uses; there is no
+    `debox.api.files`.
+- **`files.show(scope, dir, name)`** (S0). The kind comes from the extension (a read's
+  formats, `zip`, and `tar` for `.tar` and its compressed forms), else from the first 64
+  KiB: `text` when it decodes as UTF-8 (a BOM allowed) with no NUL, else `binary`. By kind:
+  CSV, JSON and JSON Lines through their readers with the default options, their columns
+  and first 20 rows; Parquet's columns and row count from the footer, and its first 20
+  rows; text's first 20 lines (a table with one column, `line`); an archive's members,
+  folders left out (name, bytes; the first 1,000 kept, the rest only counted in
+  `members_total`); xlsx and xml only
+  kind and size, with a `NO_PREVIEW` warning, hint "Read it with debox files fetch-many
+  SCOPE PATH" (A9).
+  - The preview is the call's `value`; the result's classification is the file's level.
+    History keeps `scope`, `path`, `kind`, `bytes`, `level`, `rows` and `members_total`.
+  - `Handler.previews` (and `OperationInfo.previews`): the CLI prints the preview after
+    the report, a blank line between, and `--json` adds its rows as `value`, JSON-safe as a
+    fetch's. In a notebook (fix round 1) the session returns a `Previewed` (`debox.api`),
+    an `Item` whose `repr` and `_repr_html_` show the report and then the preview, and whose
+    `to_arrow()` gives it (None when there is none); `.result` is as for any call.
+  - It finds its file as a read does (`sources.one_file`, sharing `in_scope`'s checks): a
+    lake's files are `LAKE_FILES_REFUSED`, a missing file `FILE_NOT_FOUND` with close
+    names, a folder `NOT_A_FILE`; a pattern is refused. A file held open or not readable
+    fails with the readers' codes and hints (`ARCHIVE_UNREADABLE` and `FILE_UNREADABLE` for
+    an archive and a sniffed file). Content the look can't read *(call)* is a warning with
+    the reader's code and message, its hint adding where to pass the options `show` does
+    not take; the kind and size are still reported. An archive is opened and listed as
+    unpack does (`archives.opened`, `Archive.entries`; final fix round): a broken one is
+    `ARCHIVE_CORRUPT`, a tar whose end is not blocks of zeros included (tarfile stops
+    without a word at a bad header, so the count was short), and the report then has no
+    `members` and no `members_total`; `ARCHIVE_UNREADABLE` is for held open or not readable. A sniffed file is no exception (fix
+    round 1): one whose bytes can't be read (an I/O error) is `binary` with a
+    `FILE_UNREADABLE` warning; held open or not readable it still fails.
+  - A CSV is typed from all of its values, so its preview reads the whole file.
+- **The CLI splits `DIR/NAME`** for any params with `scope`, `dir` and `name` (G21), so
+  `debox files show raw 2026/a.csv` works.
+- **`storage.write_parquet` is gone.** `MOVED_OPERATIONS = {"storage.write_parquet":
+  "files.write"}` (`dispatch/dispatcher.py`, with `moved_hint`) is read before close names by
+  the Dispatcher's `UNKNOWN_OPERATION`, the facade's `__getattr__` and the CLI's invalid
+  choice, so each says "storage.write_parquet moved: use files.write (s.files.write(table,
+  ...))". With one writer left, storage's `_Write` base folded into `WriteFile`.
+
 #### Settled in the final review (PR 7a1)
 
 - **A file a reader can't open.** Every reader maps an error opening its file to its own
@@ -3632,6 +3830,162 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   Merge is not built (`MERGE_NOT_YET`), so append is the only path that reaches a table's
   rows with other types. A table's schema is read from its log (`pa.schema(table.schema()
   .to_arrow())`), which lists no data file.
+
+#### Settled when it was built (Task 24b)
+
+`files.unpack` and `files.pack`, in main (PR 7a2), from the pre-flight's G23, G24 and A8.
+
+- **One ratio rule.** `debox_files/archives.py` (the plugin's light part) holds `RATIO = 100`,
+  `SMALL = 2**20` and `expands_too_much(size, packed)`: more than `SMALL` and more than
+  `RATIO` times `packed`. The workbook guard (`types/excel/package.py`) imports it; the codes
+  stay each caller's (`WORKBOOK_UNSAFE`, `ARCHIVE_BOMB`).
+- **`files.unpack`.** Formats by the extension: `.zip` and `archives.TARS` (`.tar`, `.tgz`,
+  `.tar.gz`, `.tbz`, `.tbz2`, `.tar.bz2`, `.txz`, `.tar.xz`; a tar opened with `r:*`,
+  whatever its extension says), else `NOT_AN_ARCHIVE`. `files.show` uses the same `TARS`
+  and the same `archives.BROKEN` (fix round 1: show had its own lists, with `.tbz2` and
+  `.txz` that unpack refused). The order:
+  1. the params, then the target (`storage.path` of `to_scope`/`to_dir`: a lake is
+     `LAKE_FILES_REFUSED`, a missing scope `SCOPE_NOT_FOUND`), then the source (found as
+     `files.show` finds it: `LAKE_FILES_REFUSED`, `FILE_NOT_FOUND` with close names), before
+     the archive is opened. One that can't be opened gives the readers' codes and hints
+     (`ARCHIVE_UNREADABLE` for held open or not readable, else `ARCHIVE_CORRUPT`);
+  2. the listing, one entry at a time (a tar reads a header at a time, so it stops at the
+     first problem): at most `MAX_MEMBERS = 10_000` entries, folders counted
+     (`ARCHIVE_TOO_MANY_MEMBERS`); the path (`ARCHIVE_UNSAFE_PATH`: a backslash, a leading
+     `/`, a drive, `..`, an empty segment, or no name; a `.` segment is dropped, since `tar
+     -czf x.tgz .` lists `./a.csv`); each folder through `check_folder` and the name through
+     `safe_name(name) == name` (`ARCHIVE_UNSAFE_NAME`); a link, a device or a FIFO
+     (`ARCHIVE_UNSAFE_MEMBER`); an encrypted zip member (`ARCHIVE_ENCRYPTED`) or one
+     compressed with a method zipfile does not read (`ARCHIVE_FORMAT_UNSUPPORTED`, both
+     UNSUPPORTED; `lzma` is imported only where an xz archive is opened, never when the
+     plugin loads, so on a Python built without it an xz tar, found by its first bytes
+     whatever its name, and a zip member compressed with lzma are
+     `ARCHIVE_FORMAT_UNSUPPORTED` with what to do, final fix round); a tar member through
+     `tarfile.data_filter`, after debox's own checks;
+     then, for files, no two that are one file where case does not matter, keyed by
+     `casefold()` on every system (`same_name_key` is the identity on Linux, and the archive
+     could not be unpacked on Windows or macOS), after NFC, so `é` written as one character
+     and as `e` and a combining mark collide as on macOS (APFS; final fix round), and no
+     file another member needs as a
+     folder (`ARCHIVE_UNSAFE_MEMBER`); then the sizes: a zip member past the ratio rule, and
+     a tar's running declared total past it against the archive file's own size, is
+     `ARCHIVE_BOMB` (every tar, compressed or not: a plain tar's sparse member declares
+     more than the file holds too); the declared total past `max_unpack_bytes`
+     `ARCHIVE_TOO_LARGE`. Folder entries are checked, then left out;
+  3. an archive with no file (nothing, or folders only) stops here: the warning
+     `ARCHIVE_EMPTY` "the archive holds no files; nothing was written", and success;
+  4. `storage.write_files(dry_run=True)` of every member's path under `to_dir` (scope,
+     level, `if_exists`: `FILE_EXISTS`, a skip; `NOT_A_FOLDER`; `LAKE_READ_ONLY` for a path
+     into a lake inside the target), before anything is copied out. `FILE_EXISTS`'s hint is
+     unpack's own (final fix round): "Pass --if-exists overwrite or skip, or unpack into an
+     empty folder with --to-dir.", or for a folder in a member's place "A member can't
+     replace a folder: move the folder out of the way, or unpack into an empty folder with
+     --to-dir.", the child run kept. A dry run stops here,
+     with no temp scope; so does a call whose every member is skipped. Its `actions` say
+     which members to write: storage's word on each path, with `to_dir` normalized once
+     after `check_folder` (`out/` and `out//` are `out`; fix round 2);
+  5. every member to write copied into the call's temp scope at its path (checked by the
+     listing, and again by storage where it lands), its bytes counted against its header:
+     more or fewer is `ARCHIVE_SIZE_MISMATCH`; a full disk `DISK_FULL`; a path longer than
+     the system allows (`core.paths.path_too_long`: Windows' long paths off, its default)
+     `PATH_TOO_LONG` (RESOURCE) with `LONG_PATHS_HINT`, as storage's write gives it where the
+     member lands (final fix round). Core can't tell whether long paths are on, so the dry
+     run lists such a member as one it would write. The archive is
+     closed before the next step, since a member may replace it (`if_exists="overwrite"`);
+  6. `storage.write_files(staged=<the temp scope>)`. A failure once one is written is
+     `PARTIAL` (fix round 1: storage's own, see "`storage.write_files`"): the error keeps
+     its code and category, its message adds "N files before it were written", and its
+     hint starts "Trash them with debox storage trash SCOPE PATH (each path in `written`),
+     or keep them and run the call again with --if-exists skip". Nothing is deleted (A8).
+     A failure before any write is storage's error as it is.
+  The temp scope is discarded in a `finally` (`TEMP_NOT_REMOVED` warning, as `files.write`).
+  Two storage child runs whatever the member count (fix round 1: it was two per member,
+  4,002 for 2,000 members).
+  - Every member takes the archive's level (`storage.path`'s `level`), passed as
+    `classification`, with `allow_classification`; `classification_override` is the one
+    storage recorded for the laxest target.
+  - Report: `scope`, `path` (the archive), `to_scope`, `member_count` (files in it; fix
+    round 1, as pack's), `written` and `skipped` (paths in `to_scope`), `bytes` (written),
+    `classification`, `classification_override`, `dry_run`. History keeps `scope`, `path`,
+    `to_scope`, `member_count`, `bytes`, `classification`, `dry_run`; storage's two child
+    runs keep their counts, and their params keep `names` as a count.
+  - Messages name a member as the archive lists it (`repr`, cut at 120 characters), never
+    its content; a broken archive names the error's type only.
+- **`files.pack`.** `PackParams(FileTarget)` adds `scope`, `dir` and `names` (positional:
+  `debox files pack raw in a.csv 2026 --to-scope work`; `dir` `.` is the scope's top
+  folder) and `allow_classification`. Tab completes `dir` as a scope path and every word of
+  `names` (a list positional takes all the words after it) as an entry of `dir`
+  (`complete="dir_entry"`: a folder without its `/`, never a path into it, never a name
+  already typed). A `scope_path` field beside a typed `dir` completes under it, as each
+  such name is a path under `dir`.
+  - `names` are entries of `dir`: a name holding `/` or `\`, `.`, `..`, an empty one or
+    none is `INVALID_PARAMS`. A pattern takes the files and folders it matches, leaving out
+    dotfiles and `*.part` (a name given whole is taken whatever it is); a folder is packed
+    with everything in it, each folder's entries in name order; a member named twice is
+    packed once. A name that matches nothing is `FILE_NOT_FOUND` with close names; names
+    that hold no file (an empty folder, links only) are `FILE_NOT_FOUND` "nothing to pack";
+    a `dir` that is missing `FILE_NOT_FOUND`, and one that is a file `NOT_A_FOLDER`, whose
+    hint splits it into the folder and the name.
+  - Zips only: `to_name` must end in `.zip` (any case), else `ARCHIVE_FORMAT_UNSUPPORTED`
+    (UNSUPPORTED). It is filled and checked as `files.write`'s (`writing.plain_name`), and
+    defaults to `<dir's last folder, or the scope's last segment>.zip`, taken as it is,
+    never filled (final fix round: a folder `orders_{old}` zips to `orders_{old}.zip`,
+    where it failed with "to_name uses {old}" though no `to_name` was given).
+  - A link, a Windows junction (which `DirEntry` calls a folder) or a special file is never
+    followed: it is left out, and one `LINK_SKIPPED` warning names them (the first 10). The
+    walk keeps `(st_dev, st_ino)` of each file's `os.lstat` (a `DirEntry`'s stat has no
+    inode on Windows); once a file is open, `os.fstat` must match, or it was swapped (a link
+    swapped in) and is left out with the same warning (fix round 1). On POSIX a file is
+    opened with `O_NONBLOCK | O_NOFOLLOW` (fix round 2): a FIFO swapped in opens without
+    waiting and fails the `fstat` check (which wants a regular file as well as the walk's
+    `(st_dev, st_ino)`: on ext4 a FIFO made where the file was deleted takes its inode;
+    fix round 3), a link swapped in does not open (`ELOOP`) and is left out the same way. Its zip entry's time and mode come from that `fstat`, never from
+    the path. The walk keeps its own stack, so no tree is too deep for it. Shortcut:
+    Windows has no `O_NOFOLLOW`, so there the open follows a link swapped in; the `fstat`
+    check leaves it out before a byte is read (and a FIFO can't be put in a folder there).
+  - Pack copies exactly the bytes it measured, the size the listing rules held it to (fix
+    round 2), and opens each member with `force_zip64` from that size. A file that holds
+    more or fewer by then is `FILE_CHANGED` (CONFLICT) naming it, hint "It changed while it
+    was packed; pack again once nothing is writing to it.": no zip is written, and the temp
+    scope goes.
+  - A lake is refused: as `dir`'s scope (the sources' `LAKE_FILES_REFUSED`), and inside a
+    folder named (the lakes under `dir`'s scope, from `storage.list(kind="lake", under=)`,
+    by their folders' real paths).
+  - The level is the strictest of `dir`'s scope's (`scope_level`) and, for each folder
+    named, `storage.path`'s `level` (every scope inside it). It is passed to
+    `storage.write_file` as `classification`, with `allow_classification`.
+  - Order: the params; the files (listed and sized, none read), since the level decides
+    the target's check; `storage.write_file(dry_run=True)`; the archive being replaced
+    (`if_exists="overwrite"`, the target's path from that check) is left out of the members
+    (`os.path.samefile`), so it is never packed into itself; then the members held to
+    unpack's listing (fix round 1, below). A dry run stops there; a skip packs nothing. Otherwise the zip is built in the call's temp scope (deflate,
+    each entry a `zipfile.ZipInfo` built from the open file's `fstat`: its name, its mode
+    bits, and its date from `_stamp`, which clamps it to 1980-2107 as
+    `ZipInfo.from_file(strict_timestamps=False)` would; each file copied in chunks), moved into
+    place with `staged=`, and the temp scope discarded in a `finally`. A file that can't be
+    read is `FILE_UNREADABLE` with the readers' hints; a full disk `DISK_FULL`.
+  - Report: `scope`, `to_scope`, `path` (the zip in `to_scope`), `members` (their paths in
+    the zip; none for a skip), `member_count`, `member_bytes` (their size), `bytes` and
+    `sha256` (the zip's; a skip's are what is there, a dry run's none), `action`,
+    `classification`, `classification_override`, `dry_run`. History keeps the scalars
+    (`members` is a list, so `member_count` is there, as a read's `input_count`).
+  - Whatever pack writes, unpack accepts (fix round 1). `archives.packable` runs each
+    member (its name in the zip, its size) through unpack's `_Listing.add` before a file is
+    read: the codes are the listing's (`ARCHIVE_UNSAFE_NAME`, `ARCHIVE_UNSAFE_PATH`,
+    `ARCHIVE_UNSAFE_MEMBER`, `ARCHIVE_TOO_MANY_MEMBERS`, `ARCHIVE_TOO_LARGE`), the hints
+    pack's ("Rename it, or leave it out of `names`; debox could not unpack an archive
+    holding it."; split into several zips for the two limits). A file deflate shrinks by
+    more than `RATIO` is `ZIP_STORED`, whatever its size, so every member and the total
+    stay within the ratio rule: `packing._method` deflates the open file as zipfile does
+    (`zlib.compressobj(Z_DEFAULT_COMPRESSION, DEFLATED, -15)`) and stops once the output
+    so far times `RATIO` reaches the file's size, then rewinds it. Its cost, measured: 44
+    MiB of CSV (3:1) packs in 3.28 s against 3.12 s, random bytes 1.23 s against 1.21 s,
+    and zeros 0.28 s (read once to measure, then stored) against 0.25 s deflated.
+- **Shared.** Both stage in a temp scope as `files.write` does (a `_Staging` base: create,
+  discard with a warning). `writing.disk_full` and `reading.BROKEN_HINT` are shared;
+  `sources.refuse_lake` is public for pack, and unpack's target refusal is it too, with its
+  own reason and hint. tarfile's data filter is given `archives.filter_root()`, found when
+  a tar is listed, never at import.
 
 ### db (`debox-db`)
 

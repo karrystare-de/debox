@@ -31,6 +31,7 @@ from debox.core.locks import POLL_S, drop, try_lock, unlock, wait_for
 from debox.core.names import SEGMENT, is_reserved
 from debox.core.paths import LONG_PATHS_HINT, path_too_long
 from debox.core.tenant import TenantContext
+from debox.runtimes.common import check_name
 
 FOLDER = "runtimes"  # tenants/<t>/temp/runtimes/<name>/
 GATE = "change.lock"
@@ -55,9 +56,10 @@ class LockFolder:
 
 
 def folder(tenant: TenantContext, name: str) -> LockFolder:
-    """Runtime `name`'s lock folder. `name` is a runtime's checked name, never a path."""
-    if not SEGMENT.fullmatch(name) or is_reserved(name):
-        raise ValueError(f"{name!r} is not a runtime name")
+    """Runtime `name`'s lock folder. `name` is a runtime's name, never a path: one the rule
+    refuses is INVALID_NAME (`check_name`), a runtime's row made before a name was reserved
+    (`com0`) too."""
+    check_name(name)
     return LockFolder(tenant.temp, name)
 
 

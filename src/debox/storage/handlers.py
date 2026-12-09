@@ -11,16 +11,17 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 from debox.contracts import Issue
 from debox.contracts import Status as ResultStatus
 from debox.core import jupyter
+from debox.core.classification import LEVELS
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.paths import LAKE_TOML, other_tenant_error
-from debox.core.tenant import path_in_other_tenant
+from debox.core.tenant import case_insensitive, path_in_other_tenant
 from debox.dispatch import SESSION_CALLER, Handler, Outcome, Request
 from debox.dispatch.files import IfExists
 from debox.storage import copying, envgc, envs, projects, reading, scopes, temp, trash
@@ -130,7 +131,7 @@ class PathParams(Params):
         default=False,
         metadata={
             "help": "A path to write to: the owner in its scope, you in your scopes "
-            "(modules write user scopes with write_file / write_parquet)."
+            "(modules write user scopes with write_file)."
         },
     )
 
@@ -148,7 +149,7 @@ class MkdirParams(Params):
 
 
 @dataclass(frozen=True, kw_only=True)
-class WriteParams(Params):
+class WriteFileParams(Params):
     scope: str = field(metadata=_SCOPE)
     path: str = field(metadata=_PATH)
     if_exists: IfExists = field(
@@ -161,10 +162,6 @@ class WriteParams(Params):
     classification: Classification | None = field(
         default=None, metadata={"help": "The value's level (from its producer).", "internal": True}
     )
-
-
-@dataclass(frozen=True, kw_only=True)
-class WriteFileParams(WriteParams):
     from_file: str | None = field(
         default=None, metadata={"help": "Local file whose bytes to write (CLI input)."}
     )
@@ -174,6 +171,47 @@ class WriteFileParams(WriteParams):
             "help": "A file in a temp scope, moved into place (a runtime call's output).",
             "internal": True,
         },
+    )
+    dry_run: bool = field(
+        default=False,
+        metadata={
+            "help": "Only check where it would go (the scope, the level, --if-exists) and "
+            "the source given; write nothing."
+        },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class WriteFilesParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    names: tuple[str, ...] = field(
+        metadata={
+            "help": "Each file's path under `dir` (run history keeps how many, not the names).",
+            "unrecorded": True,
+        }
+    )
+    dir: str = field(default="", metadata={"help": "The folder in the scope the names are under."})
+    staged: str | None = field(
+        default=None,
+        metadata={
+            "help": "A folder in the caller's temp scope holding each file at its name "
+            "(needed unless dry_run).",
+            "internal": True,
+        },
+    )
+    if_exists: IfExists = field(
+        default="fail",
+        metadata={"help": "What to do with a file that exists: fail, overwrite or skip."},
+    )
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Write data up to this level into a laxer scope, once."}
+    )
+    classification: Classification | None = field(
+        default=None, metadata={"help": "The files' level (from their producer).", "internal": True}
+    )
+    dry_run: bool = field(
+        default=False,
+        metadata={"help": "Only check every target and say what each write would do."},
     )
 
 
@@ -680,15 +718,49 @@ class Mkdir(_Storage):
     params_cls = MkdirParams
 
     def run(self, cat, files, p, r):
+        scopes.check_names(p.path)
         path, _ = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
         return scopes.mkdir(files, path)
 
 
-class _Write(_Storage):
+# what a dry run says a write would do
+_WOULD = {"written": "would_write", "overwritten": "would_overwrite", "skipped": "would_skip"}
+
+
+def _dry_run(
+    files: Path,
+    path: Path,
+    p: WriteFileParams,
+    report: dict[str, Any],
+    override: dict[str, str] | None,
+) -> dict[str, Any]:
+    """A write's report once its checks passed, with nothing written: the action it would
+    take (`if_exists` decides it, and fails, as the write does); a skip says what is there."""
+    action = scopes.write_action(path, p.if_exists)
+    report.update(
+        path=str(path),
+        scope=p.scope,
+        rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
+        action=_WOULD[action],
+        dry_run=True,
+    )
+    if action == "skipped":
+        report.update(size=path.stat().st_size, sha256=scopes.sha256_of(path))
+    if override:
+        report["classification_override"] = override
+    return report
+
+
+class WriteFile(_Storage):
+    """Write bytes to a file in a scope (atomic; refuses owned scopes and lakes)."""
+
+    name = "storage.write_file"
+    params_cls = WriteFileParams
     takes_value = True
-    hashes = False  # whether the report carries the sha256 of the file
+    history_keys = ("action", "dry_run")  # a dry run's child run reads apart from the write
 
     def run(self, cat, files, p, r):
+        scopes.check_names(p.path)
         writer, report = self.prepare(p, r, cat)
         path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
         if path == scopes.folder(files, p.scope):
@@ -698,12 +770,12 @@ class _Write(_Storage):
             )
         level = p.classification or "internal"  # a user's own value counts as internal
         override = scopes.check_classification(cat, name, level, p.allow_classification)
+        if p.dry_run:
+            return _dry_run(files, path, p, report, override)
         restore = getattr(writer, "restore", None)  # a staged file goes back if the write fails
         action = scopes.write_atomic(files, path, p.if_exists, writer, restore)
         if action == "skipped":  # say what is there, not what was refused
-            report.pop("rows", None)
-            if self.hashes:
-                report["sha256"] = scopes.sha256_of(path)
+            report["sha256"] = scopes.sha256_of(path)
         report.update(
             path=str(path),
             scope=p.scope,
@@ -716,22 +788,16 @@ class _Write(_Storage):
         return report
 
     def prepare(
-        self, p: Any, r: Request, cat: StorageCatalog
-    ) -> tuple[Callable[[Path], None], dict[str, Any]]:
-        raise NotImplementedError
-
-
-class WriteFile(_Write):
-    """Write bytes to a file in a scope (atomic; refuses owned scopes and lakes)."""
-
-    name = "storage.write_file"
-    params_cls = WriteFileParams
-    hashes = True
-
-    def prepare(self, p, r, cat):
+        self, p: WriteFileParams, r: Request, cat: StorageCatalog
+    ) -> tuple[Callable[[Path], None] | None, dict[str, Any]]:
+        """The writer of the bytes and the report so far; checking the source given. A dry
+        run with no source has no writer."""
         data = r.value
         if p.staged is not None:
             return self.move_staged(cat, p, r)
+        if p.dry_run and data is None and not p.from_file:
+            return None, {}  # no source: the dry run checks the target alone
+
         if data is None and p.from_file:
             src = Path(p.from_file).expanduser()
             t = self.context.tenant
@@ -785,14 +851,15 @@ class WriteFile(_Write):
 
 
 class _MoveStaged:
-    """The writer of a staged write: hashes the staged file and moves it to the staging
-    path. `restore` moves it back when the write fails after that."""
+    """The writer of a staged write: hashes the staged file (unless not `digest`) and moves
+    it to the staging path. `restore` moves it back when the write fails after that."""
 
-    def __init__(self, src: Path, report: dict[str, Any]) -> None:
-        self.src, self.report = src, report
+    def __init__(self, src: Path, report: dict[str, Any], *, digest: bool = True) -> None:
+        self.src, self.report, self.digest = src, report, digest
 
     def __call__(self, tmp: Path) -> None:
-        self.report["sha256"] = scopes.sha256_of(self.src)
+        if self.digest:
+            self.report["sha256"] = scopes.sha256_of(self.src)
         try:
             os.replace(self.src, tmp)
         except OSError as exc:
@@ -802,52 +869,268 @@ class _MoveStaged:
         os.replace(tmp, self.src)
 
 
-class WriteParquet(_Write):
-    """Write an Arrow table or batch stream as Parquet (atomic; streams batches)."""
+@dataclass
+class _Target:
+    """One file of a write_files call: its name (under `dir`), its path in the scope as
+    given (`rel`: `dir/name`, what the reports list), where it goes, and the action the
+    checks found."""
 
-    name = "storage.write_parquet"
-    params_cls = WriteParams
+    name: str
+    rel: str
+    path: Path
+    action: str
 
-    def prepare(self, p, r, cat):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
 
-        if not hasattr(r.value, "__arrow_c_stream__"):
+class WriteFiles(_Storage):
+    """Write many staged files into a scope in one call (modules only: files.unpack).
+
+    Every target is checked before the first write, as write_file checks one: the scope
+    (an owned scope or a lake is refused, a link out of the scope too), the level,
+    `if_exists` and a file on the way (NOT_A_FOLDER), and every name (INVALID_NAME, as
+    write_file); two names for one file are refused, and each staged file must be inside
+    `staged`. Then each file is moved into place as
+    write_file moves one. A failure once a file is written is PARTIAL: the files written
+    stay, listed in `written`, for the person to keep or trash (A8). Run history keeps the
+    counts, never the names (`names` is `unrecorded`)."""
+
+    name = "storage.write_files"
+    params_cls = WriteFilesParams
+    hidden = True
+    history_keys = ("written_count", "skipped_count", "bytes", "dry_run")
+
+    def run(self, cat, files, p, r):
+        if p.staged is None and not p.dry_run:
             raise _invalid(
-                "write_parquet needs an Arrow table or record batch reader",
-                "Call it from Python with value=table (pyarrow, polars or any Arrow stream); "
-                "on the CLI write a file instead: debox storage write_file SCOPE PATH "
-                "--from-file FILE",
+                "`staged` is needed to write: the folder holding the files",
+                "Stage the files in the call's temp scope at their names and pass "
+                "staged=FOLDER, or pass dry_run=True to only check the targets.",
             )
-        value = r.value
-        if isinstance(value, pa.Table):
-            reader = value.to_reader()
-        elif isinstance(value, pa.RecordBatchReader):
-            reader = value  # as is: a producer's own error type survives
-        else:  # polars and other Arrow streams
-            reader = pa.RecordBatchReader.from_stream(value)
-        report = {"rows": 0}
+        targets, override = self.targets(cat, files, p, r)
+        sources = self.sources(cat, p, targets)
+        if p.dry_run:
+            report = _files_report(
+                p,
+                [t.rel for t in targets if t.action != "skipped"],
+                [t.rel for t in targets if t.action == "skipped"],
+                override,
+            )
+            report["actions"] = {t.rel: _WOULD[t.action] for t in targets}
+            return report
+        return self.write(files, p, targets, sources, override)
 
-        def write(tmp: Path) -> None:
-            with pq.ParquetWriter(tmp, reader.schema) as w:
-                batches = iter(reader)
-                while True:
-                    try:
-                        batch = next(batches)
-                    except StopIteration:
-                        break
-                    except Exception as exc:  # the producer's error; its text may hold data
-                        raise DeboxError(
-                            ErrorCategory.INVALID_INPUT,
-                            "VALUE_STREAM_FAILED",
-                            f"reading the value failed ({type(exc).__name__})",
-                            "The value's data source failed while reading; fix or re-run "
-                            "what produced it, then retry.",
-                        ) from None
-                    w.write_batch(batch)
-                    report["rows"] += batch.num_rows
+    def targets(
+        self, cat: StorageCatalog, files: Path, p: WriteFilesParams, r: Request
+    ) -> tuple[list[_Target], dict[str, str] | None]:
+        """Every target checked, in order, with the override of the laxest scope: each file
+        has the one level, so the laxest target says the most."""
+        base = scopes.folder(files, p.scope)
+        place = _Places(self, cat, files, p, r)
+        targets: list[_Target] = []
+        given: dict[str, str] = {}  # real name under files/ -> the path given for it
+        override = None
+        for name in p.names:
+            rel = f"{p.dir.rstrip('/')}/{name}" if p.dir else name
+            try:
+                scopes.check_names(rel)
+                path, real, got = place(rel)
+                if not name or path == base:
+                    raise _invalid(
+                        f"{rel!r} is the folder `dir` names, not a file in it",
+                        "Give each file's path under `dir`, e.g. data/a.csv.",
+                    )
+                action = scopes.write_action(path, p.if_exists, many=True)
+            except DeboxError as exc:
+                raise _naming(exc, rel) from None
+            if real in given:
+                raise _invalid(
+                    f"{given[real]!r} and {rel!r} are one file in {p.scope}",
+                    "Give each file once; where case does not matter, a.csv and A.CSV are one.",
+                )
+            given[real] = rel
+            override = _laxest(override, got)
+            targets.append(_Target(name, rel, path, action))
+        _file_and_folder(given)
+        return targets, override
 
-        return write, report
+    def sources(
+        self, cat: StorageCatalog, p: WriteFilesParams, targets: list[_Target]
+    ) -> dict[str, Path]:
+        """The staged file of each target to write (none for a skip), checked before the
+        first write; none without `staged` (a dry run)."""
+        if p.staged is None:
+            return {}
+        session = self.context.dispatcher.session_id
+        folder = scopes.staged_folder(cat, self.context.tenant, p.staged, session)
+        return {t.rel: scopes.staged_in(folder, t.name) for t in targets if t.action != "skipped"}
+
+    def write(
+        self,
+        files: Path,
+        p: WriteFilesParams,
+        targets: list[_Target],
+        sources: dict[str, Path],
+        override: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Each staged file moved into place, as write_file moves one."""
+        written: list[str] = []
+        skipped = [t.rel for t in targets if t.action == "skipped"]
+        size = 0
+        problem = None
+        for t in (t for t in targets if t.action != "skipped"):
+            mover = _MoveStaged(sources[t.rel], {}, digest=False)
+            try:
+                action = scopes.write_atomic(
+                    files, t.path, p.if_exists, mover, mover.restore, many=True
+                )
+            except (DeboxError, OSError) as exc:
+                error = _write_error(exc, t.rel)
+                if not written:
+                    raise error from None
+                problem = _partly(error, p.scope, len(written))
+                break
+            if action == "skipped":  # a file came meanwhile: if_exists="skip" keeps it
+                skipped.append(t.rel)
+            else:
+                written.append(t.rel)
+                size += t.path.stat().st_size
+        report = _files_report(p, written, skipped, override)
+        report["bytes"] = size
+        if problem is not None:
+            report[PARTIAL] = [problem]
+        return report
+
+
+class _Places:
+    """Where each file of a write_files call goes: its path, its real name under files/ and
+    its level's override, from the gate and the level check. Both judge a file by its folder
+    (the scope holding it, its owner, a link on the way, another tenant), so they run once
+    per folder: once per file took 4 ms on Windows, 8 s for 2,000 files. A file takes the
+    whole gate where its own name could change the answer: when that name is a scope's (a
+    lake or a nested scope, its folder there or deleted by hand), when the file is itself a
+    link, or when its last name is not a plain one (`..`, a drive, a backslash, a trailing
+    dot or space that Windows drops). So a call refuses exactly what write_file would for
+    each name. Names are checked before (`scopes.check_names`), so a last name that
+    Windows changes (a trailing dot or space, a stream) never comes here.
+
+    shortcut: the scope set and each folder's gate and level results are taken once per
+    call, so a scope created, deleted, re-levelled or made a lake while a long call stages
+    its files is not seen; its files go where the call's start judged them. Upgrade if
+    another writer can change scopes during a call: take a cheap fingerprint of the scopes
+    (a hash of every row's name, kind, status, classification and owner, one query) here,
+    compare it again just before the moves, and re-gate every file if it changed."""
+
+    def __init__(
+        self,
+        handler: WriteFiles,
+        cat: StorageCatalog,
+        files: Path,
+        p: WriteFilesParams,
+        r: Request,
+    ) -> None:
+        self.handler, self.cat, self.files, self.p, self.r = handler, cat, files, p, r
+        self.level = p.classification or "internal"  # a user's own value counts as internal
+        self.lower = case_insensitive(files)
+        self.folders: dict[str, tuple[Path, str, dict[str, str] | None]] = {}
+        # every scope's name, read once: the gate looks a name up row by row
+        self.scopes = {row["name"] for row in cat.rows("SELECT name FROM scopes")}
+
+    def __call__(self, rel: str) -> tuple[Path, str, dict[str, str] | None]:
+        parent, _, leaf = rel.rpartition("/")
+        if _plain(rel, leaf):
+            if parent not in self.folders:
+                self.folders[parent] = self.whole(parent)
+            where, real, got = self.folders[parent]
+            path, name = where / leaf, f"{real}/{leaf.lower() if self.lower else leaf}"
+            if not (name in self.scopes or os.path.islink(path) or os.path.isjunction(path)):
+                return path, name, got
+        return self.whole(rel)
+
+    def whole(self, rel: str) -> tuple[Path, str, dict[str, str] | None]:
+        """The gate and the level check of `rel` itself."""
+        p, tenant = self.p, self.handler.context.tenant
+        path, real = scopes.gate(self.cat, tenant, self.files, p.scope, rel, self.r.caller)
+        got = scopes.check_classification(self.cat, real, self.level, p.allow_classification)
+        return path, real, got
+
+
+def _plain(rel: str, leaf: str) -> bool:
+    """Whether `leaf`, the last name of the relative path `rel` (its names checked), is a
+    plain file name in its folder, as the gate would find it."""
+    return not (rel.startswith("/") or PureWindowsPath(rel).anchor or leaf in ("", ".", ".."))
+
+
+def _files_report(
+    p: WriteFilesParams, written: list[str], skipped: list[str], override: dict[str, str] | None
+) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "scope": p.scope,
+        "written": written,
+        "skipped": skipped,
+        "written_count": len(written),
+        "skipped_count": len(skipped),
+    }
+    if override:
+        report["classification_override"] = override
+    if p.dry_run:
+        report["dry_run"] = True
+    return report
+
+
+def _laxest(kept: dict[str, str] | None, got: dict[str, str] | None) -> dict[str, str] | None:
+    if got is None:
+        return kept
+    if kept is None or LEVELS.index(got["scope"]) < LEVELS.index(kept["scope"]):
+        return got
+    return kept
+
+
+def _file_and_folder(given: dict[str, str]) -> None:
+    """INVALID_PARAMS when one name is a file and a folder of another (`x` and `x/a.csv`)."""
+    folders: dict[str, str] = {}
+    for real, rel in given.items():
+        parts = real.split("/")
+        for i in range(1, len(parts)):
+            folders.setdefault("/".join(parts[:i]), rel)
+    for real, rel in given.items():
+        if real in folders:
+            raise _invalid(
+                f"{rel!r} is a file and a folder: {folders[real]!r} is in it",
+                "Give each path once, either as a file or as a folder of others.",
+            )
+
+
+def _naming(exc: DeboxError, rel: str) -> DeboxError:
+    """`exc` about one file of many, its message starting with the file's path in the scope
+    (`d/c.csv: c.csv already exists`; quoted when it holds a control character)."""
+    shown = rel if rel.isprintable() else repr(rel)
+    if exc.message.startswith(shown):
+        return exc
+    return DeboxError(exc.category, exc.code, f"{shown}: {exc.message}", exc.hint)
+
+
+def _write_error(exc: DeboxError | OSError, rel: str) -> DeboxError:
+    if isinstance(exc, DeboxError):
+        return _naming(exc, rel)
+    return DeboxError(
+        ErrorCategory.RESOURCE,
+        "WRITE_FAILED",
+        f"{rel} could not be written ({exc.strerror or type(exc).__name__})",
+        "Check the disk has room and the folder can be written to.",
+    )
+
+
+def _partly(exc: DeboxError, scope: str, done: int) -> Issue:
+    """The error that stopped a batch once files were written, with what to do about them
+    (A8: nothing is deleted on its own)."""
+    were = "1 file before it was" if done == 1 else f"{done} files before it were"
+    return Issue(
+        exc.code,
+        f"{exc.message}; {were} written",
+        f"Trash them with debox storage trash {scope} PATH (each path in `written`), or keep "
+        "them and run the call again with --if-exists skip (if_exists='skip') once the cause "
+        f"is fixed. {exc.hint or ''}".rstrip(),
+        exc.category,
+    )
 
 
 class Trash(_Storage):
@@ -1649,7 +1932,7 @@ HANDLERS = (
     ResolvePath,
     Mkdir,
     WriteFile,
-    WriteParquet,
+    WriteFiles,
     Trash,
     Restore,
     TrashList,

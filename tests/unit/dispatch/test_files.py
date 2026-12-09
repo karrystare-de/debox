@@ -33,6 +33,7 @@ from debox.dispatch.files import (
     ParquetOptions,
     XmlOptions,
     arrow_type,
+    check_folder,
     download_report,
     fill_dir_template,
     fill_name_template,
@@ -325,6 +326,16 @@ def test_name_template_unknown_placeholder_refused():
     assert "{name}" not in e.value.hint
 
 
+def test_a_name_with_no_source_has_only_the_folder_placeholders():
+    """files.write names a file it makes from a value: there is no source name to take."""
+    got = fill_name_template("orders_{date}_{run_id}.csv", source_name=None, run_id="R", now=NOW)
+    assert got == "orders_2026-12-07_R.csv"
+    with pytest.raises(DeboxError) as e:
+        fill_name_template("{stem}.csv", source_name=None, run_id="R", now=NOW)
+    assert e.value.code == "INVALID_PARAMS" and "{stem}" in e.value.message
+    assert "{run_id}" in e.value.hint and "{name}" not in e.value.hint
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -339,6 +350,14 @@ def test_name_template_unknown_placeholder_refused():
         ("nul", "INVALID_NAME"),
         ("Com1.tar.gz", "INVALID_NAME"),
         ("dir/lpt9.csv", "INVALID_NAME"),
+        ("com0.csv", "INVALID_NAME"),
+        ("LPT0", "INVALID_NAME"),
+        ("com¹.txt", "INVALID_NAME"),
+        ("LPT³", "INVALID_NAME"),
+        ("conin$", "INVALID_NAME"),
+        ("CONOUT$.log", "INVALID_NAME"),
+        ("clock$.csv", "INVALID_NAME"),
+        ("com10.csv", "com10.csv"),
         ("", "INVALID_NAME"),
         ("..", "INVALID_NAME"),
         ("a/", "INVALID_NAME"),
@@ -837,6 +856,23 @@ def test_file_source_refuses_empty_names_and_dir_with_outside():
         with pytest.raises(DeboxError) as e:
             bad.check()
         assert e.value.code == "INVALID_PARAMS" and e.value.hint
+
+
+def test_safe_name_s_hint_lists_every_reserved_name():
+    with pytest.raises(DeboxError) as e:
+        safe_name("conout$.txt")
+    for name in ("com0-9", "lpt0-9", "com¹-³", "lpt¹-³", "conin$", "conout$", "clock$"):
+        assert name in e.value.hint
+
+
+@pytest.mark.parametrize("folder", ["./out", "out/./", "out/con", "out/x.", "a/" + "x" * 256])
+def test_check_folder_s_hint_is_about_the_folder(folder):
+    """A folder name check_folder refuses gets a folder's hint naming its own param, never
+    safe_name's about `to_name`."""
+    with pytest.raises(DeboxError) as e:
+        check_folder(folder, "to_dir")
+    assert e.value.code == "INVALID_NAME" and "folder" in e.value.message
+    assert "to_name" not in e.value.hint and "to_dir='orders/2026'" in e.value.hint
 
 
 def test_safe_name_limit_counts_utf8_bytes():
