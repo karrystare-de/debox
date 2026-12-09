@@ -183,7 +183,10 @@ A path longer than Windows allows while long paths are off (its default, 260 cha
 A name Windows refuses or would change (`b.csv:stream`, `b?.csv`, `nul`, `com0.txt`, a trailing
 dot or space) is `INVALID_NAME`, on every platform, before anything is written: for
 `write-file`, `mkdir` and `copy-in` (every name in a copied folder too), dry runs included. A
-new scope name may not end in a dot either.
+new scope name may not end in a dot either. The one list of Windows device names
+(`core/names.py`: `con`, `nul`, `com0`-`com9`, `conin$`...) covers scope, tenant, dataset
+table, runtime and environment names too (`INVALID_NAME`); a name made before the list grew
+(a runtime named `com0`) is refused as well.
 `--dry-run` runs the same checks (the scope, never a lake or a module's,
 its level, `--if-exists`, and the source given) and reports `would_write`,
 `would_overwrite` or `would_skip`, writing nothing. Modules write many files at once with

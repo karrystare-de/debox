@@ -351,6 +351,28 @@ def test_an_unknown_runtime_gets_close_names(d, storage, op, args):
     assert not lock_folder("dve").path.exists()  # a typo leaves no lock folder
 
 
+@pytest.mark.parametrize(
+    ("op", "args"),
+    [
+        ("runtimes.reset", {}),
+        ("runtimes.check", {}),
+        ("runtimes.remove", {}),
+    ],
+)
+def test_a_runtime_named_before_a_name_was_reserved_is_invalid_name(d, storage, op, args):
+    """A runtime made before Windows' list of device names grew (`com0`): its name is
+    refused as any runtime name is (INVALID_NAME), never let through, and never an
+    unexpected error; nothing is changed and no lock folder made."""
+    ok(d.dispatch("runtimes.create", name="dev"))
+    with RuntimeCatalog.for_tenant(tenant()) as cat:
+        cat.execute("UPDATE runtimes SET name = 'com0' WHERE name = 'dev'")
+    before = storage.ops()
+    e = err(d.dispatch(op, name="com0", **args), "INVALID_NAME")
+    assert e.message == "'com0' can't name a runtime: it is a Windows device name"
+    assert storage.ops() == before and row("com0") is not None
+    assert not (tenant().temp / locks.FOLDER / "com0").exists()
+
+
 def test_a_failed_reset_marks_the_runtime_as_a_change_does(d, storage):
     ok(d.dispatch("runtimes.create", name="dev"))
     storage.fail["storage.env_reset"] = failure("PACKAGES_UNAVAILABLE")  # refused: kept

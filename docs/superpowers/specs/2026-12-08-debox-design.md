@@ -648,7 +648,12 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   `dispatch.files.safe_name` uses too: `con`, `prn`, `aux`, `nul`, `com0`-`com9`,
   `com¹`-`com³`, `lpt0`-`lpt9`, `lpt¹`-`lpt³`, `conin$`, `conout$` and `clock$`, in any case
   and with any extension), and so is a new name (create, rename, move, restore as) with a
-  segment ending in a dot, which Windows drops (fix round 3). Projects, lakes, runtimes and
+  segment ending in a dot, which Windows drops (fix round 3). The one list covers every
+  name debox makes a folder or a file of: scope, tenant, dataset table
+  (`debox_dataset.refs`), runtime (`runtimes.common.check_name`, a runtime's lock folder
+  included) and environment names (`core.tenant.check_name`), each refused as
+  `INVALID_NAME`. A name made before the list grew (`com0`) is refused as well, never let
+  through (final fix round). Projects, lakes, runtimes and
   stores are sealed: they hold no child scopes and can't be nested.
 - **Who creates each kind.** The owner creates `folder`, `project` and `lake` scopes. Only the
   `runtimes` module creates `runtime` and `store` scopes, and only storage creates `temp`
