@@ -385,7 +385,7 @@ toolkit/                the instant toolkit, a separate project (`debox-kit`)
   and a runtime gets a plugin only through a call's features. `debox/modules.py` keeps the
   managing modules in `MANAGING`, which the worker reads, and `MODULES` adds the first-party
   plugins' `MODULE`s, imported when main first reads it (see "Settled when it was built (Task
-  18a)").
+  18a)"); `FIRST_PARTY` names those plugins (`dataset`, `files`).
 - **Main's dependencies.** The base dependencies are `pyarrow` and `tzdata` (Windows only).
   The `main` extra adds what main itself uses (duckdb, keyring, requests, cryptography,
   defusedxml, the first-party plugins), and `notebook` adds JupyterLab. Runtimes install
@@ -477,7 +477,9 @@ debox code a module or plugin may import.
   (the scope segment rule, `SEGMENT`, `is_reserved`), `debox.core.locks` (`try_lock`,
   `wait_for`, `LockFolder`, `remove`), `debox.core.paths.path_too_long` and
   `debox.core.shell.quoted`. Their rules are in "Settled when it was built (Task 14)", "(Task
-  15a)" and "(Task 16b)".
+  15a)" and "(Task 16b)". `debox.core.sizes` (Task 22): `human_size` and `Progress`, a long
+  copy's throttled progress lines on a terminal's stderr (see "Settled when it was built (Task
+  22)").
 
 ### `debox.contracts`
 
@@ -2114,7 +2116,14 @@ in `debox.dispatch` hold them *(call on the names)*.
   checked there.
 - **`outside`** is planned with `planner.stage(path)`: storage copies the file into the call's
   temp scope (`storage.copy_in`, with its outside-path checks) before the worker starts. It
-  never copies during `runtimes.explain` or a dry run.
+  never copies during `runtimes.explain` or a dry run. *(PR 7a1 final review)* The copy is
+  the plan's last step, in the `FetchHandler.stage_source` hook the verbs plan after the
+  source's `plan()` and `fetch_all`'s `to=` write, so a call that write refuses
+  (`LAKE_NOT_FOUND`, `CLASSIFICATION_BLOCKED`) asks nothing and copies nothing. (Calling
+  `super().plan` before `planner.stage` in the source's `plan()` would not do it: the
+  source's `super()` is `FetchHandler`, and `fetch_all` plans its write once the source's
+  plan has returned.) `planner.stage` itself still copies at once, so a plan can stage a file
+  and then plan a child that reads it (a shortcut's download).
 - **In the CLI,** a file can be given as one `dir/name` argument, split at the last `/`
   *(call)*: `debox files fetch-all landing 2026/12/orders.csv`. The `json` options block is
   `--json-opts` there, because `--json` is the global flag. Only an option block (a `Config`
@@ -2168,9 +2177,11 @@ Each format has a frozen options class in `debox.dispatch`, passed per call the 
 `oracle={...}`. At least:
 - `csv`: `delimiter=","`, `quote='"'`, `header=True`, `encoding="utf-8"`, `skip_rows=0`,
   `null_values=("",)`;
-- `excel`: `sheet=None` (the first), `header_row=1`, `range=None`;
+- `excel`: `sheet=None` (the first; a name, or a position from 0), `header_row=1`,
+  `range=None` (`B2:F100`, its first row the header; not with `header_row`), `skip_rows=0`;
 - `json`: `records=None`, the path to the list of records inside the document;
-- `xml`: `records`, the XPath of the repeating element;
+- `xml`: `records` (required), the repeating element as a path of element names
+  (`orders/order`, or `//order` at any depth), and `types={}`;
 - `parquet` (writing only): `compression="zstd"`.
 
 An option block that doesn't apply (an `excel` block for a CSV) is refused with
@@ -2185,9 +2196,10 @@ a user scope. Everything under "Writing files (`FileTarget`)" applies.
 ### Files from outside debox *(owner)*
 
 `storage.copy_in` copies a file or folder from an outside path (a local folder, a network
-share) into a scope. It streams, has a size cap (`StorageConfig.max_unpack_bytes`), and
+share) into a scope. It streams, has a size cap (`StorageConfig.max_copy_bytes`), and
 refuses paths inside `DEBOX_HOME` or another tenant. The owner decided: copy by default, move
-only when asked, no links.
+only when asked, no links. How each is built is in "Settled when it was built (Task 22)"
+below.
 - **Copy, by default.** debox then controls the bytes, and the original is untouched.
   - Big files are made bearable: progress on stderr, `dry_run` shows the size first, and in a
     terminal it asks before copying more than `StorageConfig.copy_warn_bytes` (1 GiB).
@@ -2200,6 +2212,99 @@ only when asked, no links.
 - **For a file too big to copy on every read,** the `outside=` shortcut's hint points to the
   proper flow: copy it in once with `storage.copy_in`, then read it from the scope as often
   as needed.
+
+#### Settled when it was built (Task 22)
+
+`storage.copy_in(scope, source, path=None, allow_classification=None, if_exists="fail",
+mode="copy", confirm=False, dry_run=False)`.
+
+- **Names.** `if_exists` (`fail`, `overwrite`, `skip`) replaces `overwrite`, the vocabulary of
+  every storage write; `--overwrite` on the CLI points at `--if-exists overwrite`. A folder with
+  `overwrite` is merged (put back as it was if the merge fails); with `skip` its existing files
+  stay and are listed in `skipped`, as does a file that appears while the prompt waits
+  (`write_atomic` says `skipped`: `files: 0`, nothing deleted) or, in a folder, before the
+  merge reaches it (the merge looks at each target again under `skip`, and `files`, `bytes`
+  and `skipped` count what it did). A destination folder that appears meanwhile is refused
+  under `fail` with the `FILE_EXISTS` a folder there before gets (Windows refuses the rename
+  onto it as access denied, which is never reported as `RESOURCE_BUSY`), and merged under
+  `overwrite` and `skip`. Every target of a merge is
+  checked before the prompt and in a dry run: a folder or link where the source has a file, or a
+  file or link where it has a folder, is `FILE_EXISTS` before anyone is asked (the merge checks
+  again, for what changes meanwhile). `StorageConfig.max_unpack_bytes` is renamed
+  `max_copy_bytes` (10 GiB), the name of what it caps; the files plugin's unpack limit is its
+  own. A move on one disk copies nothing, so the cap counts only bytes copied.
+- **What a move takes.** Only an outside source: a scope's files leave through the trash, so
+  `mode="move"` of `SCOPE:PATH` (or a path into this tenant's `files/`) is
+  `MOVE_NEEDS_OUTSIDE_SOURCE`, with the hint to copy, then trash. Never into a temp scope
+  (`MOVE_INTO_TEMP`: it is discarded with its call). Never a link, a junction or a folder holding
+  one (`MOVE_SOURCE_HAS_LINKS`; a pipe or device inside is `NOT_A_FILE`), checked with `lstat`
+  before anything moves. A folder moves only to a free name (`if_exists` other than `fail` is
+  `INVALID_PARAMS`), and all of it moves: nothing is skipped as a copy skips `.git` or `.venv`,
+  and its empty folders move too (the listing holds folders, staging makes them, and the
+  re-listing compares them). A folder that can't be listed (or a file in it looked at), first
+  or again before the original goes, is `MOVE_NOT_PERMITTED`, naming the folder, with nothing
+  moved.
+  `planner.stage` never passes `mode`.
+- **Same disk.** A rename (`os.replace`), except for a file another name shares (a hard link)
+  or, on POSIX, another user owns: renaming keeps those shared, so they are copied instead. On
+  POSIX the group and other write bits are cleared after the rename; a chmod that fails then
+  is a `MODE_NOT_CHANGED` warning on a successful result (hint: `chmod go-w PATH`), never
+  FAILED, as the original name is gone by then. On Windows the file keeps its own ACL, which is
+  one more reason copy is the default. A file another program holds open is `RESOURCE_BUSY`
+  (Windows errors 32 and 33, sharing and lock violations), and a rename refused for permission
+  (a read-only drop folder, another user's; Windows error 5, access denied)
+  `MOVE_NOT_PERMITTED`: no copy falls back, as the delete would fail too. Windows also says
+  access denied of a folder holding an open file, so that hint says to close such a program.
+  Other storage operations keep `busy_error`'s default, where 5 is busy too.
+- **A source that can't be read.** Opening or reading a source file another program holds
+  open is `RESOURCE_BUSY` with `busy_error`'s hint, which names Excel (it holds a CSV it shows
+  with no sharing, the commonest case of an outside read); any other permission error is
+  `SOURCE_NOT_READABLE` (PERMISSION, hint: make the file readable to you). Both name the
+  file: the source as given, or a folder's file as `PATH (in SOURCE)`; a folder's copy fails
+  the same way through its staging, and nothing is copied. Python's `open()` reports a
+  sharing violation as errno 13 alone, as it reports access denied, so
+  `debox.core.paths.held_open` (Windows errors 32 and 33, `WIN_HELD_OPEN`) opens a file named
+  by such an error again through Windows' own `CreateFile` to tell them apart; `busy_error`
+  counts a file `held_open` as busy for every caller, and the files readers use the same test.
+- **Across disks** (`EXDEV`). The copy hashes the source as it reads it, then the staged copy is
+  read again and its SHA-256 compared (`MOVE_VERIFY_FAILED`, INTERNAL), and the source's size
+  and change time compared with those from before the copy, and a folder's listing with the
+  one copied (`SOURCE_CHANGED`, CONFLICT; a folder's hint says a file was added or changed in
+  it). Either removes the copy and leaves the original untouched. Only then does the copy go
+  into place and the original go, file by file, each one's size and change time compared again
+  just before its delete, then its emptied folders. A file moved this way reports its
+  `sha256`.
+- **An original that can't go** makes the call PARTIAL, through storage's `PARTIAL` report
+  marker (popped into the result's errors, as `WARNINGS` is into its warnings), with
+  `ORIGINAL_KEPT` (CONFLICT): the message says how many of a folder's files stayed, the hint
+  names the original with the home folder as `~` and says the copy is complete and verified.
+  A file that changed after its check stays too, named in the message, and the hint says to
+  copy it in again with `--if-exists overwrite`. What stays is never chmod-ed. The report's
+  `original_kept` holds the same path.
+- **The size prompt.** In a terminal (stdin and stderr), a copy of more than
+  `StorageConfig.copy_warn_bytes` (1 GiB) asks `Copy 3.4 GiB from SOURCE into SCOPE:PATH?
+  [y/N]` (`Move` for a move that copies), after every check (source, gate, classification,
+  `if_exists`, a merge's targets, cap) and before the first byte. No is `COPY_NOT_CONFIRMED`
+  (PERMISSION; hint `--confirm` or `--dry-run`, or, in a child call such as `planner.stage`'s,
+  which has no `--confirm` of its own, to copy the file in first with `debox storage copy-in
+  SCOPE PATH --confirm`). `confirm=True` skips it; a caller off a terminal is not asked and
+  proceeds, so scripts never hang. A rename is never asked about. The prompt also fires inside
+  `planner.stage`'s child call, in main, where nothing is held while it waits; into a temp
+  scope it says why, never the scope's id: `Copy SOURCE (3.4 GiB) into this call's temp
+  folder, to read it? [y/N]` *(PR 7a1 final review)*.
+- **The cap.** `COPY_TOO_LARGE` gives sizes as people read them, `SOURCE holds 12.3 GiB,
+  over the 10.0 GiB copy limit` (or `grew past the ... copy limit while it was copied`).
+  When the two would read the same, both are in bytes: `holds 10,737,418,241 B, over the
+  10,737,418,240 B copy limit`, never "10.0 GiB, over the 10.0 GiB" *(PR 7a1 final fix)*. A
+  folder's hint says to copy a smaller folder or raise `StorageConfig.max_copy_bytes`, a
+  file's names that limit and its value to raise *(PR 7a1 final review)*.
+- **Dry run** runs the same checks, asks nothing, moves nothing, and reports `dry_run`, `files`,
+  `bytes`, `size` (readable), `would_prompt` (whether this call would ask) and `mode`.
+- **Progress** goes to stderr only when it is a terminal, for copies of more than an eighth of
+  `copy_warn_bytes`, at most once a second: `copying 1.2 GiB of 3.4 GiB (35%)`, then `copied
+  3.4 GiB`; never in a report or a log. `human_size` and the writer, `Progress`, live in
+  `debox.core.sizes`, which the runtimes module uses too.
+- **Run history** keeps `files`, `bytes`, `classification` and `mode`.
 
 ### Shortcuts: the flows, combined *(owner)*
 
@@ -2657,7 +2762,11 @@ copied. Each rule gives one `Verdict`.
   lock.
 - **The rows are read once.** A `RecordBatchReader` value is spooled to Parquet in the call's
   temp folder; the contract's view and the write both read that file as an Arrow dataset
-  (DuckDB reads no file: only Arrow data is registered).
+  (DuckDB reads no file: only Arrow data is registered). *(Final fix:)* The rows are staged
+  through the write's own cast (`Fit`), a Table's as a reader's, so the contract checks the
+  values the table will hold: two `timestamp[ns]` values in one microsecond are one value
+  to a `unique` rule, as they are in the table. A value the cast refuses is refused while
+  staging, before the contract runs; `TIMESTAMP_TRUNCATED` counts what staging cut, once.
 - **Codes.** `CONTRACT_FAILED` (`CONFLICT`), `CONTRACT_WARNING`, `TABLE_BUSY` (`CONFLICT`),
   `TABLE_LOCK_FAILED` (`RESOURCE`), `DROPPED_ENTRY_REPLACED` and `ENTRY_NOT_MARKED`
   (warnings), and `DRY_RUN_CHILD_WRITES` (`INVALID_INPUT`) for a child write that is not a
@@ -2734,8 +2843,31 @@ docs.
     compares it with the lake's level in `plan()` (PR 6a review: `CLASSIFICATION_BLOCKED`
     comes before a runtime starts, a value is sent or an SQL fetch's query runs; explain
     refuses it as it refuses `MERGE_NOT_YET`), and again in the runtime.
+  - A value with no columns is `NO_COLUMNS` (INVALID_INPUT, hint "Pass a table with at
+    least one column."), before Delta sees it *(PR 7a1 final review)*. *(Final fix:)* Delta
+    takes `a` and `A` as one column, so names repeated exactly or ignoring case, among the
+    columns or the fields of a struct (also one in a list, map or dictionary), are
+    `DUPLICATE_COLUMNS` (INVALID_INPUT, naming each by its path, "id twice; s.a and s.A",
+    hint "Rename or drop one of each pair, then write again."), the same for the dry run
+    and the write.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
-    naming the columns, hint `--mode overwrite`. Each commit carries its run id
+    naming the columns, hint `--mode overwrite`. So is an append whose column does not fit the
+    table's type (`columns.fits`), naming the column and both types. *(Final fix:)* A column
+    of a type Delta has none for (`columns.held`: float16, time, duration, interval, a decimal
+    of more than 38 digits, a union, also inside a list, map or struct) is
+    `TYPE_NOT_IN_DELTA` (UNSUPPORTED). One refusal names every such column, "t is
+    time64[us] and d is duration[us], which a lake table can't hold" *(part 5: an Excel
+    sheet's time and duration were refused one retry at a time)*, with the hint "Cast them
+    first: for a CSV, Excel, JSON or XML file, its `types` option (e.g. a time of day as
+    `string`); for a Parquet file or a table you pass, cast the columns before you write
+    them; or leave them out." (a Parquet file has no `types` option). An Excel duration read
+    as `string` is Python's text for it (`1 day, 2:00:00`). It comes before an append's
+    columns are compared and before deltalake sees a row (it refuses them with an error
+    that names no column); a cast pyarrow has no kernel for is the same code. A dictionary's values are cast to their plain type before it
+    is decoded (pyarrow has no `take` for a string view). A value that does not fit
+    its column is `VALUE_DOES_NOT_FIT`, a null in a required column `NULL_IN_REQUIRED_COLUMN`,
+    and a timestamp's part below the microsecond is cut with `TIMESTAMP_TRUNCATED`. See "A
+    lossless append" under the final review's settlements. Each commit carries its run id
     (`debox.run_id`).
   - The report is `table`, `version`, `rows`, `mode`, `created` and `dry_run`, all history
     keys, plus `classification_override` when `allow_classification` let the rows in.
@@ -2749,15 +2881,24 @@ docs.
     metrics are `rows` and `batches`. `version` is the one this write committed, also past
     another writer's commit: deltalake moves the `DeltaTable` it writes through to its own
     commit. A table's first write has none to pass and reads the version again.
-  - `dry_run=True` finds the table, checks the classification, tries an append's columns on
-    an empty copy of the table in the call's temp folder (so it is `SCHEMA_MISMATCH` exactly
-    when the write would be), counts the rows and reports the version a write would make. It
-    asks a read path, writes nothing and defers nothing.
+  - `dry_run=True` finds the table, checks the classification, checks that Delta has a
+    type for every column (`TYPE_NOT_IN_DELTA`) and that an append's columns fit the table's, then tries them on an empty copy of the table in the call's
+    temp folder (so it is `SCHEMA_MISMATCH` exactly when the write would be). It casts every
+    batch as the write would (so `VALUE_DOES_NOT_FIT`, `NULL_IN_REQUIRED_COLUMN` and
+    `TIMESTAMP_TRUNCATED` come exactly when the write's would), counts the rows and reports
+    the version a write would make. It asks a read path, writes nothing and defers nothing.
   - deltalake's messages can hold row values, so a failed write names the exception's type
     only: `VALUE_STREAM_FAILED` when the value's producer failed (a producer's own `DeboxError`
     passes through), `TABLE_NOT_WRITTEN` for deltalake's own failures (a `DeltaError`, an
-    Arrow error, or the bare `Exception` deltalake 1.7 raises for a value that does not cast).
-    Anything else is a bug: the Dispatcher's `UNEXPECTED_ERROR`, which names its type.
+    Arrow error, or the bare `Exception` deltalake 1.7 raises). Anything else is a bug: the
+    Dispatcher's `UNEXPECTED_ERROR`, which names its type. A value that does not cast never
+    reaches deltalake: the write's own cast refuses it first (`VALUE_DOES_NOT_FIT`).
+    *(Final fix:)* deltalake makes a table's folder before it reads a row, so a first write
+    that fails would leave an empty folder, which the doctor calls `STRAY_ENTRY`. The write
+    notes whether the folder was there; on any failure it removes the folder only if this
+    write made it, no Delta log is in it, and it is empty (`_remove_made`, as `write_lock`
+    does). A folder that holds a file stays: it may be a concurrent first write's, so a
+    large first write that fails after deltalake flushed part files leaves them.
 - **Reads.** `dataset.fetch_*(table)` are the built fetch verbs; their report is the `table`
   and the `version` read, and `source_classification` gives them the lake's level.
   `dataset.show(table)` reports `table`, `lake`, `scope`, `version`, `rows`, `files`, `bytes`,
@@ -2845,6 +2986,16 @@ explain in `inline_session`.
   none was planned) is `CLASSIFICATION_NOT_PLANNED` before the write is dispatched: the
   source is closed, nothing is written, and the call keeps the source's level. A planned
   level stricter than the source's is allowed: the rows are written at the planned level.
+- **A source with no records writes nothing** *(PR 7a1 final review)*. Its first batch has
+  no columns (a JSON `[]`, an empty JSON Lines file, XML whose records' parent is empty), and
+  no table can take that: `fetch_all(to=)` dispatches no write, so the table is left as it
+  was, and succeeds with `NO_RECORDS`, "<source> holds no records: nothing was written to
+  <table>", adding "; an overwrite with no records leaves any earlier rows in place" when
+  `mode` is overwrite (true whether the table exists or not, so nothing looks it up), hint
+  "Nothing to do if the export was empty today; otherwise check the file and its records
+  option.". `written` has a write's keys: `rows` 0, `version` None (none was made),
+  `created` false. `FetchHandler.source_label(params)` (default "the source") names the
+  source; the files plugin's names the file, or "every file <pattern> matches".
 - **A child write's own `dry_run`** plans no deferred `artifacts.register` (it would never be
   applied), so a parent's explain lists none.
 - **`@last` and completion.** A real write to an existing table lists its artifact on the run
@@ -3051,8 +3202,8 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` came 
   (fail-closed: a new table of the name is checked against it), and the doctor finds it.
   `restore` unmarks it in a catalog transaction
   around `storage.restore`, so a refused restore (`RESTORE_CONFLICT`) leaves it hidden.
-- **The order of a checked write.** The rows staged once (staging reads only the producer,
-  so a slow source holds no lock), the table's lock (not for a dry run), the schema check
+- **The order of a checked write.** The rows staged once, cast to the table's types
+  (staging reads only the producer, so a slow source holds no lock), the table's lock (not for a dry run), the schema check
   (`SCHEMA_MISMATCH` comes before the contract), the contract, then the write. Every handle (the DuckDB connection, each Parquet reader) is closed and the
   staged file removed before the call's temp folder goes.
 - **The view by mode.** Append: the current version's Arrow dataset `UNION ALL BY NAME` the
@@ -3082,7 +3233,9 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` came 
 - **Settled in the final review.**
   - *The schema first.* A checked write compares the value's schema with the table's
     (`SCHEMA_MISMATCH`) before it stages any row, for a Table and a reader alike, so a reader
-    of other columns is refused unread and waits for no lock. The check under the lock stays.
+    of other columns is refused unread and waits for no lock. Under the lock it checks again
+    only when the table changed meanwhile, or staging changed the rows' types
+    (`tables.unchanged`) *(PR 7a1 final fix)*.
   - *A rule that cannot run.* An `INVALID_RULES` the engine raises while it evaluates a
     contract (the column is gone, a type does not fit) says it is the table's contract's:
     `rule <label> of <table>'s contract: <why>`, and the hint says how to set the contract
@@ -3190,12 +3343,19 @@ The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap 
 ### files (`debox-files`)
 
 Ported from `git show dc3289409f21:src/debox/modules/files/`.
-- **Config.** `FilesConfig(FetchConfig)`: `max_unpack_bytes=10 * 2**30`, the files module's
-  own guard for unpacking *(call)*. `StorageConfig.max_unpack_bytes` stays as the cap
-  `storage.copy_in` uses; renaming it `max_copy_bytes` is left to the builder.
+- **Config.** `FilesConfig(FetchConfig)` with `max_unpack_bytes=10 * 2**30` and
+  `max_shared_strings_bytes=512 * 2**20`, the files module's own guards. Both came with
+  Excel's size checks (Task 23b's fix round, amending A7, which had left `max_unpack_bytes`
+  to unpacking); unpacking uses `max_unpack_bytes` too. `storage.copy_in`'s cap is
+  `StorageConfig.max_copy_bytes` (renamed from `max_unpack_bytes` in Task 22), so the two never
+  share a name.
 - **In a runtime:** `fetch_*(+FileSource)`. Internal or outside file → Arrow.
-  - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` with `files[excel]`; XML
-    with `files[xml]`. The readers are main's old `file.ingest` readers.
+  - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` and `.xlsm` with
+    `files[excel]`; XML with `files[xml]` (see "Settled when it was built (Task 23b)").
+    JSON, JSON Lines and Parquet are main's old `file.ingest` readers; the old CSV reader was
+    DuckDB, which files may not import, so CSV is rewritten on
+    `pyarrow.csv` with the old reader's guarantees (see "Settled when it was built (Task
+    23a)").
   - It plans the read path as `FileSource` says. Inside a shortcut, the file is in the call's
     own temp scope, which the ticket already holds.
   - Why a runtime, even for CSV *(call)*: one route for every format (Excel and XML need
@@ -3215,6 +3375,263 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
     refuses lakes.
 - **Large files.** `storage.write_file` accepts a staged file as well as bytes, so large files
   are never held in memory.
+
+#### Settled when it was built (Task 23a)
+
+`files.fetch_one`, `fetch_many` and `fetch_all` over `SourceParams(FileSource)`, which adds
+`classification`, a level only a calling operation sets. CSV, JSON, JSON Lines and Parquet;
+Excel and XML came with Task 23b (below).
+
+- **Where.** `storage.path`'s read answer says `scope` (the deepest scope holding the path),
+  its `kind`, its own `scope_level`, and `level`: the strictest of that scope and every child
+  scope under the path (`scopes.level_under`, which `copy_in` uses too). A file's rows take
+  `level`; a pattern's take `scope_level` (below); an outside
+  file's are `internal`; a level the caller passes (`classification`) is kept when stricter, so
+  a shortcut reading its own download in its temp scope keeps its source's level. The origin
+  passed to a `to=` write is `scope:<deepest scope>` or `outside`. A lake's files are refused
+  in the plan (`LAKE_FILES_REFUSED`), and a missing file is `FILE_NOT_FOUND` with up to three
+  close names and the `debox storage search` that lists the folder.
+- **Patterns.** `name` with `*`, `?` or `[` is one folder's regular files, matched with
+  `fnmatch` (case follows the platform), sorted by code point; dotfiles, `*.part`, folders and
+  links are left out (`LINKS_SKIPPED` counts links). The plan lists them, so explain fails as
+  the run would. The format is `format`, the pattern's extension or the files' own
+  (`FORMAT_MIXED`, `FORMAT_REQUIRED`; the CLI asks for the format in a terminal and runs the
+  call again). The files must share their column names (order may differ: each is put in the
+  first file's order), else `SCHEMA_MISMATCH` names the file and the columns. A pattern's
+  level is the level of the scope holding its folder (`scope_level`): it reads that folder's
+  files only, and a child scope is a folder, so its files are never read.
+- **Outside.** `check_outside` (which `planner.stage` runs too, and the read runs before it
+  looks at the format) refuses, even on explain, another tenant's folder
+  (`OTHER_TENANT_PATH`), this tenant's scopes (`INVALID_PARAMS`: read them by scope and name),
+  debox's own state (`DEBOX_STATE_PATH`) and a folder (`OUTSIDE_NOT_A_FILE`). Where a path
+  lies comes from `debox.core.paths.tenant_area`, which `copy_in` asks too, with one
+  `OTHER_TENANT_PATH` text. Explain and dry run never check existence; a run refuses a missing
+  file (`FILE_NOT_FOUND`; one written like `SCOPE:PATH` is told to use `scope=` and `name=`)
+  and hands `copy_in` the absolute path, so `outside=` can never be read as `copy_in`'s
+  `SCOPE:PATH` (a side door into a lake's Parquet). The runtime reads
+  `context.tenant.temp / staged_name(outside)` (the name `copy_in` gives); a missing copy is
+  `STAGED_FILE_MISSING`. Every outside read warns `READ_FROM_OUTSIDE` with the hint to copy the
+  file in once. A file whose format nothing says is `FORMAT_REQUIRED`, in a scope or outside,
+  and the CLI asks for it as for a pattern.
+- **CSV.** Every column is read as text (`pyarrow.csv`, rows numbered in order), then cast by
+  a plan made from every value of every file read: a leading zero keeps numbers text; whole
+  numbers are `int64` (`decimal128(38, 0)` past it); numbers with a point
+  `decimal128(38, widest scale)`; what no exact type holds (39 digits or more, an exponent,
+  NaN, infinity) stays text with `CSV_KEPT_AS_TEXT`, never a double; `true/false`, `t/f`,
+  `yes/no` are bool; ISO dates, timestamps (UTC when every value has an offset; mixed stays
+  text) and times are typed only when every value is a real one. `types` sets a column's type
+  instead. The bytes are decoded strictly first (`ENCODING_MISMATCH` with the byte's offset
+  and `cp1252` or `latin-1` when the whole file decodes as it). That pass also follows the
+  quotes as pyarrow does (a quote opens a value only at its start, `""` is a quote inside one,
+  the next quote closes it), one regex per stretch of whole values, and a quote still open at
+  the end is `CSV_UNTERMINATED_QUOTE` naming the row it opened on (the last row pyarrow
+  reads), rather than one value holding the rest of the file. `CSV_EMPTY`, `CSV_BAD_ROW`,
+  `CSV_CAST_FAILED` name the file, the column and the row, never a value. Duplicate or empty
+  header names become `a_2`, `column_3` (`COLUMNS_RENAMED`). Day-first dates (`02/01/2026`),
+  which DuckDB guessed, stay text: the order cannot be told from the values.
+- **JSON.** The old reader, with `types` setting single columns (an unknown one is
+  `COLUMN_NOT_FOUND`) rather than the whole schema, `JSON_TYPE_WIDENED` naming the column in
+  its message (one code), `NaN` and `Infinity` kept as text, and no message quoting a value.
+  Text is cast only into a column `types` sets: in a column the sample made a number or a
+  bool it is `SCHEMA_DRIFT` naming its record, so `"0012"` never becomes 12. Decimals are
+  `decimal128(38, widest scale)`, as CSV's *(PR 7a1 final review: a precision from the
+  day's values made each day's file a new type, so a recurring `to=` load broke)*, and
+  quantized at their column's scale; a value that does not fit is `SCHEMA_DRIFT`. A pattern's columns are the keys of its first file with records; a later
+  file with another key, or without one in any record, is `SCHEMA_MISMATCH` (A3); a file of no
+  records adds nothing. `dotted` refuses a key `a.b` beside a nested `a: {b}`
+  (`JSON_KEY_COLLISION`); a column of lists or objects is JSON text without a warning;
+  `struct` takes its columns from every sampled record.
+- **Report and history.** The report has `inputs` (`{path, bytes}` in the scope, or
+  `{outside, bytes}`), `input_count`, `format` and the non-default `options`; `history_keys`
+  are `format` and `input_count` (run history keeps scalars only, so `inputs` stays in the
+  report), and the rows are a metric.
+- **Wiring.** `modules.FIRST_PARTY = ("dataset", "files")`; the light-main test blocks each
+  plugin's non-`run` extras (openpyxl, defusedxml) while importing its light part.
+
+#### Settled when it was built (Task 23b)
+
+Excel and XML, each behind its feature: `sources.FEATURES` maps `xlsx` to `excel` and `xml`
+to `xml`, and the read plans `files[excel]` or `files[xml]` (from `format`, the extension or
+the pattern's files), so main never installs openpyxl and a runtime installs what the call
+plans. openpyxl and defusedxml are imported in `types/excel/` and `types/xml/` only, where
+they are used. Every XML parse, a workbook's included, goes through defusedxml: a document
+that declares entities or refers to an outside one is `XML_UNSAFE`, never expanded or
+fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64`,
+`unsafe_xml` and the text casts CSV and XML use (`cast_text`, `cast_failed`,
+`no_typed_column`). A reader is `read(inputs, options, config, warn)`: it takes the module's
+`FilesConfig` (`fetch_size` rows a batch, and the size limits) rather than the batch size.
+
+- **Excel.** The old reader ported, on openpyxl in read-only, data-only mode, with its own
+  pass over the sheet's XML (defusedxml `iterparse`, a row at a time) for formulas with no
+  saved value (`FORMULA_NOT_CACHED`) and merged areas (`EXCEL_MERGED_CELLS`, the top-left
+  value filled in). `.xlsm` is read as data; `.xls` is `XLS_NOT_SUPPORTED`, by its extension
+  while planning and by its first bytes in the runtime. `sheet` is a name (any case) or a
+  position from 0; a wrong one is `SHEET_NOT_FOUND` with the close name and the sheets.
+  `range` and `header_row` together are `INVALID_CONFIG` (a range's first row is its header).
+  Changed from the old reader, each named in the plugin's README:
+  - the header's cells, up to the last one that is not empty, are the columns; cells right of
+    them are counted in an `EXCEL_CELLS_IGNORED` warning (the old reader dropped them
+    silently);
+  - types come from a sample (10,000 rows, every workbook in order) and a later value the
+    type cannot hold exactly is `SCHEMA_DRIFT` naming the sheet, row and column (the old
+    reader truncated a time of day into a date column);
+  - times are `time64[us]` and durations `duration[us]` (the old reader made them text, with
+    a wrong mixed-type warning); `EXCEL_TYPE_WIDENED` is one code naming the column;
+  - a text formula saved as empty (`t="str"`, empty `<v>`) is a value, not
+    `FORMULA_NOT_CACHED`.
+- **Excel's size limits** (fix round 1). A workbook is a zip of XML, and openpyxl holds the
+  shared strings whole: a 0.8 MiB file whose shared strings declared 206 MiB cost 339 MiB,
+  and a 10 KB one with a row of a million empty cells 307 MiB. zipfile never returns more of
+  a part than its declared size, so `types/excel/package.py` checks the declared sizes
+  before openpyxl opens the workbook:
+  - a part over 1 MiB that unpacks to more than 100 times its zipped size is
+    `WORKBOOK_UNSAFE` (spreadsheet XML zips to about a tenth), and so is a
+    `[Content_Types].xml` declaring more than 16 MiB, before it is read: it is parsed whole to
+    find the shared strings, and a workbook's is a few KiB *(PR 7a1 final review)*;
+  - parts declaring more than `FilesConfig.max_unpack_bytes` in all, or shared strings over
+    `max_shared_strings_bytes`, are `WORKBOOK_TOO_LARGE`, the hint naming the field. The
+    shared strings are the part `[Content_Types].xml` gives their content type (where
+    openpyxl finds them) as well as `xl/sharedStrings.xml`, so renaming the part does not
+    pass the check;
+  - the sheet's own pass counts each row's cells as they start: past 16,384 (column XFD) is
+    `EXCEL_ROW_TOO_WIDE`, naming the sheet and row. It holds for a part stored without
+    compression, which no ratio catches.
+
+  Each refusal comes in a fraction of a second, with no memory growth. A broken deflate
+  stream (`zlib.error`, or `EOFError` for one that ends too soon) is `EXCEL_UNREADABLE`.
+  openpyxl's warnings run under one catch (rows taken 256 at a time): one quotes a cell's
+  value, and a runtime's stderr reaches a notebook. That one, a date serial out of range
+  (read as the error `#VALUE!`), becomes an `EXCEL_DATE_OUT_OF_RANGE` warning naming the
+  sheet and the first cell; the others say nothing about the data and are dropped.
+- **XML** (G28). `records` is a path of local names (`orders/order`; `//order` or
+  `feed//order` for any depth); a bare `order` is the root's, and `RECORD_PATH_NOT_FOUND`'s
+  hint offers `//order`. A predicate, attribute, wildcard, axis or function is
+  `XML_RECORDS_UNSUPPORTED`, refused by `XmlOptions` itself. `records` is required: a read
+  without it is `INVALID_PARAMS` while planning (`sources.options`), with the block to pass.
+  The path is followed one element at a time (each open element keeps the steps matched up
+  to it), so a match costs the same at any depth; elements nested more than 256 deep are
+  `XML_TOO_DEEP`, which bounds the stack a record's columns take. Records do not nest.
+  - Columns: a child's text (`amount`), its attributes (`amount/@unit`), its children
+    (`customer/name`), the record's attributes (`@id`), and text beside elements or a record
+    of text alone (`#text`); namespaces left out. An element twice in one record, or two
+    attributes of one local name, is `XML_REPEATED_ELEMENT`; its hint gives the `records`
+    that reads a row per repeat. The walk keeps the names each open element of a record
+    holds, so a repeated element is refused as it starts: `records` naming the list (the
+    root) rather than its items fails at the second item, not after holding the document.
+  - A record with nothing in it (no attribute, element or text) is not a row: an
+    `XML_RECORDS_EMPTY` warning counts them and names the first.
+  - Each file is read twice, streaming both times: first every file for its columns and its
+    refusals (so a file that breaks a rule gives no row), then the rows, a batch at a time
+    (`reading.chunks`), holding one record. Values are text; `types` casts as CSV does (`XML_CAST_FAILED` names
+    the record; an unknown column is `COLUMN_NOT_FOUND`).
+  - A pattern's columns are the first file with records' (A3, `SCHEMA_MISMATCH`). A file
+    whose records' parent is there and holds no element (`<orders/>`) reads no rows; a
+    parent holding other elements is how a typo in the last step looks, so it is
+    `RECORD_PATH_NOT_FOUND`, with the close path and the elements that repeat. Broken XML is
+    `XML_UNREADABLE` with its line and column.
+  - expat reads UTF-8, UTF-16 and encodings of one byte a character. A file in a multi-byte
+    one (Shift_JIS, EUC-KR) or one Python does not know is `XML_ENCODING_UNSUPPORTED`, naming
+    the encoding the file declares, with the hint to save it as UTF-8. Only the parser's own
+    errors are mapped: its events come from their own generator.
+  - Measured on this machine: 200,000 records (18 MB) in 7 s, both passes, typed or not.
+- **Report.** `options` lists the options given that differ from their defaults, and
+  always `records`, which has none.
+- **`FORMAT_MIXED`** names the kinds of file a pattern matched, by extension: "the pattern
+  y/a_* matches .csv and .json files" (and "files with no extension").
+
+#### Settled in the final review (PR 7a1)
+
+- **A file a reader can't open.** Every reader maps an error opening its file to its own
+  `*_UNREADABLE` (`reading.unreadable`, the error's type only): a file another program holds
+  open (`debox.core.paths.held_open`, as storage tells it) is RESOURCE, hint "Close the
+  program that has it open (Excel holds a file it shows), then read it again."; any other
+  permission error PERMISSION, hint "Make the file readable to you, then read it again.";
+  anything else keeps the hint about a broken file or a wrong format.
+- **Header names can be values.** A file with no header row read with `header=True` takes
+  its first row for names, so no message lists a file's names whole: `COLUMN_NOT_FOUND`
+  (`--columns`, `types`) gives only a close name (`reading.near_column`) and how many columns
+  the file has; `SCHEMA_MISMATCH` names the differing columns only when the files share some,
+  and otherwise "X shares no column with Y", CSV's hint adding `csv={'header': False}` as one
+  cause.
+- **Excel `types`.** `ExcelOptions.types` has CSV's meaning: a column it names is read as its
+  cells' text (`cells.text`: `TRUE`, ISO dates, `2` for a whole 2.0) cast with
+  `reading.cast_text`; a cell that does not fit is `EXCEL_CAST_FAILED` (`reading.cast_failed`,
+  naming the sheet and the row), a name the sheet lacks `COLUMN_NOT_FOUND`. Such a column is
+  never widened, and the hints of `EXCEL_TYPE_WIDENED` and `SCHEMA_DRIFT` name `types`.
+- **A lossless append** *(PR 7a1 final fix, parts 2 to 4)*. deltalake casts an appended
+  column to the table's type, also when that changes the value (1.5 into int64 is 1, a
+  number into text is text), and on a first write it chooses Delta's types itself. So
+  `dataset.write` decides both, in `types/delta/columns.py`:
+  - *Types* (`stored`, `fits`). An append accepts exactly what Delta makes of the rows on a
+    first write, plus lossless widenings. Delta's type for an incoming one (`stored`):
+    - any timestamp is `timestamp[us]`: naive stays naive, and any zone becomes UTC;
+    - `uint8/16/32` become the signed integer one size wider, and `uint64` becomes int64;
+    - `string_view`, `large_string` and a dictionary of strings become string;
+      `binary_view`, `large_binary` and `fixed_size_binary` become binary;
+    - `date64` becomes date32;
+    - every kind of list (`large_list`, `fixed_size_list`, `list_view`) becomes a list;
+    - `decimal32/64`, and `decimal256` of at most 38 digits, become decimal128;
+    - the same applies inside structs, maps and lists.
+
+    A first write uses that mapping for the table's types (uint8 values up to 255 make an
+    int16 column). An appended column fits when its mapped type equals the column's, or
+    widens it:
+    - integers: a wider one of the same sign;
+    - floats: one as wide or wider;
+    - decimals: one with at least the scale and the whole digits. An integer counts as a
+      decimal of its whole digits (int64: 19). A `decimal128(38, S)` column, which cannot
+      widen (`MAX_DIGITS`), takes any smaller scale or any integer.
+    - timestamps: aware into aware (the same instant);
+    - nested types: when their parts fit;
+    - null: an all-null column fits anything.
+
+    An unsigned integer also fits a signed column of its own width, which older tables
+    hold. No integer fits a float, number and text never mix, and naive and aware never
+    mix. A type Delta has none for (`held`: float16, time, duration, interval, a decimal of
+    more than 38 digits, a union, also nested) is `TYPE_NOT_IN_DELTA` on any write, checked
+    when the `Fit` is made, before the columns are compared. Anything else is
+    `SCHEMA_MISMATCH` (`schema_mismatch` names missing columns, extra columns and every column
+    that does not fit, with both types). The empty-copy probe then tries the cast types and
+    catches missing and extra columns.
+  - *Values* (`Fit`). Every batch is cast to the types it is written as, with `safe=True`,
+    by `_Pieces` in the write and in the dry run's `count` alike. For an append those are
+    the table's own types; otherwise the mapped ones. An integer reaches a decimal through
+    `decimal128(38, 0)`, because pyarrow refuses int64 into `decimal128(38, 20)` even for 5.
+    List views are rebuilt as plain lists first, because pyarrow 26.0.1 casts them wrongly
+    (bad offsets, or `[[1]]` read back as `[[]]`), and every dictionary is decoded after its
+    values are cast to their plain type (pyarrow has no `take` for a string view, and
+    deltalake's writer panics on a dictionary of them). A cast pyarrow has no kernel for is
+    `TYPE_NOT_IN_DELTA`. The outcomes:
+    - A value the cast would change is `VALUE_DOES_NOT_FIT` (INVALID_INPUT), "a value in
+      <column> (<type>) doesn't fit <table>'s <type> column; nothing was written", hint
+      "Write it as a wider type (for a file, its `types` option), or replace the table with
+      --mode overwrite.". The column is found by casting column by column. pyarrow's text,
+      which holds the value, is never used.
+    - A null in a column the table requires is `NULL_IN_REQUIRED_COLUMN` (INVALID_INPUT),
+      naming the column and how many rows have none. The count covers a whole Table, but
+      only "at least" for a reader, which is read a batch at a time. Hint "Fill or drop the
+      rows with no <column>, or replace the table with --mode overwrite.". *(Final fix:)* So is
+      a null in a field the table requires inside a struct, at any depth through structs,
+      counted only where every struct on the way is there, and named by its path ("sales.t's
+      s.t.x field is required"). deltalake checks no nested field itself. A struct is cast
+      field by field into the table's fields, because pyarrow's cast refuses a required
+      field that holds a null under a null struct, which a Parquet file puts there. Lists
+      and maps are cast whole, so a null in a required list item stays `VALUE_DOES_NOT_FIT`.
+      *(Final fix, part 5:)* With no table to append to (a first write, an overwrite), the
+      rows' own schema says what is required, and the same check runs on it. deltalake
+      stored a struct whose required field was null as a null struct, its other fields lost
+      with no warning, and failed a top-level null unnamed (`TABLE_NOT_WRITTEN`). The
+      message there is "the rows' own schema requires their s.x field, and 1 row has none;
+      nothing was written to <table>", hint "Fill or drop the rows with no s.x, or make s.x
+      nullable in the schema of the rows you write.": replacing the table would not help.
+    - A timestamp's part below the microsecond is the one change made: Delta keeps no less,
+      and a file (a SQL Server `datetime2(7)` export) has no other way in. It is cut and
+      counted, and the warning `TIMESTAMP_TRUNCATED` names each column and how many values,
+      on a first write and an append, and through `fetch_all(to=)`.
+
+  Merge is not built (`MERGE_NOT_YET`), so append is the only path that reaches a table's
+  rows with other types. A table's schema is read from its log (`pa.schema(table.schema()
+  .to_arrow())`), which lists no data file.
 
 ### db (`debox-db`)
 
@@ -3959,7 +4376,6 @@ standalone decisions:
 - How a kit with several input or output fields names them as debox params, and how
   `[tool.kit]` maps profile fields to `Config` fields.
 - The order in which kits get the interface (the most used first).
-- Whether to rename `StorageConfig.max_unpack_bytes` to `max_copy_bytes`.
 - The pipeline's exact allow-list spelling, as long as it covers the groups in "Expressions";
   the report layout; how DuckDB stretches are fused; and whether `Pipeline` steps and direct
   functions share one implementation (they should).
@@ -3967,6 +4383,8 @@ standalone decisions:
   and pytest at build time (lower bound and a cap on the next major, as every dependency).
 
 Decided during the build (these were left to the builder, and are now settled):
+- **Whether to rename `StorageConfig.max_unpack_bytes`:** it is `max_copy_bytes` (see
+  "Settled when it was built (Task 22)").
 - **The framing on stdin and stdout:** see "The worker: running one ticket", "The channel".
 - **How wheels are named and grouped in the store:** see "Runtime scopes and the package
   store" (the wheels keep their own file names; `store.toml` records each one).

@@ -13,8 +13,8 @@ import pytest
 from debox.contracts import Status
 from debox.core.config import Classification, ModuleConfig
 from debox.core.errors import DeboxError, ErrorCategory
-from debox.core.params import Params
-from debox.core.tenant import TenantContext
+from debox.core.params import Params, describe
+from debox.core.tenant import TenantContext, debox_home
 from debox.dispatch import (
     Dispatcher,
     Handler,
@@ -32,13 +32,16 @@ from debox.dispatch.files import (
     JsonOptions,
     ParquetOptions,
     XmlOptions,
+    arrow_type,
     download_report,
     fill_dir_template,
     fill_name_template,
+    format_of,
     planned_dir,
     planned_name,
     planned_path,
     safe_name,
+    staged_name,
 )
 from debox.dispatch.planner import Plan, Planner, call_of
 from debox.dispatch.wire import fields_from_json, fields_to_json
@@ -93,7 +96,8 @@ def test_format_from_extension():
     assert FileSource(scope="s", name="a.txt", format="csv").source_format() == "csv"
     with pytest.raises(DeboxError) as e:
         FileSource(scope="s", name="a.txt").source_format()
-    assert e.value.code == "INVALID_PARAMS" and "format=" in e.value.hint
+    assert e.value.code == "FORMAT_REQUIRED" and "format='csv'" in e.value.hint
+    assert e.value.category is ErrorCategory.INVALID_INPUT
 
 
 def test_options_defaults_and_blocks():
@@ -111,6 +115,190 @@ def test_options_defaults_and_blocks():
     assert e.value.code == "INVALID_CONFIG"
     with pytest.raises(DeboxError):
         XmlOptions(records=1)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("string", "string"),
+        ("int64", "int64"),
+        ("double", "double"),
+        ("bool", "bool"),
+        ("date32", "date32[day]"),
+        ("decimal128(10, 2)", "decimal128(10, 2)"),
+        ("decimal128(38,4)", "decimal128(38, 4)"),
+        ("timestamp[us]", "timestamp[us]"),
+        ("timestamp[ms, tz=UTC]", "timestamp[ms, tz=UTC]"),
+        ("timestamp[us, tz=Europe/Paris]", "timestamp[us, tz=Europe/Paris]"),
+        ("time64[us]", "time64[us]"),
+    ],
+)
+def test_arrow_type_reads_type_names(text, expected):
+    assert str(arrow_type(text)) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "near"),
+    [
+        ("int46", "int64"),
+        ("strng", "string"),
+        ("decimal128(39, 2)", "decimal128(38, 2)"),
+        ("decimal128(5, 9)", "decimal128(38, 2)"),
+        ("timestamp[us, tz=Mars/Base]", "timestamp[us, tz=UTC]"),
+        ("", "string"),
+    ],
+)
+def test_arrow_type_refuses_unknown_names_with_close_ones(text, near):
+    with pytest.raises(DeboxError) as e:
+        arrow_type(text)
+    assert e.value.code == "INVALID_PARAMS" and near in e.value.hint
+
+
+def test_options_the_readers_need():
+    """The option blocks carry what a reader needs to be fixable: column types, JSON's
+    flattening and sample, Excel's skipped rows (C6)."""
+    csv = CsvOptions(types={"amount": "decimal128(10, 2)", "code": "string"})
+    assert csv.types == {"amount": "decimal128(10, 2)", "code": "string"}
+    assert CsvOptions().types == {} and CsvOptions(encoding="cp1252").encoding == "cp1252"
+    with pytest.raises(DeboxError) as e:
+        CsvOptions(types={"amount": "int46"})
+    assert e.value.code == "INVALID_PARAMS" and "amount" in e.value.message
+    assert "int64" in e.value.hint
+    with pytest.raises(DeboxError) as e:  # a codec Python does not know
+        CsvOptions(encoding="utf-9")
+    assert e.value.code == "INVALID_CONFIG" and "cp1252" in e.value.hint
+    json_ = JsonOptions()
+    assert (json_.records, json_.flatten, json_.types, json_.sample_rows) == (
+        None,
+        "dotted",
+        {},
+        10_000,
+    )
+    assert JsonOptions(flatten="struct", types={"id": "string"}).flatten == "struct"
+    for bad in ({"sample_rows": 0}, {"flatten": "flat"}, {"records": ""}, {"types": {"a": "x"}}):
+        with pytest.raises(DeboxError) as e:
+            JsonOptions.from_dict(bad)
+        assert e.value.code in ("INVALID_CONFIG", "INVALID_PARAMS") and e.value.hint
+    assert ExcelOptions(skip_rows=2).skip_rows == 2 and ExcelOptions().skip_rows == 0
+    with pytest.raises(DeboxError) as e:
+        ExcelOptions(skip_rows=-1)
+    assert e.value.code == "INVALID_CONFIG"
+
+
+def test_excel_sheet_is_a_name_or_a_position_from_zero():
+    assert ExcelOptions(sheet=1).sheet == 1 and ExcelOptions(sheet="Q1").sheet == "Q1"
+    assert ExcelOptions.from_dict({"sheet": 0}).sheet == 0  # JSON on the CLI
+    for bad in ({"sheet": -1}, {"sheet": ""}, {"sheet": True}):
+        with pytest.raises(DeboxError) as e:
+            ExcelOptions.from_dict(bad)
+        assert e.value.code == "INVALID_CONFIG" and e.value.hint, bad
+
+
+@pytest.mark.parametrize(
+    ("text", "bounds"),
+    [
+        ("B2:F100", (2, 2, 6, 100)),
+        ("b2:f100", (2, 2, 6, 100)),
+        ("$A$1:$C$9", (1, 1, 3, 9)),
+        ("F100:B2", (2, 2, 6, 100)),  # the same cells, whichever corner comes first
+        ("A1:XFD1048576", (1, 1, 16_384, 1_048_576)),
+    ],
+)
+def test_excel_range_gives_its_bounds(text, bounds):
+    assert ExcelOptions(range=text).bounds() == bounds
+    assert ExcelOptions().bounds() is None
+
+
+@pytest.mark.parametrize("text", ["B2", "A:C", "B0:C3", "A1:XFE2", "A1:B1048577", "x", ""])
+def test_excel_range_that_names_no_cells_is_refused(text):
+    with pytest.raises(DeboxError) as e:
+        ExcelOptions(range=text)
+    assert e.value.code == "INVALID_CONFIG" and "B2:F100" in e.value.hint
+
+
+def test_excel_range_and_header_row_are_not_both_given():
+    """A range's first row is its header: a header_row beside it would be ignored."""
+    with pytest.raises(DeboxError) as e:
+        ExcelOptions(range="A3:F9", header_row=3)
+    assert e.value.code == "INVALID_CONFIG" and "first row" in e.value.hint
+
+
+@pytest.mark.parametrize(
+    ("records", "steps"),
+    [
+        ("orders/order", ((False, "orders"), (False, "order"))),
+        ("/orders/order", ((False, "orders"), (False, "order"))),
+        ("//order", ((True, "order"),)),
+        ("//orders/order", ((True, "orders"), (False, "order"))),
+        ("orders//order", ((False, "orders"), (True, "order"))),
+        ("o:orders/o:order", ((False, "orders"), (False, "order"))),  # namespaces left out
+        (" Bestellungen/Größe ", ((False, "Bestellungen"), (False, "Größe"))),
+        ("a.b/c-d/_e", ((False, "a.b"), (False, "c-d"), (False, "_e"))),
+    ],
+)
+def test_xml_records_is_a_path_of_element_names(records, steps):
+    assert XmlOptions(records=records).steps() == steps
+
+
+@pytest.mark.parametrize(
+    ("records", "why"),
+    [
+        ("orders/order[1]", "predicate"),
+        ("orders/order[@id='7']", "predicate"),
+        ("orders/@id", "attribute"),
+        ("orders/*", "wildcard"),
+        ("orders/../order", "relative"),
+        ("orders/text()", "function"),
+        ("child::order", "axis"),
+        ("orders/order | x", "not an element name"),
+        ("orders/", "ends with /"),
+        ("orders///order", "ends with /"),
+        ("//", "ends with /"),
+        ("", "ends with /"),
+    ],
+)
+def test_xml_records_refuses_what_is_not_a_path_of_names(records, why):
+    with pytest.raises(DeboxError) as e:
+        XmlOptions(records=records)
+    assert (e.value.code, e.value.category) == (
+        "XML_RECORDS_UNSUPPORTED",
+        ErrorCategory.UNSUPPORTED,
+    )
+    assert why in e.value.message and "orders/order" in (e.value.hint or "")
+    with pytest.raises(DeboxError) as e:  # refused while a call is checked, before it runs
+        FileSource(scope="s", name="a.xml", xml={"records": records}).check()
+    assert e.value.code == "XML_RECORDS_UNSUPPORTED"
+
+
+def test_xml_types_name_arrow_types():
+    assert XmlOptions(records="a/b").types == {}
+    assert XmlOptions(records="a/b", types={"id": "int64"}).types == {"id": "int64"}
+    with pytest.raises(DeboxError) as e:
+        XmlOptions(records="a/b", types={"id": "int46"})
+    assert e.value.code == "INVALID_PARAMS" and "int64" in e.value.hint
+
+
+def test_xlsm_workbooks_are_excel():
+    assert format_of("book.xlsm") == "xlsx" and format_of("BOOK.XLSM") == "xlsx"
+    assert FileSource(scope="s", name="b.xlsm", excel={"sheet": 0}).options() == ExcelOptions(
+        sheet=0
+    )
+
+
+def test_json_options_apply_to_json_lines_without_records():
+    lines = FileSource(scope="s", name="a.jsonl", json={"flatten": "none", "sample_rows": 5})
+    lines.check()
+    assert lines.options() == JsonOptions(flatten="none", sample_rows=5)
+    assert FileSource(scope="s", name="a.ndjson").options() == JsonOptions()
+    with pytest.raises(DeboxError) as e:
+        FileSource(scope="s", name="a.jsonl", json={"records": "data.items"}).check()
+    assert e.value.code == "INVALID_PARAMS" and "drop records" in e.value.hint
+    FileSource(scope="s", name="a.json", json={"records": "data.items"}).check()
+
+
+def test_file_source_completes_dir_and_name_as_scope_paths():
+    fields = {f.name: f for f in describe(FileSource)}
+    assert fields["dir"].complete == "scope_path" and fields["name"].complete == "scope_path"
 
 
 # -- templates and names ------------------------------------------------------------------
@@ -290,8 +478,8 @@ def _reset():
     SEEN.clear()
 
 
-def planner(*specs: ModuleSpec, **kw) -> Planner:
-    t = TenantContext("acme", Path("/nowhere/acme"), "dev", False)
+def planner(*specs: ModuleSpec, root: Path = Path("/nowhere/tenants/acme"), **kw) -> Planner:
+    t = TenantContext("acme", root, "dev", False)
     d = Dispatcher(t, {}, NullRunStore())
     for spec in (STORAGE, FAKE, EXEC, *specs):
         d.register(spec)
@@ -395,11 +583,75 @@ def test_stage_skipped_on_explain_and_dry_run():
         assert p.finish().staged == ()
 
 
-def test_stage_copies_into_temp_scope_as_the_executor():
+def test_stage_copies_into_temp_scope_as_the_executor(tmp_path, monkeypatch):
+    (tmp_path / "in.csv").write_bytes(b"x")
+    monkeypatch.chdir(tmp_path)
     p = planner(temp_scope="tmp1")
-    assert p.stage("/data/in.csv") == "in.csv"
-    assert SEEN == [("storage.copy_in", "exec", {"scope": "tmp1", "source": "/data/in.csv"})]
+    assert p.stage("in.csv") == "in.csv"
+    # copy_in gets the absolute path: never taken for its SCOPE:PATH form
+    source = str(tmp_path / "in.csv")
+    assert [("storage.copy_in", "exec", {"scope": "tmp1", "source": source})] == SEEN
     assert p.finish().staged == ("in.csv",)
+
+
+def test_stage_of_a_missing_file_says_how_to_read_a_scope_s_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for path, scope_form in (("raw:a.csv", True), (str(tmp_path / "gone.csv"), False)):
+        with pytest.raises(DeboxError) as e:
+            planner(temp_scope="tmp1").stage(path)
+        assert (e.value.code, e.value.category) == ("FILE_NOT_FOUND", ErrorCategory.NOT_FOUND)
+        assert ("debox files fetch-all SCOPE PATH" in e.value.hint) is scope_form
+    assert SEEN == []
+
+
+def test_staged_name_is_the_name_copy_in_gives():
+    assert staged_name("C:/data/in.csv") == "in.csv"
+    assert staged_name("/data/in.csv") == "in.csv"
+    assert staged_name("data/sub/../in.csv") == "in.csv"
+    assert staged_name("data/in.csv/.") == "in.csv"  # as made absolute, not as typed
+    p = planner(temp_scope="tmp1", explain=True)
+    assert p.stage("data/in.csv/.") == "in.csv"
+
+
+def test_stage_refuses_debox_state_other_tenants_and_folders_even_on_explain(tmp_path):
+    """What copy_in would refuse is refused while planning, before anything is copied, and
+    explain refuses it too (it checks where the path is, never whether it exists)."""
+    home = debox_home()
+    own = home / "tenants" / "acme"
+    for made in (
+        home / "tenants" / "other" / "files" / "a.csv",
+        own / "files" / "raw" / "a.csv",
+        own / "catalogs" / "storage.sqlite",
+    ):
+        made.parent.mkdir(parents=True, exist_ok=True)
+        made.write_bytes(b"x")
+    (tmp_path / "drop").mkdir()
+    cases = [
+        (home / "tenants" / "other" / "files" / "a.csv", "OTHER_TENANT_PATH"),
+        (home / "tenants" / "other" / "files" / "missing.csv", "OTHER_TENANT_PATH"),
+        (own / "files" / "raw" / "a.csv", "INVALID_PARAMS"),
+        (own / "catalogs" / "storage.sqlite", "DEBOX_STATE_PATH"),
+        (home / "notes.csv", "DEBOX_STATE_PATH"),
+        (tmp_path / "drop", "OUTSIDE_NOT_A_FILE"),
+    ]
+    for kw in ({}, {"explain": True}, {"dry_run": True}):
+        for path, code in cases:
+            p = planner(root=own, temp_scope="tmp1", **kw)
+            with pytest.raises(DeboxError) as e:
+                p.stage(str(path))
+            assert e.value.code == code, (path, kw)
+            assert e.value.hint
+    assert SEEN == []  # nothing was copied
+    # a file outside DEBOX_HOME, missing or not, passes on explain
+    assert planner(root=own, temp_scope="tmp1", explain=True).stage(str(tmp_path / "a.csv"))
+
+
+def test_format_of_and_options_for_a_format():
+    assert format_of("orders_*.CSV") == "csv" and format_of("a.ndjson") == "jsonl"
+    assert format_of("orders_*") is None and format_of("a.txt") is None
+    src = FileSource(scope="s", name="orders_*")
+    assert src.options("csv") == CsvOptions() and src.options("parquet") is None
+    assert FileSource(scope="s", name="a.csv").options() == CsvOptions()
 
 
 def test_stage_without_temp_scope_refused_with_hint():
@@ -410,7 +662,7 @@ def test_stage_without_temp_scope_refused_with_hint():
 
 
 def test_stage_without_an_executor_refused():
-    t = TenantContext("acme", Path("/nowhere/acme"), "dev", False)
+    t = TenantContext("acme", Path("/nowhere/tenants/acme"), "dev", False)
     d = Dispatcher(t, {}, NullRunStore())
     for spec in (STORAGE, FAKE):
         d.register(spec)
@@ -844,9 +1096,14 @@ def test_download_targets_defers_the_write_with_the_level():
     [
         CsvOptions(delimiter=";", null_values=("", "NA")),
         CsvOptions(),
-        ExcelOptions(sheet="Q1", header_row=2, range="A1:C9"),
+        ExcelOptions(sheet="Q1", range="A1:C9"),
+        ExcelOptions(sheet=2, header_row=2),
         JsonOptions(records="data.rows"),
+        JsonOptions(flatten="struct", types={"id": "string"}, sample_rows=5),
+        CsvOptions(types={"amount": "decimal128(10, 2)"}),
+        ExcelOptions(skip_rows=3),
         XmlOptions(records="//row"),
+        XmlOptions(records="orders/order", types={"id": "int64"}),
         ParquetOptions(compression="snappy"),
     ],
 )

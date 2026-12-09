@@ -42,9 +42,9 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
 ## Core packages and modules
 
 - Core packages: `debox.core` (ages, catalog, checkout, classification, config, dsl, errors, ids,
-  jupyter, locks, names, packages, params, paths, rules, shell, sql, tenant), `debox.dispatch`
-  (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only debox code a
-  module or plugin may import.
+  jupyter, locks, names, packages, params, paths, rules, shell, sizes, sql, tenant),
+  `debox.dispatch` (Handler, Dispatcher, `ModuleSpec`) and `debox.contracts`. They are the only
+  debox code a module or plugin may import.
 - The repository is a uv workspace (`[tool.uv.workspace] members = ["plugins/*"]`). The managing
   modules (tenants, storage, notebook, runs, artifacts, vault, runtimes) live in `src/debox/`;
   every other feature is a **plugin**, `plugins/<name>/` (package `debox-<name>`, import name
@@ -56,8 +56,9 @@ with `git show dc3289409f21:<path>` (the last commit before the rewrite merged i
   dependency); `notebook` adds JupyterLab. Runtimes install `debox` with no extras plus the
   plugin features a call needs. Drivers live in plugin extras, never in main's.
 - `debox.modules.MANAGING` lists the managing modules; the worker reads it and loads a plugin
-  by name. `MODULES` adds the first-party plugins' `MODULE`s, imported on its first read. A
-  new first-party plugin goes in the `main` extra, `[tool.uv.sources]` and `MODULES`.
+  by name. `MODULES` adds the `MODULE`s of the plugins `FIRST_PARTY` names, imported on its
+  first read. A new first-party plugin goes in the `main` extra, `[tool.uv.sources]` and
+  `FIRST_PARTY`.
 - A module lives in `src/debox/<module>/` and exports `MODULE` (a `ModuleSpec`: name,
   `config_cls`, `handlers`, `owns_scope`, `artifact_types`, `connector_configs`). Engines live in
   `<module>/types/<engine>/`.

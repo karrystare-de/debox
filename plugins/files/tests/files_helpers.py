@@ -1,0 +1,62 @@
+"""What the files plugin's tests share: files put straight into a scope's folder, checks on a
+result, and the check that no cell value reached a message, a hint or run history."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from debox.contracts import Status
+
+
+def ok(res):
+    assert res.status is Status.SUCCESS, res.errors
+    return res
+
+
+def error(res):
+    assert res.status is Status.FAILED, res.report
+    (e,) = res.errors
+    assert e.hint, e.code
+    return e
+
+
+def folder(s, scope: str = "raw") -> Path:
+    return Path(ok(s.dispatch("storage.path", scope=scope)).report["path"])
+
+
+def put(s, relative: str, content: str | bytes, scope: str = "raw") -> Path:
+    """A file at `relative` (a/b.csv) in the scope's folder, as a person would drop it there;
+    text is written as UTF-8 bytes, line ends as given."""
+    path = folder(s, scope).joinpath(*relative.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content.encode("utf-8") if isinstance(content, str) else content)
+    return path
+
+
+def put_parquet(s, relative: str, table: pa.Table, scope: str = "raw") -> Path:
+    path = put(s, relative, b"", scope)
+    pq.write_table(table, path)
+    return path
+
+
+def fetch(s, name: str, *, scope: str = "raw", verb: str = "fetch_all", **params):
+    """files.<verb> of `name` (DIR/NAME is split, as the CLI does)."""
+    folder_, _, file = name.rpartition("/")
+    return s.dispatch(f"files.{verb}", scope=scope, dir=folder_, name=file, **params)
+
+
+def explain(s, operation: str = "files.fetch_all", **params):
+    return s.dispatch("runtimes.explain", operation=operation, params=params)
+
+
+def never_shown(s, res, *values: str) -> None:
+    """None of `values` (cells of the file) is in the result, its messages and hints, or in
+    any run history kept."""
+    shown = res.to_json()
+    history = s.dispatch("runs.list", all=True, limit=200).to_json()
+    for value in values:
+        assert value not in shown, value
+        assert value not in history, value

@@ -19,7 +19,7 @@ from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
-from debox.core.paths import LAKE_TOML, OS_LITTER
+from debox.core.paths import LAKE_TOML, OS_LITTER, held_open, other_tenant_error
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
@@ -431,12 +431,7 @@ def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[P
     base = folder(files, scope)
     target = base / rel if rel else base
     if path_in_other_tenant(tenant.root.parent.parent, tenant, target):
-        raise _err(
-            ErrorCategory.PERMISSION,
-            "OTHER_TENANT_PATH",
-            f"{rel!r} is in another tenant's folder",
-            f"Open a session for that tenant; this one is {tenant.name!r}.",
-        )
+        raise other_tenant_error(repr(rel), tenant.name)
     # shortcut: links are checked here, not when the file is written, so a link swapped in
     # between can still redirect the write; upgrade to O_NOFOLLOW opens or a re-check
     # after writing if anything but the user can change links under files/.
@@ -517,6 +512,17 @@ def scope_level(cat: Cat, scope: str) -> str:
     marks = ", ".join("?" * len(prefixes))
     rows = cat.rows(f"SELECT name, classification FROM scopes WHERE name IN ({marks})", prefixes)
     return _level_from({r["name"]: r["classification"] for r in rows}, scope)
+
+
+def level_under(cat: Cat, name: str) -> str:
+    """The level of anything read at or below `name` (a real name under files/): the
+    strictest of the deepest scope holding it (its parents included) and of every child
+    scope under it, so a folder read through a parent is never laxer than a scope inside."""
+    below = cat.rows(
+        "SELECT name FROM scopes WHERE substr(name, 1, ?) = ?", (len(name) + 1, name + "/")
+    )
+    reached = [deepest_scope(cat, name), *(r["name"] for r in below)]
+    return classification.strictest(*(scope_level(cat, s) for s in reached if s))
 
 
 def _level_from(own: Mapping[str, str | None], scope: str) -> str:
@@ -692,14 +698,22 @@ def move_error(exc: OSError, label: str, other: str) -> DeboxError | None:
     return busy_error(exc, label)
 
 
-def busy_error(exc: BaseException, name: str) -> DeboxError | None:
-    """Windows refuses to replace or move a file another program holds open."""
-    if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in (5, 32):
+def busy_error(
+    exc: BaseException, name: str, hint: str | None = None, codes: tuple[int, ...] = (5, 32)
+) -> DeboxError | None:
+    """Windows refuses to replace or move a file another program holds open; `hint` replaces
+    the default fix when the caller knows a better one, and `codes` are the Windows errors
+    that mean "busy" to the caller (access denied, 5, is one for most callers). A file held
+    open (`held_open`: a sharing or lock violation, also as Python's open() reports it, with
+    no Windows error) is busy to every caller."""
+    coded = isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in codes
+    if coded or held_open(exc):
         return _err(
             ErrorCategory.RESOURCE,
             "RESOURCE_BUSY",
             f"{name} is open in another program",
-            "Close the program using it and retry (Excel, an editor, a notebook, a DuckDB "
+            hint
+            or "Close the program using it and retry (Excel, an editor, a notebook, a DuckDB "
             "or Delta handle).",
         )
     return None

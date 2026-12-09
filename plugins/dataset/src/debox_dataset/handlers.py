@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -129,6 +129,7 @@ class Write(DatasetHandler):
         contract = _contract_of(ask, ref)
         delta = delta_engine()
         data = delta.arrow_value(request.value)
+        _check_columns(ref, data)
         override = _check_level(p, found)
         if contract.rules:
             return self._checked(request, found, data, contract, artifact, override)
@@ -153,10 +154,12 @@ class Write(DatasetHandler):
     ) -> Outcome:
         """A write to a table with a contract, in this order: the data's columns checked (a
         quick refusal, before a reader's whole source is staged or a lock waited for), the new
-        rows staged once, the table's write lock (held until the commit; a dry run takes
-        none), the schema check that counts (the table may have changed meanwhile), the
-        contract over the table as the write would leave it, then the write, once the table
-        is confirmed still there (TABLE_GONE: a drop moved it meanwhile)."""
+        rows staged once, cast to the types the table keeps (so the contract sees the values
+        the table will hold, timestamps cut to the microsecond), the table's write lock (held
+        until the commit; a dry run takes none), the schema check again only if the table
+        changed meanwhile (or staging left other types than those checked), the contract over
+        the table as the write would leave it, then the write, once the table is confirmed
+        still there (TABLE_GONE: a drop moved it meanwhile)."""
         p: WriteParams = request.params
         delta = delta_engine()
         temp = self.context.tenant.temp
@@ -167,14 +170,15 @@ class Write(DatasetHandler):
             p.classification or VALUE_LEVEL,
             *(target.level for target in contract.targets.values()),
         )
-        delta.check_schema(found, data.schema, p.mode, temp)  # a reader's, before a row is read
+        first = delta.check_schema(found, data.schema, p.mode, temp)  # before a row is read
         with contextlib.ExitStack() as held:
             # staging reads only the producer, so a slow source holds no lock while it runs
-            rows = held.enter_context(delta.staged(data, temp, batch_rows))
+            rows = held.enter_context(delta.staged(data, temp, batch_rows, first.fit))
             if not p.dry_run:
                 held.enter_context(delta.write_lock(found))
             there = delta.exists(found)
-            version = delta.check_schema(found, rows.schema, p.mode, temp)
+            same = rows.schema.equals(first.fit.schema) and delta.unchanged(found, first)
+            checked = first if same else delta.check_schema(found, rows.schema, p.mode, temp)
             try:
                 current, verdicts = duckdb_engine().contract(
                     found,
@@ -191,18 +195,23 @@ class Write(DatasetHandler):
             if failed_rules(verdicts):
                 return _contract_failed(p, found.ref, current, verdicts, level)
             if p.dry_run:
-                done = delta.Written(version, *delta.count(rows.rows(), batch_rows))
+                counted = delta.count(rows.rows(), batch_rows, checked.fit)
+                done = delta.Written(checked.version, *counted)
             elif there and not delta.exists(found):  # a new table here would lack the contract
                 raise delta.table_gone(found)
             else:
                 done = delta.write(
                     found, rows.rows(), mode=p.mode, run_id=request.run_id, batch_rows=batch_rows
                 )
+            done = dataclasses.replace(done, truncated=rows.truncated)  # cut once, by staging
         written = self._written(p, found, done, artifact, override)
         return dataclasses.replace(
             written,
             report={**written.report, "verdicts": [v.to_dict() for v in verdicts]},
-            warnings=tuple(_contract_warning(found.ref, v) for v in warned_rules(verdicts)),
+            warnings=(
+                *written.warnings,
+                *(_contract_warning(found.ref, v) for v in warned_rules(verdicts)),
+            ),
             metrics={**written.metrics, **verdict_counts(verdicts)},
             classification=level,
         )
@@ -233,8 +242,10 @@ class Write(DatasetHandler):
         # the table's artifact, touched by a real write (`@last`); a new table's joins the
         # call when main applies its deferred register
         touched = (artifact,) if artifact is not None and not p.dry_run else ()
+        cut = done.truncated
         return Outcome(
             report=report,
+            warnings=(_truncated_warning(found.ref, cut),) if cut else (),
             metrics={"rows": done.rows, "batches": done.batches},
             artifacts=touched,
         )
@@ -303,6 +314,19 @@ def _contract_failed(
         ),
         metrics=verdict_counts(verdicts),
         classification=level,
+    )
+
+
+def _truncated_warning(ref: refs.TableRef, cut: Mapping[str, int]) -> Issue:
+    """TIMESTAMP_TRUNCATED: Delta keeps timestamps to the microsecond, so a write cuts what
+    is below it, the one change it makes to a value; each column and how many values."""
+    counts = ", ".join(f"{n} value{'s' * (n != 1)} of {column}" for column, n in cut.items())
+    return Issue(
+        "TIMESTAMP_TRUNCATED",
+        f"{ref.name} keeps timestamps to the microsecond, so the sub-microsecond part was cut "
+        f"from {counts}",
+        "Nothing to do if microseconds are enough; to keep the nanoseconds, write them as an "
+        "integer column of their own as well.",
     )
 
 
@@ -439,6 +463,62 @@ def _no_real_write_in_a_dry_run(params: WriteParams, planner: Planner) -> None:
             "dataset.write when the calling operation is a dry run (pass its own dry_run "
             "on), or run that operation without dry_run.",
         )
+
+
+def _check_columns(ref: refs.TableRef, data: pa.Table | pa.RecordBatchReader) -> None:
+    """No table can hold rows with no columns, or with two columns (or two fields of a
+    struct) of one name, as Delta takes `a` and `A` as one: refused here, not by Delta, whose
+    error says only that the table was not written, or by a pyarrow error that names no
+    column."""
+    if not data.schema.names:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "NO_COLUMNS",
+            f"the rows passed have no columns, so {ref.name} was not written",
+            "Pass a table with at least one column.",
+        )
+    if repeated := _repeated(data.schema):
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "DUPLICATE_COLUMNS",
+            "the rows passed repeat column names, which Delta does not tell apart by case: "
+            f"{'; '.join(repeated)}; {ref.name} was not written",
+            "Rename or drop one of each pair, then write again.",
+        )
+
+
+def _repeated(fields: Iterable[pa.Field], path: str = "") -> list[str]:
+    """Each name given more than once among `fields`, ignoring case, by its path, in the
+    order first given (`id twice`, or `a and A` when the cases differ); then those inside
+    each struct, also one in a list, map or dictionary (`s.a and s.A`)."""
+    groups: dict[str, list[str]] = {}
+    for field in fields:
+        groups.setdefault(field.name.casefold(), []).append(path + field.name)
+    said: list[str] = []
+    for group in (group for group in groups.values() if len(group) > 1):
+        if len(set(group)) == 1:
+            times = "twice" if len(group) == 2 else f"{len(group)} times"
+            said.append(f"{group[0]} {times}")
+        else:
+            said.append(f"{', '.join(group[:-1])} and {group[-1]}")
+    for field in fields:
+        said += _repeated(_struct_fields(field.type), f"{path}{field.name}.")
+    return said
+
+
+def _struct_fields(type_: pa.DataType) -> list[pa.Field]:
+    """The fields of the struct `type_` is or holds: in a list or dictionary its values',
+    in a map its items'. None for any other type."""
+    import pyarrow as pa
+
+    while not pa.types.is_struct(type_):
+        if pa.types.is_map(type_):
+            type_ = type_.item_type
+            continue
+        type_ = getattr(type_, "value_type", None)  # every list kind, and a dictionary
+        if type_ is None:
+            return []
+    return list(type_)
 
 
 def _target(params: WriteParams) -> refs.TableRef:

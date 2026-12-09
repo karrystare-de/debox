@@ -1443,41 +1443,86 @@ PRs: 7a covers Tasks 22–24, 7b Tasks 25–27, 7c Tasks 28–29, and 7d Tasks 3
 
 ### Task 22: `storage.copy_in`: move when asked, and the size prompt
 
-**Files:** Modify `src/debox/storage/{handlers,configs}.py`; Test:
-`tests/unit/storage/test_copy_in.py`.
+**Files:** Modify `src/debox/storage/{reading,handlers,configs,scopes}.py`,
+`src/debox/runtimes/common.py`, `src/debox/cli/main.py`; Create `src/debox/core/sizes.py`,
+`src/debox/storage/copying.py` (copy_in, moved out of `reading.py`);
+Test: `tests/unit/storage/test_copy_in.py`, `tests/unit/core/test_sizes.py`,
+`tests/unit/cli/test_cli.py`. Built as the design's "Settled when it was built (Task 22)"
+(pre-flight phase 7a: C1-C4, C10, G1-G5, G29, G31, G32, G34, A1).
 
 **Interfaces:**
-- **`CopyInParams`** gains `mode: Literal["copy","move"] = "copy"` and `dry_run: bool = False`.
-- **`StorageConfig.copy_warn_bytes = 2**30`.** In a terminal, a copy above it asks first.
-- **Progress** goes to stderr; `dry_run` reports the size.
-- **Move:**
-  - on the same disk it is an `os.replace`;
-  - across disks (`errno.EXDEV`) it copies, checks the SHA-256, then deletes the original;
-  - an original that can't be deleted makes the call PARTIAL with `ORIGINAL_KEPT`.
-- **Links:** never created.
+- **`CopyInParams`** gains `mode: Literal["copy","move"] = "copy"`, `confirm: bool = False` and
+  `dry_run: bool = False`; `if_exists: IfExists = "fail"` replaces `overwrite` (ruling C2), and
+  `--overwrite` points at `--if-exists overwrite`.
+- **`StorageConfig.copy_warn_bytes = 2**30`.** In a terminal, a copy above it asks first, after
+  every check (`COPY_NOT_CONFIRMED` on no); `max_unpack_bytes` is renamed `max_copy_bytes`
+  (ruling C10).
+- **Progress** goes to a terminal's stderr above `copy_warn_bytes / 8`, at most once a second
+  (`debox.core.sizes.Progress`, with `human_size`); `dry_run` reports `files`, `bytes`, `size`,
+  `would_prompt` and `mode`.
+- **Move** (outside sources only, `MOVE_NEEDS_OUTSIDE_SOURCE`; never into a temp scope,
+  `MOVE_INTO_TEMP`):
+  - on the same disk it is an `os.replace` (the `copying._rename` seam), group and other write
+    bits cleared on POSIX; a busy file is `RESOURCE_BUSY`, a refused one `MOVE_NOT_PERMITTED`;
+  - across disks (`errno.EXDEV`), and for a hard-linked file, it copies, checks the SHA-256
+    and the original's size and time (`MOVE_VERIFY_FAILED`, `SOURCE_CHANGED`), then deletes
+    the original (the `copying._delete_original` seam);
+  - an original that can't be deleted makes the call PARTIAL with `ORIGINAL_KEPT`, through
+    storage's `PARTIAL` report marker.
+- **Links:** never created; a link, a junction or a folder holding one is never moved
+  (`MOVE_SOURCE_HAS_LINKS`).
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_move_same_disk_is_rename`.
   - `test_move_across_disks_verifies_then_deletes`.
   - `test_move_original_delete_fails_partial`.
   - `test_large_copy_prompts_in_tty`.
   - `test_dry_run_shows_size`.
   - `test_result_is_regular_file_not_link`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest tests/unit/storage -q`, then commit
-  `Let copy_in move when asked and warn before large copies`.
+  - The pre-flight's: `test_move_refuses_links`, `test_move_hard_linked_file_copies`,
+    `test_move_needs_outside_source`, `test_move_into_temp_refused`,
+    `test_move_hash_mismatch_keeps_original`, `test_move_source_changed_keeps_original`,
+    `test_move_busy_source_is_resource_busy`, `test_move_clears_group_write_bits` (POSIX),
+    `test_large_copy_not_asked_without_tty`, `test_confirm_skips_the_prompt`,
+    `test_dry_run_never_prompts`, `test_progress_on_stderr_for_big_copies`, `test_if_exists`,
+    the CLI's `copy-in` renamed-flag case and `tests/unit/core/test_sizes.py`; plus
+    `test_move_folder_needs_a_free_destination`,
+    `test_move_without_permission_keeps_original` and
+    `test_original_kept_without_a_home_folder`.
+- [x] Steps 2–5: Fail, implement, pass, commit: `Move the size helpers into core`, `Name
+  copy_in's flags like the other storage writes`, `Let copy_in move a file from outside`, `Ask
+  before a large copy, with dry run and progress` and `Document copy_in's move, prompt and dry
+  run`, then the self-review's fix (`test_original_kept_without_a_home_folder`).
+- [x] Review fix round 1, each test first: a `skip` that `write_atomic` skips deletes and
+  counts nothing (`test_skip_when_the_file_appears_while_asked`); a folder moved across disks
+  keeps its empty folders (`test_move_keeps_empty_folders`); an unreadable folder is
+  `MOVE_NOT_PERMITTED` and a failed chmod after a rename a `MODE_NOT_CHANGED` warning
+  (`test_move_unreadable_folder_not_permitted`, `test_move_unreadable_folder_for_real` (POSIX),
+  `test_move_mode_not_changed_is_a_warning`); Windows access denied (5) is
+  `MOVE_NOT_PERMITTED`, 32 and 33 `RESOURCE_BUSY` (both tests parametrized); a blocked merge is
+  refused before the prompt (`test_merge_refusal_comes_before_the_prompt`); each file is looked
+  at again before its delete (`test_move_keeps_a_file_changed_after_its_check`); a folder that
+  changes during the copy has its own hint (`test_move_folder_changed_meanwhile_keeps_original`);
+  junctions have their own test (`test_move_refuses_junctions`); a child call's
+  `COPY_NOT_CONFIRMED` hint (`test_not_confirmed_in_a_child_call`); `if_exists` and `mode` are
+  typed; then `copy_in` moves, alone, into `storage/copying.py`.
 
 ### Task 23: The files plugin: reading files into Arrow
 
 **Files:** Create `plugins/files/`:
-- `pyproject.toml`: `run` = pyarrow; `excel` = openpyxl; `xml` = defusedxml;
-- `src/debox_files/...`, with readers ported from main's old `file.ingest`.
+- `pyproject.toml`: `run` = nothing (pyarrow is debox's own); `excel` = openpyxl and
+  defusedxml; `xml` = defusedxml;
+- `src/debox_files/...`, with readers ported from main's old `file.ingest` (CSV rewritten on
+  pyarrow: the old one was DuckDB).
 
 Test: `plugins/files/tests/test_fetch.py`.
 
 **Interfaces:**
 - **Consumes:** `FetchHandler`, `FileSource`, `planner.stage`, `planner.fetch_targets`.
 - **Produces:**
-  - **`FilesConfig(FetchConfig)`:** `max_unpack_bytes = 10 * 2**30`.
+  - **`FilesConfig(FetchConfig)`:** `max_unpack_bytes = 10 * 2**30` and
+    `max_shared_strings_bytes = 512 * 2**20`, added with Excel's size checks (Task 23b's fix
+    round, amending A7); unpacking (Task 24) uses `max_unpack_bytes` too.
   - **`files.fetch_*(+FileSource)`,** run in a runtime. The plan:
     - `ask storage.path(scope, dir/name)`, or the folder for a pattern;
     - for `outside`, `stage(outside)`;
@@ -1490,7 +1535,7 @@ Test: `plugins/files/tests/test_fetch.py`.
     `outside` is `internal`, and the hint points to `storage.copy_in` for repeated reads.
   - **`files.fetch_all(..., to=table)`** replaces the old `dataset.ingest`.
 
-- [ ] Step 1: Write the tests.
+- [x] Step 1: Write the tests.
   - `test_fetch_csv_with_options`.
   - `test_pattern_reads_in_name_order_with_file_column`.
   - `test_pattern_schema_mismatch_names_file`.
@@ -1500,8 +1545,24 @@ Test: `plugins/files/tests/test_fetch.py`.
   - `test_xlsx_plans_excel_feature`.
   - `test_fetch_all_to_lake`.
   - `test_other_tenant_path_refused`.
-- [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files -q`, then commit
-  `Add the files plugin: reading files into Arrow`.
+- [x] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files -q`, then commit
+  `Add the files plugin: reading files into Arrow` (built as Tasks 23a and 23b, below, with
+  their own commits).
+- [x] Task 23a (the pre-flight's split; scope in `task-23a-scope.md`): the plugin and its
+  wiring (`modules.FIRST_PARTY`, the light-main test blocking each plugin's feature extras),
+  `storage.path`'s `scope`, `kind` and `level`, the option classes' `types`, `flatten`,
+  `sample_rows` and `skip_rows`, the CSV, JSON, JSON Lines and Parquet readers, patterns,
+  outside reads (with `planner.stage`'s location checks) and `to=`. Every Step 1 test but
+  `test_xlsx_plans_excel_feature`, plus the pre-flight's. Commits: `Say a path's scope, kind
+  and level in storage.path`, `Give the file options what the readers need`, `Add the files
+  plugin and wire it into main`, `Read CSV, JSON and JSON Lines files into Arrow`, `Read
+  outside files and patterns, and write them to the lake`, `Document the files plugin's
+  readers`.
+- [x] Task 23b (scope in `task-23b-scope.md`): the Excel and XML readers behind the `excel`
+  and `xml` features, `XmlOptions.records` as a path of element names (G28) with `types`,
+  every XML parse through defusedxml (G30), and `test_xlsx_plans_excel_feature`. Commits:
+  `Read Excel workbooks into Arrow`, `Read XML records into Arrow`, `Document the Excel and
+  XML readers`.
 
 ### Task 24: files `show`, `write`, `pack`, `unpack`; retire `storage.write_parquet`
 
@@ -1537,7 +1598,8 @@ Test: `plugins/files/tests/test_write.py`, `test_archives.py`.
   - `test_storage_write_parquet_removed`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files tests/unit/storage -q`,
   then commit `Add files write, show, pack and unpack; retire storage.write_parquet`.
-- [ ] Step 6: Open **PR 7a**.
+- [ ] Step 6: Open **PR 7a**, in two parts: **PR 7a1** (Tasks 22 and 23: `copy_in`, the files
+  plugin's readers, and the lake-table write fixes its review found) and **PR 7a2** (Task 24).
 
 ### Task 25: The db plugin: engines, connector schema, probe, list, show
 

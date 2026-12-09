@@ -58,6 +58,58 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **The level is the strictest lake's.** A query can read every active lake, so its rows
   are as strict as the strictest one, even when it reads only a looser lake's tables. A
   table that cannot be read is left out of the views with a `TABLE_SKIPPED` warning.
+- **No value changes on its way in.** Delta has fewer types than Arrow, so a first write
+  keeps some as others (`types/delta/columns.py`, `stored`):
+  - every timestamp in microseconds, an aware one in UTC;
+  - `uint8` as int16, `uint16` as int32, `uint32` and `uint64` as int64;
+  - views, large and fixed types as the plain ones;
+  - `date64` as date32;
+  - decimal32/64 (and decimal256 of at most 38 digits) as decimal128;
+  - a dictionary as its values' type.
+
+  Delta has no type for the rest (`held`): float16, a time of day, a duration, an
+  interval, a decimal of more than 38 digits, a union, and anything inside a list, map or
+  struct that is one of those. Such columns are `TYPE_NOT_IN_DELTA` (UNSUPPORTED), all
+  named in one refusal ("t is time64[us] and d is duration[us], which a lake table can't
+  hold"), on a first write, an append or an overwrite, before a row is read. Cast them
+  first: for a CSV, Excel, JSON or XML file, its `types` option (a time of day as
+  `string`); for a Parquet file or a table you pass, cast the columns before you write
+  them; or leave them out. An Excel duration read as `string` is Python's text for it
+  (`1 day, 2:00:00`).
+
+  An append takes those same rows again, and widenings that keep every value:
+  - a wider integer or float;
+  - a decimal or integer into a decimal with at least its scale and whole digits (any
+    integer or smaller scale into a `decimal128(38, S)` column);
+  - aware timestamps into an aware column;
+  - nested types whose parts fit;
+  - an all-null column into any column.
+
+  Anything else is `SCHEMA_MISMATCH`, which names each column with both types, for example
+  `amount (decimal128(38, 1) for int64)`. That covers number and text, an integer and a
+  float, naive and aware times, and a narrower integer.
+
+  Then each batch is cast to the table's types with a safe cast:
+  - a value that does not fit its column is `VALUE_DOES_NOT_FIT`, which names the column and
+    both types, never the value;
+  - a null in a required column is `NULL_IN_REQUIRED_COLUMN`, and so is a null in a
+    struct's required field where the struct is there, named by its path (`s.t.x`). On a
+    first write or an overwrite, what the rows' own schema requires is checked the same
+    way: Delta would keep such a struct as a null one, losing its other fields;
+  - the one change made is to a timestamp's part below the microsecond, which Delta cannot
+    keep: it is cut, with a `TIMESTAMP_TRUNCATED` warning naming each column and how many
+    values.
+
+  A dry run gives the same verdict on types and values. A refused first write leaves no
+  table folder behind (deltalake makes it before it reads a row, so the write removes it
+  when it is still empty). `mode="overwrite"` replaces the columns, types too.
+- **A write needs columns.** A value with none (a file of no records read into a table)
+  is `NO_COLUMNS`, before Delta sees it: pass a table with at least one column. Delta
+  takes `a` and `A` as one column, so names repeated exactly or in another case (a CSV
+  header `id,ID`, or two fields of a struct) are `DUPLICATE_COLUMNS`, naming them by path
+  (`s.a and s.A`): rename or drop one of each pair. A
+  `fetch_all(to=)` whose source holds no records writes nothing and warns `NO_RECORDS`
+  instead, leaving the table as it was.
 - **Notes and contracts.** `annotate` and `contract` keep a note and quality rules with a
   table, in main's dataset catalog (`catalog.py`, keyed by the lake's scope id and the
   table's folder, so an alias change keeps them; `drop` hides them, `restore` brings them
@@ -70,7 +122,8 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
   contract"). Such a write refuses other columns before it reads a row
   (`SCHEMA_MISMATCH`), holds the table's `_debox_write.lock` (`TABLE_BUSY` after a
   minute), reads a `RecordBatchReader` value once, into Parquet in the call's temp folder,
-  and confirms the table is still there before it commits (`TABLE_GONE`: dropped
+  stages the rows cast to the types the table keeps (so a `unique` rule sees two timestamps
+  in one microsecond as the one value the table would hold), and confirms the table is still there before it commits (`TABLE_GONE`: dropped
   meanwhile). `drop` takes the same lock first (`TABLE_BUSY` after a few seconds). A
   damaged contract is `CONTRACT_UNREADABLE`: writes and `check` are refused until it is
   set again or cleared, and `show` reports `contract: {"unreadable": true}`. `check` with

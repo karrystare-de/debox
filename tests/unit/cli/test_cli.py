@@ -628,17 +628,11 @@ def test_csv_block_with_a_json_list_from_the_cli(file_plugin, capsys):
     assert json.loads(out)["report"]["options"]["null_values"] == ["", "NA"]
 
 
-@pytest.mark.parametrize("op", ["write-file", "write-parquet", "write_file"])
+@pytest.mark.parametrize("op", ["write-file", "write-parquet", "write_file", "copy-in"])
 def test_renamed_flag_points_at_its_replacement(capsys, acme, op):
     code, _, err = run(capsys, "storage", op, "work", "a.csv", "--overwrite")
     assert code == 2 and "Did you mean `--if-exists overwrite`?" in err
     assert "--version" not in err
-
-
-def test_overwrite_stays_valid_where_it_still_exists(capsys, acme):
-    # copy_in still takes --overwrite: no renamed-flag hint, the flag is simply accepted
-    code, _, err = run(capsys, "storage", "copy-in", "work", "--overwrite")
-    assert "Did you mean" not in err and "unrecognized" not in err
 
 
 # -- list params: a repeated flag, several positional words -----------------------------------
