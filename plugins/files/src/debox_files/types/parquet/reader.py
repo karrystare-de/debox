@@ -6,6 +6,7 @@ from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING
 
 from debox.core.config import Config
+from debox_files.configs import FilesConfig
 from debox_files.reading import Tagged, Warn, same_columns, same_type, unreadable
 from debox_files.sources import Input
 
@@ -15,8 +16,10 @@ if TYPE_CHECKING:
 CODE = "PARQUET_UNREADABLE"
 
 
-def read(inputs: Sequence[Input], options: Config | None, size: int, warn: Warn) -> Tagged:
-    """Each file's rows in order, `size` at most per batch, with the first file's columns in
+def read(
+    inputs: Sequence[Input], options: Config | None, config: FilesConfig, warn: Warn
+) -> Tagged:
+    """Each file's rows in order, `fetch_size` at most per batch, with the first file's columns in
     its order, every column nullable (files written by different tools differ there). A
     later file with other columns or types is SCHEMA_MISMATCH. Parquet has no options."""
     import pyarrow as pa
@@ -34,7 +37,7 @@ def read(inputs: Sequence[Input], options: Config | None, size: int, warn: Warn)
                 target = pa.schema([f.with_nullable(True) for f in file.schema_arrow])
             else:
                 _match(file.schema_arrow, target, inputs[0], item)
-            batches = file.iter_batches(batch_size=size)
+            batches = file.iter_batches(batch_size=config.fetch_size)
             while (batch := _next(batches, item)) is not None:
                 any_rows = True
                 columns = batch.select(target.names).columns  # in the first file's order

@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import XmlOptions
 from debox.dispatch.files import arrow_type
+from debox_files.configs import FilesConfig
 from debox_files.reading import (
     CastFailed,
     Tagged,
@@ -76,7 +77,7 @@ class _Record:
     row: Row
 
 
-def read(inputs: Sequence[Input], options: XmlOptions, size: int, warn: Warn) -> Tagged:
+def read(inputs: Sequence[Input], options: XmlOptions, config: FilesConfig, warn: Warn) -> Tagged:
     """The records of every file, in order, in the first file's columns."""
     import pyarrow as pa
 
@@ -90,7 +91,7 @@ def read(inputs: Sequence[Input], options: XmlOptions, size: int, warn: Warn) ->
     records = (
         _Record(index, number, row) for index in found for number, row in _walk(inputs[index], path)
     )
-    for chunk in chunks(records, size):
+    for chunk in chunks(records, config.fetch_size):
         yield chunk[0].index, _batch(inputs[chunk[0].index], chunk, schema)
     if not found:  # no record in any file: no columns, no rows
         yield 0, pa.RecordBatch.from_pylist([], schema=schema)

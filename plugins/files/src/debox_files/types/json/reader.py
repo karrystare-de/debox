@@ -36,6 +36,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import JsonOptions
 from debox.dispatch.files import arrow_type
+from debox_files.configs import FilesConfig
 from debox_files.reading import INT64, Tagged, Warn, chunks, same_columns
 from debox_files.sources import Input
 
@@ -50,14 +51,16 @@ class _Record:
     value: Any
 
 
-def read(inputs: Sequence[Input], options: JsonOptions, size: int, warn: Warn) -> Tagged:
+def read(inputs: Sequence[Input], options: JsonOptions, config: FilesConfig, warn: Warn) -> Tagged:
     """The records of JSON documents."""
-    return _read(inputs, options, size, warn, _document)
+    return _read(inputs, options, config.fetch_size, warn, _document)
 
 
-def read_lines(inputs: Sequence[Input], options: JsonOptions, size: int, warn: Warn) -> Tagged:
+def read_lines(
+    inputs: Sequence[Input], options: JsonOptions, config: FilesConfig, warn: Warn
+) -> Tagged:
     """The records of JSON Lines files, one per line."""
-    return _read(inputs, options, size, warn, _lines)
+    return _read(inputs, options, config.fetch_size, warn, _lines)
 
 
 Records = Callable[[int, Input, JsonOptions, "_Plan"], Iterator[_Record]]

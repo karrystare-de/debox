@@ -92,8 +92,9 @@ class Read(FetchHandler):
             found = sources.in_scope(params, asker(context))
         self._found, self._options = found, sources.options(params, found.format)
         self._warnings.extend(found.warnings)
-        size = context.config.fetch_size
-        tagged = reader(found.format)(found.inputs, self._options, size, self._warnings.append)
+        tagged = reader(found.format)(
+            found.inputs, self._options, context.config, self._warnings.append
+        )
         yield from reading.rows(tagged, found.inputs, params.columns, params.add_file_column)
 
     def source_report(self) -> Mapping[str, Any]:

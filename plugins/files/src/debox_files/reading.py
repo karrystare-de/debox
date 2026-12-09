@@ -1,6 +1,7 @@
 """What every reader shares (light: pyarrow only, imported where it is used).
 
-A reader is a function `read(inputs, options, size, warn)` in `types/<format>/reader.py`. It
+A reader is a function `read(inputs, options, config, warn)` in `types/<format>/reader.py`
+(`config` is the module's FilesConfig: `fetch_size` rows a batch, and the size limits). It
 yields `(index, batch)`: the batches of each input in order, tagged with the input's index,
 all with one schema (the first file's columns, in its order), and at least one batch, empty,
 when there are no rows. It reports what it met without stopping through `warn`, and fails

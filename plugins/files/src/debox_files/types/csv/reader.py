@@ -33,6 +33,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import CsvOptions
 from debox.dispatch.files import arrow_type
+from debox_files.configs import FilesConfig
 from debox_files.reading import (
     CastFailed,
     Tagged,
@@ -68,7 +69,7 @@ PATTERNS = {
 }
 
 
-def read(inputs: Sequence[Input], options: CsvOptions, size: int, warn: Warn) -> Tagged:
+def read(inputs: Sequence[Input], options: CsvOptions, config: FilesConfig, warn: Warn) -> Tagged:
     """Each file's rows in order, cast by one plan made from every file's values, with the
     first file's columns in its order (SCHEMA_MISMATCH when a file has others)."""
     import pyarrow as pa

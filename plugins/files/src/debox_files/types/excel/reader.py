@@ -38,6 +38,8 @@ from typing import TYPE_CHECKING, Any
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import ExcelOptions
+from debox.dispatch.files import MAX_COLUMN
+from debox_files.configs import FilesConfig
 from debox_files.reading import (
     INT64,
     Tagged,
@@ -49,6 +51,7 @@ from debox_files.reading import (
     unsafe_xml,
 )
 from debox_files.sources import Input, xls_refused
+from debox_files.types.excel import package
 from debox_files.types.excel.cells import (
     EXACT,
     MISFIT,
@@ -78,17 +81,17 @@ class _Row:
     values: tuple[Any, ...]  # in the first workbook's column order
 
 
-def read(inputs: Sequence[Input], options: ExcelOptions, size: int, warn: Warn) -> Tagged:
+def read(inputs: Sequence[Input], options: ExcelOptions, config: FilesConfig, warn: Warn) -> Tagged:
     """The data rows of one sheet of each workbook, in order, in the first one's columns."""
     import pyarrow as pa
 
-    table = _Table(inputs, options, warn)
+    table = _Table(inputs, options, config, warn)
     rows = table.rows()
     try:
         sample = list(itertools.islice(rows, SAMPLE))
         schema = table.schema(sample)
         empty = True
-        for chunk in chunks(itertools.chain(sample, rows), size):
+        for chunk in chunks(itertools.chain(sample, rows), config.fetch_size):
             empty = False
             yield chunk[0].index, table.batch(chunk, schema)
         if empty:
@@ -100,15 +103,17 @@ def read(inputs: Sequence[Input], options: ExcelOptions, size: int, warn: Warn) 
 class _Table:
     """One read: the first workbook's columns, and each workbook's sheet in turn."""
 
-    def __init__(self, inputs: Sequence[Input], options: ExcelOptions, warn: Warn) -> None:
-        self.inputs, self.options, self.warn = inputs, options, warn
+    def __init__(
+        self, inputs: Sequence[Input], options: ExcelOptions, config: FilesConfig, warn: Warn
+    ) -> None:
+        self.inputs, self.options, self.config, self.warn = inputs, options, config, warn
         self.names: list[str] = []
         self.sheets: list[str] = []  # the title of the sheet read in each workbook
 
     def rows(self) -> Iterator[_Row]:
         first = self.inputs[0]
         for index, item in enumerate(self.inputs):
-            with _Sheet(item, self.options) as sheet:
+            with _Sheet(item, self.options, self.config) as sheet:
                 self.sheets.append(sheet.title)
                 if index == 0:
                     self.names = sheet.names
@@ -234,8 +239,8 @@ class _Table:
 class _Sheet:
     """The sheet read in one workbook, open: its header read, its data rows to come."""
 
-    def __init__(self, item: Input, options: ExcelOptions) -> None:
-        self.item, self.options = item, options
+    def __init__(self, item: Input, options: ExcelOptions, limits: FilesConfig) -> None:
+        self.item, self.options, self.limits = item, options, limits
         bounds = options.bounds()
         self.first_col = bounds[0] if bounds else 1
         self.header_row = bounds[1] if bounds else options.header_row
@@ -278,8 +283,11 @@ class _Sheet:
 
         if self._file.read(len(OLE2)) == OLE2:
             raise xls_refused(self.item.label)
-        self._file.seek(0)
-        try:  # a file object: openpyxl would refuse a path whose extension it does not know
+        try:
+            self._file.seek(0)
+            package.check(self._file, self.item.label, self.limits)  # before it costs memory
+            self._file.seek(0)
+            # a file object: openpyxl would refuse a path whose extension it does not know
             self._book = openpyxl.load_workbook(
                 self._file, read_only=True, data_only=True, keep_vba=False, keep_links=False
             )
@@ -338,21 +346,27 @@ class _Sheet:
     def _scan(self, member: str) -> tuple[list[tuple[int, int]], list[str]]:
         """The formula cells in the rows read that have no saved value, as (row, column), and
         the merged areas: a read-only sheet gives neither. One pass over the sheet's XML,
-        through defusedxml, forgetting each row once it is read."""
+        through defusedxml, forgetting each row once it is read. A row of more cells than
+        Excel has columns is EXCEL_ROW_TOO_WIDE as its cells start, before it is held."""
         from defusedxml.ElementTree import iterparse
 
         unsaved: list[tuple[int, int]] = []
         merged: list[str] = []
-        number = 0
+        number = cells = 0
         data = None
         try:
             with zipfile.ZipFile(self.item.path) as z, z.open(member) as fh:
                 for event, el in iterparse(fh, events=("start", "end")):
                     if event == "start":
-                        if el.tag == NS + "sheetData":
+                        if el.tag == NS + "c":
+                            cells += 1
+                            if cells > MAX_COLUMN:
+                                raise self._too_wide(number)
+                        elif el.tag == NS + "row":
+                            number, cells = row_number(el.get("r"), number + 1), 0
+                        elif el.tag == NS + "sheetData":
                             data = el
                     elif el.tag == NS + "row":
-                        number = row_number(el.get("r"), number + 1)
                         if self._read(number):
                             unsaved.extend((number, c) for c in uncached(el))
                         if data is not None:
@@ -362,6 +376,16 @@ class _Sheet:
         except _failures() as exc:
             raise self._failure(exc) from None
         return unsaved, merged
+
+    def _too_wide(self, number: int) -> DeboxError:
+        return DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "EXCEL_ROW_TOO_WIDE",
+            f"{self.where}, row {number}: more than {MAX_COLUMN:_} cells, past Excel's last "
+            "column (XFD)",
+            "Excel never writes such a row: open and save the workbook in Excel, or export the "
+            "sheet as CSV.",
+        )
 
     def _read(self, number: int) -> bool:
         """Whether row `number` is the header or below it, inside `range`."""
