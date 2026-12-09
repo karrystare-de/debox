@@ -201,8 +201,9 @@ elements is `#text`. Namespaces are left out, in `records` and in the columns.
 
 - Values are text as written (an empty element is null); `types` sets a column's type, as
   for CSV. A value that does not fit is `XML_CAST_FAILED`, naming the record.
-- An element may appear once in a record: a repeated one is `XML_REPEATED_ELEMENT`, and its
-  hint gives the `records` that reads one row per repeat (`orders/order/line`).
+- An element may appear once in a record: a repeated one is `XML_REPEATED_ELEMENT` as soon
+  as it starts, and its hint gives the `records` that reads one row per repeat
+  (`orders/order/line`).
 - A predicate, attribute, wildcard or axis in `records` is `XML_RECORDS_UNSUPPORTED`. A path
   that matches nothing is `RECORD_PATH_NOT_FOUND`, with the close path and the elements that
   repeat. A file whose records' parent is there and empty (`<orders/>`) reads no rows.
@@ -211,7 +212,9 @@ elements is `#text`. Namespaces are left out, in `records` and in the columns.
   expanded or fetched. Broken XML is `XML_UNREADABLE` with its line; elements nested more
   than 256 deep are `XML_TOO_DEEP`.
 - Each file is read twice, streaming both times (the columns and the refusals first, then
-  the rows), so only one record is held at a time.
+  the rows). A record is held whole until it ends, so `records` names the element that
+  repeats, not the list: `records='orders'` fails at the second `<order>`, before it holds
+  the rest of the file.
 
 Every message names the file, the sheet or record, the row and the column, never a value.
 <!-- notes: end -->

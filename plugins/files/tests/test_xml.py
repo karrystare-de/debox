@@ -307,3 +307,21 @@ def test_xml_records_with_nothing_in_them_are_left_out_with_a_warning(s):
     put(s, "nulls.xml", "<orders><order><id/></order></orders>")
     res = ok(fetch(s, "nulls.xml", **xml(records="orders/order")))
     assert res.value.to_pylist() == [{"id": None}] and res.warnings == ()
+
+
+def test_xml_repeated_element_is_refused_as_it_starts(s):
+    """The refusal comes at the repeat's start, not when its record ends: `records` naming the
+    root (the list, not the item) fails at once rather than holding the whole document. The
+    files break right after the second repeat: a reader that went on would meet the break."""
+    broken = "<<<" + "x" * 50_000  # past the parser's first read
+    put(s, "root.xml", "<orders><order><id>1</id></order><order><id>2</id></order>" + broken)
+    res = fetch(s, "root.xml", **xml(records="orders"))
+    e = error(res)
+    assert e.code == "XML_REPEATED_ELEMENT" and "<order>" in e.message, e.message
+    assert "records': 'orders/order'" in e.hint
+    put(s, "deep.xml", "<r><item><c><p>hunter2</p><p>b</p>" + broken)
+    res = fetch(s, "deep.xml", **xml(records="//item"))
+    e = error(res)
+    assert e.code == "XML_REPEATED_ELEMENT" and "`c/p`" in e.message
+    assert "records': '//item/c/p'" in e.hint
+    never_shown(s, res, "hunter2")

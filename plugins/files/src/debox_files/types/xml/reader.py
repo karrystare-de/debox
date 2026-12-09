@@ -221,11 +221,14 @@ def _left_out(inputs: Sequence[Input], scans: Sequence[_Scan], path: _Path, warn
 
 def _walk(item: Input, path: _Path, scan: _Scan | None = None) -> Iterator[tuple[int, Row]]:
     """The records of one file, numbered from 1, as rows. An element that ends outside a
-    record is dropped from the tree at once, and so is each record once it is a row."""
+    record is dropped from the tree at once, and so is each record once it is a row. Inside
+    a record, an element its parent already holds is XML_REPEATED_ELEMENT as it starts, so
+    a `records` that names the list rather than its items fails before it holds the list."""
     names: list[str] = []  # the open elements' local names, root first
     parents: list[Any] = []  # the open elements
     places = [DOCUMENT]  # where the document and each open element stand in `records`
     depth: int | None = None  # the open record's depth, inside one
+    kids: list[set[str]] = []  # in a record, the names each open element holds so far
     number = 0
     with contextlib.closing(_events(item)) as events:  # the file closes when the walk stops
         for event, element in events:
@@ -234,17 +237,23 @@ def _walk(item: Input, path: _Path, scan: _Scan | None = None) -> Iterator[tuple
                 parents.append(element)
                 if len(names) > MAX_DEPTH:
                     raise _too_deep(item)
+                if depth is not None:
+                    if names[-1] in kids[-1]:
+                        raise _repeated(_Where(item, number, path), "/".join(names[depth:]))
+                    kids[-1].add(names[-1])
+                    kids.append(set())
                 here = INSIDE if depth is not None else path.enter(places[-1], names[-1])
                 if scan is not None:
                     scan.saw(names, places[-1], here, path)
                 places.append(here)
                 if depth is None and path.is_record(here):
-                    depth = len(names)
+                    depth, number, kids = len(names), number + 1, [set()]
                 continue
             if depth == len(names):
-                number += 1
                 yield number, _row(element, _Where(item, number, path))
                 depth = None
+            elif depth is not None:
+                kids.pop()
             names.pop()
             parents.pop()
             places.pop()
@@ -325,13 +334,8 @@ def _add(element: Any, path: str, children: list[Any], row: Row, where: _Where) 
         _put(row, f"{prefix}#text", text, where)
     for key, value in element.attrib.items():
         _put(row, f"{prefix}@{_local(key)}", value or None, where)
-    seen: set[str] = set()
-    for child in children:
-        name = _local(child.tag)
-        if name in seen:
-            raise _repeated(where, f"{prefix}{name}")
-        seen.add(name)
-        _add(child, f"{prefix}{name}", list(child), row, where)
+    for child in children:  # each name once: the walk refused a repeat as it started
+        _add(child, f"{prefix}{_local(child.tag)}", list(child), row, where)
 
 
 def _mixed(element: Any, children: list[Any]) -> str | None:
