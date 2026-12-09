@@ -831,3 +831,33 @@ def test_write_file_dry_run_checks_everything_writes_nothing(d, tmp_path):
     assert got["action"] == "would_write" and src.exists()
     err(write(d, scope="work", path="s.bin", staged=str(tmp_path), dry_run=True), "NOT_STAGED")
     assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt", "dir"]
+
+
+@pytest.mark.parametrize("name", ["x.", "q ", "con", "a?b", "nul", "d/com0/e", "a\x00b"])
+def test_mkdir_refuses_a_name_windows_refuses_or_changes(d, name):
+    """mkdir checks its names as write_file does: on Windows these failed with no code, or
+    made a folder under another name or a device."""
+    ok(d.dispatch("storage.create", scope="work"))
+    assert (
+        "Rename" in err(d.dispatch("storage.mkdir", scope="work", path=name), "INVALID_NAME").hint
+    )
+    assert list((files() / "work").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("op", "args"),
+    [
+        ("storage.create", {"scope": "x."}),
+        ("storage.create", {"scope": "work/x."}),
+        ("storage.rename", {"scope": "work/a", "new": "b."}),
+        ("storage.move", {"scope": "work/a", "under": "y."}),
+    ],
+)
+def test_a_new_scope_name_ending_in_a_dot_is_refused(d, op, args):
+    """Windows drops a trailing dot, so the folder would not be the scope's name: a new
+    scope name (create, rename, move) may not end in one."""
+    ok(d.dispatch("storage.create", scope="work/a"))
+    before = sorted(p.name for p in files().rglob("*"))
+    e = err(d.dispatch(op, **args), "INVALID_NAME")
+    assert "dot" in e.message
+    assert sorted(p.name for p in files().rglob("*")) == before

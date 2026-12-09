@@ -718,6 +718,7 @@ class Mkdir(_Storage):
     params_cls = MkdirParams
 
     def run(self, cat, files, p, r):
+        scopes.check_names(p.path)
         path, _ = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
         return scopes.mkdir(files, path)
 

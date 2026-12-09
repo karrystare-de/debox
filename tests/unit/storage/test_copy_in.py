@@ -1491,3 +1491,65 @@ def test_progress_on_stderr_for_big_copies(make_d, tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "stderr", io.StringIO())  # not a terminal: quiet too
     ok(d.dispatch("storage.copy_in", scope="proj", source=str(big), path="again.bin"))
     assert sys.stderr.getvalue() == ""
+
+
+BAD_NAMES = ["a?b.csv", "x.csv.", "q.csv ", "nul", "con.csv", "b.csv:stream", "d./x.csv", "a\x00b"]
+
+
+def raw_name(path: Path) -> Path:
+    """`path` as Windows takes it whole (a trailing dot or space kept), to make a file the
+    plain path API would rename."""
+    return Path("\\\\?\\" + str(path)) if sys.platform == "win32" else path
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "real"])
+@pytest.mark.parametrize("name", BAD_NAMES)
+def test_a_target_name_windows_refuses_or_changes_is_invalid(d, tmp_path, name, dry_run):
+    """copy_in checks its target's names as write_file does (`scopes.check_names`), before
+    anything is written, dry run included: on Windows these failed with no code, landed
+    renamed or as a device, or left a stray file."""
+    src = tmp_path / "src.csv"
+    src.write_bytes(b"a,b\n")
+    ok(d.dispatch("storage.create", scope="work"))
+    got = d.dispatch("storage.copy_in", scope="work", source=str(src), path=name, dry_run=dry_run)
+    assert "Rename" in err(got, "INVALID_NAME").hint
+    assert list((files() / "work").iterdir()) == []
+
+
+@pytest.mark.parametrize("mode", ["copy", "move"])
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "real"])
+def test_a_folder_holding_a_name_windows_refuses_is_invalid(d, tmp_path, mode, dry_run):
+    """Every file (and, for a move, folder) name a copied folder holds is checked before
+    anything is written, and the refusal names it by its path under the target."""
+    src = tmp_path / "batch"
+    (src / "sub").mkdir(parents=True)
+    (src / "ok.csv").write_bytes(b"1")
+    raw_name(src / "sub" / "b.csv ").write_bytes(b"2")
+    ok(d.dispatch("storage.create", scope="work"))
+    args = {"scope": "work", "source": str(src), "path": "in", "mode": mode}
+    e = err(d.dispatch("storage.copy_in", **args, dry_run=dry_run), "INVALID_NAME")
+    assert e.message.startswith("in/sub/b.csv : ")
+    assert list((files() / "work").iterdir()) == []
+    assert (src / "ok.csv").exists()
+
+
+def test_staging_into_a_temp_scope_keeps_the_file_s_own_name(d, tmp_path):
+    """A temp scope holds a call's copy of an outside file under the name the file system
+    gave it, for the call to read: no write lands in a scope from there, so the name rule
+    is not applied (a Linux file `a?b.csv` can still be fetched)."""
+    from tests.unit.storage.storage_helpers import as_, fake_module
+
+    d.register(fake_module("runtimes"))
+    made = ok(
+        as_(
+            d,
+            "runtimes",
+            "storage.temp_create",
+            purpose="files.fetch_all run R1",
+            session=d.session_id,
+        )
+    )
+    src = tmp_path / "x.csv"
+    src.write_bytes(b"1")
+    got = ok(as_(d, "runtimes", "storage.copy_in", scope=made["scope"], source=str(src)))
+    assert Path(got["to"]).name == "x.csv"

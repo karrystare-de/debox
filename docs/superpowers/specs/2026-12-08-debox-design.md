@@ -647,8 +647,9 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   deep. Windows reserved names are refused (`core.names.WINDOWS_RESERVED`, the one list
   `dispatch.files.safe_name` uses too: `con`, `prn`, `aux`, `nul`, `com0`-`com9`,
   `com¹`-`com³`, `lpt0`-`lpt9`, `lpt¹`-`lpt³`, `conin$`, `conout$` and `clock$`, in any case
-  and with any extension). Projects, lakes, runtimes and stores are sealed:
-  they hold no child scopes and can't be nested.
+  and with any extension), and so is a new name (create, rename, move, restore as) with a
+  segment ending in a dot, which Windows drops (fix round 3). Projects, lakes, runtimes and
+  stores are sealed: they hold no child scopes and can't be nested.
 - **Who creates each kind.** The owner creates `folder`, `project` and `lake` scopes. Only the
   `runtimes` module creates `runtime` and `store` scopes, and only storage creates `temp`
   scopes; a top-level `storage.create` of either is refused with `KIND_RESERVED` (see
@@ -660,6 +661,13 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   scope's bytes), `list`, `mark`, `rename`, `move`, `trash`, `restore`, `gc` (empties the
   trash);
 - `mkdir`;
+- **One name rule for every write** (fix rounds 2 and 3): `write_file`, `write_files`,
+  `mkdir` and `copy_in` run each name of the target path through `scopes.check_names`
+  (`safe_name`) before anything else, dry runs included: `INVALID_NAME`. `copy_in` checks
+  every file and folder name a copied folder holds too, from the folder's own listing
+  (Windows can't open `b.csv ` by its plain path, so the copy's walk would leave it out),
+  and names it by its path under the target. A copy into a temp scope (`planner.stage`)
+  keeps an outside file's own name: nothing is written into a scope from there.
 - `write_file` (bytes, or a staged file; see "`storage.write_file`"; `dry_run=True` checks
   the target and writes nothing). An Arrow table is written by `files.write`, which replaced
   `storage.write_parquet` (the old name says so: `MOVED_OPERATIONS`);

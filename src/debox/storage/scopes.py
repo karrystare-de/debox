@@ -54,13 +54,17 @@ def _now() -> str:
 
 def check_scope(name: str) -> str:
     parts = name.split("/")
-    bad = [p for p in parts if not SEGMENT.fullmatch(p) or is_reserved(p)]
+    # a trailing dot passes the rule, but Windows drops it: the folder would be another name
+    bad = [p for p in parts if not SEGMENT.fullmatch(p) or is_reserved(p) or p.endswith(".")]
     if bad or len(parts) > MAX_DEPTH:
-        fix = "/".join(s for s in map(slug, parts) if s).split("/")[:MAX_DEPTH]
+        fixed = (slug(p).rstrip(".") for p in parts)
+        fix = "/".join(s for s in fixed if s).split("/")[:MAX_DEPTH]
         if not bad:
             why = f"{len(parts)} segments deep"
         elif is_reserved(bad[0]):
             why = f"segment {bad[0]!r} is a Windows reserved name"
+        elif SEGMENT.fullmatch(bad[0]):
+            why = f"segment {bad[0]!r} ends in a dot, which Windows drops"
         else:
             why = f"segment {bad[0]!r} breaks the rule"
         raise _err(
@@ -68,7 +72,7 @@ def check_scope(name: str) -> str:
             "INVALID_NAME",
             f"scope name {name!r} is not allowed: {why}",
             f"Scope names are up to {MAX_DEPTH} '/'-separated segments matching {SEGMENT_RULE}, "
-            "and no Windows reserved names (con, nul, aux, com1...)"
+            "not ending in a dot, and no Windows reserved names (con, nul, aux, com1...)"
             + (f"; try {'/'.join(fix)!r}" if any(fix) else "")
             + ".",
         )

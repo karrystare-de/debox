@@ -179,7 +179,9 @@ code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the 
 atomically; `--if-exists overwrite` or `skip` for a name that exists (`FILE_EXISTS` otherwise,
 with free names). A path through a file (`a.txt/b.txt`) is `NOT_A_FOLDER`, for `mkdir` too.
 A name Windows refuses or would change (`b.csv:stream`, `b?.csv`, `nul`, `com0.txt`, a trailing
-dot or space) is `INVALID_NAME`, on every platform.
+dot or space) is `INVALID_NAME`, on every platform, before anything is written: for
+`write-file`, `mkdir` and `copy-in` (every name in a copied folder too), dry runs included. A
+new scope name may not end in a dot either.
 `--dry-run` runs the same checks (the scope, never a lake or a module's,
 its level, `--if-exists`, and the source given) and reports `would_write`,
 `would_overwrite` or `would_skip`, writing nothing. Modules write many files at once with
