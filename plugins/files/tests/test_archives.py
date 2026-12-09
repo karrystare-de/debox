@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from plugins.files.tests.files_helpers import (
+    BROKEN_TARS,
     CLOSE_IT,
     READ_IT,
     cannot_open,
@@ -30,6 +31,7 @@ from plugins.files.tests.files_helpers import (
     never_shown,
     ok,
     put,
+    three_tar,
 )
 from tests.unit.storage.storage_helpers import folder_of_length, long_paths_off
 
@@ -433,41 +435,13 @@ def test_a_zip_s_total_is_held_to_the_ratio(s, work):
     assert "more than 100 times" in e.message
 
 
-def three_tar() -> bytes:
-    """A plain tar of a.csv, b.csv and c.csv: each member a header block and a data block,
-    then the end's zero blocks from byte 3,072."""
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as t:
-        for name in ("a.csv", "b.csv", "c.csv"):
-            info = tarfile.TarInfo(name)
-            info.size = len(SECRET)
-            t.addfile(info, io.BytesIO(SECRET))
-    return buffer.getvalue()
-
-
-def bad_checksum(data: bytes) -> bytes:
-    broken = bytearray(data)
-    broken[1024 + 148] ^= 0x01  # b.csv's header checksum
-    return bytes(broken)
-
-
 @pytest.mark.parametrize("gz", [False, True], ids=["tar", "tar.gz"])
-@pytest.mark.parametrize(
-    "shape",
-    [
-        pytest.param(bad_checksum, id="bad-checksum-on-the-second-header"),
-        pytest.param(lambda d: d[: 1024 + 100], id="cut-in-a-header"),
-        pytest.param(lambda d: d[:1024], id="cut-on-a-block-boundary"),
-        pytest.param(lambda d: d[:1024] + b"\x01" * 2048, id="junk-after-the-first-member"),
-        pytest.param(lambda d: d[:3072], id="no-end-marker"),
-        pytest.param(lambda d: d[:3072] + b"\0" * 512 + b"\x01", id="junk-after-the-end"),
-    ],
-)
+@pytest.mark.parametrize("shape", BROKEN_TARS)
 def test_a_tar_that_does_not_end_as_a_tar_is_corrupt(s, work, shape, gz):
     """tarfile stops without a word at a header it can't read: whatever follows the last
     member must be the end's zero blocks (one is enough), or the tar is broken and nothing
     is written."""
-    data = shape(three_tar())
+    data = shape(three_tar(SECRET))
     name = "in/bad.tar.gz" if gz else "in/bad.tar"
     put(s, name, gzip.compress(data) if gz else data)
     e = refused(s, unpack(s, name), "ARCHIVE_CORRUPT", work)
@@ -494,7 +468,7 @@ def test_a_negative_tar_size_is_corrupt(s, work, size, suffix, mode):
 
 def test_one_zero_block_ends_a_tar(s, work):
     """GNU tar accepts a tar that ends in a single zero block, and so does unpack."""
-    put(s, "in/short-end.tar", three_tar()[:3072] + b"\0" * 512)
+    put(s, "in/short-end.tar", three_tar(SECRET)[:3072] + b"\0" * 512)
     res = ok(unpack(s, "in/short-end.tar"))
     assert res.report["written"] == ["a.csv", "b.csv", "c.csv"]
 

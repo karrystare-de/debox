@@ -105,10 +105,13 @@ is the preview as a `pyarrow.Table` (None for an archive or a kind with no previ
   holding `[` that a file has exactly is that file, as for unpack). A file
   another program holds open, or one you may not read, fails as a read does
   (`CSV_UNREADABLE`, `PARQUET_UNREADABLE`, `ARCHIVE_UNREADABLE`, `FILE_UNREADABLE`, ...).
-  One the default options can't read (`CSV_BAD_ROW`, a broken archive) still shows its kind
+  One the default options can't read (`CSV_BAD_ROW`) still shows its kind
   and size, with the reader's message as a warning and where to pass the options it needs;
   a file with no kind by its name whose bytes can't be read shows as `binary`, with
   `FILE_UNREADABLE` as a warning.
+- A broken archive is `ARCHIVE_CORRUPT`, as `unpack` says it (a tar whose end is not blocks
+  of zeros included): a warning, with its kind and size and no `members_total`, since the
+  count would be short.
 
 ### Writing a table
 

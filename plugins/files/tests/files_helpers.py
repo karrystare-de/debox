@@ -3,10 +3,13 @@ result, and the check that no cell value reached a message, a hint or run histor
 
 from __future__ import annotations
 
+import io
+import tarfile
 from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from debox.contracts import Status
 
@@ -60,6 +63,35 @@ def never_shown(s, res, *values: str) -> None:
     for value in values:
         assert value not in shown, value
         assert value not in history, value
+
+
+def three_tar(content: bytes) -> bytes:
+    """A plain tar of a.csv, b.csv and c.csv, each holding `content` (at most 512 bytes): each
+    member a header block and a data block, then the end's zero blocks from byte 3,072."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as t:
+        for name in ("a.csv", "b.csv", "c.csv"):
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            t.addfile(info, io.BytesIO(content))
+    return buffer.getvalue()
+
+
+def bad_checksum(data: bytes) -> bytes:
+    broken = bytearray(data)
+    broken[1024 + 148] ^= 0x01  # b.csv's header checksum
+    return bytes(broken)
+
+
+# a `three_tar` broken in each way tarfile lists the first members of without a word
+BROKEN_TARS = [
+    pytest.param(bad_checksum, id="bad-checksum-on-the-second-header"),
+    pytest.param(lambda d: d[: 1024 + 100], id="cut-in-a-header"),
+    pytest.param(lambda d: d[:1024], id="cut-on-a-block-boundary"),
+    pytest.param(lambda d: d[:1024] + b"\x01" * 2048, id="junk-after-the-first-member"),
+    pytest.param(lambda d: d[:3072], id="no-end-marker"),
+    pytest.param(lambda d: d[:3072] + b"\0" * 512 + b"\x01", id="junk-after-the-end"),
+]
 
 
 CLOSE_IT = "Close the program that has it open (Excel holds a file it shows), then read it again."

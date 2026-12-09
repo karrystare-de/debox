@@ -3709,7 +3709,11 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     fails with the readers' codes and hints (`ARCHIVE_UNREADABLE` and `FILE_UNREADABLE` for
     an archive and a sniffed file). Content the look can't read *(call)* is a warning with
     the reader's code and message, its hint adding where to pass the options `show` does
-    not take; the kind and size are still reported. A sniffed file is no exception (fix
+    not take; the kind and size are still reported. An archive is opened and listed as
+    unpack does (`archives.opened`, `Archive.entries`; final fix round): a broken one is
+    `ARCHIVE_CORRUPT`, a tar whose end is not blocks of zeros included (tarfile stops
+    without a word at a bad header, so the count was short), and the report then has no
+    `members` and no `members_total`; `ARCHIVE_UNREADABLE` is for held open or not readable. A sniffed file is no exception (fix
     round 1): one whose bytes can't be read (an I/O error) is `binary` with a
     `FILE_UNREADABLE` warning; held open or not readable it still fails.
   - A CSV is typed from all of its values, so its preview reads the whole file.

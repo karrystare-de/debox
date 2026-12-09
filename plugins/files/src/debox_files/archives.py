@@ -207,6 +207,26 @@ class Archive:
             raise _broken(self.label, exc) from None
         return listing.files
 
+    def entries(self) -> Iterator[tuple[str, int]]:
+        """Each file's name and declared size as the archive lists them, folders left out:
+        files.show's look, which checks none of them. A broken archive is ARCHIVE_CORRUPT,
+        as `members` says it, a tar's end included (tarfile stops without a word at a bad
+        header, so a tar cut short would list fewer members)."""
+        try:
+            if isinstance(self._handle, zipfile.ZipFile):
+                for info in self._handle.infolist():
+                    if not info.is_dir():
+                        yield info.filename, info.file_size
+            else:
+                last = None
+                for tar_info in self._handle:
+                    last = tar_info.name
+                    if not tar_info.isdir():
+                        yield tar_info.name, tar_info.size
+                self._tar_end(self._handle, last)
+        except BROKEN as exc:
+            raise _broken(self.label, exc) from None
+
     def _tar_end(self, tar: tarfile.TarFile, last: str | None) -> None:
         """tarfile stops without a word at a header it can't read (a bad checksum, a copy
         cut short, junk), so what follows the last member must be a tar's end: at least one

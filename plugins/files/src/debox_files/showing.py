@@ -14,12 +14,10 @@ instead of a preview, as its kind and size are still known.
 from __future__ import annotations
 
 import codecs
-import tarfile
-import zipfile
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
-from typing import IO, TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
@@ -136,32 +134,17 @@ def _parquet(item: Input) -> Look:
 
 def _archive(item: Input, kind: str) -> Look:
     """An archive's members (folders left out): the first `MEMBERS_SHOWN`, and how many (the
-    rest are counted, not kept)."""
+    rest are counted, not kept). It is opened and listed as unpack does (`archives.opened`):
+    one held open or not readable is ARCHIVE_UNREADABLE, a broken one (a tar's end
+    included) ARCHIVE_CORRUPT, which `look` turns into a warning with no members."""
     shown: list[dict[str, Any]] = []
     total = 0
-    try:
-        with item.path.open("rb") as file:
-            for member in _zip_members(file) if kind == "zip" else _tar_members(file):
-                total += 1
-                if len(shown) < MEMBERS_SHOWN:
-                    shown.append(member)
-    except archives.BROKEN as exc:
-        raise unreadable("ARCHIVE_UNREADABLE", item.label, exc, BROKEN_HINT) from None
+    with archives.opened(item.path, item.label) as archive:
+        for name, size in archive.entries():
+            total += 1
+            if len(shown) < MEMBERS_SHOWN:
+                shown.append({"name": name, "bytes": size})
     return Look(kind, {"members": shown, "members_total": total})
-
-
-def _zip_members(file: IO[bytes]) -> Iterator[dict[str, Any]]:
-    with zipfile.ZipFile(file) as archive:
-        for info in archive.infolist():
-            if not info.is_dir():
-                yield {"name": info.filename, "bytes": info.file_size}
-
-
-def _tar_members(file: IO[bytes]) -> Iterator[dict[str, Any]]:
-    with tarfile.open(fileobj=file, mode="r:*") as archive:  # any compression tarfile reads
-        for info in archive:
-            if not info.isdir():
-                yield {"name": info.name, "bytes": info.size}
 
 
 def _sniffed(item: Input) -> Look:

@@ -5,6 +5,7 @@ strict as the file's place."""
 from __future__ import annotations
 
 import decimal
+import gzip
 import io
 import json
 import tarfile
@@ -13,6 +14,7 @@ import zipfile
 import pyarrow as pa
 import pytest
 from plugins.files.tests.files_helpers import (
+    BROKEN_TARS,
     CLOSE_IT,
     READ_IT,
     cannot_open,
@@ -22,6 +24,7 @@ from plugins.files.tests.files_helpers import (
     ok,
     put,
     put_parquet,
+    three_tar,
 )
 
 from debox.core.errors import ErrorCategory
@@ -197,9 +200,50 @@ def test_a_file_it_cannot_parse_is_shown_without_a_preview(s):
     (w,) = res.warnings
     assert w.code == "PARQUET_UNREADABLE" and res.report["kind"] == "parquet"
     never_shown(s, res, "hunter2")
-    put(s, "broken.zip", b"PK\x03\x04 hunter2")
-    (w,) = ok(show(s, "broken.zip")).warnings
-    assert w.code == "ARCHIVE_UNREADABLE" and "complete" in w.hint
+
+
+def zip_of(content: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("a.csv", content)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(b"PK\x03\x04 hunter2", id="not-a-zip"),
+        pytest.param(zip_of(b"id,name\n1,hunter2\n")[:-30], id="cut-short"),
+    ],
+)
+def test_a_broken_zip_is_shown_as_unpack_says_it(s, data):
+    """A zip show can't read is ARCHIVE_CORRUPT, as unpack says it: a warning, with the
+    file's kind and size and no count of its members."""
+    path = put(s, "in/broken.zip", data)
+    res = ok(show(s, "in/broken.zip"))
+    assert res.report["kind"] == "zip" and res.report["bytes"] == path.stat().st_size
+    assert "members" not in res.report and "members_total" not in res.report
+    (w,) = res.warnings
+    assert w.code == "ARCHIVE_CORRUPT" and "complete" in w.hint
+    assert w.message.startswith("in/broken.zip could not be read")
+    never_shown(s, res, "hunter2")
+
+
+@pytest.mark.parametrize("gz", [False, True], ids=["tar", "tar.gz"])
+@pytest.mark.parametrize("shape", BROKEN_TARS)
+def test_a_broken_tar_is_shown_as_unpack_says_it(s, shape, gz):
+    """tarfile lists a broken tar's first members without a word (cut on a block boundary,
+    a bad later header): show checks its end as unpack does, and says ARCHIVE_CORRUPT as a
+    warning, with no count of its members."""
+    data = shape(three_tar(b"id,name\n1,hunter2\n"))
+    name = "in/bad.tar.gz" if gz else "in/bad.tar"
+    put(s, name, gzip.compress(data) if gz else data)
+    res = ok(show(s, name))
+    assert res.report["kind"] == "tar"
+    assert "members" not in res.report and "members_total" not in res.report
+    (w,) = res.warnings
+    assert w.code == "ARCHIVE_CORRUPT" and w.message.startswith(f"{name} could not be read")
+    never_shown(s, res, "hunter2")
 
 
 def test_a_file_whose_bytes_cannot_be_read_is_shown_without_a_preview(s, monkeypatch):
