@@ -4,6 +4,7 @@ the file column, and the refusals made while planning (a lake's files, a missing
 from __future__ import annotations
 
 import decimal
+import os
 import sys
 from typing import get_args
 
@@ -333,6 +334,22 @@ def test_a_contract_sees_a_csv_s_timestamps_as_the_table_keeps_them(s):
     put(s, "in/day2.csv", "id,at\n2,2025-12-06 12:00:00.0000021\n3,2025-12-06 12:00:00.0000022\n")
     assert error(fetch(s, "in/day2.csv", to="sales.at")).code == "CONTRACT_FAILED"
     assert ok(s.dispatch("dataset.show", table="sales.at")).report["rows"] == 1
+
+
+def test_a_csv_s_time_of_day_is_refused_by_its_type_before_a_table_is_made(s):
+    """Delta has no time-of-day type: the column is refused by its type, the same by the
+    dry run of its rows and by fetch_all(to=), and no table folder is left."""
+    ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+    put(s, "in/at.csv", "id,at\n1,10:00:00.123456\n")
+    csv = {"types": {"at": "time64[us]"}}
+    rows = ok(fetch(s, "in/at.csv", csv=csv)).value
+    dry = error(s.dispatch("dataset.write", rows, table="sales.at", dry_run=True))
+    written = error(fetch(s, "in/at.csv", to="sales.at", csv=csv))
+    for e in (dry, written):
+        assert (e.code, e.category) == ("TYPE_NOT_IN_DELTA", ErrorCategory.UNSUPPORTED)
+        assert e.message == "at is time64[us], which a lake table can't hold"
+    lake = ok(s.dispatch("storage.path", scope="work/sales")).report["path"]
+    assert not os.path.exists(os.path.join(lake, "at"))
 
 
 def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):

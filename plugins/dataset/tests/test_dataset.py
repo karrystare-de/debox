@@ -28,7 +28,7 @@ from plugins.dataset.tests.dataset_helpers import (
 import debox_dataset
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
-from debox.core.errors import ErrorCategory
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Planner, Request
 from debox.testing import inline_session
@@ -581,11 +581,6 @@ def dec(text: str, scale: int) -> pa.Array:
             "amount (timestamp[ns] for timestamp[us, tz=UTC])",
         ),
         (
-            dec("1.50", 2),
-            pa.array([decimal.Decimal("2.5")], pa.decimal256(76, 2)),
-            "amount (decimal256(76, 2) for decimal128(38, 2))",
-        ),
-        (
             pa.array([decimal.Decimal("1.5")], pa.decimal128(10, 2)),
             pa.array([7], pa.int64()),
             "amount (int64 for decimal128(10, 2))",
@@ -612,7 +607,6 @@ def dec(text: str, scale: int) -> pa.Array:
         "string-into-int64",
         "tz-into-naive",
         "naive-into-tz",
-        "decimal256-over-38-digits",
         "int64-into-few-digits",
         "list-of-doubles-into-ints",
         "list-of-int64-into-int32",
@@ -896,6 +890,78 @@ def test_a_timestamp_s_nanoseconds_are_cut_with_a_warning(s):
     back = ok(read(s, "sales.t")).value.sort_by("id").column("at").cast(pa.int64())
     micros = [NS // 1000 + 1, NS // 1000 + 2, None, NS // 1000 + 3]
     assert back.to_pylist() == [m for m in micros for _ in (1, 2)]
+
+
+NOT_IN_DELTA_HINT = (
+    "Cast it first (for a file, its `types` option: e.g. a time of day as `string`), or leave "
+    "the column out."
+)
+NOT_IN_DELTA = {
+    "float16": pa.array([None, None], pa.float16()),
+    "decimal256(76,2)": pa.array([decimal.Decimal("1.50"), None], pa.decimal256(76, 2)),
+    "time64": pa.array([1, None], pa.time64("us")),
+    "duration": pa.array([1, None], pa.duration("s")),
+    "interval": pa.array([(1, 2, 3), None], pa.month_day_nano_interval()),
+    "list<time32>": pa.array([[1], None], pa.list_(pa.time32("s"))),
+    "struct<float16>": pa.array([{"x": None}, None], pa.struct([("x", pa.float16())])),
+}
+
+
+@pytest.mark.parametrize("values", NOT_IN_DELTA.values(), ids=NOT_IN_DELTA.keys())
+def test_a_type_a_lake_table_cannot_hold_is_refused_by_the_dry_run_and_the_write(s, values):
+    """Delta has no type for these: refused by their type before deltalake sees a row, the
+    same by the dry run and the write, a first write, an append or an overwrite (before an
+    append's columns are compared: decimal256(76, 2) is this, not SCHEMA_MISMATCH)."""
+    ok(write(s, "sales.kept", pa.table({"id": [0], "v": ["a"]})))
+    rows = pa.table({"id": [1, 2], "v": values})
+    for table, mode in (
+        ("sales.new", "append"),
+        ("sales.kept", "append"),
+        ("sales.kept", "overwrite"),
+    ):
+        for dry_run in (True, False):
+            e = error(write(s, table, rows, mode=mode, dry_run=dry_run))
+            assert (e.code, e.category) == ("TYPE_NOT_IN_DELTA", ErrorCategory.UNSUPPORTED)
+            assert e.message == f"v is {values.type}, which a lake table can't hold"
+            assert e.hint == NOT_IN_DELTA_HINT
+    assert not (lake_folder(s) / "new").exists()
+    assert ok(s.dispatch("dataset.show", table="sales.kept")).report["rows"] == 1
+
+
+def test_a_cast_pyarrow_has_no_kernel_for_is_refused_by_its_type():
+    """No type found reaches it (each is refused first, or cast), so a stand-in array whose
+    cast has no kernel: the column is named by its type, never pyarrow's text."""
+    from debox_dataset.types.delta.columns import Fit
+
+    @dataclass
+    class NoKernel:
+        type: pa.DataType = field(default_factory=pa.int64)
+
+        def cast(self, to, safe=True):
+            raise pa.ArrowNotImplementedError(f"no kernel for {SENTINEL}")
+
+    fit = Fit("sales.t", pa.schema([("v", pa.int64())]), pa.schema([("v", pa.string())]))
+    with pytest.raises(DeboxError) as raised:
+        fit._column("v", NoKernel(), pa.string())
+    e = raised.value
+    assert (e.code, e.category) == ("TYPE_NOT_IN_DELTA", ErrorCategory.UNSUPPORTED)
+    assert e.message == "v is int64, which a lake table can't hold"
+    assert SENTINEL not in str(e) and e.__cause__ is None and e.__suppress_context__
+
+
+def test_a_dictionary_of_string_views_is_written_twice_exactly(s):
+    """A dictionary's values are cast before it is decoded: Delta keeps it as its values'
+    type, nulls (in the indices and in the dictionary) and a slice's offset kept."""
+    words = pa.array(["a", None, "ccc", "a", "dd"], pa.string_view())
+    indices = pa.array([0, 1, None, 2, 0, 4, 3], pa.int8())
+    column = pa.DictionaryArray.from_arrays(indices, words).slice(1)
+    rows = pa.table({"id": pa.array(range(6)), "v": column})
+    want = [None, None, "ccc", "a", "dd", "a"]
+    ok(write(s, "sales.words", rows))
+    ok(write(s, "sales.words", rows))
+    back = ok(read(s, "sales.words")).value.sort_by("id")
+    assert back.schema.field("v").type == pa.string()
+    assert back.column("v").to_pylist() == [v for v in want for _ in (1, 2)]
 
 
 def test_no_row_values_in_history(s, tmp_path):

@@ -2,10 +2,14 @@
 
 Delta has fewer types than Arrow, so a first write keeps some as others (`stored`): every
 timestamp in microseconds (an aware one in UTC), an unsigned integer as the signed one a size
-wider, views, large and fixed types as the plain ones, date64 as date32, and decimal32/64 as
-decimal128. An append takes the rows a first write took, and the lossless widenings of them
-(`fits`): deltalake would cast an appended column to the table's type, also when that
-changes the value (1.5 into int64 is 1, a number into text is text).
+wider, views, large and fixed types as the plain ones, date64 as date32, decimal32/64 as
+decimal128, and a dictionary as its values. Delta has no type for the rest (`held`: float16,
+time, duration, interval, a decimal of more than 38 digits, unions and others), so a column
+of one is refused before deltalake sees it (TYPE_NOT_IN_DELTA).
+
+An append takes the rows a first write took, and the lossless widenings of them (`fits`):
+deltalake would cast an appended column to the table's type, also when that changes the
+value (1.5 into int64 is 1, a number into text is text).
 """
 
 from __future__ import annotations
@@ -24,9 +28,32 @@ _SIGNED_BITS = {8: 16, 16: 32, 32: 64, 64: 64}  # an unsigned integer's bits: De
 
 def stored(type_: pa.DataType) -> pa.DataType:
     """The type Delta keeps for a column of `type_`, as a first write makes it; `type_`
-    itself when Delta keeps it as it is, or has none for it (a decimal256 of more than 38
-    digits, float16, time, duration: deltalake refuses those)."""
+    itself when Delta keeps it as it is, or has none for it (see `held`)."""
     return _retyped(type_, _kept)
+
+
+def held(type_: pa.DataType) -> bool:
+    """Whether Delta has a type for `type_`, a type `stored` gives: null, bool, a signed
+    integer, float32/64, string, binary, date32, a timestamp in microseconds, a decimal of at
+    most 38 digits, and lists, maps and structs of those. deltalake refuses any other
+    (float16, time, duration, interval, decimal256(76, 2), a union) with an error that names
+    no column, so `Fit` refuses it first."""
+    import pyarrow as pa
+
+    t = pa.types
+    if t.is_struct(type_):
+        return all(held(field.type) for field in type_)
+    if t.is_map(type_):
+        return held(type_.key_type) and held(type_.item_type)
+    if t.is_list(type_):
+        return held(type_.value_type)
+    if t.is_timestamp(type_):
+        return type_.unit == "us"
+    if t.is_decimal128(type_):
+        return type_.precision <= MAX_DIGITS
+    leaves = (t.is_null, t.is_boolean, t.is_signed_integer, t.is_float32, t.is_float64)
+    plain = (t.is_string, t.is_binary, t.is_date32)
+    return any(kind(type_) for kind in (*leaves, *plain))
 
 
 def _kept(type_: pa.DataType) -> pa.DataType:
@@ -165,17 +192,18 @@ def _holds(type_: pa.DataType, kind: Callable[[pa.DataType], bool]) -> bool:
 
 
 def _unview(values: pa.Array) -> pa.Array:
-    """`values` with every list view in it made a plain list, values kept. pyarrow casts a
-    list view wrong (26.0.1: an invalid offsets buffer, or `[[1]]` read back as `[[]]`), so
-    no view reaches a cast."""
+    """`values` with every list view in it made a plain list, and every dictionary decoded,
+    values kept. pyarrow casts a list view wrong (26.0.1: an invalid offsets buffer, or
+    `[[1]]` read back as `[[]]`), and decodes no dictionary of string or binary views (no
+    `take` kernel), so neither reaches a cast."""
     import pyarrow as pa
     import pyarrow.compute as pc
 
     type_ = values.type
-    if not _holds(type_, _view):
+    if not _holds(type_, _view_or_dictionary):
         return values
     if pa.types.is_dictionary(type_):
-        return _unview(values.dictionary_decode())
+        return _decoded(values)
     mask = values.is_null()
     if pa.types.is_struct(type_):
         children = [_unview(child) for child in values.flatten()]
@@ -190,6 +218,31 @@ def _unview(values: pa.Array) -> pa.Array:
     inner = _unview(values.flatten())  # the slice's values, without those behind a null
     listed = pa.list_(type_.value_field.with_type(inner.type))
     return pa.ListArray.from_arrays(offsets, inner, type=listed, mask=mask)
+
+
+def _decoded(values: pa.DictionaryArray) -> pa.Array:
+    """A dictionary column's values, row by row: the dictionary's own values are made plain
+    first (views cast to string and binary), then looked up by the indices, so a null in
+    either, and a slice's offset, are kept."""
+    import pyarrow as pa
+
+    words = _unview(values.dictionary)
+    words = words.cast(_retyped(words.type, _unviewed), safe=True)
+    return pa.DictionaryArray.from_arrays(values.indices, words).dictionary_decode()
+
+
+def _view_or_dictionary(type_: pa.DataType) -> bool:
+    import pyarrow as pa
+
+    return _view(type_) or pa.types.is_dictionary(type_)
+
+
+def _unviewed(type_: pa.DataType) -> pa.DataType:
+    import pyarrow as pa
+
+    if pa.types.is_string_view(type_):
+        return pa.string()
+    return pa.binary() if pa.types.is_binary_view(type_) else type_
 
 
 def _map_parts(values: pa.MapArray) -> tuple[pa.Array, pa.Array, pa.Array]:
@@ -231,8 +284,6 @@ def _sub_micros(values: pa.Array) -> int:
         ns = values.cast(pa.int64())
         whole = pc.multiply(pc.divide(ns, 1000), 1000)
         return pc.sum(pc.not_equal(ns, whole)).as_py() or 0
-    if pa.types.is_dictionary(type_):
-        return _sub_micros(values.dictionary_decode())
     if pa.types.is_struct(type_):
         return sum(_sub_micros(child) for child in values.flatten())
     if pa.types.is_map(type_):
@@ -251,11 +302,16 @@ class Fit:
       in `truncated` (TIMESTAMP_TRUNCATED), the one change a write makes;
     - any other value the safe cast would change is VALUE_DOES_NOT_FIT.
 
-    Neither error holds the value: pyarrow's message does, so it is never used."""
+    A column of a type Delta has none for is TYPE_NOT_IN_DELTA, here, before a row is read;
+    so is a cast pyarrow has no kernel for. No error holds a value: pyarrow's message does, so
+    it is never used."""
 
     def __init__(self, table: str, given: pa.Schema, current: pa.Schema | None) -> None:
         import pyarrow as pa
 
+        for field in given:
+            if not held(stored(field.type)):
+                raise _not_in_delta(field.name, field.type)
         theirs = {} if current is None else {field.name: field.type for field in current}
         fields = [
             field.with_type(theirs[field.name] if field.name in theirs else stored(field.type))
@@ -294,19 +350,21 @@ class Fit:
         given = values.type
         if given.equals(to):
             return values
-        values = _unview(values)
-        if _holds(values.type, _nanos):
-            cut = _sub_micros(values)
-            if cut:
-                self.truncated[name] = self.truncated.get(name, 0) + cut
-            values = values.cast(_retyped(values.type, _micros), safe=False)
         try:
+            values = _unview(values)
+            if _holds(values.type, _nanos):
+                cut = _sub_micros(values)
+                if cut:
+                    self.truncated[name] = self.truncated.get(name, 0) + cut
+                values = values.cast(_retyped(values.type, _micros), safe=False)
             if _holds(values.type, pa.types.is_integer) and _holds(to, pa.types.is_decimal):
                 # pyarrow refuses int64 into decimal128(38, 20) outright, even for 5
                 values = values.cast(_retyped(values.type, _as_decimal), safe=True)
             return values.cast(to, safe=True)
         except pa.ArrowInvalid:
             raise _does_not_fit(self.table, name, given, to) from None
+        except pa.ArrowNotImplementedError:  # the type, not a value: no kernel casts it
+            raise _not_in_delta(name, given) from None
 
 
 def _does_not_fit(table: str, column: str, given: pa.DataType, to: pa.DataType) -> DeboxError:
@@ -316,6 +374,16 @@ def _does_not_fit(table: str, column: str, given: pa.DataType, to: pa.DataType) 
         f"a value in {column} ({given}) doesn't fit {table}'s {to} column; nothing was written",
         "Write it as a wider type (for a file, its `types` option), or replace the table with "
         "--mode overwrite.",
+    )
+
+
+def _not_in_delta(column: str, type_: pa.DataType) -> DeboxError:
+    return DeboxError(
+        ErrorCategory.UNSUPPORTED,
+        "TYPE_NOT_IN_DELTA",
+        f"{column} is {type_}, which a lake table can't hold",
+        "Cast it first (for a file, its `types` option: e.g. a time of day as `string`), or "
+        "leave the column out.",
     )
 
 

@@ -242,8 +242,8 @@ def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) ->
     if mode != "append":
         return Checked(table.version() + 1, Fit(found.ref.name, schema, None))
     current = _schema(table)
+    fit = Fit(found.ref.name, schema, current)  # TYPE_NOT_IN_DELTA before SCHEMA_MISMATCH
     check_append(found, current, schema)
-    fit = Fit(found.ref.name, schema, current)
     probe = Path(tempfile.mkdtemp(prefix="probe-", dir=scratch))
     try:
         dl.write_deltalake(str(probe), current.empty_table())
@@ -301,11 +301,10 @@ def write(
     table = None
     try:
         table = _existing(found)  # in the try: a damaged log is TABLE_NOT_WRITTEN, as before
-        current = None
-        if table is not None and mode == "append":  # deltalake casts what does not fit
-            current = _schema(table)
+        current = None if table is None or mode != "append" else _schema(table)
+        pieces.fit = Fit(found.ref.name, data.schema, current)  # TYPE_NOT_IN_DELTA first
+        if current is not None:  # deltalake casts what does not fit
             check_append(found, current, data.schema)
-        pieces.fit = Fit(found.ref.name, data.schema, current)
         reader = pa.RecordBatchReader.from_batches(pieces.fit.schema, iter(pieces))
         dl.write_deltalake(
             str(found.path) if table is None else table,

@@ -86,6 +86,9 @@ changes a value to fit it:
   file's ns timestamps, `uint8` and large strings).
 - Timestamps with more than six fraction digits lose the rest, with a `TIMESTAMP_TRUNCATED`
   warning: Delta keeps microseconds.
+- Delta has no time-of-day or duration type (an Excel time, or a CSV's `10:00:00`): such a
+  column fails with `TYPE_NOT_IN_DELTA` before anything is written. Read it as text with
+  `types` (`{"at": "string"}`), or leave it out.
 
 For a recurring load, pin the number columns with `types` (decimals and whole numbers
 alike):

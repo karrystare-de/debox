@@ -64,7 +64,14 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
   - `uint8` as int16, `uint16` as int32, `uint32` and `uint64` as int64;
   - views, large and fixed types as the plain ones;
   - `date64` as date32;
-  - decimal32/64 (and decimal256 of at most 38 digits) as decimal128.
+  - decimal32/64 (and decimal256 of at most 38 digits) as decimal128;
+  - a dictionary as its values' type.
+
+  Delta has no type for the rest (`held`): float16, a time of day, a duration, an
+  interval, a decimal of more than 38 digits, a union, and anything inside a list, map or
+  struct that is one of those. A column of one is `TYPE_NOT_IN_DELTA` (UNSUPPORTED), on a
+  first write, an append or an overwrite, before a row is read. Cast it first (a file's
+  `types` option: a time of day as `string`) or leave the column out.
 
   An append takes those same rows again, and widenings that keep every value:
   - a wider integer or float;

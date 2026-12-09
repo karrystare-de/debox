@@ -2842,7 +2842,15 @@ docs.
     least one column."), before Delta sees it *(PR 7a1 final review)*.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
     naming the columns, hint `--mode overwrite`. So is an append whose column does not fit the
-    table's type (`columns.fits`), naming the column and both types. A value that does not fit
+    table's type (`columns.fits`), naming the column and both types. *(Final fix:)* A column
+    of a type Delta has none for (`columns.held`: float16, time, duration, interval, a decimal
+    of more than 38 digits, a union, also inside a list, map or struct) is
+    `TYPE_NOT_IN_DELTA` (UNSUPPORTED, "<column> is <type>, which a lake table can't hold",
+    hint "Cast it first (for a file, its `types` option: e.g. a time of day as `string`), or
+    leave the column out."), before an append's columns are compared and before deltalake
+    sees a row (it refuses them with an error that names no column); a cast pyarrow has no
+    kernel for is the same code. A dictionary's values are cast to their plain type before it
+    is decoded (pyarrow has no `take` for a string view). A value that does not fit
     its column is `VALUE_DOES_NOT_FIT`, a null in a required column `NULL_IN_REQUIRED_COLUMN`,
     and a timestamp's part below the microsecond is cut with `TIMESTAMP_TRUNCATED`. See "A
     lossless append" under the final review's settlements. Each commit carries its run id
@@ -2859,8 +2867,8 @@ docs.
     metrics are `rows` and `batches`. `version` is the one this write committed, also past
     another writer's commit: deltalake moves the `DeltaTable` it writes through to its own
     commit. A table's first write has none to pass and reads the version again.
-  - `dry_run=True` finds the table, checks the classification, checks that an append's
-    columns fit the table's, then tries them on an empty copy of the table in the call's
+  - `dry_run=True` finds the table, checks the classification, checks that Delta has a
+    type for every column (`TYPE_NOT_IN_DELTA`) and that an append's columns fit the table's, then tries them on an empty copy of the table in the call's
     temp folder (so it is `SCHEMA_MISMATCH` exactly when the write would be). It casts every
     batch as the write would (so `VALUE_DOES_NOT_FIT`, `NULL_IN_REQUIRED_COLUMN` and
     `TIMESTAMP_TRUNCATED` come exactly when the write's would), counts the rows and reports
@@ -3530,7 +3538,7 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   `reading.cast_text`; a cell that does not fit is `EXCEL_CAST_FAILED` (`reading.cast_failed`,
   naming the sheet and the row), a name the sheet lacks `COLUMN_NOT_FOUND`. Such a column is
   never widened, and the hints of `EXCEL_TYPE_WIDENED` and `SCHEMA_DRIFT` name `types`.
-- **A lossless append** *(PR 7a1 final fix, parts 2 and 3)*. deltalake casts an appended
+- **A lossless append** *(PR 7a1 final fix, parts 2 to 4)*. deltalake casts an appended
   column to the table's type, also when that changes the value (1.5 into int64 is 1, a
   number into text is text), and on a first write it chooses Delta's types itself. So
   `dataset.write` decides both, in `types/delta/columns.py`:
@@ -3558,8 +3566,10 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     - null: an all-null column fits anything.
 
     An unsigned integer also fits a signed column of its own width, which older tables
-    hold. No integer fits a float, number and text never mix, naive and aware never mix,
-    and a decimal256 of more than 38 digits fits nothing. Anything else is
+    hold. No integer fits a float, number and text never mix, and naive and aware never
+    mix. A type Delta has none for (`held`: float16, time, duration, interval, a decimal of
+    more than 38 digits, a union, also nested) is `TYPE_NOT_IN_DELTA` on any write, checked
+    when the `Fit` is made, before the columns are compared. Anything else is
     `SCHEMA_MISMATCH` (`schema_mismatch` names missing columns, extra columns and every column
     that does not fit, with both types). The empty-copy probe then tries the cast types and
     catches missing and extra columns.
@@ -3568,7 +3578,10 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     the table's own types; otherwise the mapped ones. An integer reaches a decimal through
     `decimal128(38, 0)`, because pyarrow refuses int64 into `decimal128(38, 20)` even for 5.
     List views are rebuilt as plain lists first, because pyarrow 26.0.1 casts them wrongly
-    (bad offsets, or `[[1]]` read back as `[[]]`). The outcomes:
+    (bad offsets, or `[[1]]` read back as `[[]]`), and every dictionary is decoded after its
+    values are cast to their plain type (pyarrow has no `take` for a string view, and
+    deltalake's writer panics on a dictionary of them). A cast pyarrow has no kernel for is
+    `TYPE_NOT_IN_DELTA`. The outcomes:
     - A value the cast would change is `VALUE_DOES_NOT_FIT` (INVALID_INPUT), "a value in
       <column> (<type>) doesn't fit <table>'s <type> column; nothing was written", hint
       "Write it as a wider type (for a file, its `types` option), or replace the table with

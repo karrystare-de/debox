@@ -833,7 +833,8 @@ with debox.session() as s:
 A write appends (or `mode="overwrite"` replaces the table, columns too; older versions stay
 readable), refuses other columns, or a column whose values the table's type would change
 (`1.5` into `int64`: `SCHEMA_MISMATCH`; a value too large for its column:
-`VALUE_DOES_NOT_FIT`; a null in a required one: `NULL_IN_REQUIRED_COLUMN`), cuts a timestamp
+`VALUE_DOES_NOT_FIT`; a null in a required one: `NULL_IN_REQUIRED_COLUMN`), refuses a column
+of a type Delta has none for (a time of day, a duration, float16: `TYPE_NOT_IN_DELTA`), cuts a timestamp
 to the microsecond Delta keeps (warning `TIMESTAMP_TRUNCATED`), and refuses rows whose level
 is above the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
 passes its source's level to the write, so a confidential lake's rows never land in an
