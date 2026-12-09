@@ -721,6 +721,7 @@ class WriteFile(_Storage):
     name = "storage.write_file"
     params_cls = WriteFileParams
     takes_value = True
+    history_keys = ("action", "dry_run")  # a dry run's child run reads apart from the write
 
     def run(self, cat, files, p, r):
         writer, report = self.prepare(p, r, cat)

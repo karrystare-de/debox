@@ -1,4 +1,4 @@
-"""Module scopes, owner-only write paths, file and Parquet writes, classification (Task 9)."""
+"""Module scopes, owner-only write paths, file writes, classification (Task 9)."""
 
 from __future__ import annotations
 
