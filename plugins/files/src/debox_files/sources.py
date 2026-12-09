@@ -14,7 +14,7 @@ import fnmatch
 import os
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, get_args
 
 from debox.contracts import Issue
@@ -146,9 +146,22 @@ def is_pattern(params: SourceParams, answer: Mapping[str, Any]) -> bool:
 
 def _file(params: SourceParams, answer: Mapping[str, Any]) -> Path:
     """The file `params` names, from `read_path`'s answer: the file's own, or for a name
-    holding a pattern's character its folder's, which holds it."""
+    holding a pattern's character its folder's, which holds it. storage gated only that
+    folder, so the name must stay one entry of it: a drive (`Q:x[1].csv`, which Windows
+    reads from that drive's own current folder) is PATH_OUTSIDE_SCOPE, as storage says."""
     path = Path(answer["path"])
-    return path / str(params.name) if patterned(params.name) else path
+    if not patterned(params.name):
+        return path
+    name = str(params.name)
+    exact = path / name
+    if PureWindowsPath(name).drive or exact.parent != path:
+        raise _err(
+            ErrorCategory.PERMISSION,
+            "PATH_OUTSIDE_SCOPE",
+            f"{name!r} resolves outside the scope",
+            "Use a name inside the scope's folder, without a drive (Q:) or a link out of it.",
+        )
+    return exact
 
 
 def close_names(name: str, names: Iterable[str]) -> list[str]:
@@ -223,7 +236,8 @@ def one_file(params: SourceParams, ask: Ask, reads: str) -> tuple[Input, Classif
     if is_pattern(params, answer):
         name = str(params.name)
         exact = ""
-        if _file(params, answer).is_symlink():
+        exact_path = _file(params, answer)
+        if exact_path.is_symlink() or exact_path.is_junction():
             exact = f"{name!r} is a link, never followed for a name holding `*`, `?` or `[`. "
         elif "[" in name:
             exact = f"No file is named exactly {name!r}, and `[` starts a pattern. "

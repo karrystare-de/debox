@@ -8,6 +8,7 @@ import decimal
 import gzip
 import io
 import json
+import sys
 import tarfile
 import zipfile
 
@@ -20,6 +21,7 @@ from plugins.files.tests.files_helpers import (
     cannot_open,
     error,
     fetch,
+    folder,
     never_shown,
     ok,
     put,
@@ -327,6 +329,55 @@ def test_show_a_file_whose_name_holds_a_bracket(s):
     assert e.code == "INVALID_PARAMS" and "is a pattern" in e.message
     assert e.hint.startswith("No file is named exactly 'report [ab].csv', and `[` starts a ")
     assert "debox storage search --scope raw --name 'report [ab].csv'" in e.hint
+
+
+def test_a_name_with_a_drive_is_outside_the_scope(s):
+    """A name holding `[` is looked up as an exact name first; one with a drive
+    (`Q:x[1].csv`, relative to that drive's own folder on Windows) is outside the scope, as
+    storage says of `Q:x.csv`, on every system."""
+    put(s, "in/real.csv", CSV)
+    ok(s.dispatch("storage.create", scope="work"))
+    unpacked = s.dispatch("files.unpack", scope="raw", name="Q:b[1].zip", to_scope="work")
+    for res in (show(s, "Q:x[1].csv"), fetch(s, "Q:x[1].csv"), unpacked):
+        e = error(res)
+        assert (e.code, e.category) == ("PATH_OUTSIDE_SCOPE", ErrorCategory.PERMISSION)
+        assert "drive" in e.hint
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a drive's own current folder is Windows'")
+def test_a_drive_name_never_reads_that_drive_s_folder(s, tmp_path):
+    """`=Q:` (the per-drive current folder cmd keeps) points Q: outside the scope: a name
+    `Q:x[1].csv` must not read the file there."""
+    import ctypes
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "x[1].csv").write_bytes(b"id,name\n1,OUTSIDE_SECRET\n")
+    kernel32 = ctypes.windll.kernel32
+    buffer = ctypes.create_unicode_buffer(32768)
+    old = buffer.value if kernel32.GetEnvironmentVariableW("=Q:", buffer, len(buffer)) else None
+    assert kernel32.SetEnvironmentVariableW("=Q:", str(outside))
+    try:
+        put(s, "in/real.csv", CSV)
+        for res in (show(s, "Q:x[1].csv"), fetch(s, "Q:x[1].csv")):
+            assert error(res).code == "PATH_OUTSIDE_SCOPE"
+            never_shown(s, res, "OUTSIDE_SECRET")
+    finally:
+        kernel32.SetEnvironmentVariableW("=Q:", old)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows'")
+def test_a_junction_named_exactly_is_a_link_never_followed(s, tmp_path):
+    """A junction named exactly like a name holding `[` is a link, as a symlink is: never
+    followed, and said so."""
+    import _winapi
+
+    put(s, "in/real.csv", CSV)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _winapi.CreateJunction(str(outside), str(folder(s) / "in" / "j[1].csv"))
+    e = error(show(s, "in/j[1].csv"))
+    assert e.code == "INVALID_PARAMS" and "'j[1].csv' is a link, never followed" in e.hint
 
 
 def test_show_splits_path(s, cli):
