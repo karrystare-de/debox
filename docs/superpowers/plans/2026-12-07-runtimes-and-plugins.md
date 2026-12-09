@@ -1598,7 +1598,8 @@ Test: `plugins/files/tests/test_write.py`, `test_archives.py`.
   - `test_storage_write_parquet_removed`.
 - [ ] Steps 2–5: Fail, implement, pass `uv run pytest plugins/files tests/unit/storage -q`,
   then commit `Add files write, show, pack and unpack; retire storage.write_parquet`.
-- [ ] Step 6: Open **PR 7a**.
+- [ ] Step 6: Open **PR 7a**, in two parts: **PR 7a1** (Tasks 22 and 23: `copy_in`, the files
+  plugin's readers, and the lake-table write fixes its review found) and **PR 7a2** (Task 24).
 
 ### Task 25: The db plugin: engines, connector schema, probe, list, show
 
