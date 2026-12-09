@@ -27,7 +27,6 @@ from debox_files.params import SourceParams
 # a read-only question to main: `planner.ask` while planning, the ticket's answer in a runtime
 Ask = Callable[..., Mapping[str, Any]]
 
-READABLE = ("csv", "json", "jsonl", "parquet", "xlsx", "xml")  # the formats this plugin reads
 # the plugin's extra a format needs in the runtime, beyond pyarrow (`files[excel]`)
 FEATURES = {"xlsx": "excel", "xml": "xml"}
 
@@ -122,18 +121,6 @@ def options(params: SourceParams, fmt: str) -> Config | None:
     return params.options(fmt)
 
 
-def readable(fmt: str) -> str:
-    """`fmt`, when this plugin reads it; FORMAT_NOT_SUPPORTED otherwise."""
-    if fmt in READABLE:
-        return fmt
-    raise _err(
-        ErrorCategory.UNSUPPORTED,
-        "FORMAT_NOT_SUPPORTED",
-        f"files cannot read {fmt} files yet",
-        f"Save it as CSV first, or pass format= with one of: {', '.join(READABLE)}.",
-    )
-
-
 def is_pattern(params: SourceParams) -> bool:
     """Whether `name` is a pattern (`*`, `?` or `[`) over the files of one folder."""
     return params.name is not None and any(c in params.name for c in "*?[")
@@ -197,7 +184,7 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
     path, label = Path(answer["path"]), relative(params)
     if not path.is_file():
         raise _missing(params, path, label)
-    fmt = readable(params.source_format())
+    fmt = params.source_format()
     level_ = strictest(_place_level(params, answer), params.classification)
     return Found((Input.of(path, label),), fmt, level_)
 
@@ -261,7 +248,7 @@ def _pattern_format(params: SourceParams, names: list[str]) -> str:
     """A pattern's format: `format`, the pattern's extension, or its files' if they agree."""
     named = params.format or format_of(str(params.name))
     if named is not None:
-        return readable(named)
+        return named
     found = {format_of(n) for n in names}
     if len(found) > 1:
         raise _invalid(
@@ -276,7 +263,7 @@ def _pattern_format(params: SourceParams, names: list[str]) -> str:
             f"Pass format= one of: {', '.join(get_args(FileFormat))} (e.g. format='csv').",
             "FORMAT_REQUIRED",
         )
-    return readable(fmt)
+    return fmt
 
 
 def staged(params: SourceParams, temp: Path) -> Found:
@@ -299,9 +286,7 @@ def staged(params: SourceParams, temp: Path) -> Found:
         f"read a copy of {params.outside}, classified {level_}",
         "To read it more than once, copy it in once: debox storage copy-in SCOPE PATH",
     )
-    return Found(
-        (Input.of(path, name, outside=True),), readable(params.source_format()), level_, (copied,)
-    )
+    return Found((Input.of(path, name, outside=True),), params.source_format(), level_, (copied,))
 
 
 def _missing(params: SourceParams, path: Path, label: str) -> DeboxError:

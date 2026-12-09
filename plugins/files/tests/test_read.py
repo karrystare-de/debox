@@ -18,9 +18,8 @@ from plugins.files.tests.files_helpers import (
     put_parquet,
 )
 
-from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.errors import ErrorCategory
 from debox.dispatch.files import FileFormat
-from debox_files import sources
 from debox_files.handlers import READERS, Read
 from debox_files.params import SourceParams
 
@@ -83,13 +82,10 @@ def test_a_folder_is_not_a_file(s):
 
 
 def test_every_file_format_has_a_reader():
-    """Every format FileSource names is read here, by a reader under types/; a format added to
-    FileFormat without one is FORMAT_NOT_SUPPORTED while planning, not a crash in a runtime."""
-    assert set(sources.READABLE) == set(get_args(FileFormat)) == set(READERS)
-    with pytest.raises(DeboxError) as e:
-        sources.readable("zip")
-    assert e.value.code == "FORMAT_NOT_SUPPORTED"
-    assert e.value.category == ErrorCategory.UNSUPPORTED
+    """Every format FileSource names is read here, by a reader under types/, so the plugin
+    never meets a format it cannot read: a format added to FileFormat fails this test until
+    it has a reader."""
+    assert set(get_args(FileFormat)) == set(READERS)
 
 
 def test_unreadable_parquet_names_the_file_never_its_content(s):

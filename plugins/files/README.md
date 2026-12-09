@@ -55,7 +55,12 @@ In Python: `s.files.fetch_all(scope="raw", dir="2026", name="orders.csv")`.
 - `--columns` picks and orders the columns; a wrong name is `COLUMN_NOT_FOUND` with the close
   one and how many columns the file has, never the whole list: a file with no header row read
   with the default `header: true` takes its first row, values, for names.
-  `--add-file-column NAME` adds a text column with each row's file (`dir/name`).
+  `--add-file-column NAME` adds a text column with each row's file (`dir/name`); a name the
+  file already has is `FILE_COLUMN_CLASH`.
+- `fetch-one` and `fetch-many` of a CSV, XML or JSON (not JSON Lines) file read the whole
+  file before the first row: CSV and XML to type each column from all of its values, a JSON
+  document because it is parsed whole. Excel takes its types from the first 10,000 rows, and
+  JSON Lines and Parquet start at once.
 - `--to` with a file that holds no records (a JSON `[]`, an empty JSON Lines file, XML whose
   records' parent is empty) writes nothing and warns `NO_RECORDS`: the table is left as it
   was, also with `--mode overwrite`, and `written` says `rows: 0`.
@@ -114,8 +119,15 @@ debox files fetch-all --outside D:/drop/orders.csv
 
 Main copies the file into the call's temp scope (`storage.copy_in`), and the runtime reads the
 copy; the original is untouched. It is copied last, once every check of the call has passed
-(a `--to` table's too), so a refused call copies nothing. The rows are internal.
+(a `--to` table's too), so a refused call copies nothing. The rows are internal. A
+`READ_FROM_OUTSIDE` warning says how to read the file more than once: copy it in once with
+`debox storage copy-in SCOPE PATH`.
 
+- `--outside` must name a file outside `DEBOX_HOME`: a folder (`OUTSIDE_NOT_A_FILE`), another
+  tenant's folder (`OTHER_TENANT_PATH`), this tenant's scopes or debox's own state are refused
+  while planning, explain included, before the format is looked at. A missing file is
+  `FILE_NOT_FOUND`. `--outside` is always a path: `raw:a.csv` is the file `raw:a.csv` in the
+  current folder, never `copy-in`'s `SCOPE:PATH`; read a scope's file by its scope and name.
 - A file over 1 GiB (`StorageConfig.copy_warn_bytes`) asks first, in a terminal: `Copy
   D:/drop/orders.csv (3.4 GiB) into this call's temp folder, to read it? [y/N]`. No is
   `COPY_NOT_CONFIRMED`: nothing was copied or read; copy the file in once with `debox storage
@@ -124,18 +136,15 @@ copy; the original is untouched. It is copied last, once every check of the call
 - A file over 10 GiB (`StorageConfig.max_copy_bytes`) is `COPY_TOO_LARGE`, before anything is
   copied.
 - A file another program holds open (Excel holds a file it shows) is `RESOURCE_BUSY`, and one
-  you may not read `SOURCE_NOT_READABLE`. A `READ_FROM_OUTSIDE` warning says how
-to read the file more than once: copy it in once with `debox storage copy-in SCOPE PATH`.
-`--outside` must name a file outside `DEBOX_HOME`: a folder (`OUTSIDE_NOT_A_FILE`), another
-tenant's folder (`OTHER_TENANT_PATH`), this tenant's scopes or debox's own state are refused
-while planning, explain included, before the format is looked at. A missing file is
-`FILE_NOT_FOUND`. `--outside` is always a path: `raw:a.csv` is the file `raw:a.csv` in the
-current folder, never `copy-in`'s `SCOPE:PATH`; read a scope's file by its scope and name.
+  you may not read `SOURCE_NOT_READABLE`; nothing is copied.
+- `STAGED_FILE_MISSING` (the runtime found no copy where main put it) is a bug: run the call
+  again, and report it with the run id if it repeats.
 
 ### CSV (`--csv '{...}'`)
 
 Every column is read as text, then typed from all of its values (in every file a pattern
-reads), so nothing is lost on the way:
+reads), so nothing is lost on the way. That plan reads the whole file before the first row,
+`fetch-one` too:
 
 | Values | Type |
 |---|---|
@@ -175,13 +184,18 @@ debox files fetch-all raw in/codes.csv --csv '{"delimiter": ";", "types": {"amou
 
 A `.json` file holds a list of objects, or an object with one inside (`records`, a dotted
 path: `{"records": "data.items"}`); a `.jsonl` or `.ndjson` file holds one object per line.
+A `.json` document is parsed whole, so it is held in memory whole, and `fetch-one` waits for
+it: write a large export as JSON Lines, which is read a line at a time. A document with no
+list of records (or whose `records` names none), or a record that is not an object, is
+`NOT_RECORDS`.
 Numbers never pass through a float: whole numbers are `int64` (`decimal128(38, 0)` past it),
 decimals `decimal128(38, widest scale)`, as CSV's.
 
 - `flatten`: `dotted` (default: nested objects become `who.name` columns, lists and empty
   objects JSON text), `struct` (Arrow structs) or `none` (one `json` text column). A key
   `a.b` next to a nested `{"a": {"b": ...}}` is `JSON_KEY_COLLISION`: read such a file with
-  `struct`.
+  `struct`. With `struct`, a field whose values share no one type is `JSON_TYPE_CONFLICT`:
+  read it with `dotted`, or set its type with `types`.
 - The types come from the first `sample_rows` records (10,000); `types` sets a column's
   type, as for CSV. Mixed values widen, with `JSON_TYPE_WIDENED` naming the column; a key
   first seen after the sample fails with `SCHEMA_DRIFT` rather than being dropped, and so
@@ -210,7 +224,8 @@ debox files fetch-all raw 'in/sales_*.xlsx' --excel '{"sheet": 0, "header_row": 
 - `sheet`: a name (any case) or a position from 0; the first sheet by default. A wrong one
   is `SHEET_NOT_FOUND`, with the close name and the workbook's sheets.
 - `header_row` (from 1) or `range` (`B2:F100`, its first row the header), not both;
-  `skip_rows` skips rows below the header.
+  `skip_rows` skips rows below the header. A header row with no names in it is
+  `EMPTY_SHEET`.
 - The header's cells, up to the last one that is not empty, are the columns (`column_3` for
   an empty one, `a_2` for a second `a`: `COLUMNS_RENAMED`). Cells right of them are left out
   with an `EXCEL_CELLS_IGNORED` warning; blank rows are skipped.
@@ -274,7 +289,8 @@ elements is `#text`. Namespaces are left out, in `records` and in the columns.
   `ISO-8859-1`, ...). A file in another (`Shift_JIS`, `EUC-KR`) or in one it does not know is
   `XML_ENCODING_UNSUPPORTED`, naming the encoding the file declares: save it as UTF-8.
 - Each file is read twice, streaming both times (the columns and the refusals first, then
-  the rows). A record is held whole until it ends, so `records` names the element that
+  the rows), so the first row comes once every file has been read through, `fetch-one` too.
+  A record is held whole until it ends, so `records` names the element that
   repeats, not the list: `records='orders'` fails at the second `<order>`, before it holds
   the rest of the file.
 

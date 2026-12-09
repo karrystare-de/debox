@@ -73,7 +73,7 @@ class Read(FetchHandler):
         sources.check(params)
         if params.outside is not None:
             check_outside(planner.context.tenant, params.outside)  # where, then what
-            fmt = sources.readable(params.source_format())  # before anything is copied
+            fmt = params.source_format()  # before anything is copied
             sources.options(params, fmt)
         else:
             fmt = sources.in_scope(params, planner.ask).format
