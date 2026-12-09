@@ -1520,8 +1520,9 @@ Test: `plugins/files/tests/test_fetch.py`.
 **Interfaces:**
 - **Consumes:** `FetchHandler`, `FileSource`, `planner.stage`, `planner.fetch_targets`.
 - **Produces:**
-  - **`FilesConfig(FetchConfig)`:** no field of its own; unpacking (Task 24) adds
-    `max_unpack_bytes = 10 * 2**30`.
+  - **`FilesConfig(FetchConfig)`:** `max_unpack_bytes = 10 * 2**30` and
+    `max_shared_strings_bytes = 512 * 2**20`, added with Excel's size checks (Task 23b's fix
+    round, amending A7); unpacking (Task 24) uses `max_unpack_bytes` too.
   - **`files.fetch_*(+FileSource)`,** run in a runtime. The plan:
     - `ask storage.path(scope, dir/name)`, or the folder for a pattern;
     - for `outside`, `stage(outside)`;

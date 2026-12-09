@@ -3260,14 +3260,17 @@ The dataset doctor and `inspect_tables` (ruling A8b: `debox doctor` stays cheap 
 ### files (`debox-files`)
 
 Ported from `git show dc3289409f21:src/debox/modules/files/`.
-- **Config.** `FilesConfig(FetchConfig)`. Unpacking adds `max_unpack_bytes=10 * 2**30`, the
-  files module's own guard, where it is built *(call)*. `storage.copy_in`'s cap is
+- **Config.** `FilesConfig(FetchConfig)` with `max_unpack_bytes=10 * 2**30` and
+  `max_shared_strings_bytes=512 * 2**20`, the files module's own guards. Both came with
+  Excel's size checks (Task 23b's fix round, amending A7, which had left `max_unpack_bytes`
+  to unpacking); unpacking uses `max_unpack_bytes` too. `storage.copy_in`'s cap is
   `StorageConfig.max_copy_bytes` (renamed from `max_unpack_bytes` in Task 22), so the two never
   share a name.
 - **In a runtime:** `fetch_*(+FileSource)`. Internal or outside file → Arrow.
   - Formats: CSV, JSON, JSON Lines and Parquet (pyarrow); `.xlsx` and `.xlsm` with
-    `files[excel]`; XML with `files[xml]` (see "Settled when it was built (Task 23b)"). JSON, JSON Lines and Parquet are main's old `file.ingest` readers; the
-    old CSV reader was DuckDB, which files may not import, so CSV is rewritten on
+    `files[excel]`; XML with `files[xml]` (see "Settled when it was built (Task 23b)").
+    JSON, JSON Lines and Parquet are main's old `file.ingest` readers; the old CSV reader was
+    DuckDB, which files may not import, so CSV is rewritten on
     `pyarrow.csv` with the old reader's guarantees (see "Settled when it was built (Task
     23a)").
   - It plans the read path as `FileSource` says. Inside a shortcut, the file is in the call's
@@ -3369,8 +3372,10 @@ the pattern's files), so main never installs openpyxl and a runtime installs wha
 plans. openpyxl and defusedxml are imported in `types/excel/` and `types/xml/` only, where
 they are used. Every XML parse, a workbook's included, goes through defusedxml: a document
 that declares entities or refers to an outside one is `XML_UNSAFE`, never expanded or
-fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `unsafe_xml` and
-the text casts CSV and XML use (`cast_text`, `cast_failed`, `no_typed_column`).
+fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64`,
+`unsafe_xml` and the text casts CSV and XML use (`cast_text`, `cast_failed`,
+`no_typed_column`). A reader is `read(inputs, options, config, warn)`: it takes the module's
+`FilesConfig` (`fetch_size` rows a batch, and the size limits) rather than the batch size.
 
 - **Excel.** The old reader ported, on openpyxl in read-only, data-only mode, with its own
   pass over the sheet's XML (defusedxml `iterparse`, a row at a time) for formulas with no
@@ -3390,6 +3395,28 @@ the text casts CSV and XML use (`cast_text`, `cast_failed`, `no_typed_column`).
     a wrong mixed-type warning); `EXCEL_TYPE_WIDENED` is one code naming the column;
   - a text formula saved as empty (`t="str"`, empty `<v>`) is a value, not
     `FORMULA_NOT_CACHED`.
+- **Excel's size limits** (fix round 1). A workbook is a zip of XML, and openpyxl holds the
+  shared strings whole: a 0.8 MiB file whose shared strings declared 206 MiB cost 339 MiB,
+  and a 10 KB one with a row of a million empty cells 307 MiB. zipfile never returns more of
+  a part than its declared size, so `types/excel/package.py` checks the declared sizes
+  before openpyxl opens the workbook:
+  - a part over 1 MiB that unpacks to more than 100 times its zipped size is
+    `WORKBOOK_UNSAFE` (spreadsheet XML zips to about a tenth);
+  - parts declaring more than `FilesConfig.max_unpack_bytes` in all, or shared strings over
+    `max_shared_strings_bytes`, are `WORKBOOK_TOO_LARGE`, the hint naming the field. The
+    shared strings are the part `[Content_Types].xml` gives their content type (where
+    openpyxl finds them) as well as `xl/sharedStrings.xml`, so renaming the part does not
+    pass the check;
+  - the sheet's own pass counts each row's cells as they start: past 16,384 (column XFD) is
+    `EXCEL_ROW_TOO_WIDE`, naming the sheet and row. It holds for a part stored without
+    compression, which no ratio catches.
+
+  Each refusal comes in a fraction of a second, with no memory growth. A broken deflate
+  stream (`zlib.error`, or `EOFError` for one that ends too soon) is `EXCEL_UNREADABLE`.
+  openpyxl's warnings run under one catch (rows taken 256 at a time): one quotes a cell's
+  value, and a runtime's stderr reaches a notebook. That one, a date serial out of range
+  (read as the error `#VALUE!`), becomes an `EXCEL_DATE_OUT_OF_RANGE` warning naming the
+  sheet and the first cell; the others say nothing about the data and are dropped.
 - **XML** (G28). `records` is a path of local names (`orders/order`; `//order` or
   `feed//order` for any depth); a bare `order` is the root's, and `RECORD_PATH_NOT_FOUND`'s
   hint offers `//order`. A predicate, attribute, wildcard, axis or function is
@@ -3402,19 +3429,29 @@ the text casts CSV and XML use (`cast_text`, `cast_failed`, `no_typed_column`).
     (`customer/name`), the record's attributes (`@id`), and text beside elements or a record
     of text alone (`#text`); namespaces left out. An element twice in one record, or two
     attributes of one local name, is `XML_REPEATED_ELEMENT`; its hint gives the `records`
-    that reads a row per repeat.
+    that reads a row per repeat. The walk keeps the names each open element of a record
+    holds, so a repeated element is refused as it starts: `records` naming the list (the
+    root) rather than its items fails at the second item, not after holding the document.
+  - A record with nothing in it (no attribute, element or text) is not a row: an
+    `XML_RECORDS_EMPTY` warning counts them and names the first.
   - Each file is read twice, streaming both times: first every file for its columns and its
-    refusals (so a file that breaks a rule gives no row), then the rows, a batch at a time,
-    holding one record. Values are text; `types` casts as CSV does (`XML_CAST_FAILED` names
+    refusals (so a file that breaks a rule gives no row), then the rows, a batch at a time
+    (`reading.chunks`), holding one record. Values are text; `types` casts as CSV does (`XML_CAST_FAILED` names
     the record; an unknown column is `COLUMN_NOT_FOUND`).
   - A pattern's columns are the first file with records' (A3, `SCHEMA_MISMATCH`). A file
     whose records' parent is there and holds no element (`<orders/>`) reads no rows; a
     parent holding other elements is how a typo in the last step looks, so it is
     `RECORD_PATH_NOT_FOUND`, with the close path and the elements that repeat. Broken XML is
     `XML_UNREADABLE` with its line and column.
+  - expat reads UTF-8, UTF-16 and encodings of one byte a character. A file in a multi-byte
+    one (Shift_JIS, EUC-KR) or one Python does not know is `XML_ENCODING_UNSUPPORTED`, naming
+    the encoding the file declares, with the hint to save it as UTF-8. Only the parser's own
+    errors are mapped: its events come from their own generator.
   - Measured on this machine: 200,000 records (18 MB) in 7 s, both passes, typed or not.
 - **Report.** `options` lists the options given that differ from their defaults, and
   always `records`, which has none.
+- **`FORMAT_MIXED`** names the kinds of file a pattern matched, by extension: "the pattern
+  y/a_* matches .csv and .json files" (and "files with no extension").
 
 ### db (`debox-db`)
 

@@ -181,8 +181,18 @@ debox files fetch-all raw 'in/sales_*.xlsx' --excel '{"sheet": 0, "header_row": 
 - A merged area takes its top-left value (`EXCEL_MERGED_CELLS`). A formula with no saved
   value (a file written by a tool that does not calculate) is `FORMULA_NOT_CACHED`: open
   and save it in Excel or LibreOffice.
+- A cell formatted as a date that holds a number past Excel's dates is read as the error
+  `#VALUE!`, with an `EXCEL_DATE_OUT_OF_RANGE` warning naming the first such cell.
 - An Excel 97-2003 workbook (`.xls`) is `XLS_NOT_SUPPORTED`: save it as `.xlsx`. A broken
-  workbook is `EXCEL_UNREADABLE`, and one whose XML declares entities is `XML_UNSAFE`.
+  workbook (damaged zipped bytes included) is `EXCEL_UNREADABLE`, and one whose XML declares
+  entities is `XML_UNSAFE`.
+- A workbook is a zip of XML, and a small file can unpack to gigabytes. Before it is opened,
+  a part over 1 MiB that unpacks to more than 100 times its zipped size is `WORKBOOK_UNSAFE`
+  (spreadsheet XML zips to about a tenth). Parts that unpack to more than
+  `max_unpack_bytes` (10 GiB) in all, or shared strings (the workbook's text, held in memory
+  whole) over `max_shared_strings_bytes` (512 MiB), are `WORKBOOK_TOO_LARGE`; see
+  [Limits](#limits-filesconfig). A row of more than 16,384 cells (past column XFD, which
+  Excel never writes) is `EXCEL_ROW_TOO_WIDE`. Each says to export the sheet as CSV.
 
 ### XML (`--xml '{...}'`)
 
@@ -208,13 +218,36 @@ elements is `#text`. Namespaces are left out, in `records` and in the columns.
   that matches nothing is `RECORD_PATH_NOT_FOUND`, with the close path and the elements that
   repeat. A file whose records' parent is there and empty (`<orders/>`) reads no rows.
 - A pattern's files need the columns of the first file with records (`SCHEMA_MISMATCH`).
+- A record with nothing in it (no attribute, element or text: `<order/>`) is not a row: an
+  `XML_RECORDS_EMPTY` warning counts them and names the first.
 - A document that declares entities or refers to an outside one is `XML_UNSAFE`: nothing is
   expanded or fetched. Broken XML is `XML_UNREADABLE` with its line; elements nested more
   than 256 deep are `XML_TOO_DEEP`.
+- The parser reads UTF-8, UTF-16 and encodings of one byte a character (`windows-1252`,
+  `ISO-8859-1`, ...). A file in another (`Shift_JIS`, `EUC-KR`) or in one it does not know is
+  `XML_ENCODING_UNSUPPORTED`, naming the encoding the file declares: save it as UTF-8.
 - Each file is read twice, streaming both times (the columns and the refusals first, then
   the rows). A record is held whole until it ends, so `records` names the element that
   repeats, not the list: `records='orders'` fails at the second `<order>`, before it holds
   the rest of the file.
 
 Every message names the file, the sheet or record, the row and the column, never a value.
+
+### Limits (`FilesConfig`)
+
+The files module's config sets, besides the fetch verbs' `max_rows` and `fetch_size`, how
+much a workbook may unpack to. Raise a limit for one session in Python:
+
+```python
+import debox
+from debox_files.configs import FilesConfig
+
+with debox.session(files=FilesConfig(max_shared_strings_bytes=2 * 2**30)) as s:
+    s.files.fetch_all(scope="raw", dir="in", name="huge.xlsx")
+```
+
+| Field | Default | Refused past it |
+|---|---|---|
+| `max_unpack_bytes` | 10 GiB | a workbook whose parts unpack to more in all (`WORKBOOK_TOO_LARGE`) |
+| `max_shared_strings_bytes` | 512 MiB | a workbook's shared strings, held in memory whole (`WORKBOOK_TOO_LARGE`) |
 <!-- notes: end -->
