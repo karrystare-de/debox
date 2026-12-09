@@ -637,7 +637,8 @@ def write_atomic(
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
     # for no-overwrite writes if two writers ever share a scope.
     made: list[Path] = []
-    tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+    # not `.NAME.ID.tmp`: a name near the 255-byte limit would leave its temp file none
+    tmp = path.with_name(f".{new_id()}.tmp")
     wrote = False
     try:
         made = _mkdirs(files, path.parent)

@@ -225,6 +225,24 @@ def test_a_path_through_a_file_is_refused_alike(d):
     assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt"]
 
 
+LONG = "a" * 236 + ".csv"  # 240 characters: its temp name (`.NAME.ID.tmp`) passed 255
+
+
+def test_a_long_file_name_is_written(d):
+    """A name up to the 255-byte limit is written: the temp file beside it must not be
+    longer than the name itself allows."""
+    ok(d.dispatch("storage.create", scope="work"))
+    for dry_run in (True, False):
+        res = d.dispatch(
+            "storage.write_file", b"x", scope="work", path=f"in/{LONG}", dry_run=dry_run
+        )
+        if res.errors and res.errors[0].code == "PATH_TOO_LONG":
+            pytest.skip("Windows long paths are off here: the whole path is too long")
+        ok(res)
+    assert (files() / "work" / "in" / LONG).read_bytes() == b"x"
+    assert sorted(p.name for p in (files() / "work" / "in").iterdir()) == [LONG]
+
+
 def test_overwrite_needs_flag(d):
     ok(d.dispatch("storage.create", scope="work"))
     ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))

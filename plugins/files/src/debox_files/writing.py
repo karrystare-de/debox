@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.names import is_reserved
 from debox.dispatch import CsvOptions, ParquetOptions, fill_name_template, safe_name
 from debox.dispatch.files import WINDOWS_NAME_RULE, format_of
 from debox_files.params import WriteParams
@@ -75,7 +76,13 @@ def plain_name(
             "Put the folder in to_dir= and keep to_name a file name, e.g. to_dir='out/2026', "
             f"to_name={example!r}.",
         )
-    name = safe_name(filled)  # INVALID_NAME: empty, reserved, too long
+    if is_reserved(filled):  # safe_name's hint lists the device names, not the whole rule
+        raise _invalid(
+            f"{filled!r} is a reserved name on Windows",
+            f"Rename it: {WINDOWS_NAME_RULE}.",
+            "INVALID_NAME",
+        )
+    name = safe_name(filled)  # INVALID_NAME: empty, too long
     if name != filled:
         raise _invalid(
             f"the file name {filled!r} has characters or an ending Windows does not allow",

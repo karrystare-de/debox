@@ -1500,3 +1500,14 @@ def test_pack_stores_what_deflate_shrinks_more_than_unpack_allows(s, work):
     ok(unpack(s, "in.zip", scope="work", to_scope="back"))
     back = folder(s, "back")
     assert (back / "big.csv").read_bytes() == lines and (back / "a.csv").read_bytes() == SECRET
+
+
+def test_unpack_a_member_with_a_long_name(s, work):
+    """A member named up to the 255-byte limit unpacks (its temp file used to pass it)."""
+    name = "a" * 236 + ".csv"
+    put(s, "in/long.zip", zipped({name: "id\n1\n"}))
+    res = unpack(s, "in/long.zip")
+    if res.errors and res.errors[0].code == "PATH_TOO_LONG":
+        pytest.skip("Windows long paths are off here: the whole path is too long")
+    ok(res)
+    assert tree(work) == {name: b"id\n1\n"}

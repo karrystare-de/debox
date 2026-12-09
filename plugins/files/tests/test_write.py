@@ -489,3 +489,21 @@ def test_storage_write_parquet_removed(s, work, cli):
     assert "write_parquet" not in dir(s.storage)
     with pytest.raises(AttributeError, match="did you mean 'write_file'"):
         s.storage.write_fil  # noqa: B018 (any other name still gets the close one)
+
+
+def test_a_long_to_name_is_written(s, work):
+    """A to_name up to the 255-byte limit is written (its temp file used to pass it)."""
+    name = "a" * 236 + ".csv"
+    res = write(s, ORDERS, to_name=name, format="csv")
+    if res.errors and res.errors[0].code == "PATH_TOO_LONG":
+        pytest.skip("Windows long paths are off here: the whole path is too long")
+    ok(res)
+    assert [p.name for p in work.iterdir()] == [name]
+
+
+@pytest.mark.parametrize("name", ["nul.parquet", "aux.parquet", "con"])
+def test_a_reserved_to_name_says_the_whole_name_rule(s, work, name):
+    """A reserved to_name gets the one wording of Windows' name rule."""
+    e = error(write(s, ORDERS, to_name=name))
+    assert e.code == "INVALID_NAME" and e.hint.startswith("Rename it: ")
+    assert list(work.iterdir()) == []

@@ -18,7 +18,8 @@ from debox.core.ids import new_id
 
 def replace_file(path: Path, data: bytes) -> None:
     """Write `data` to a temp file beside `path`, then move it into place."""
-    tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+    # not `.NAME.ID.tmp`: a name near the 255-byte limit would leave its temp file none
+    tmp = path.with_name(f".{new_id()}.tmp")
     try:
         tmp.write_bytes(data)
         os.replace(tmp, path)
