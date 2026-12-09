@@ -250,9 +250,10 @@ On the CLI, Tab completes `dir`, then each name as an entry of it.
   the folder in `dir`. A name that matches nothing is `FILE_NOT_FOUND` with the close names
   (for a name holding `[`, that `[[]` matches a literal `[`), and so are names that hold no
   file; a `dir` that is a file is `NOT_A_FOLDER`.
-- Zips only: `to_name` must end in `.zip` (`ARCHIVE_FORMAT_UNSUPPORTED`). It defaults to
-  `dir`'s last folder, or the scope's last name, with `.zip`, and may use `{date}`,
-  `{time}` and `{run_id}`.
+- Zips only: `to_name` must end in `.zip` (`ARCHIVE_FORMAT_UNSUPPORTED`). It may use
+  `{date}`, `{time}` and `{run_id}`, and defaults to `dir`'s last folder, or the scope's
+  last name, with `.zip`, taken as it is (a folder `orders_{old}` zips to
+  `orders_{old}.zip`).
 - A link, a Windows junction or a special file is never followed: it is left out, and a
   `LINK_SKIPPED` warning names it. Copy what it points at into place to pack it. A file
   swapped for a link (or another file) while pack runs is left out the same way: once

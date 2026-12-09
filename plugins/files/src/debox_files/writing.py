@@ -52,11 +52,23 @@ def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxErro
 # -- the call ------------------------------------------------------------------------------
 
 
-def plain_name(to_name: str, *, run_id: str, now: datetime, example: str = "orders.parquet") -> str:
+def plain_name(
+    to_name: str,
+    *,
+    run_id: str,
+    now: datetime,
+    example: str = "orders.parquet",
+    template: bool = True,
+) -> str:
     """`to_name` with `{date}`, `{time}` and `{run_id}` filled in: a plain file name, never
     rewritten (`safe_name` would change it: INVALID_NAME). files.write's and files.pack's
-    (`example` is a name the caller takes, for the hint)."""
-    filled = fill_name_template(to_name, source_name=None, run_id=run_id, now=now)
+    (`example` is a name the caller takes, for the hint). A name the caller made up, not
+    one given (`template=False`: pack's default, a folder's own name), is taken as it is."""
+    filled = (
+        fill_name_template(to_name, source_name=None, run_id=run_id, now=now)
+        if template
+        else to_name
+    )
     if "/" in filled or "\\" in filled:
         raise _invalid(
             f"`to_name` {to_name!r} holds a folder",

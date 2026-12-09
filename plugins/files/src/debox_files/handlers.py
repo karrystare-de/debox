@@ -527,7 +527,7 @@ class Pack(_Staging):
     the folder in/2026, each member at its path under `dir` (`.` is the scope's top folder).
     `names` are files, folders (with everything in them) or patterns (`*.csv`, leaving out
     dotfiles and `*.part`) in `dir`. `to_name` ends in .zip, and is by default the name of
-    `dir`'s last folder (or the scope's) with .zip. A link, or a special file, is left out
+    `dir`'s last folder (or the scope's) with .zip, as it is. A link, or a special file, is left out
     and named in a LINK_SKIPPED warning; a lake, or one inside a folder named, is refused;
     an archive replaced (if_exists="overwrite") is never packed into itself. The zip takes
     the strictest level of what it holds: `allow_classification` lets it into a laxer
@@ -561,8 +561,13 @@ class Pack(_Staging):
         names = packing.check_names(p.names)
         folder = packing.source_dir(p.dir)
         now = datetime.now().astimezone()
-        to_name = p.to_name or packing.default_name(p.scope, folder)
-        name = writing.plain_name(to_name, run_id=request.run_id, now=now, example="orders.zip")
+        name = writing.plain_name(
+            p.to_name or packing.default_name(p.scope, folder),
+            run_id=request.run_id,
+            now=now,
+            example="orders.zip",
+            template=bool(p.to_name),  # a default is the folder's name, never a template
+        )
         packing.check_zip(name)
         to_dir = fill_dir_template(p.to_dir, run_id=request.run_id, now=now)
         check_folder(to_dir, "to_dir")

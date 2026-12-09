@@ -1188,6 +1188,18 @@ def test_pack_default_name(s, work):
     assert ok(pack(s, ".", "in", to_dir="d")).report["path"] == "d/raw.zip"
 
 
+def test_pack_default_name_is_taken_as_it_is(s, work):
+    """A default name is the folder's own, never a template: `orders_{old}` and `{date}`
+    zip to `orders_{old}.zip` and `{date}.zip`; a `to_name` given is still filled."""
+    put(s, "in/orders_{old}/a.csv", SECRET)
+    assert ok(pack(s, "in/orders_{old}", "a.csv")).report["path"] == "orders_{old}.zip"
+    put(s, "in/{date}/a.csv", SECRET)
+    assert ok(pack(s, "in/{date}", "a.csv")).report["path"] == "{date}.zip"
+    res = ok(pack(s, "in/{date}", "a.csv", to_name="x_{run_id}.zip"))
+    assert res.report["path"] == f"x_{res.run_id}.zip"
+    assert sorted(tree(work)) == ["orders_{old}.zip", f"x_{res.run_id}.zip", "{date}.zip"]
+
+
 def test_pack_refuses_lakes(s, work):
     """A lake's files are its tables' versions: refused as the folder packed, and inside a
     folder named; as the target, storage refuses to write into one."""

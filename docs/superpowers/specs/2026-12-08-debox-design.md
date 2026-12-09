@@ -3918,7 +3918,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     hint splits it into the folder and the name.
   - Zips only: `to_name` must end in `.zip` (any case), else `ARCHIVE_FORMAT_UNSUPPORTED`
     (UNSUPPORTED). It is filled and checked as `files.write`'s (`writing.plain_name`), and
-    defaults to `<dir's last folder, or the scope's last segment>.zip`.
+    defaults to `<dir's last folder, or the scope's last segment>.zip`, taken as it is,
+    never filled (final fix round: a folder `orders_{old}` zips to `orders_{old}.zip`,
+    where it failed with "to_name uses {old}" though no `to_name` was given).
   - A link, a Windows junction (which `DirEntry` calls a folder) or a special file is never
     followed: it is left out, and one `LINK_SKIPPED` warning names them (the first 10). The
     walk keeps `(st_dev, st_ino)` of each file's `os.lstat` (a `DirEntry`'s stat has no
