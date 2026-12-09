@@ -349,6 +349,16 @@ def test_write_dry_run_checks_and_writes_nothing(s, work):
     assert list(folder(s, "open").iterdir()) == [] and temp_scopes(s) == []
 
 
+def test_a_folder_that_is_a_file_is_refused_in_the_dry_run_too(s, work):
+    """`to_dir` names a file: the dry run and the write both say NOT_A_FOLDER."""
+    (work / "a.txt").write_bytes(b"x")
+    for dry_run in (True, False):
+        res = write(s, ORDERS, to_dir="a.txt", to_name="b.parquet", dry_run=dry_run)
+        e = error(res)
+        assert e.code == "NOT_A_FOLDER" and "a.txt is a file" in e.message
+    assert sorted(p.name for p in work.iterdir()) == ["a.txt"] and temp_scopes(s) == []
+
+
 def test_a_lake_or_a_missing_scope_is_refused(s):
     ok(s.dispatch("storage.create", scope="lakes/sales", kind="lake"))
     e = error(write(s, ORDERS, to_scope="lakes/sales", to_name="a.parquet"))

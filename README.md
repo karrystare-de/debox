@@ -177,7 +177,8 @@ code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the 
 
 `debox storage write-file SCOPE PATH --from-file FILE` writes a file's bytes into a scope,
 atomically; `--if-exists overwrite` or `skip` for a name that exists (`FILE_EXISTS` otherwise,
-with free names). `--dry-run` runs the same checks (the scope, never a lake or a module's,
+with free names). A path through a file (`a.txt/b.txt`) is `NOT_A_FOLDER`, for `mkdir` too.
+`--dry-run` runs the same checks (the scope, never a lake or a module's,
 its level, `--if-exists`, and the source given) and reports `would_write`,
 `would_overwrite` or `would_skip`, writing nothing. A table goes into a scope with
 `s.files.write(table, to_scope="work", to_name="orders.parquet")` (Parquet or CSV; see

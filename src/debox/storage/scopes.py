@@ -556,6 +556,7 @@ def list_entries(tenant: TenantContext, files: Path, scope: str, prefix: str) ->
 
 
 def mkdir(files: Path, path: Path) -> dict[str, Any]:
+    _no_file_on_the_way(path)
     if path.exists() and not path.is_dir():
         raise _err(
             ErrorCategory.CONFLICT,
@@ -610,7 +611,9 @@ def write_atomic(
 def write_action(path: Path, if_exists: str) -> Literal["written", "overwritten", "skipped"]:
     """What a write to `path` does with `if_exists`, as `write_atomic` (and a dry run) decide
     it: FILE_EXISTS for a folder, and for a file with `fail` (with free names); a file is
-    `skipped` with `skip` and `overwritten` with `overwrite`."""
+    `skipped` with `skip` and `overwritten` with `overwrite`. NOT_A_FOLDER when a folder of
+    the path is a file."""
+    _no_file_on_the_way(path)
     if path.is_dir() or (path.exists() and if_exists == "fail"):
         stem, suffix = path.stem, path.suffix
         free = _free(stem, lambda n: path.with_name(n + suffix).exists())
@@ -630,6 +633,21 @@ def write_action(path: Path, if_exists: str) -> Literal["written", "overwritten"
     if not path.exists():
         return "written"
     return "skipped" if if_exists == "skip" else "overwritten"
+
+
+def _no_file_on_the_way(path: Path) -> None:
+    """NOT_A_FOLDER when the nearest part of `path` that exists is a file (`a.txt` for
+    `a.txt/b.txt`): nothing can be made inside it."""
+    for parent in path.parents:
+        if parent.exists():
+            if parent.is_dir():
+                return
+            raise _err(
+                ErrorCategory.CONFLICT,
+                "NOT_A_FOLDER",
+                f"{parent.name} is a file, not a folder: {path.name} can't go inside it",
+                f"Pick another folder for it, or move the file {parent.name} out of the way first.",
+            )
 
 
 def sha256_of(path: Path) -> str:

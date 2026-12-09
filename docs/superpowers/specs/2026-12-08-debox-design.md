@@ -719,6 +719,8 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
 - It takes bytes, or `staged`: a file inside a temp scope, moved into place with `os.replace`
   (`NOT_STAGED` for any other path). Large files are never held in memory.
 - `if_exists` is `fail` (`FILE_EXISTS`, listing the files), `overwrite` or `skip`.
+- A path whose nearest existing part is a file (`a.txt/b.txt`) is `NOT_A_FOLDER` (CONFLICT),
+  in the write, its dry run (`write_action` decides both) and `storage.mkdir`.
 - Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action` (`written`,
   `overwritten` or `skipped`). A skipped file reports what is on disk.
 - `dry_run=True` (Task 24a) runs the gate, the level check and `if_exists`, and the source

@@ -206,6 +206,23 @@ def test_write_file_and_mkdir(d, tmp_path):
     assert ok(d.dispatch("storage.mkdir", scope="work", path="raw/2026"))["created"] is False
 
 
+def test_a_path_through_a_file_is_refused_alike(d):
+    """A folder of the path is a file (`a.txt/b.txt`): the dry run and the write say the
+    same NOT_A_FOLDER, and mkdir too; the file stays as it was."""
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
+    for path in ("a.txt/b.txt", "a.txt/deeper/b.txt"):
+        for dry_run in (True, False):
+            res = d.dispatch("storage.write_file", b"y", scope="work", path=path, dry_run=dry_run)
+            e = err(res, "NOT_A_FOLDER")
+            assert e.category == "CONFLICT" and "a.txt is a file, not a folder" in e.message
+            assert "move the file a.txt" in e.hint
+    e = err(d.dispatch("storage.mkdir", scope="work", path="a.txt/sub"), "NOT_A_FOLDER")
+    assert "a.txt is a file" in e.message
+    assert (files() / "work" / "a.txt").read_bytes() == b"x"
+    assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt"]
+
+
 def test_overwrite_needs_flag(d):
     ok(d.dispatch("storage.create", scope="work"))
     ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
