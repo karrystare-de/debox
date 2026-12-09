@@ -84,12 +84,12 @@ def look(item: Input, *, scope: str, reader: Callable[[str], Reader], config: Fi
     """A look at `item` (a file in `scope`); `reader(fmt)` gives a format's reader."""
     kind = kind_by_name(item.label)
     fetch = f"debox files fetch-many {scope} {item.label}"
-    if kind is None:
-        return _sniffed(item)
     if kind in UNOPENED:
         shut = f"{item.label}: show does not open {kind} files"
         return Look(kind, warnings=(Issue("NO_PREVIEW", shut, f"Read it with {fetch}"),))
     try:
+        if kind is None:
+            return _sniffed(item)
         if kind == "parquet":
             return _parquet(item)
         if kind in ("zip", "tar"):
@@ -98,7 +98,8 @@ def look(item: Input, *, scope: str, reader: Callable[[str], Reader], config: Fi
     except DeboxError as exc:
         if exc.category is not ErrorCategory.INVALID_INPUT:
             raise  # held open, or not readable to the user: as a read says it
-        return Look(kind, warnings=(Issue(exc.code, exc.message, exc.hint),))
+        # a sniffed file that can't be read is not known to be text: binary, as the sniff says
+        return Look(kind or "binary", warnings=(Issue(exc.code, exc.message, exc.hint),))
 
 
 def _first(batches: Iterable[pa.RecordBatch], rows: int) -> list[pa.RecordBatch]:
@@ -154,14 +155,19 @@ def _parquet(item: Input) -> Look:
 
 
 def _archive(item: Input, kind: str) -> Look:
-    """An archive's members (folders left out): the first `MEMBERS_SHOWN`, and how many."""
+    """An archive's members (folders left out): the first `MEMBERS_SHOWN`, and how many (the
+    rest are counted, not kept)."""
+    shown: list[dict[str, Any]] = []
+    total = 0
     try:
         with item.path.open("rb") as file:
-            members = list(_zip_members(file) if kind == "zip" else _tar_members(file))
+            for member in _zip_members(file) if kind == "zip" else _tar_members(file):
+                total += 1
+                if len(shown) < MEMBERS_SHOWN:
+                    shown.append(member)
     except ARCHIVE_ERRORS as exc:
         raise unreadable("ARCHIVE_UNREADABLE", item.label, exc, BROKEN_HINT) from None
-    report = {"members": members[:MEMBERS_SHOWN], "members_total": len(members)}
-    return Look(kind, report)
+    return Look(kind, {"members": shown, "members_total": total})
 
 
 def _zip_members(file: IO[bytes]) -> Iterator[dict[str, Any]]:

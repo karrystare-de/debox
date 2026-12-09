@@ -202,6 +202,28 @@ def test_a_file_it_cannot_parse_is_shown_without_a_preview(s):
     assert w.code == "ARCHIVE_UNREADABLE" and "complete" in w.hint
 
 
+def test_a_file_whose_bytes_cannot_be_read_is_shown_without_a_preview(s, monkeypatch):
+    """A file with no kind by its name whose bytes can't be read (an I/O error, not a lock
+    or a permission): its size, kind binary, and FILE_UNREADABLE as a warning."""
+    import errno
+    import pathlib
+
+    path = put(s, "notes", "hello\n")
+    real_open = pathlib.Path.open
+
+    def open_(self, *args, **kw):
+        if self.name == "notes":
+            raise OSError(errno.EIO, "Input/output error")
+        return real_open(self, *args, **kw)
+
+    monkeypatch.setattr(pathlib.Path, "open", open_)
+    res = ok(show(s, "notes"))
+    assert res.report["kind"] == "binary" and res.report["bytes"] == path.stat().st_size
+    assert res.value is None
+    (w,) = res.warnings
+    assert w.code == "FILE_UNREADABLE" and w.message == "notes could not be read (OSError)"
+
+
 @pytest.mark.parametrize(
     ("name", "code"),
     [
@@ -209,6 +231,7 @@ def test_a_file_it_cannot_parse_is_shown_without_a_preview(s):
         ("a.json", "JSON_UNREADABLE"),
         ("a.parquet", "PARQUET_UNREADABLE"),
         ("a.txt", "FILE_UNREADABLE"),
+        ("notes", "FILE_UNREADABLE"),  # no kind by its name: sniffed
         ("a.zip", "ARCHIVE_UNREADABLE"),
         ("a.tar.gz", "ARCHIVE_UNREADABLE"),
     ],

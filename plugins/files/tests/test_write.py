@@ -359,6 +359,40 @@ def test_a_folder_that_is_a_file_is_refused_in_the_dry_run_too(s, work):
     assert sorted(p.name for p in work.iterdir()) == ["a.txt"] and temp_scopes(s) == []
 
 
+def test_a_temp_scope_storage_cannot_remove_is_a_warning(s, work, monkeypatch):
+    """The file is written; the call's temp scope stays (a file in it held open, on
+    Windows): TEMP_NOT_REMOVED with storage's reason and fix, and the session's sweep
+    removes it later."""
+
+    def busy(path, **kw):
+        exc = PermissionError(13, "The process cannot access the file")
+        exc.winerror = 32
+        raise exc
+
+    with monkeypatch.context() as m:
+        m.setattr("debox.storage.temp.remove_tree", busy)
+        res = ok(write(s, ORDERS, to_name="a.parquet"))
+    (w,) = res.warnings
+    assert w.code == "TEMP_NOT_REMOVED" and "TEMP_BUSY" in w.message and w.hint
+    assert pq.read_table(work / "a.parquet").equals(ORDERS)
+    assert len(temp_scopes(s)) == 1  # left for the sweep
+
+
+def test_the_check_reads_apart_from_the_write_in_history(s, work):
+    """storage.write_file keeps `action` and `dry_run`: files.write's check and its write
+    are told apart in run history (`debox runs list --where dry_run=true`)."""
+    res = ok(write(s, ORDERS, to_name="a.parquet"))
+    runs = ok(s.dispatch("runs.list", operation="storage.write_file", all=True)).report["runs"]
+    assert {r["parent"] for r in runs} == {res.run_id}
+    kept = [ok(s.dispatch("runs.show", run_id=r["run_id"])).report["result"] for r in runs]
+    assert [k["summary"] for k in kept] == [
+        {"action": "written"},
+        {"action": "would_write", "dry_run": True},
+    ]
+    dry = s.dispatch("runs.list", operation="storage.write_file", all=True, where="dry_run=true")
+    assert [r["run_id"] for r in ok(dry).report["runs"]] == [runs[1]["run_id"]]
+
+
 def test_a_lake_or_a_missing_scope_is_refused(s):
     ok(s.dispatch("storage.create", scope="lakes/sales", kind="lake"))
     e = error(write(s, ORDERS, to_scope="lakes/sales", to_name="a.parquet"))

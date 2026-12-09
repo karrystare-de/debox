@@ -103,7 +103,9 @@ is the preview as a `pyarrow.Table` (None for an archive or a kind with no previ
   another program holds open, or one you may not read, fails as a read does
   (`CSV_UNREADABLE`, `PARQUET_UNREADABLE`, `ARCHIVE_UNREADABLE`, `FILE_UNREADABLE`, ...).
   One the default options can't read (`CSV_BAD_ROW`, a broken archive) still shows its kind
-  and size, with the reader's message as a warning and where to pass the options it needs.
+  and size, with the reader's message as a warning and where to pass the options it needs;
+  a file with no kind by its name whose bytes can't be read shows as `binary`, with
+  `FILE_UNREADABLE` as a warning.
 
 ### Writing a table
 

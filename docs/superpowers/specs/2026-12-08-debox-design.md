@@ -728,6 +728,8 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   writes nothing: `action` is `would_write`, `would_overwrite` or `would_skip` (with the
   `size` and `sha256` of what is there), or it fails as the write would. With no source it
   checks the target alone, which is how `files.write` asks before it reads a row.
+- Run history keeps `action` and `dry_run` (fix round 1), so a dry run's child run reads
+  apart from the write in `debox runs show` and `runs list --where dry_run=true`.
 
 ### Temp scopes *(owner)*
 
@@ -3604,7 +3606,8 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   CSV, JSON and JSON Lines through their readers with the default options, their columns
   and first 20 rows; Parquet's columns and row count from the footer, and its first 20
   rows; text's first 20 lines (a table with one column, `line`); an archive's members,
-  folders left out (name, bytes; the first 1,000, and `members_total`); xlsx and xml only
+  folders left out (name, bytes; the first 1,000 kept, the rest only counted in
+  `members_total`); xlsx and xml only
   kind and size, with a `NO_PREVIEW` warning, hint "Read it with debox files fetch-many
   SCOPE PATH" (A9).
   - The preview is the call's `value`; the result's classification is the file's level.
@@ -3620,7 +3623,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     fails with the readers' codes and hints (`ARCHIVE_UNREADABLE` and `FILE_UNREADABLE` for
     an archive and a sniffed file). Content the look can't read *(call)* is a warning with
     the reader's code and message, its hint adding where to pass the options `show` does
-    not take; the kind and size are still reported.
+    not take; the kind and size are still reported. A sniffed file is no exception (fix
+    round 1): one whose bytes can't be read (an I/O error) is `binary` with a
+    `FILE_UNREADABLE` warning; held open or not readable it still fails.
   - A CSV is typed from all of its values, so its preview reads the whole file.
 - **The CLI splits `DIR/NAME`** for any params with `scope`, `dir` and `name` (G21), so
   `debox files show raw 2026/a.csv` works.
