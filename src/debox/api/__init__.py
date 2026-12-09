@@ -10,7 +10,7 @@ from typing import Any
 
 from debox.api.cursor import Cursor
 from debox.api.errors import OperationError, checked
-from debox.api.rows import Item, Rows, shape_of
+from debox.api.rows import Item, Previewed, Rows, shape_of
 from debox.contracts import DispatchResult
 from debox.core.params import describe
 from debox.dispatch import ModuleSpec, moved_hint, opens_cursor
@@ -20,6 +20,7 @@ __all__ = [
     "Facade",
     "Item",
     "OperationError",
+    "Previewed",
     "Rows",
     "checked",
     "facade_for",
@@ -28,11 +29,15 @@ __all__ = [
 ]
 
 
-def wrap(result: DispatchResult) -> Item | Rows:
+def wrap(result: DispatchResult, *, previews: bool = False) -> Item | Rows:
     """A report holding just one list of records becomes Rows; anything else an Item. The
     keys an executor added to say how it ran the call (`result.executor_keys`) do not
-    count: they stay in `rows.result.report`."""
+    count: they stay in `rows.result.report`. An operation that `previews` (files.show)
+    gives a `Previewed`: its report, then its value's table (`to_arrow()`)."""
     report = dict(result.report)
+    if previews:
+        table = result.value if hasattr(result.value, "to_pylist") else None
+        return Previewed(report, result, table)
     shape = shape_of(report, result.executor_keys)
     if len(shape) == 1:
         (only,) = shape.values()
@@ -76,7 +81,10 @@ class Facade:
 
 
 def _returns(handler: type) -> Any:
-    """What a facade method returns: a fetch gives its value, anything else a report."""
+    """What a facade method returns: a fetch gives its value, anything else a report (with
+    its preview table, for an operation that previews)."""
+    if handler.previews:
+        return Previewed
     if not handler.returns_value:
         return Item | Rows
     return Cursor if opens_cursor(handler) else "pyarrow.Table"

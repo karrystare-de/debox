@@ -83,8 +83,9 @@ debox files show raw 2026/pack.zip            # members: name and bytes
 debox files show raw 2026/orders.csv --json   # the report, and the preview's rows as `value`
 ```
 
-In Python: `s.files.show(scope="raw", dir="2026", name="orders.csv")` gives the report;
-the preview is `.result.value`, a `pyarrow.Table`.
+In Python: `s.files.show(scope="raw", dir="2026", name="orders.csv")` gives the report
+(`got.kind`, `got["columns"]`); a notebook shows it, then the preview, and `got.to_arrow()`
+is the preview as a `pyarrow.Table` (None for an archive or a kind with no preview).
 
 - The kind comes from the extension (`csv`, `json`, `jsonl`, `parquet`, `xlsx`, `xml`,
   `zip`, `tar` for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz` and the like), else from

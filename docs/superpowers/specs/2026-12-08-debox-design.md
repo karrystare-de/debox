@@ -3609,7 +3609,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     History keeps `scope`, `path`, `kind`, `bytes`, `level`, `rows` and `members_total`.
   - `Handler.previews` (and `OperationInfo.previews`): the CLI prints the preview after
     the report, a blank line between, and `--json` adds its rows as `value`, JSON-safe as a
-    fetch's. In a notebook the report is an `Item` and the preview `.result.value`.
+    fetch's. In a notebook (fix round 1) the session returns a `Previewed` (`debox.api`),
+    an `Item` whose `repr` and `_repr_html_` show the report and then the preview, and whose
+    `to_arrow()` gives it (None when there is none); `.result` is as for any call.
   - It finds its file as a read does (`sources.one_file`, sharing `in_scope`'s checks): a
     lake's files are `LAKE_FILES_REFUSED`, a missing file `FILE_NOT_FOUND` with close
     names, a folder `NOT_A_FILE`; a pattern is refused. A file held open or not readable

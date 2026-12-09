@@ -275,8 +275,9 @@ class Show(Handler):
     columns and row count from its footer, and its first 20 rows; a text file its first 20
     lines; a zip or tar archive its members (the first 1,000, and how many). Excel and XML
     files show their kind and size only: read them with fetch-many. The preview is the
-    call's value (a table; in a notebook `.result.value`), never kept in run history, and
-    the result is as strict as the file's place. A lake's files are refused.
+    call's value (a table; a notebook shows it after the report, and `.to_arrow()` gives
+    it), never kept in run history, and the result is as strict as the file's place. A
+    lake's files are refused.
     """
 
     name = "files.show"

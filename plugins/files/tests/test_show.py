@@ -265,8 +265,23 @@ def test_show_splits_path(s, cli):
 
 
 def test_show_in_a_notebook_keeps_the_preview_on_the_result(s):
+    """A notebook shows the report, then the preview; `to_arrow()` gives the preview, and
+    `.result` is the call's result as for any operation."""
     put(s, "2026/a.csv", CSV)
     got = s.files.show(scope="raw", dir="2026", name="a.csv")
-    assert got.kind == "csv" and got.level == "internal"
+    assert got.kind == "csv" and got.level == "internal" and got["path"] == "2026/a.csv"
     assert got.result.value.column("code").to_pylist() == ["007", "010"]
+    assert got.to_arrow().equals(got.result.value)
+    text = repr(got)
+    report, preview = text.split("\n\n", 1)
+    assert "kind: csv" in report and "007" not in report
+    assert preview.splitlines()[0].split() == ["id", "code", "amount"] and "20.25" in preview
+    html = got._repr_html_()
+    assert html.index("kind") < html.index("007") and html.count("<table>") == 2
     assert "show(" in repr(s.files)
+
+    put(s, "pack.zip", b"PK\x05\x06" + b"\x00" * 18)  # no preview: the report alone
+    got = s.files.show(scope="raw", name="pack.zip")
+    assert "\n\n" not in repr(got) and got._repr_html_().count("<table>") == 1
+    assert got.to_arrow() is None
+    assert type(s.storage.show(scope="raw")).__name__ == "Item"  # other operations as before
