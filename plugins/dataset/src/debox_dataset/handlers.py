@@ -507,12 +507,15 @@ def _repeated(fields: Iterable[pa.Field], path: str = "") -> list[str]:
 
 
 def _struct_fields(type_: pa.DataType) -> list[pa.Field]:
-    """The fields of the struct `type_` is or holds: in a list or dictionary its values', in
-    a map its entries' (`key`, `value`). None for any other type."""
+    """The fields of the struct `type_` is or holds: in a list or dictionary its values',
+    in a map its items'. None for any other type."""
     import pyarrow as pa
 
     while not pa.types.is_struct(type_):
-        type_ = getattr(type_, "value_type", None)  # every list kind, map, dictionary
+        if pa.types.is_map(type_):
+            type_ = type_.item_type
+            continue
+        type_ = getattr(type_, "value_type", None)  # every list kind, and a dictionary
         if type_ is None:
             return []
     return list(type_)

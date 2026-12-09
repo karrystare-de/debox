@@ -1010,8 +1010,9 @@ def _pair(first: str, second: str) -> pa.Array:
         (["id", "id", "Id", "note", "note"], "id, id and Id; note twice"),
         (["id", "s"], "s.a and s.A"),
         (["id", "l"], "l.x twice"),
+        (["id", "m"], "m.a and m.A"),
     ],
-    ids=["exact", "case-only", "both", "in-a-struct", "in-a-list"],
+    ids=["exact", "case-only", "both", "in-a-struct", "in-a-list", "in-a-map"],
 )
 @pytest.mark.parametrize("table", ["sales.new", "sales.kept"], ids=["first-write", "append"])
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "write"])
@@ -1023,6 +1024,7 @@ def test_repeated_column_names_are_refused(s, names, repeated, table, dry_run):
     nested = {
         "s": _pair("a", "A"),
         "l": pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), _pair("x", "x")),
+        "m": pa.MapArray.from_arrays(pa.array([0, 1], pa.int32()), ["k"], _pair("a", "A")),
     }
     columns = [
         nested.get(n, pa.array([1]) if n.casefold() == "id" else pa.array(["b"])) for n in names
