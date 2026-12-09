@@ -761,6 +761,36 @@ def test_the_schema_is_checked_again_only_when_the_table_changed_meanwhile(t, mo
     assert shown(t)["version"] == 2  # the other writer's, and nothing of this write
 
 
+NS = 1_765_022_400_000_000_000  # 2025-12-06 12:00 UTC, in nanoseconds
+
+
+def test_a_contract_checks_the_rows_as_the_table_will_keep_them(t):
+    """Two ns timestamps in one microsecond are one value once Delta keeps them: the rows are
+    staged through the write's own cast, so a unique rule sees the duplicates the table would
+    hold. The write's cast then has nothing left to cut, and TIMESTAMP_TRUNCATED is given
+    once. (A reader's spooled rows: plugins/files/tests/test_read.py.)"""
+
+    def given(*values: int) -> pa.Table:
+        return pa.table({"at": pa.array(values, pa.timestamp("ns"))})
+
+    ok(write(t, "sales.u", given(NS)))
+    ok(contract(t, "sales.u", rules=[{"type": "unique", "columns": ["at"]}]))
+    for dry_run in (True, False):
+        res = write(t, "sales.u", given(NS + 1_001, NS + 1_002), dry_run=dry_run)
+        assert error(res).code == "CONTRACT_FAILED"
+        assert [v["passed"] for v in res.report["verdicts"]] == [False]
+    assert (shown(t, "sales.u")["version"], shown(t, "sales.u")["rows"]) == (0, 1)
+    for dry_run in (True, False):
+        res = ok(write(t, "sales.u", given(NS + 1_001, NS + 2_002), dry_run=dry_run))
+        cut = [w.message for w in res.warnings if w.code == "TIMESTAMP_TRUNCATED"]
+        assert cut == [
+            "sales.u keeps timestamps to the microsecond, so the sub-microsecond part was cut "
+            "from 2 values of at"
+        ]
+    back = ok(read(t, "sales.u")).value.column("at").cast(pa.int64()).to_pylist()
+    assert sorted(back) == [NS // 1000, NS // 1000 + 1, NS // 1000 + 2]
+
+
 def test_a_table_dropped_while_its_write_runs_is_table_gone(t, monkeypatch):
     """POSIX lets a drop move a table's folder while a write holds the lock file in it; the
     write would then make a new version-0 table, with no contract, where the table was.

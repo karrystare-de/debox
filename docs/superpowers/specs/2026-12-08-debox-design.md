@@ -2757,7 +2757,11 @@ copied. Each rule gives one `Verdict`.
   lock.
 - **The rows are read once.** A `RecordBatchReader` value is spooled to Parquet in the call's
   temp folder; the contract's view and the write both read that file as an Arrow dataset
-  (DuckDB reads no file: only Arrow data is registered).
+  (DuckDB reads no file: only Arrow data is registered). *(Final fix:)* The rows are staged
+  through the write's own cast (`Fit`), a Table's as a reader's, so the contract checks the
+  values the table will hold: two `timestamp[ns]` values in one microsecond are one value
+  to a `unique` rule, as they are in the table. A value the cast refuses is refused while
+  staging, before the contract runs; `TIMESTAMP_TRUNCATED` counts what staging cut, once.
 - **Codes.** `CONTRACT_FAILED` (`CONFLICT`), `CONTRACT_WARNING`, `TABLE_BUSY` (`CONFLICT`),
   `TABLE_LOCK_FAILED` (`RESOURCE`), `DROPPED_ENTRY_REPLACED` and `ENTRY_NOT_MARKED`
   (warnings), and `DRY_RUN_CHILD_WRITES` (`INVALID_INPUT`) for a child write that is not a
@@ -3170,8 +3174,8 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` came 
   (fail-closed: a new table of the name is checked against it), and the doctor finds it.
   `restore` unmarks it in a catalog transaction
   around `storage.restore`, so a refused restore (`RESTORE_CONFLICT`) leaves it hidden.
-- **The order of a checked write.** The rows staged once (staging reads only the producer,
-  so a slow source holds no lock), the table's lock (not for a dry run), the schema check
+- **The order of a checked write.** The rows staged once, cast to the table's types
+  (staging reads only the producer, so a slow source holds no lock), the table's lock (not for a dry run), the schema check
   (`SCHEMA_MISMATCH` comes before the contract), the contract, then the write. Every handle (the DuckDB connection, each Parquet reader) is closed and the
   staged file removed before the call's temp folder goes.
 - **The view by mode.** Append: the current version's Arrow dataset `UNION ALL BY NAME` the

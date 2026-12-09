@@ -104,7 +104,8 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
   contract"). Such a write refuses other columns before it reads a row
   (`SCHEMA_MISMATCH`), holds the table's `_debox_write.lock` (`TABLE_BUSY` after a
   minute), reads a `RecordBatchReader` value once, into Parquet in the call's temp folder,
-  and confirms the table is still there before it commits (`TABLE_GONE`: dropped
+  stages the rows cast to the types the table keeps (so a `unique` rule sees two timestamps
+  in one microsecond as the one value the table would hold), and confirms the table is still there before it commits (`TABLE_GONE`: dropped
   meanwhile). `drop` takes the same lock first (`TABLE_BUSY` after a few seconds). A
   damaged contract is `CONTRACT_UNREADABLE`: writes and `check` are refused until it is
   set again or cleared, and `show` reports `contract: {"unreadable": true}`. `check` with

@@ -321,6 +321,20 @@ def test_a_csv_s_nanoseconds_are_cut_with_a_warning_the_fetch_passes_on(s):
     assert [t.microsecond for t in back.column("at").to_pylist()] == [1, 2]
 
 
+def test_a_contract_sees_a_csv_s_timestamps_as_the_table_keeps_them(s):
+    """A day's file reaches the table as a reader, staged once before its contract runs:
+    two ns timestamps in one microsecond are staged cut, so a unique rule refuses the
+    duplicates the table would hold, and nothing is written."""
+    ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+    put(s, "in/day1.csv", "id,at\n1,2025-12-06 12:00:00.0000010\n")
+    ok(fetch(s, "in/day1.csv", to="sales.at"))
+    rules = [{"type": "unique", "columns": ["at"]}]
+    ok(s.dispatch("dataset.contract", table="sales.at", rules=rules))
+    put(s, "in/day2.csv", "id,at\n2,2025-12-06 12:00:00.0000021\n3,2025-12-06 12:00:00.0000022\n")
+    assert error(fetch(s, "in/day2.csv", to="sales.at")).code == "CONTRACT_FAILED"
+    assert ok(s.dispatch("dataset.show", table="sales.at")).report["rows"] == 1
+
+
 def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):
     """JSON `[]`, an empty JSON Lines file and XML whose records' parent is empty hold no
     records, so no columns: fetch_all(to=) writes nothing and says so (NO_RECORDS), into a

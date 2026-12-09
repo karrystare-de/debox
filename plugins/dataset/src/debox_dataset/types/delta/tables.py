@@ -396,11 +396,15 @@ def _remove_made(found: Located, made: bool) -> None:
 
 @dataclass
 class Staged:
-    """New rows a write reads twice, for its contract and for the table: a Table as it is,
-    or a reader's rows spooled once to a Parquet file, read back as a pyarrow dataset."""
+    """New rows a write reads twice, for its contract and for the table, already cast by the
+    write's `Fit` to the types the table keeps, so the contract sees the values the table
+    will hold: a Table, or a reader's rows spooled once to a Parquet file, read back as a
+    pyarrow dataset. `truncated` is what the cast cut (TIMESTAMP_TRUNCATED); the write's own
+    cast has nothing left to change."""
 
     schema: pa.Schema
     source: Any  # the pa.Table, or the pyarrow dataset: what DuckDB registers
+    truncated: dict[str, int] = field(default_factory=dict)
     _readers: list[Any] = field(default_factory=list)
 
     def rows(self) -> pa.Table | pa.RecordBatchReader:
@@ -421,15 +425,17 @@ class Staged:
 
 @contextlib.contextmanager
 def staged(
-    data: pa.Table | pa.RecordBatchReader, scratch: Path, batch_rows: int
+    data: pa.Table | pa.RecordBatchReader, scratch: Path, batch_rows: int, fit: Fit
 ) -> Iterator[Staged]:
-    """The new rows, ready to be read twice: a reader is read once, here, into a Parquet
-    file in `scratch` (the call's temp folder), removed when the block ends, after every
-    reader of it is closed (Windows keeps an open file)."""
+    """The new rows cast by `fit`, ready to be read twice: a reader is read once, here, into
+    a Parquet file in `scratch` (the call's temp folder), removed when the block ends, after
+    every reader of it is closed (Windows keeps an open file). A value the cast refuses is
+    refused here, before the contract runs."""
     import pyarrow as pa
 
     if isinstance(data, pa.Table):
-        yield Staged(data.schema, data)
+        cast = pa.Table.from_batches(list(_Pieces(data, batch_rows, fit)), schema=fit.schema)
+        yield Staged(cast.schema, cast, dict(fit.truncated))
         return
     import pyarrow.dataset as pads
 
@@ -437,9 +443,9 @@ def staged(
     found: Staged | None = None
     try:
         path = folder / "rows.parquet"
-        _spool(data, path, batch_rows)
+        _spool(data, path, batch_rows, fit)
         rows = pads.dataset(str(path), format="parquet")
-        found = Staged(rows.schema, rows)
+        found = Staged(rows.schema, rows, dict(fit.truncated))
         yield found
     finally:
         if found is not None:
@@ -448,14 +454,15 @@ def staged(
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def _spool(data: pa.RecordBatchReader, path: Path, batch_rows: int) -> None:
-    """Every batch of the reader into one Parquet file; a producer that fails is
-    VALUE_STREAM_FAILED (or its own DeboxError), as in a write."""
+def _spool(data: pa.RecordBatchReader, path: Path, batch_rows: int, fit: Fit) -> None:
+    """Every batch of the reader, cast by `fit`, into one Parquet file; a producer that fails
+    is VALUE_STREAM_FAILED (or its own DeboxError), and a value the cast refuses is its
+    DeboxError, as in a write."""
     import pyarrow.parquet as pq
 
-    pieces = _Pieces(data, batch_rows, None)  # staged as they are: the contract reads them
+    pieces = _Pieces(data, batch_rows, fit)
     try:
-        with pq.ParquetWriter(str(path), data.schema) as out:
+        with pq.ParquetWriter(str(path), fit.schema) as out:
             for piece in pieces:
                 out.write_batch(piece)
     except Exception:
