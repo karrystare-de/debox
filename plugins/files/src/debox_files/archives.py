@@ -217,14 +217,13 @@ class Archive:
                 BROKEN_HINT,
             )
 
-    def extract(self, files: list[Member], folder: Path) -> list[Path]:
-        """Copy each of `files` into `folder` (the call's temp scope) as 0, 1, 2, ...: no
-        name from the archive is ever a path there. The copies, in order."""
-        staged = []
-        for i, member in enumerate(files):
-            staged.append(folder / str(i))
-            self._copy(member, staged[-1])
-        return staged
+    def extract(self, files: list[Member], folder: Path) -> None:
+        """Copy each of `files` into `folder` (the call's temp scope) at its path, which the
+        listing checked (and storage.write_files checks again where it lands)."""
+        for member in files:
+            path = folder / member.path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._copy(member, path)
 
     def _copy(self, member: Member, path: Path) -> None:
         """Copy `member` to `path`, counting its bytes against its declared size."""

@@ -160,8 +160,8 @@ s.files.write(orders, to_scope="work", to_name="orders.parquet", if_exists="over
 
 ### Unpacking an archive
 
-`unpack` writes the members of a zip or tar archive in a scope into a scope, in main, each
-through `storage.write_file`:
+`unpack` writes the members of a zip or tar archive in a scope into a scope, in main,
+through one `storage.write_files` call:
 
 ```sh
 debox files unpack raw in/batch.zip --to-scope work --to-dir 2026 --dry-run   # what it would write
@@ -175,24 +175,28 @@ In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="wo
   tar's compression is read whatever its extension says). Each member keeps its path under
   `to_dir`. Empty folders are not made, and an archive inside is written as it is.
 - An archive comes from outside debox, so everything that can fail does before the first
-  member is written: the listing is checked (it stops at the first problem, below), every
-  member is copied into the call's temp scope with its bytes counted against its header,
-  then storage checks every target (the scope, its level, `--if-exists`: `FILE_EXISTS`, and
-  `NOT_A_FOLDER` for a member whose folder is a file there). Only then is each member moved
-  into place. The temp scope goes on every path.
+  member is written: the listing is checked (it stops at the first problem, below), then
+  storage checks every target (the scope, its level, `--if-exists`: `FILE_EXISTS`, and
+  `NOT_A_FOLDER` for a member whose folder is a file there), before a member is copied out.
+  Then every member to write is copied into the call's temp scope at its path, its bytes
+  counted against its header, and storage moves them into place. The temp scope goes on
+  every path.
 - A failure while the members are moved (a file another program holds open) is `PARTIAL`:
   `written` lists the members written, and nothing is deleted on its own. Trash them with
   `debox storage trash work PATH`, or keep them and unpack again with `--if-exists skip`.
+- An archive that holds no file (nothing, or folders only) writes nothing and says so with
+  the warning `ARCHIVE_EMPTY`; the call succeeds.
 - The members take the archive's level: a laxer scope takes them only with
   `--allow-classification`, recorded as `classification_override`.
 - A lake is refused as the archive's scope and as the target (`LAKE_FILES_REFUSED`), before
   the archive is read; a member whose path leads into a lake inside the target is storage's
   `LAKE_READ_ONLY`, before any member is written.
-- The report: the archive (`scope`, `path`), `to_scope`, `members` (how many files it
+- The report: the archive (`scope`, `path`), `to_scope`, `member_count` (how many files it
   holds), `written` and `skipped` (paths in `to_scope`), `bytes` written and
   `classification`. `--dry-run` reports what would be written or skipped, writes nothing and
-  copies nothing out. The call's run keeps the counts; each member's check and write is a
-  child run, `storage.write_file`, with the member's path.
+  copies nothing out. The call's run keeps the counts. Storage's check and its write are
+  two child runs, `storage.write_files`, however many members there are; they keep how
+  many paths they were given, never the paths.
 - Messages name the archive and a member as its own listing names it (cut at 120
   characters), never what a member holds.
 

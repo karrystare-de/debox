@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue, Status
 from debox.core.checkout import feature_text
-from debox.core.classification import DEFAULT_LEVEL, LEVELS, strictest
+from debox.core.classification import DEFAULT_LEVEL, strictest
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
@@ -335,25 +335,33 @@ class Unpack(_Staging):
 
     `debox files unpack raw in/batch.zip --to-scope work --to-dir 2026`. A `.zip`, `.tar`,
     `.tgz`, `.tar.gz`, `.tar.bz2` or `.tar.xz` file; each member keeps its path under
-    `to_dir`. Archives come from outside debox, so everything that can fail does before the
-    first write: the listing (no link, device or FIFO; no path that is absolute, names a
-    drive, holds `..` or a backslash; no name Windows refuses; no two members that are one
-    file where case does not matter; at most 10,000 members; no bomb; at most
-    `FilesConfig.max_unpack_bytes` declared), then every member copied into the call's temp
-    scope (its bytes counted against its header), then storage's check of every target (the
-    scope and its level, `if_exists`). Then each member is moved into place by
-    `storage.write_file`; a failure there is PARTIAL, listing what was `written`. A lake is
-    refused, as the source and as the target. Empty folders are not made, and an archive
-    inside is written as it is. The members take the archive's level: `allow_classification`
-    lets them into a laxer scope, once. `dry_run=True` lists what would be written or
-    skipped, and writes nothing.
+    `to_dir`. Archives come from outside debox, so everything that can fail does
+    before the first write: the listing (no link, device or FIFO; no path that is absolute,
+    names a drive, holds `..` or a backslash; no name Windows refuses; no two members that
+    are one file where case does not matter; at most 10,000 members; no bomb; at most
+    `FilesConfig.max_unpack_bytes` declared; a tar that ends as a tar), then storage's check
+    of every target (the scope and its level, `if_exists`), then every member copied into
+    the call's temp scope (its bytes counted against its header). Then storage moves them
+    into place in one call; a failure there is PARTIAL, listing what was `written`. A lake
+    is refused, as the source and as the target. Empty folders are not made, and an archive
+    inside is written as it is. The members take the archive's level:
+    `allow_classification` lets them into a laxer scope, once. `dry_run=True` lists what
+    would be written or skipped, and copies nothing out.
     """
 
     name = "files.unpack"
     module = "files"
     params_cls = UnpackParams
     safety_tier = "S1"
-    history_keys = ("scope", "path", "to_scope", "members", "bytes", "classification", "dry_run")
+    history_keys = (
+        "scope",
+        "path",
+        "to_scope",
+        "member_count",
+        "bytes",
+        "classification",
+        "dry_run",
+    )
 
     def on_handle(self, request: Request) -> Outcome:
         p: UnpackParams = request.params
@@ -371,141 +379,121 @@ class Unpack(_Staging):
         try:
             with archives.opened(item.path, item.label) as archive:
                 members = archive.members(self.context.config.max_unpack_bytes)
-                paths = [f"{folder}/{m.path}" if folder else m.path for m in members]
-                if p.dry_run:
-                    plan = self._check(p, members, paths, level)
-                    return self._outcome(p, item, members, plan, level)
+                if not members:
+                    return _empty(self._report(p, item, members, {}, level))
+                checked = self._write_files(p, folder, members, level, dry_run=True)
+                skipped = set(checked["skipped"])
+                writes = [m for m in members if _target(folder, m) not in skipped]
+                if p.dry_run or not writes:  # a dry run, or every member is skipped
+                    checked["bytes"] = sum(m.size for m in writes)
+                    return self._outcome(p, item, members, checked, level)
                 temp = self._temp(request)
-                staged = archive.extract(members, Path(temp["path"]))
+                archive.extract(writes, Path(temp["path"]))
             # closed first: a member may replace the archive itself (if_exists="overwrite")
-            plan = self._check(p, members, paths, level)
-            outcome = self._write(p, item, members, plan, staged, level)
+            outcome = self._write(p, item, folder, members, writes, checked, temp, level)
         finally:
             left = self._discard(temp["scope"]) if temp is not None else ()
         return dataclasses.replace(outcome, warnings=(*outcome.warnings, *left))
 
-    def _target(self, p: UnpackParams, path: str, level: Classification) -> dict[str, Any]:
-        return {
-            "scope": p.to_scope,
-            "path": path,
-            "if_exists": p.if_exists,
-            "allow_classification": p.allow_classification,
-            "classification": level,
-        }
-
-    def _check(
-        self, p: UnpackParams, members: list[Member], paths: list[str], level: Classification
-    ) -> _Plan:
-        """storage's dry run of every member's target, before the first write: the scope and
-        its level, `if_exists` (FILE_EXISTS, a skip), a file on the way (NOT_A_FOLDER)."""
-        plan = _Plan()
-        for i, path in enumerate(paths):
-            checked = self.context.dispatch(
-                "storage.write_file", dry_run=True, **self._target(p, path, level)
-            ).report
-            plan.note(checked)
-            if checked["action"] == "would_skip":
-                plan.skipped.append(checked["rel_path"])
-            else:
-                plan.writes.append((i, path))
-                plan.written.append(checked["rel_path"])
-                plan.bytes += members[i].size
-        return plan
+    def _write_files(
+        self,
+        p: UnpackParams,
+        folder: str,
+        members: list[Member],
+        level: Classification,
+        **more: Any,
+    ) -> dict[str, Any]:
+        """storage.write_files of `members` into `to_scope`/`folder`: its report, or its
+        error raised (FAILED: nothing was written)."""
+        res = self.context.dispatch(
+            "storage.write_files",
+            scope=p.to_scope,
+            dir=folder,
+            names=[m.path for m in members],
+            if_exists=p.if_exists,
+            allow_classification=p.allow_classification,
+            classification=level,
+            **more,
+        )
+        if res.status is Status.PARTIAL:
+            return {**res.report, "errors": res.errors}
+        return dict(res.report)
 
     def _write(
         self,
         p: UnpackParams,
         item: Input,
+        folder: str,
         members: list[Member],
-        plan: _Plan,
-        staged: list[Path],
+        writes: list[Member],
+        checked: Mapping[str, Any],
+        temp: Mapping[str, Any],
         level: Classification,
     ) -> Outcome:
-        """Each member storage would write, moved into place. A failure once one is written
-        is PARTIAL: what was written stays, listed, for the person to keep or trash (A8)."""
-        done = _Plan(skipped=list(plan.skipped), override=plan.override)
-        for i, path in plan.writes:
-            target = self._target(p, path, level)
-            try:
-                wrote = self.context.dispatch(
-                    "storage.write_file", staged=str(staged[i]), **target
-                ).report
-            except DeboxError as exc:
-                if not done.written:
-                    raise
-                return Outcome(
-                    Status.PARTIAL,
-                    report=self._report(p, item, members, done, level),
-                    errors=(_partial(exc, p.to_scope),),
-                    classification=level,
-                )
-            done.note(wrote)
-            if wrote["action"] == "skipped":  # a file came meanwhile: if_exists="skip" keeps it
-                done.skipped.append(wrote["rel_path"])
-            else:
-                done.written.append(wrote["rel_path"])
-                done.bytes += members[i].size
-        return self._outcome(p, item, members, done, level)
+        """The members storage would write, moved into place from the temp scope in one
+        call. A failure once one is written is PARTIAL: what was written stays, listed, for
+        the person to keep or trash (A8; storage's error says how)."""
+        done = self._write_files(p, folder, writes, level, staged=temp["path"])
+        done["skipped"] = [*checked["skipped"], *done["skipped"]]  # a file came meanwhile
+        errors = done.pop("errors", ())
+        report = self._report(p, item, members, done, level)
+        if errors:
+            return Outcome(Status.PARTIAL, report=report, errors=errors, classification=level)
+        return Outcome(report=report, classification=level)
 
     def _outcome(
         self,
         p: UnpackParams,
         item: Input,
         members: list[Member],
-        plan: _Plan,
+        done: Mapping[str, Any],
         level: Classification,
     ) -> Outcome:
-        return Outcome(report=self._report(p, item, members, plan, level), classification=level)
+        return Outcome(report=self._report(p, item, members, done, level), classification=level)
 
     def _report(
         self,
         p: UnpackParams,
         item: Input,
         members: list[Member],
-        plan: _Plan,
+        done: Mapping[str, Any],
         level: Classification,
     ) -> dict[str, Any]:
         """Where the archive is (`scope`, `path`) and went (`to_scope`), how many files it
-        holds (`members`), the paths `written` and `skipped` in `to_scope` (or that would
-        be, in a dry run), the bytes written, and the members' level with any override."""
+        holds (`member_count`), the paths `written` and `skipped` in `to_scope` (or that
+        would be, in a dry run), the bytes written, and the members' level with the override
+        storage recorded for the laxest target."""
         report: dict[str, Any] = {
             "scope": p.scope,
             "path": item.label,
             "to_scope": p.to_scope,
-            "members": len(members),
-            "written": plan.written,
-            "skipped": plan.skipped,
-            "bytes": plan.bytes,
+            "member_count": len(members),
+            "written": list(done.get("written", ())),
+            "skipped": list(done.get("skipped", ())),
+            "bytes": done.get("bytes", 0),
             "classification": level,
         }
-        if plan.override is not None:
-            report["classification_override"] = plan.override
+        if done.get("classification_override") is not None:
+            report["classification_override"] = done["classification_override"]
         if p.dry_run:
             report["dry_run"] = True
         return report
 
 
-@dataclasses.dataclass
-class _Plan:
-    """What an unpack writes and skips (paths in the target scope), the members it writes
-    (their index, and the path given to storage), their bytes, and the override storage
-    recorded for the laxest target."""
+def _target(folder: str, member: Member) -> str:
+    """A member's path in the target scope, as storage.write_files lists it."""
+    return f"{folder}/{member.path}" if folder else member.path
 
-    writes: list[tuple[int, str]] = dataclasses.field(default_factory=list)
-    written: list[str] = dataclasses.field(default_factory=list)
-    skipped: list[str] = dataclasses.field(default_factory=list)
-    bytes: int = 0
-    override: dict[str, str] | None = None
 
-    def note(self, report: Mapping[str, Any]) -> None:
-        """Keep the override of a write_file `report` if its scope's level is the laxest
-        yet: every member has the archive's level, so the laxest target says the most."""
-        got = report.get("classification_override")
-        if got is not None and (
-            self.override is None
-            or LEVELS.index(got["scope"]) < LEVELS.index(self.override["scope"])
-        ):
-            self.override = dict(got)
+def _empty(report: dict[str, Any]) -> Outcome:
+    """An archive that holds no file (nothing, or folders only): no error, but said."""
+    warning = Issue(
+        "ARCHIVE_EMPTY",
+        "the archive holds no files; nothing was written",
+        "Check it is the archive you meant: it lists nothing, or only folders, and an empty "
+        "folder is never made.",
+    )
+    return Outcome(report=report, warnings=(warning,), classification=report["classification"])
 
 
 def _refuse_lake_target(answer: Mapping[str, Any]) -> None:
@@ -520,19 +508,6 @@ def _refuse_lake_target(answer: Mapping[str, Any]) -> None:
             "Unpack into a folder scope, then load a file into a table: debox files fetch-all "
             "SCOPE PATH --to ALIAS.TABLE.",
         )
-
-
-def _partial(exc: DeboxError, scope: str) -> Issue:
-    """The error that stopped an unpack once members were written, with what to do about
-    them (A8: nothing is deleted on its own)."""
-    return Issue(
-        exc.code,
-        f"{exc.message}; the members before it were written",
-        f"Trash them with debox storage trash {scope} PATH (each path in `written`), or keep "
-        "them and unpack again with --if-exists skip (if_exists='skip') once the cause is "
-        f"fixed. {exc.hint}".rstrip(),
-        exc.category,
-    )
 
 
 class Pack(_Staging):

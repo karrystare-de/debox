@@ -136,14 +136,37 @@ def test_unpack_writes_each_member_through_storage(s, work):
     report = res.report
     assert (report["scope"], report["path"], report["to_scope"]) == ("raw", "in/batch.zip", "work")
     assert report["written"] == ["drop/a.csv", "drop/2026/b.csv"] and report["skipped"] == []
-    assert report["members"] == 2 and report["bytes"] == len(SECRET) + 5
+    assert report["member_count"] == 2 and report["bytes"] == len(SECRET) + 5
+    assert "members" not in report  # pack's `members` is a list; a count is `member_count`
     assert report["classification"] == "internal" == res.classification
     assert "classification_override" not in report and "dry_run" not in report
-    # storage checked every member, then moved each into place: child runs of this one
+    # storage checked every target, then moved the members into place: two child runs
     runs = ok(s.dispatch("runs.list", operation="storage.write_file", all=True)).report["runs"]
-    assert len(runs) == 4 and {r["parent"] for r in runs} == {res.run_id}
+    assert [r["operation"] for r in runs] == ["storage.write_files"] * 2  # a name prefix
+    assert {r["parent"] for r in runs} == {res.run_id}
+    # their params keep how many names, never the names (`unrecorded`, as secrets are kept out)
+    shown = [ok(s.dispatch("runs.show", run_id=r["run_id"])).report for r in runs]
+    assert [r["params"]["names"] for r in shown] == ["<2 not recorded>"] * 2
+    assert "a.csv" not in str(shown)
     assert temp_scopes(s) == []
     never_shown(s, res, HIDDEN)
+
+
+def children(s, run_id: str) -> list[str]:
+    """The operations of a run's child runs, by name."""
+    runs = ok(s.dispatch("runs.list", all=True, limit=1000)).report["runs"]
+    return sorted(r["operation"] for r in runs if r["parent"] == run_id)
+
+
+def test_a_big_unpack_makes_as_many_child_runs_as_a_small_one(s, work):
+    """Storage checks and writes every member in two calls, so a 10,000-member archive
+    makes as many child runs as a 2-member one (300 here)."""
+    put(s, "in/two.zip", zipped({"a.csv": SECRET, "d/b.csv": b"b"}))
+    put(s, "in/many.zip", zipped({f"d{i % 7}/m{i}.csv": b"x" for i in range(300)}))
+    small, big = ok(unpack(s, "in/two.zip")), ok(unpack(s, "in/many.zip"))
+    assert big.report["member_count"] == 300 and len(tree(work)) == 302
+    assert children(s, big.run_id) == children(s, small.run_id)
+    assert children(s, big.run_id).count("storage.write_files") == 2
 
 
 @pytest.mark.parametrize(
@@ -262,7 +285,7 @@ def test_unpack_a_compressed_tar_bomb(s, work):
     e = refused(s, unpack(s, "in/bomb.tar.gz"), "ARCHIVE_BOMB", work)
     assert "in/bomb.tar.gz unpacks to" in e.message and "100 times" in e.message
     put(s, "in/fine.tar.gz", tarred({"a.csv": SECRET, "b.bin": os.urandom(3 * 2**20)}))
-    assert ok(unpack(s, "in/fine.tar.gz")).report["members"] == 2
+    assert ok(unpack(s, "in/fine.tar.gz")).report["member_count"] == 2
 
 
 def test_unpack_lying_header_stops(s, work, monkeypatch):
@@ -367,7 +390,7 @@ def test_unpack_tar_round_trip(s, work, name, mode):
     put(s, f"in/{name}", tarred({**members, "inner.zip": inner}, mode))
     res = ok(unpack(s, f"in/{name}"))
     assert tree(work) == {"data/a.csv": SECRET, "data/sub/b.csv": b"b", "inner.zip": inner}
-    assert res.report["members"] == 3 and not (work / "empty").exists()
+    assert res.report["member_count"] == 3 and not (work / "empty").exists()
 
 
 def test_a_zip_s_total_is_held_to_the_ratio(s, work):
@@ -443,13 +466,23 @@ def test_one_zero_block_ends_a_tar(s, work):
     assert res.report["written"] == ["a.csv", "b.csv", "c.csv"]
 
 
-def test_unpack_dry_run_writes_nothing(s, work):
+def never_extracted(monkeypatch) -> None:
+    """Fail the test if a member is copied out of the archive."""
+
+    def extract(*args, **kwargs):
+        raise AssertionError("a member was extracted")
+
+    monkeypatch.setattr(archives.Archive, "extract", extract)
+
+
+def test_unpack_dry_run_writes_nothing(s, work, monkeypatch):
     put(s, "in/batch.zip", zipped({"a.csv": SECRET, "d/b.csv": b"b", "c.csv": b"c"}))
     (work / "c.csv").write_bytes(b"old")
+    never_extracted(monkeypatch)
     res = ok(unpack(s, "in/batch.zip", if_exists="skip", dry_run=True))
     report = res.report
     assert report["written"] == ["a.csv", "d/b.csv"] and report["skipped"] == ["c.csv"]
-    assert report["members"] == 3 and report["bytes"] == len(SECRET) + 1
+    assert report["member_count"] == 3 and report["bytes"] == len(SECRET) + 1
     assert report["dry_run"] is True
     assert tree(work) == {"c.csv": b"old"} and temp_scopes(s) == []
     e = refused(s, unpack(s, "in/batch.zip", dry_run=True), "FILE_EXISTS", work, tree(work))
@@ -458,10 +491,14 @@ def test_unpack_dry_run_writes_nothing(s, work):
     assert [r["run_id"] for r in ok(dry).report["runs"]] == [res.run_id]
 
 
-def test_an_existing_target_fails_before_any_member_is_written(s, work):
+def test_an_existing_target_fails_before_any_member_is_written(s, work, monkeypatch):
+    """One target of many exists: storage's check of every target refuses it before a
+    member is extracted, let alone written."""
     put(s, "in/batch.zip", zipped({"a.csv": SECRET, "b.csv": SECRET, "c.csv": SECRET}))
     (work / "b.csv").write_bytes(b"mine")
-    e = refused(s, unpack(s, "in/batch.zip"), "FILE_EXISTS", work, {"b.csv": b"mine"})
+    with monkeypatch.context() as m:
+        never_extracted(m)
+        e = refused(s, unpack(s, "in/batch.zip"), "FILE_EXISTS", work, {"b.csv": b"mine"})
     assert "b.csv already exists" in e.message
     res = ok(unpack(s, "in/batch.zip", if_exists="skip"))
     assert res.report["written"] == ["a.csv", "c.csv"] and res.report["skipped"] == ["b.csv"]
@@ -513,7 +550,7 @@ def test_a_full_disk_while_copying_out_is_disk_full(s, work, monkeypatch):
     real = Path.open
 
     def open_(self, mode="r", *args, **kwargs):
-        if mode == "wb" and self.name.isdigit():  # a member's copy in the temp scope
+        if mode == "wb" and self.name == "a.csv":  # the member's copy in the temp scope
             raise OSError(errno.ENOSPC, "No space left on device")
         return real(self, mode, *args, **kwargs)
 
@@ -528,12 +565,35 @@ def test_too_many_members(s, work, monkeypatch):
     assert archives.MAX_MEMBERS == 10_000
     monkeypatch.setattr(archives, "MAX_MEMBERS", 2)
     put(s, "in/two.zip", zipped({"d/": b"", "a.csv": SECRET}))
-    assert ok(unpack(s, "in/two.zip", dry_run=True)).report["members"] == 1
+    assert ok(unpack(s, "in/two.zip", dry_run=True)).report["member_count"] == 1
     put(s, "in/three.zip", zipped({"a.csv": SECRET, "b.csv": SECRET, "c.csv": SECRET}))
     e = refused(s, unpack(s, "in/three.zip"), "ARCHIVE_TOO_MANY_MEMBERS", work)
     assert "more than 2 members" in e.message
     put(s, "in/three.tar", tarred({"a.csv": SECRET, "b.csv": SECRET, "c.csv": SECRET}, "w"))
     refused(s, unpack(s, "in/three.tar"), "ARCHIVE_TOO_MANY_MEMBERS", work)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(zipped({}), id="an-empty-zip"),
+        pytest.param(zipped({"empty/": b"", "d/e/": b""}), id="folders-only"),
+        pytest.param(tarred({"empty": None}, "w"), id="a-tar-of-a-folder"),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_an_archive_with_no_files_is_a_warning(s, work, data, dry_run):
+    """Nothing to write is no error, but it is said: ARCHIVE_EMPTY, and no storage call."""
+    put(s, "in/empty.zip" if data[:2] == b"PK" else "in/empty.tar", data)
+    name = "in/empty.zip" if data[:2] == b"PK" else "in/empty.tar"
+    res = ok(unpack(s, name, dry_run=dry_run))
+    assert [(w.code, w.message) for w in res.warnings] == [
+        ("ARCHIVE_EMPTY", "the archive holds no files; nothing was written")
+    ]
+    assert res.warnings[0].hint
+    assert res.report["member_count"] == 0 and res.report["written"] == []
+    assert tree(work) == {} and temp_scopes(s) == []
+    assert "storage.write_files" not in children(s, res.run_id)
 
 
 def test_unpack_into_lake_refused(s, work, monkeypatch):

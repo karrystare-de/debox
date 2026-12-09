@@ -762,7 +762,8 @@ facades leave it out.
   is.
 - `dry_run=True` runs every check (and the staged files', when `staged` is given) and writes
   nothing; `actions` maps each path to `would_write`, `would_overwrite` or `would_skip`.
-- Report: `scope`, `written` and `skipped` (paths in the scope; a dry run's would-be),
+- Report: `scope`, `written` and `skipped` (paths in the scope as given, `dir/name`, so a
+  caller finds its own; a dry run's would-be),
   `written_count`, `skipped_count`, `bytes` (written; none in a dry run),
   `classification_override` (the laxest target's: every file has the one level), `dry_run`.
   Run history keeps the counts, `bytes` and `dry_run`; the params row keeps `names` as
@@ -3425,8 +3426,8 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
     allow_classification=None)` (S1): `FileTarget` without `to_name`, because members keep
     their names. A zip or tar; every hostile case (a path out of its folder, a link, a bomb,
     a lying header, a name Windows refuses, two names one file where case does not matter)
-    fails before the first write, each member is written through `storage.write_file`, and
-    lakes are refused. See "Settled when it was built (Task 24b)".
+    fails before the first write, the members are written through one
+    `storage.write_files`, and lakes are refused. See "Settled when it was built (Task 24b)".
 - **Large files.** `storage.write_file` accepts a staged file as well as bytes, so large files
   are never held in memory.
 
@@ -3806,29 +3807,33 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
      `ARCHIVE_BOMB` (every tar, compressed or not: a plain tar's sparse member declares
      more than the file holds too); the declared total past `max_unpack_bytes`
      `ARCHIVE_TOO_LARGE`. Folder entries are checked, then left out;
-  3. every member copied into the call's temp scope as `0`, `1`, ... (no name from the
-     archive is ever a path there), its bytes counted against its header: more or fewer is
-     `ARCHIVE_SIZE_MISMATCH`; a full disk `DISK_FULL`. The archive is closed before the next
-     step, since a member may replace it (`if_exists="overwrite"`);
-  4. `storage.write_file(dry_run=True)` for every member (scope, level, `if_exists`:
-     `FILE_EXISTS`, a skip; `NOT_A_FOLDER`; `LAKE_READ_ONLY` for a path into a lake inside
-     the target);
-  5. each member moved into place with `staged=`. A failure once one is written is
-     `PARTIAL`: the error keeps the child's code and category, its message adds "the
-     members before it were written", and its hint starts "Trash them with debox storage
-     trash SCOPE PATH (each path in `written`), or keep them and unpack again with
-     --if-exists skip". Nothing is deleted (A8). A failure before any write is the child's
-     error as it is.
+  3. an archive with no file (nothing, or folders only) stops here: the warning
+     `ARCHIVE_EMPTY` "the archive holds no files; nothing was written", and success;
+  4. `storage.write_files(dry_run=True)` of every member's path under `to_dir` (scope,
+     level, `if_exists`: `FILE_EXISTS`, a skip; `NOT_A_FOLDER`; `LAKE_READ_ONLY` for a path
+     into a lake inside the target), before anything is copied out. A dry run stops here,
+     with no temp scope; so does a call whose every member is skipped;
+  5. every member to write copied into the call's temp scope at its path (checked by the
+     listing, and again by storage where it lands), its bytes counted against its header:
+     more or fewer is `ARCHIVE_SIZE_MISMATCH`; a full disk `DISK_FULL`. The archive is
+     closed before the next step, since a member may replace it (`if_exists="overwrite"`);
+  6. `storage.write_files(staged=<the temp scope>)`. A failure once one is written is
+     `PARTIAL` (fix round 1: storage's own, see "`storage.write_files`"): the error keeps
+     its code and category, its message adds "N files before it were written", and its
+     hint starts "Trash them with debox storage trash SCOPE PATH (each path in `written`),
+     or keep them and run the call again with --if-exists skip". Nothing is deleted (A8).
+     A failure before any write is storage's error as it is.
   The temp scope is discarded in a `finally` (`TEMP_NOT_REMOVED` warning, as `files.write`).
-  A dry run stops after step 4 with no temp scope and nothing copied out.
+  Two storage child runs whatever the member count (fix round 1: it was two per member,
+  4,002 for 2,000 members).
   - Every member takes the archive's level (`storage.path`'s `level`), passed as
     `classification`, with `allow_classification`; `classification_override` is the one
     storage recorded for the laxest target.
-  - Report: `scope`, `path` (the archive), `to_scope`, `members` (files in it), `written`
-    and `skipped` (paths in `to_scope`), `bytes` (written), `classification`,
-    `classification_override`, `dry_run`. History keeps `scope`, `path`, `to_scope`,
-    `members`, `bytes`, `classification`, `dry_run`; each member's check and write is a
-    child run of `storage.write_file`.
+  - Report: `scope`, `path` (the archive), `to_scope`, `member_count` (files in it; fix
+    round 1, as pack's), `written` and `skipped` (paths in `to_scope`), `bytes` (written),
+    `classification`, `classification_override`, `dry_run`. History keeps `scope`, `path`,
+    `to_scope`, `member_count`, `bytes`, `classification`, `dry_run`; storage's two child
+    runs keep their counts, and their params keep `names` as a count.
   - Messages name a member as the archive lists it (`repr`, cut at 120 characters), never
     its content; a broken archive names the error's type only.
 - **`files.pack`.** `PackParams(FileTarget)` adds `scope`, `dir` and `names` (positional:

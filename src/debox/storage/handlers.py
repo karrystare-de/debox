@@ -869,8 +869,9 @@ class _MoveStaged:
 
 @dataclass
 class _Target:
-    """One file of a write_files call: its name (under `dir`), its path in the scope
-    (`rel`), where it goes, and the action the checks found."""
+    """One file of a write_files call: its name (under `dir`), its path in the scope as
+    given (`rel`: `dir/name`, what the reports list), where it goes, and the action the
+    checks found."""
 
     name: str
     rel: str
@@ -944,7 +945,7 @@ class WriteFiles(_Storage):
                 )
             given[real] = rel
             override = _laxest(override, got)
-            targets.append(_Target(name, path.relative_to(base).as_posix(), path, action))
+            targets.append(_Target(name, rel, path, action))
         _file_and_folder(given)
         return targets, override
 
