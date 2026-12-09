@@ -800,6 +800,27 @@ def test_pack_dry_run_lists_members(s, work):
     never_shown(s, res, HIDDEN)
 
 
+def test_pack_completes_every_name_under_its_folder(s, capsys):
+    """On the CLI `SCOPE DIR NAME...`: DIR from the scope's top, then each NAME (not only
+    the first) as an entry of DIR: a folder without the `/` pack would refuse, and never a
+    path into it."""
+    from debox.cli import main
+
+    for name in ("in/a.csv", "in/b.csv", "in/sub/c.csv", "top.csv"):
+        put(s, name, SECRET)
+
+    def complete(*words: str) -> list[str]:
+        assert main(["_complete", "--tenant", "t", "files", "pack", "raw", *words]) == 0
+        return capsys.readouterr().out.split()
+
+    assert complete("") == ["in/", "top.csv"]
+    assert complete("in", "") == ["a.csv", "b.csv", "sub"]
+    assert complete("in/", "a.csv", "") == ["a.csv", "b.csv", "sub"]
+    assert complete("in", "a.csv", "--to-scope", "raw", "s") == ["sub"]
+    assert complete("in", "sub/") == []
+    assert complete(".", "") == ["in", "top.csv"]
+
+
 def test_pack_patterns_and_names(s, work):
     """A pattern takes the files and folders of `dir` it matches, in name order, leaving out
     dotfiles and downloads not finished (`*.part`); a member named twice is packed once."""

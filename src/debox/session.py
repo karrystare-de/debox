@@ -52,9 +52,13 @@ def _report(operation: str, values: Mapping[str, str], **params: Any) -> Mapping
 
 
 def _scope_paths(values: Mapping[str, str], prefix: str) -> list[str]:
-    scope = values.get("scope")
-    report = _report("storage.complete_path", values, scope=scope, prefix=prefix)
-    return list(report.get("names", []))
+    """Paths in the typed scope that start with `prefix`; under the typed `dir` when there
+    is one, since a name is a path under it (`dir` itself is typed before it is given)."""
+    under = values.get("dir", "").strip("/")
+    under = "" if under == "." else under
+    full = f"{under}/{prefix}" if under else prefix
+    report = _report("storage.complete_path", values, scope=values.get("scope"), prefix=full)
+    return [n[len(under) + 1 :] if under else n for n in report.get("names", [])]
 
 
 NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
@@ -70,6 +74,12 @@ NAMES: dict[str, Callable[[Mapping[str, str], str], list[str]]] = {
     ],
     "scope_path": lambda values, prefix: (
         _scope_paths(values, prefix) if values.get("scope") else []
+    ),
+    # an entry of the typed `dir` (files.pack's names): a file or a folder, never a path
+    "dir_entry": lambda values, prefix: (
+        [n.rstrip("/") for n in _scope_paths(values, prefix)]
+        if values.get("scope") and "/" not in prefix
+        else []
     ),
     "task": lambda values, prefix: (
         list(_report("storage.show", values, scope=values["scope"]).get("tasks", []))

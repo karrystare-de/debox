@@ -6,7 +6,7 @@ from __future__ import annotations
 import typing
 
 from debox.cli.render import GLOBAL_FLAGS, flag
-from debox.core.params import FieldInfo, describe
+from debox.core.params import FieldInfo, describe, list_type
 from debox.dispatch import OperationInfo
 from debox.session import NAMES
 
@@ -16,6 +16,7 @@ NOT_ARTIFACTS = {
     "tenants",
     "active-tenants",
     "scope_path",
+    "dir_entry",
     "artifact_type",
     "trash",
     "task",
@@ -153,7 +154,8 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
             skip = takes_value.get(w)
         elif used < len(positional):
             typed[positional[used].name], at[positional[used].name] = w, i
-            used += 1
+            if list_type(positional[used].type) is None:  # a list takes every word after it
+                used += 1
     of = next((f for f in fields if f.params_of), None)
     if of is not None and of.params_of in at:  # the words after OPERATION are its own
         group, _, name = typed[of.params_of].partition(".")

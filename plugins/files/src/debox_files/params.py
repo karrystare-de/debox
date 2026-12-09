@@ -88,7 +88,8 @@ class UnpackParams(Params):
     )
     name: str = field(
         metadata={
-            "help": "The archive (.zip, .tar, .tgz, .tar.gz, .tar.bz2 or .tar.xz), or DIR/NAME.",
+            "help": "The archive (.zip, .tar, .tgz, .tar.gz, .tbz, .tbz2, .tar.bz2, .txz or "
+            ".tar.xz), or DIR/NAME.",
             "positional": True,
             "complete": "scope_path",
         }
@@ -138,6 +139,7 @@ class PackParams(FileTarget):
             "help": "Files, folders (packed with everything in them) or patterns (*.csv) in "
             "the folder.",
             "positional": True,
+            "complete": "dir_entry",
         }
     )
     to_name: str | None = field(

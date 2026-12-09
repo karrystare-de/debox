@@ -486,6 +486,9 @@ def test_completion_lists_scopes_and_paths(d, capsys):
     assert complete("storage", "write_file", "work", "a/") == ["a/b.txt"]
     assert complete("storage", "path", "work", "--relative", "c") == ["c.txt"]
     assert complete("storage", "write_file", "work", "../") == []
+    # a name is a path under the folder `dir` names: completed there
+    assert complete("files", "show", "work", "--dir", "a", "") == ["b.txt"]
+    assert complete("files", "show", "work", "--dir", "a/", "b") == ["b.txt"]
 
 
 @POSIX

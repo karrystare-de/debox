@@ -3847,7 +3847,10 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     its content; a broken archive names the error's type only.
 - **`files.pack`.** `PackParams(FileTarget)` adds `scope`, `dir` and `names` (positional:
   `debox files pack raw in a.csv 2026 --to-scope work`; `dir` `.` is the scope's top
-  folder) and `allow_classification`.
+  folder) and `allow_classification`. Tab completes `dir` as a scope path and every word of
+  `names` (a list positional takes all the words after it) as an entry of `dir`
+  (`complete="dir_entry"`: a folder without its `/`, never a path into it). A `scope_path`
+  field beside a typed `dir` completes under it, as each such name is a path under `dir`.
   - `names` are entries of `dir`: a name holding `/` or `\`, `.`, `..`, an empty one or
     none is `INVALID_PARAMS`. A pattern takes the files and folders it matches, leaving out
     dotfiles and `*.part` (a name given whole is taken whatever it is); a folder is packed

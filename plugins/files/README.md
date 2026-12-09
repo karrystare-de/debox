@@ -230,6 +230,7 @@ debox files pack raw . in --to-scope work --to-dir out            # . is the sco
 ```
 
 In Python: `s.files.pack(scope="raw", dir="in", names=["a.csv", "2026"], to_scope="work")`.
+On the CLI, Tab completes `dir`, then each name as an entry of it.
 
 - `names` are entries of `dir`: files, folders (packed with everything in them) or patterns
   (`*.csv`, leaving out dotfiles and `*.part`; a folder whose name matches is packed too).
