@@ -130,7 +130,10 @@ s.files.write(orders, to_scope="work", to_name="orders.parquet", if_exists="over
 - CSV options: `delimiter`, `header`, `null_values` (the first is written for a null;
   default empty) and `encoding`, `utf-8` or `utf-8-sig` (a BOM, so Excel reads it as
   UTF-8). Values are quoted with `"`; `quote`, `skip_rows` and `types` are for reading and
-  refused. A list, struct or map column can't be CSV (`TYPE_NOT_WRITABLE`, naming each).
+  refused. A list, struct or map column can't be CSV (`TYPE_NOT_WRITABLE`, naming each),
+  nor can bytes (`binary` and its kin: `VALUE_NOT_WRITABLE`), before a row is read. A value
+  the writer still refuses (an interval in a CSV) is `VALUE_NOT_WRITABLE` naming its column,
+  never the value; nothing is written.
 - Parquet options: `compression`, `zstd` by default, or `snappy`, `gzip`, `brotli`, `lz4`,
   `lz4_raw`, `none`; a wrong one says the close name.
 - Storage checks the target first, as `debox storage write-file --dry-run` does: the scope
@@ -141,7 +144,10 @@ s.files.write(orders, to_scope="work", to_name="orders.parquet", if_exists="over
   `allow_classification="internal"`, recorded as `classification_override`.
 - The file is made in the call's temp scope, then moved into place by
   `storage.write_file`; the temp scope goes on every path. A value that fails while it is
-  read is `VALUE_STREAM_FAILED`, naming the error's type, never its text.
+  read is `VALUE_STREAM_FAILED`, naming the error's type, never its text. A disk that fills
+  up is `DISK_FULL`: free space on the disk that holds `DEBOX_HOME`, then write again.
+- The value is a table or a stream of rows: a `ChunkedArray` (or anything else) is
+  `INVALID_PARAMS`.
 - The report: `scope`, `path`, `format`, `rows`, `bytes`, `sha256`, `action` (`written`,
   `overwritten`, `skipped`, or `would_*` in a dry run) and `classification`.
 - It replaced `storage.write_parquet`, which now answers "storage.write_parquet moved: use

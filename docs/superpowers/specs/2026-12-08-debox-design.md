@@ -3580,6 +3580,15 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     sweep takes it later).
   - A value that fails while it is read is `VALUE_STREAM_FAILED` (INVALID_INPUT), naming the
     error's type only, as `storage.write_parquet` said it.
+  - *(Fix round 1:)* A CSV refuses bytes (`binary`, `large_binary`, `fixed_size_binary`,
+    `binary_view`) up front: `VALUE_NOT_WRITABLE`, hint "Write it as Parquet, or cast the
+    column to text first.". A batch the writer still refuses (`ArrowInvalid`,
+    `ArrowNotImplementedError`: an interval in a CSV) is `VALUE_NOT_WRITABLE` too, naming
+    the first column refused when each is written alone to a scratch buffer ("a value in
+    `gap` can't be written as csv; nothing was written"), else "the value"; pyarrow's text is
+    never used. A full disk (`ENOSPC`) is `DISK_FULL` (RESOURCE), hint "Free space on the
+    disk that holds DEBOX_HOME, then write again.". The temp scope goes on each path. A
+    `ChunkedArray` (an Arrow stream of arrays) is `INVALID_PARAMS`, as any non-table is.
   - The report: `scope`, `path` (in the scope), `format`, `rows` (not for a skip),
     `bytes`, `sha256`, `action`, `classification` (`internal`: a user's own value) and
     `classification_override`. History keeps them but the override.

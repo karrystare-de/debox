@@ -73,6 +73,15 @@ def test_write_parquet_via_storage(s, work):
     assert not (work / "x.parquet").exists() and temp_scopes(s) == []
 
 
+def test_a_stream_of_arrays_is_not_a_table(s, work):
+    """A ChunkedArray is an Arrow stream too, of arrays, not rows: the same INVALID_PARAMS as
+    any other value that isn't a table."""
+    e = error(write(s, pa.chunked_array([[1, 2]]), to_name="a.parquet"))
+    assert e.code == "INVALID_PARAMS" and "a ChunkedArray" in e.message
+    assert "s.files.write" in e.hint
+    assert list(work.iterdir()) == [] and temp_scopes(s) == []
+
+
 def test_write_needs_a_value_from_python(s, work, cli):
     e = error(write(s, to_name="a.parquet"))
     assert e.code == "VALUE_REQUIRED" and "s.files.write(table" in e.hint
@@ -149,6 +158,87 @@ def test_a_column_the_format_cannot_hold_is_named(s, work):
     assert "format='parquet'" in e.hint
     assert ok(write(s, table, to_name="a.parquet")).report["rows"] == 1  # Parquet holds them
     assert not (work / "a.csv").exists() and temp_scopes(s) == []
+
+
+WRITE_IT_AS_PARQUET = "Write it as Parquet, or cast the column to text first."
+
+
+def test_bytes_are_refused_for_csv_before_a_row_is_read(s, work):
+    pulled: list[int] = []
+    blob = pa.array([b"\xff\x00hunter2"], pa.binary())
+
+    def batches():
+        pulled.append(1)
+        yield pa.record_batch({"id": [1], "blob": blob})
+
+    schema = pa.schema({"id": pa.int64(), "blob": pa.binary()})
+    reader = pa.RecordBatchReader.from_batches(schema, batches())
+    res = write(s, reader, to_name="a.csv", format="csv")
+    e = error(res)
+    assert e.code == "VALUE_NOT_WRITABLE" and e.category == "INVALID_INPUT"
+    assert "`blob`" in e.message and "`id`" not in e.message and "csv" in e.message
+    assert "nothing was written" in e.message and e.hint == WRITE_IT_AS_PARQUET
+    assert pulled == [] and temp_scopes(s) == []
+    never_shown(s, res, "hunter2")
+    for type_ in (pa.large_binary(), pa.binary(2)):  # every column of bytes
+        table = pa.table({"b": pa.array([b"ab"], type_)})
+        assert error(write(s, table, to_name="b.csv", format="csv")).code == "VALUE_NOT_WRITABLE"
+    table = pa.table({"id": [1], "blob": blob})
+    assert ok(write(s, table, to_name="a.parquet")).report["rows"] == 1  # Parquet holds bytes
+    assert sorted(p.name for p in work.iterdir()) == ["a.parquet"]
+
+
+def test_a_value_pyarrow_cannot_write_is_named_not_a_bug(s, work):
+    """A column whose type the CSV writer takes, but whose values it can't write (an
+    interval): VALUE_NOT_WRITABLE naming the column, never pyarrow's text."""
+    gap = pa.array([(1, 2, 3)], pa.month_day_nano_interval())
+    res = write(s, pa.table({"id": [1], "gap": gap}), to_name="a.csv", format="csv")
+    e = error(res)
+    assert e.code == "VALUE_NOT_WRITABLE" and e.category == "INVALID_INPUT"
+    assert e.message == "a value in `gap` can't be written as csv; nothing was written"
+    assert e.hint == WRITE_IT_AS_PARQUET
+    assert list(work.iterdir()) == [] and temp_scopes(s) == []
+
+
+class _Full:
+    """A file on a disk with no space left: every write fails with ENOSPC."""
+
+    def __init__(self, real) -> None:
+        self.real = real
+
+    def write(self, data) -> int:
+        import errno
+
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.real.close()
+
+
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [("full.parquet", {}), ("full.csv", {"format": "csv", "csv": {"encoding": "utf-8-sig"}})],
+    ids=["parquet", "csv-bom"],
+)
+def test_a_full_disk_is_disk_full(s, work, monkeypatch, name, params):
+    real_open = Path.open
+
+    def open_(self, mode="r", *args, **kw):
+        file = real_open(self, mode, *args, **kw)
+        return _Full(file) if self.name == name and "w" in mode else file
+
+    monkeypatch.setattr(Path, "open", open_)
+    e = error(write(s, ORDERS, to_name=name, **params))
+    assert e.code == "DISK_FULL" and e.category == "RESOURCE"
+    assert e.hint == "Free space on the disk that holds DEBOX_HOME, then write again."
+    assert name in e.message and "nothing was written" in e.message
+    assert list(work.iterdir()) == [] and temp_scopes(s) == []
 
 
 def test_parquet_compression(s, work):
