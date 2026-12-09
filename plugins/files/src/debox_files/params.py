@@ -129,7 +129,8 @@ class PackParams(FileTarget):
     dir: str = field(
         default="",
         metadata={
-            "help": "The folder inside the scope that holds them (. for its top folder).",
+            "help": "The folder inside the scope that holds them; it comes before the names, "
+            "and . is the scope's top folder (debox files pack raw . a.csv).",
             "positional": True,
             "complete": "scope_path",
         },

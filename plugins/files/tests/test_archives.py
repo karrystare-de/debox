@@ -1277,6 +1277,11 @@ def test_pack_from_the_cli(s, work, cli, capsys):
         cli("files", "pack", "--help")
     words = " ".join(capsys.readouterr().out.split())  # argparse wraps the help
     assert "skips links, refuses lakes" in words
+    # DIR is a positional before the names: its help says so, and how to name the top folder
+    assert (
+        "The folder inside the scope that holds them; it comes before the names, and . is "
+        "the scope's top folder (debox files pack raw . a.csv)."
+    ) in words
 
 
 # -- what pack writes, unpack accepts (fix round 1) -----------------------------------------
