@@ -759,6 +759,7 @@ class WriteFile(_Storage):
     history_keys = ("action", "dry_run")  # a dry run's child run reads apart from the write
 
     def run(self, cat, files, p, r):
+        scopes.check_names(p.path)
         writer, report = self.prepare(p, r, cat)
         path, name = scopes.gate(cat, self.context.tenant, files, p.scope, p.path, r.caller)
         if path == scopes.folder(files, p.scope):
@@ -884,8 +885,9 @@ class WriteFiles(_Storage):
 
     Every target is checked before the first write, as write_file checks one: the scope
     (an owned scope or a lake is refused, a link out of the scope too), the level,
-    `if_exists` and a file on the way (NOT_A_FOLDER); two names for one file are refused,
-    and each staged file must be inside `staged`. Then each file is moved into place as
+    `if_exists` and a file on the way (NOT_A_FOLDER), and every name (INVALID_NAME, as
+    write_file); two names for one file are refused, and each staged file must be inside
+    `staged`. Then each file is moved into place as
     write_file moves one. A failure once a file is written is PARTIAL: the files written
     stay, listed in `written`, for the person to keep or trash (A8). Run history keeps the
     counts, never the names (`names` is `unrecorded`)."""
@@ -928,6 +930,7 @@ class WriteFiles(_Storage):
         for name in p.names:
             rel = f"{p.dir.rstrip('/')}/{name}" if p.dir else name
             try:
+                scopes.check_names(rel)
                 path, real, got = place(rel)
                 if not name or path == base:
                     raise _invalid(
@@ -1003,7 +1006,8 @@ class _Places:
     lake or a nested scope, its folder there or deleted by hand), when the file is itself a
     link, or when its last name is not a plain one (`..`, a drive, a backslash, a trailing
     dot or space that Windows drops). So a call refuses exactly what write_file would for
-    each name."""
+    each name. Names are checked before (`scopes.check_names`), so a last name that
+    Windows changes (a trailing dot or space, a stream) never comes here."""
 
     def __init__(
         self,
@@ -1040,15 +1044,9 @@ class _Places:
 
 
 def _plain(rel: str, leaf: str) -> bool:
-    """Whether `leaf`, the last name of the relative path `rel`, is a plain file name in its
-    folder, as the gate would find it."""
-    return not (
-        rel.startswith("/")
-        or PureWindowsPath(rel).anchor
-        or leaf in ("", ".", "..")
-        or any(c in leaf for c in "\\:")
-        or leaf[-1] in ". "
-    )
+    """Whether `leaf`, the last name of the relative path `rel` (its names checked), is a
+    plain file name in its folder, as the gate would find it."""
+    return not (rel.startswith("/") or PureWindowsPath(rel).anchor or leaf in ("", ".", ".."))
 
 
 def _files_report(
@@ -1092,9 +1090,9 @@ def _file_and_folder(given: dict[str, str]) -> None:
 
 
 def _naming(exc: DeboxError, rel: str) -> DeboxError:
-    """`exc` about one file of many: its message names the file's path (`d/c.csv`) when it
-    names only the leaf, or nothing."""
-    if rel in exc.message:
+    """`exc` about one file of many, its message starting with the file's path in the scope
+    (`d/c.csv: c.csv already exists`)."""
+    if exc.message.startswith(rel):
         return exc
     return DeboxError(exc.category, exc.code, f"{rel}: {exc.message}", exc.hint)
 

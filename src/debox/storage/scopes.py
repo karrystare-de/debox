@@ -18,9 +18,10 @@ from typing import Any, Literal
 from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
+from debox.core.names import RESERVED_TEXT, SEGMENT, SEGMENT_RULE, is_reserved, slug
 from debox.core.paths import LAKE_TOML, OS_LITTER, held_open, other_tenant_error
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
+from debox.dispatch.files import safe_name
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import SURROGATE, LakeConfig, ProjectConfig, lake_toml
@@ -420,6 +421,37 @@ def _outside(rel: str, link: Path | None = None) -> DeboxError:
         (f"{link.name!r} is a link that leads outside the scope; " if link else "")
         + "Use a path relative to the scope, without '..', a drive or a link out of it.",
     )
+
+
+NAME_HINT = (
+    'Rename it: no \\ < > : " | ? * or control characters, no dot or space at the end, none '
+    f"of {RESERVED_TEXT} (with any extension), and at most 255 bytes a name."
+)
+
+
+def check_names(rel: str) -> None:
+    """INVALID_NAME for a name in the path `rel` that Windows refuses, or would write under
+    another name (`safe_name` changes or refuses it): a forbidden character (`:` makes a
+    stream, `?`, a control character), a backslash, a trailing dot or space, a device name,
+    more than 255 bytes. Every write checks this first, on every platform, so such a name
+    never reaches the file system (`nul` or a NUL character would fail there with no code).
+    A path that leaves the scope (absolute, a drive, `..`) is the gate's to refuse."""
+    if Path(rel).is_absolute() or PureWindowsPath(rel).anchor:
+        return
+    for segment in rel.split("/"):
+        if segment in ("", ".", ".."):
+            continue
+        try:
+            same = safe_name(segment) == segment
+        except DeboxError as exc:  # nothing left once its ending is dropped, reserved, too long
+            raise _err(exc.category, "INVALID_NAME", exc.message, NAME_HINT) from None
+        if not same:
+            raise _err(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_NAME",
+                f"the name {segment!r} has a character or an ending Windows does not allow",
+                NAME_HINT,
+            )
 
 
 def resolve(tenant: TenantContext, files: Path, scope: str, rel: str) -> tuple[Path, str]:

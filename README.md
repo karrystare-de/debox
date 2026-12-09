@@ -178,6 +178,8 @@ code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the 
 `debox storage write-file SCOPE PATH --from-file FILE` writes a file's bytes into a scope,
 atomically; `--if-exists overwrite` or `skip` for a name that exists (`FILE_EXISTS` otherwise,
 with free names). A path through a file (`a.txt/b.txt`) is `NOT_A_FOLDER`, for `mkdir` too.
+A name Windows refuses or would change (`b.csv:stream`, `b?.csv`, `nul`, `com0.txt`, a trailing
+dot or space) is `INVALID_NAME`, on every platform.
 `--dry-run` runs the same checks (the scope, never a lake or a module's,
 its level, `--if-exists`, and the source given) and reports `would_write`,
 `would_overwrite` or `would_skip`, writing nothing. Modules write many files at once with

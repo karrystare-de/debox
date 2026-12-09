@@ -729,6 +729,13 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
 - `if_exists` is `fail` (`FILE_EXISTS`, listing the files), `overwrite` or `skip`.
 - A path whose nearest existing part is a file (`a.txt/b.txt`) is `NOT_A_FOLDER` (CONFLICT),
   in the write, its dry run (`write_action` decides both) and `storage.mkdir`.
+- Every name in the path goes through `safe_name` first (`scopes.check_names`, fix round 2):
+  one it changes or refuses is `INVALID_NAME`, on every platform. That is a character
+  Windows forbids (`b.csv:stream` writes a stream, `b?.csv`, a NUL), a backslash, a trailing
+  dot or space (Windows drops it), a device name (`nul`, `com0.txt`; the one list in
+  `core/names.py`) or more than 255 bytes. Before, `nul` and a NUL character failed in the
+  file system as `UNEXPECTED_ERROR`. `..`, a drive and an absolute path stay the gate's
+  (`PATH_OUTSIDE_SCOPE`).
 - Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action` (`written`,
   `overwritten` or `skipped`). A skipped file reports what is on disk.
 - `dry_run=True` (Task 24a) runs the gate, the level check and `if_exists`, and the source
@@ -749,8 +756,9 @@ facades leave it out.
   `dry_run`), `if_exists`, `allow_classification`, `classification` (internal) and
   `dry_run`.
 - **Every target is checked before the first write**, with `write_file`'s own code: the
-  gate (an owned scope `SCOPE_OWNED`, a lake `LAKE_READ_ONLY`, a link out of the scope
-  `PATH_OUTSIDE_SCOPE`), the level (`CLASSIFICATION_BLOCKED`), `write_action` (`FILE_EXISTS`,
+  names (`INVALID_NAME`, `write_file`'s `check_names`), the gate (an owned scope
+  `SCOPE_OWNED`, a lake `LAKE_READ_ONLY`, a link out of the scope `PATH_OUTSIDE_SCOPE`), the
+  level (`CLASSIFICATION_BLOCKED`), `write_action` (`FILE_EXISTS`,
   `NOT_A_FOLDER`, a skip). Two names for one file (`x/../a.csv`, or `A.CSV` where case does
   not matter, by the gate's real name) and a name that is a file and a folder of another are
   `INVALID_PARAMS`. Then each staged file to write must be inside `staged` (`NOT_STAGED`;

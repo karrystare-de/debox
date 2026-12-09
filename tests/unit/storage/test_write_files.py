@@ -154,13 +154,22 @@ def test_a_file_that_is_a_link_out_of_the_scope_writes_nothing(d, work, tmp_path
 
 
 @pytest.mark.parametrize(
-    "name", ["/abs.csv", "C:/x.csv", "C:x.csv", "../x.csv", "d/../../x.csv", "d/..", "."]
+    ("dir_", "name", "code"),
+    [
+        ("in", "/abs.csv", "NOT_STAGED"),  # in/abs.csv in the scope; staged nowhere
+        ("in", "C:/x.csv", "INVALID_NAME"),  # a folder `C:` under in/
+        ("in", "C:x.csv", "INVALID_NAME"),
+        ("", "C:x.csv", "PATH_OUTSIDE_SCOPE"),  # a drive
+        ("", "/abs.csv", "PATH_OUTSIDE_SCOPE"),
+        ("in", "../x.csv", "NOT_STAGED"),  # x.csv in the scope; out of the staged folder
+        ("in", "d/../../../x.csv", "PATH_OUTSIDE_SCOPE"),
+        ("in", "d/..", "INVALID_PARAMS"),
+        ("in", ".", "INVALID_PARAMS"),
+    ],
 )
-def test_a_name_out_of_the_scope_writes_nothing(d, work, name):
+def test_a_name_out_of_the_scope_writes_nothing(d, work, dir_, name, code):
     staged = stage(d, {"a.csv": b"aa"})
-    res = write(d, ["a.csv", name], dir="in", staged=str(staged))
-    assert res.status is Status.FAILED
-    assert res.errors[0].code in ("PATH_OUTSIDE_SCOPE", "INVALID_PARAMS", "NOT_STAGED")
+    err(write(d, ["a.csv", name], dir=dir_, staged=str(staged)), code)
     assert tree(work) == {} and tree(staged) == {"a.csv": b"aa"}
 
 
@@ -252,6 +261,38 @@ def test_write_files_refuses_what_write_file_refuses(
     assert one.status is Status.FAILED and many.status is Status.FAILED
     assert [e.code for e in many.errors] == [e.code for e in one.errors]
     assert tree(files()) == before
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "real"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "b.csv:stream",
+        "b?.csv",
+        "a\x00b.csv",
+        "nul",
+        "con.csv",
+        "COM0.txt",
+        "b.csv.",
+        "b.csv ",
+        "d./x.csv",
+        "lpt¹/x.csv",
+        "a\\b.csv",
+        "...",
+    ],
+)
+def test_a_name_windows_refuses_or_changes_is_invalid(d, work, name, dry_run):
+    """A name Windows refuses, or would write under another name (a stream, a trailing dot
+    or space, a device), is INVALID_NAME before anything is written, by write_file and by
+    write_files alike, on every platform."""
+    staged = stage(d, {"a.csv": b"aa", "x": b"x"})
+    source = {"dry_run": True} if dry_run else {"staged": str(staged / "x")}
+    e = err(call(d, "storage.write_file", scope="work", path=name, **source), "INVALID_NAME")
+    assert "Rename" in e.hint
+    source = {"dry_run": True} if dry_run else {"staged": str(staged)}
+    e = err(write(d, ["a.csv", name], **source), "INVALID_NAME")
+    assert e.message.startswith(f"{name}: ")
+    assert tree(work) == {} and tree(staged) == {"a.csv": b"aa", "x": b"x"}
 
 
 def test_dry_run_reports_each_action_and_needs_no_staged_files(d, work):
