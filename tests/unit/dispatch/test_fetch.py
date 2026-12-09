@@ -413,9 +413,8 @@ def test_fetch_all_to_writes_nothing_from_a_source_with_no_columns():
         assert res.status is Status.SUCCESS, res.errors
         (w,) = res.warnings
         assert w.code == "NO_RECORDS"
-        assert w.message == (
-            "the source holds no records: nothing was written, and sales.orders is unchanged"
-        )
+        # true whether the table exists or not: the call looks nothing up
+        assert w.message == "the source holds no records: nothing was written to sales.orders"
         assert w.hint == (
             "Nothing to do if the export was empty today; otherwise check the file and its "
             "records option."
@@ -435,7 +434,10 @@ def test_fetch_all_to_writes_nothing_from_a_source_with_no_columns():
         assert s.dispatch("echo.fetch_all", n=2, to="sales.orders").ok
         res = s.dispatch("columnless.fetch_all", n=0, to="sales.orders", mode="overwrite")
         assert res.status is Status.SUCCESS, res.errors
-        assert res.warnings[0].message.endswith("and sales.orders still holds its earlier rows")
+        assert res.warnings[0].message == (
+            "the source holds no records: nothing was written to sales.orders; an overwrite "
+            "with no records leaves any earlier rows in place"
+        )
         shown = s.dispatch("dataset.show", table="sales.orders").raise_for_error().report
         assert (shown["version"], shown["rows"]) == (0, 2)
 

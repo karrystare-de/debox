@@ -2953,8 +2953,9 @@ explain in `inline_session`.
 - **A source with no records writes nothing** *(PR 7a1 final review)*. Its first batch has
   no columns (a JSON `[]`, an empty JSON Lines file, XML whose records' parent is empty), and
   no table can take that: `fetch_all(to=)` dispatches no write, so the table is left as it
-  was, and succeeds with `NO_RECORDS`, "<source> holds no records: nothing was written, and
-  <table> is unchanged" ("still holds its earlier rows" when `mode` is overwrite), hint
+  was, and succeeds with `NO_RECORDS`, "<source> holds no records: nothing was written to
+  <table>", adding "; an overwrite with no records leaves any earlier rows in place" when
+  `mode` is overwrite (true whether the table exists or not, so nothing looks it up), hint
   "Nothing to do if the export was empty today; otherwise check the file and its records
   option.". `written` has a write's keys: `rows` 0, `version` None (none was made),
   `created` false. `FetchHandler.source_label(params)` (default "the source") names the

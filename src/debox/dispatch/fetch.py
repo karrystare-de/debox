@@ -551,11 +551,15 @@ class FetchAll(_Verb):
         left as it was (an overwrite would leave it with no columns), and the call succeeds
         with NO_RECORDS. `written` has a write's shape: no rows, and no version made."""
         problem = reader.close()
-        left = "still holds its earlier rows" if params.mode == "overwrite" else "is unchanged"
+        # worded to be true whether the table exists or not: nothing looks it up
+        message = (
+            f"{self.source_label(params)} holds no records: nothing was written to {params.to}"
+        )
+        if params.mode == "overwrite":
+            message += "; an overwrite with no records leaves any earlier rows in place"
         empty = Issue(
             "NO_RECORDS",
-            f"{self.source_label(params)} holds no records: nothing was written, and "
-            f"{params.to} {left}",
+            message,
             "Nothing to do if the export was empty today; otherwise check the file and its "
             "records option.",
         )

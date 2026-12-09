@@ -275,7 +275,7 @@ def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):
         (w,) = res.warnings
         assert (w.code, w.message) == (
             "NO_RECORDS",
-            f"in/{name} holds no records: nothing was written, and sales.orders is unchanged",
+            f"in/{name} holds no records: nothing was written to sales.orders",
         )
         assert "records option" in w.hint
         assert res.report["written"]["rows"] == 0 and res.report["written"]["version"] is None
@@ -284,10 +284,11 @@ def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):
     assert error(s.dispatch("dataset.show", table="sales.orders")).code == "TABLE_NOT_FOUND"
     put(s, "in/day1.json", '[{"id": 1, "amount": 2.5}]')
     ok(fetch(s, "in/day1.json", to="sales.orders"))
-    left = {"append": "is unchanged", "overwrite": "still holds its earlier rows"}
-    for mode, unchanged in left.items():
+    written = "in/day2.json holds no records: nothing was written to sales.orders"
+    overwrite = "; an overwrite with no records leaves any earlier rows in place"
+    for mode, more in (("append", ""), ("overwrite", overwrite)):
         res = ok(fetch(s, "in/day2.json", to="sales.orders", mode=mode))
-        assert res.warnings[0].message.endswith(f"and sales.orders {unchanged}")
+        assert res.warnings[0].message == written + more
     shown = ok(s.dispatch("dataset.show", table="sales.orders")).report
     assert (shown["version"], shown["rows"]) == (0, 1)
 
