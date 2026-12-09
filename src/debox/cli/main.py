@@ -326,11 +326,12 @@ def _read_secrets(raw: dict, fields: list[FieldInfo]) -> dict:
 
 
 def _split_file_name(raw: dict, fields: list[FieldInfo]) -> dict:
-    """A `FileSource` takes its file as one `DIR/NAME` argument: split at the last `/` into
-    `dir` and `name`, unless `--dir` was given too."""
+    """A file in a scope (`scope`, `dir` and `name`: a `FileSource`, files.show's params) is
+    one `DIR/NAME` argument: split at the last `/` into `dir` and `name`, unless `--dir` was
+    given too."""
     names = {f.name for f in fields}
     name = raw.get("name")
-    if {"scope", "dir", "name", "outside"} <= names and "dir" not in raw and "/" in (name or ""):
+    if {"scope", "dir", "name"} <= names and "dir" not in raw and "/" in (name or ""):
         folder, leaf = split_dir_name(name)
         if not folder or not leaf:
             raise DeboxError(
@@ -615,7 +616,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = dataclasses.replace(result, warnings=(TENANT_IGNORED, *result.warnings))
         if info.returns_value:
             return _fetched(active, result, args.json, fields)
-        return render(result, as_json=args.json, fields=fields)
+        preview = result.value if info.previews and result.ok else None
+        return render(result, as_json=args.json, fields=fields, preview=preview)
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130

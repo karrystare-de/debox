@@ -170,6 +170,22 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
     (LAKE_FILES_REFUSED: a table's rows are read through the dataset plugin); a missing file,
     or a pattern that matches none, is FILE_NOT_FOUND with the close names in its folder."""
     answer = read_path(params, ask)
+    _refuse_lake(answer)
+    if is_pattern(params):
+        return _pattern(params, answer)
+    item, level_ = _one(params, answer)
+    return Found((item,), params.source_format(), level_)
+
+
+def one_file(params: SourceParams, ask: Ask) -> tuple[Input, Classification]:
+    """The one file `params` names in a scope (not a pattern), and its level, refused as
+    `in_scope` refuses it, whatever its format (`files.show` looks at any file)."""
+    answer = read_path(params, ask)
+    _refuse_lake(answer)
+    return _one(params, answer)
+
+
+def _refuse_lake(answer: Mapping[str, Any]) -> None:
     if answer["kind"] == "lake":
         raise _err(
             ErrorCategory.INVALID_INPUT,
@@ -179,14 +195,13 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
             "Read the table instead: debox dataset fetch-all ALIAS.TABLE (debox dataset tables "
             "lists them).",
         )
-    if is_pattern(params):
-        return _pattern(params, answer)
+
+
+def _one(params: SourceParams, answer: Mapping[str, Any]) -> tuple[Input, Classification]:
     path, label = Path(answer["path"]), relative(params)
     if not path.is_file():
         raise _missing(params, path, label)
-    fmt = params.source_format()
-    level_ = strictest(_place_level(params, answer), params.classification)
-    return Found((Input.of(path, label),), fmt, level_)
+    return Input.of(path, label), strictest(_place_level(params, answer), params.classification)
 
 
 def _pattern(params: SourceParams, answer: Mapping[str, Any]) -> Found:

@@ -205,6 +205,7 @@ class OperationInfo:
     returns_value: bool = False  # a fetch: the value (a table) is the result
     opens_cursor: bool = False  # fetch_many: the value is a cursor's first batch
     value_required: str | None = None  # the handler's hint: it needs a value (never the CLI's)
+    previews: bool = False  # the value is a preview table shown after the report
 
 
 def operation_info(h: type[Handler]) -> OperationInfo:
@@ -221,6 +222,7 @@ def operation_info(h: type[Handler]) -> OperationInfo:
         h.returns_value,
         h.opens_cursor,
         h.value_required,
+        h.previews,
     )
 
 

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from debox.core.config import Classification
+from debox.core.params import Params
 from debox.dispatch import CsvOptions, FileSource, FileTarget, ParquetOptions
 
 
@@ -47,4 +48,23 @@ class WriteParams(FileTarget):
     )
     allow_classification: Classification | None = field(
         default=None, metadata={"help": "Write data up to this level into a laxer scope, once."}
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ShowParams(Params):
+    """The one file files.show looks at; on the CLI `SCOPE DIR/NAME` (split for you)."""
+
+    scope: str = field(
+        metadata={"help": "The storage scope.", "positional": True, "complete": "scope"}
+    )
+    dir: str = field(
+        default="", metadata={"help": "The folder inside the scope.", "complete": "scope_path"}
+    )
+    name: str = field(
+        metadata={
+            "help": "The file's name, or DIR/NAME.",
+            "positional": True,
+            "complete": "scope_path",
+        }
     )

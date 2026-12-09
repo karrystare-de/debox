@@ -11,6 +11,9 @@ from typing import get_args
 import pyarrow as pa
 import pytest
 from plugins.files.tests.files_helpers import (
+    CLOSE_IT,
+    READ_IT,
+    cannot_open,
     error,
     explain,
     fetch,
@@ -97,41 +100,6 @@ def test_unreadable_parquet_names_the_file_never_its_content(s):
     assert e.code == "PARQUET_UNREADABLE"
     assert "broken.parquet" in e.message
     never_shown(s, res, "hunter2")
-
-
-CLOSE_IT = "Close the program that has it open (Excel holds a file it shows), then read it again."
-READ_IT = "Make the file readable to you, then read it again."
-
-
-def cannot_open(monkeypatch, name: str, winerror: int | None) -> None:
-    """Opening the file `name` fails: with `winerror` 32 as Windows says of a file another
-    program holds open, or with errno 13 alone as a file the user may not read. The readers
-    open through Path.open (and read_bytes), and Parquet through pyarrow."""
-    import errno
-    import pathlib
-
-    import pyarrow.parquet as pq
-
-    def refuse():
-        exc = PermissionError(errno.EACCES, "Permission denied")
-        if winerror is not None:
-            exc.winerror = winerror
-        raise exc
-
-    real_open, real_parquet = pathlib.Path.open, pq.ParquetFile
-
-    def open_(self, *args, **kw):
-        if self.name == name:
-            refuse()
-        return real_open(self, *args, **kw)
-
-    def parquet(source, *args, **kw):
-        if pathlib.Path(source).name == name:
-            refuse()
-        return real_parquet(source, *args, **kw)
-
-    monkeypatch.setattr(pathlib.Path, "open", open_)
-    monkeypatch.setattr(pq, "ParquetFile", parquet)
 
 
 @pytest.mark.parametrize(

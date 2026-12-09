@@ -1,6 +1,6 @@
 """The files module's operations: `files.fetch_one`, `fetch_many` and `fetch_all` over files
-(light: each format's reader is imported when a call reads it), and `files.write`, which
-runs in main.
+(light: each format's reader is imported when a call reads it), and `files.write` and
+`files.show`, which run in main.
 
 Main plans a read: it checks the params, finds the file (the scope's level and kind come
 with `storage.path`) and refuses a lake's files or a missing file before a runtime starts.
@@ -20,11 +20,12 @@ from debox.contracts import Issue
 from debox.core.checkout import feature_text
 from debox.core.classification import DEFAULT_LEVEL
 from debox.core.config import Classification, Config
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox.dispatch.files import check_folder, check_outside, fill_dir_template
 from debox.dispatch.wire import to_json
-from debox_files import reading, sources, writing
-from debox_files.params import SourceParams, WriteParams
+from debox_files import reading, showing, sources, writing
+from debox_files.params import ShowParams, SourceParams, WriteParams
 from debox_files.sources import Ask, Found
 
 if TYPE_CHECKING:
@@ -266,4 +267,50 @@ def _written(p: WriteParams, done: Mapping[str, Any], rows: int | None) -> dict[
     return report
 
 
-HANDLERS = (*Read.verbs(), Write)
+class Show(Handler):
+    """Look at a file in a scope: its kind, size and level, and a preview of what it holds.
+
+    `debox files show raw 2026/orders.csv`. CSV, JSON and JSON Lines show their columns and
+    first 20 rows (read as a fetch reads them, with the default options); Parquet its
+    columns and row count from its footer, and its first 20 rows; a text file its first 20
+    lines; a zip or tar archive its members (the first 1,000, and how many). Excel and XML
+    files show their kind and size only: read them with fetch-many. The preview is the
+    call's value (a table; in a notebook `.result.value`), never kept in run history, and
+    the result is as strict as the file's place. A lake's files are refused.
+    """
+
+    name = "files.show"
+    module = "files"
+    params_cls = ShowParams
+    safety_tier = "S0"
+    previews = True
+    history_keys = ("scope", "path", "kind", "bytes", "level", "rows", "members_total")
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: ShowParams = request.params
+        source = SourceParams(scope=p.scope, dir=p.dir, name=p.name)
+        source.check()  # a name holding a folder; an empty one
+        if sources.is_pattern(source):
+            raise DeboxError(
+                ErrorCategory.INVALID_INPUT,
+                "INVALID_PARAMS",
+                f"`name` {p.name!r} is a pattern, and show looks at one file",
+                f"Name one file; to list the files it matches: debox storage search --scope "
+                f"{p.scope} --name '{p.name}'",
+            )
+        item, level = sources.one_file(source, asker(self.context))
+        look = showing.look(item, scope=p.scope, reader=reader, config=self.context.config)
+        report = {
+            "scope": p.scope,
+            "path": item.label,
+            "kind": look.kind,
+            "bytes": item.bytes,
+            "level": level,
+            **look.report,
+        }
+        return Outcome(
+            report=report, warnings=look.warnings, value=look.preview, classification=level
+        )
+
+
+HANDLERS = (*Read.verbs(), Write, Show)
