@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import CsvOptions, ParquetOptions, fill_name_template, safe_name
-from debox.dispatch.files import format_of
+from debox.dispatch.files import WINDOWS_NAME_RULE, format_of
 from debox_files.params import WriteParams
 
 if TYPE_CHECKING:
@@ -79,7 +79,7 @@ def plain_name(
     if name != filled:
         raise _invalid(
             f"the file name {filled!r} has characters or an ending Windows does not allow",
-            'Rename it: no < > : " | ? * or control characters, and no dot or space at the end.',
+            f"Rename it: {WINDOWS_NAME_RULE}.",
             "INVALID_NAME",
         )
     return name

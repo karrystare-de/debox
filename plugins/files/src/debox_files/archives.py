@@ -52,7 +52,7 @@ from typing import IO
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.paths import LONG_PATHS_HINT, path_too_long
 from debox.core.sizes import human_size
-from debox.dispatch.files import check_folder, safe_name
+from debox.dispatch.files import WINDOWS_NAME_RULE, check_folder, safe_name
 from debox_files.reading import BROKEN_HINT, unreadable
 from debox_files.writing import disk_full
 
@@ -447,10 +447,9 @@ class _Listing:
         except (DeboxError, ValueError):
             raise _err(
                 "ARCHIVE_UNSAFE_NAME",
-                f"{self.label}: member {shown(e.name)} has a name Windows refuses (a reserved "
-                'name such as con or nul, one of < > : " | ? * or a control character, a '
-                "dot or a space at the end, or more than 255 bytes)",
-                "Rename it in the archive (unpack never rewrites a name), then unpack again.",
+                f"{self.label}: member {shown(e.name)} has a name Windows refuses",
+                f"Rename it in the archive (unpack never rewrites a name): {WINDOWS_NAME_RULE}; "
+                "then unpack again.",
             ) from None
         return "/".join(parts)
 

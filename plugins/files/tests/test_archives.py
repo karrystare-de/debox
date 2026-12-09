@@ -38,6 +38,7 @@ from tests.unit.storage.storage_helpers import folder_of_length, long_paths_off
 import debox_files
 from debox.contracts import Status
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.names import RESERVED_TEXT
 from debox.core.paths import LONG_PATHS_HINT
 from debox.testing import inline_session
 from debox_files import archives, packing
@@ -426,6 +427,28 @@ def test_unpack_windows_reserved_name_refused(s, work, name):
     put(s, "in/names.zip", zipped({"ok.csv": SECRET, name: SECRET}))
     e = refused(s, unpack(s, "in/names.zip"), "ARCHIVE_UNSAFE_NAME", work)
     assert repr(name) in e.message and "Rename" in e.hint
+
+
+def test_one_wording_of_the_windows_name_rule(s, work):
+    """Storage's write, a folder param (`check_folder`), a file's `to_name` and an archive's
+    member say Windows' name rule in one wording, the shared `WINDOWS_NAME_RULE`."""
+    from debox.dispatch.files import MAX_NAME, WINDOWS_NAME_RULE
+
+    assert (
+        'no \\ < > : " | ? * or control characters, no dot or space at the end, none of '
+        f"{RESERVED_TEXT} (in any case, with any extension), and at most {MAX_NAME} bytes"
+    ) == WINDOWS_NAME_RULE
+    put(s, "in/a.zip", zipped({"a?.csv": SECRET}))
+    put(s, "in/b.csv", SECRET)
+    said = {
+        "storage": s.dispatch("storage.write_file", b"x", scope="work", path="a?.csv"),
+        "folder": unpack(s, "in/a.zip", to_dir="out/a?"),
+        "to_name": pack(s, "in", "b.csv", to_name="b?.zip"),
+        "member": unpack(s, "in/a.zip"),
+    }
+    for where, res in said.items():
+        e = refused(s, res, "INVALID_NAME" if where != "member" else "ARCHIVE_UNSAFE_NAME", work)
+        assert WINDOWS_NAME_RULE in e.hint, (where, e.hint)
 
 
 def test_unpack_case_duplicates_refused(s, work):

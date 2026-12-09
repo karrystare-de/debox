@@ -748,7 +748,9 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   dot or space (Windows drops it), a device name (`nul`, `com0.txt`; the one list in
   `core/names.py`) or more than 255 bytes. Before, `nul` and a NUL character failed in the
   file system as `UNEXPECTED_ERROR`. `..`, a drive and an absolute path stay the gate's
-  (`PATH_OUTSIDE_SCOPE`).
+  (`PATH_OUTSIDE_SCOPE`). The hint says the rule in the one wording
+  (`dispatch.files.WINDOWS_NAME_RULE`, final fix round) that `check_folder`'s hint, a file
+  `to_name`'s (`files.write`, `files.pack`) and `ARCHIVE_UNSAFE_NAME`'s hint give too.
 - A path longer than the system allows (`core.paths.path_too_long`: winerror 206, or 3 for
   a path of 260 characters or more while Windows' long paths are off; `ENAMETOOLONG`) is
   `PATH_TOO_LONG` (RESOURCE) with `LONG_PATHS_HINT`, whether making a folder, writing the

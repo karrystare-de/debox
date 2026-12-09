@@ -65,6 +65,13 @@ _NAME_PLACEHOLDERS = (*_DIR_PLACEHOLDERS, "name", "stem", "ext")
 _BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 MAX_NAME = 255
+# Windows' rule for a file or folder name, in the one wording every hint gives it (storage's
+# writes, `check_folder`, files' to_name, unpack's members): `safe_name` and storage's
+# `check_names` refuse, or would change, any name that breaks it
+WINDOWS_NAME_RULE = (
+    'no \\ < > : " | ? * or control characters, no dot or space at the end, none of '
+    f"{RESERVED_TEXT} (in any case, with any extension), and at most {MAX_NAME} bytes"
+)
 
 
 def _invalid(message: str, hint: str, code: str = "INVALID_PARAMS") -> DeboxError:
@@ -732,9 +739,7 @@ def check_folder(folder: str, what: str) -> None:
         if why is not None:
             raise _invalid(
                 f"the folder name {segment!r} in {what} {why}",
-                'Rename the folder: no < > : " | ? * or control characters, no dot or space '
-                f"at the end, no `.` or `..` on its own, none of {RESERVED_TEXT}, and at most "
-                f"{MAX_NAME} bytes, e.g. {what}='orders/2026'.",
+                f"Rename the folder: {WINDOWS_NAME_RULE}; e.g. {what}='orders/2026'.",
                 "INVALID_NAME",
             )
 

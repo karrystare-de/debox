@@ -18,7 +18,7 @@ from typing import Any, Literal
 from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
-from debox.core.names import RESERVED_TEXT, SEGMENT, SEGMENT_RULE, is_reserved, slug
+from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
 from debox.core.paths import (
     LAKE_TOML,
     LONG_PATHS_HINT,
@@ -28,7 +28,7 @@ from debox.core.paths import (
     path_too_long,
 )
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
-from debox.dispatch.files import safe_name
+from debox.dispatch.files import WINDOWS_NAME_RULE, safe_name
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import SURROGATE, LakeConfig, ProjectConfig, lake_toml
@@ -441,10 +441,7 @@ def _outside(rel: str, link: Path | None = None) -> DeboxError:
     )
 
 
-NAME_HINT = (
-    'Rename it: no \\ < > : " | ? * or control characters, no dot or space at the end, none '
-    f"of {RESERVED_TEXT} (with any extension), and at most 255 bytes a name."
-)
+NAME_HINT = f"Rename it: {WINDOWS_NAME_RULE}."
 
 
 def check_names(rel: str) -> None:
