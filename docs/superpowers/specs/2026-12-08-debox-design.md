@@ -3479,7 +3479,11 @@ Excel and XML came with Task 23b (below).
   close names and the `debox storage search` that lists the folder.
 - **Patterns.** `name` with `*`, `?` or `[` is one folder's regular files, matched with
   `fnmatch` (case follows the platform), sorted by code point; dotfiles, `*.part`, folders and
-  links are left out (`LINKS_SKIPPED` counts links). The plan lists them, so explain fails as
+  links are left out (`LINKS_SKIPPED` counts links). A file that has exactly that name wins
+  (`Invoice [2026-01].csv`), in fetch, show, unpack and pack alike: the read asks for the
+  folder (main and the runtime ask the same), then looks for the file in it. A `[` name that
+  finds nothing says `[` starts a pattern and `[[]` matches a literal `[`; a close name is
+  never the name given. The plan lists them, so explain fails as
   the run would. The format is `format`, the pattern's extension or the files' own
   (`FORMAT_MIXED`, `FORMAT_REQUIRED`; the CLI asks for the format in a terminal and runs the
   call again). The files must share their column names (order may differ: each is put in the

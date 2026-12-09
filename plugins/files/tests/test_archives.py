@@ -887,6 +887,29 @@ def test_pack_patterns_and_names(s, work):
     assert listed(work / "in.zip") == res.report["members"]
 
 
+def test_a_name_holding_a_bracket_is_unpacked_and_packed(s, work):
+    """The file (or folder, for pack) that has exactly the name given wins over a pattern
+    reading: what unpack writes, it unpacks again; a pattern still matches; one that matches
+    nothing says `[` starts a pattern."""
+    inner = zipped({"report [final].csv": SECRET})
+    put(s, "in/batch[1].zip", zipped({"inner[1].zip": inner, "report [final].csv": SECRET}))
+    ok(unpack(s, "in/batch[1].zip"))
+    assert tree(work) == {"inner[1].zip": inner, "report [final].csv": SECRET}
+    ok(unpack(s, "inner[1].zip", scope="work", to_dir="out"))
+    assert tree(work)["out/report [final].csv"] == SECRET
+    put(s, "report a.csv", b"a", scope="work")
+    put(s, "report b.csv", b"b", scope="work")
+    got = ok(pack(s, ".", "report [final].csv", "inner[1].zip", scope="work", to_scope="raw"))
+    assert got.report["members"] == ["report [final].csv", "inner[1].zip"]
+    names = ["report [ab].csv"]  # no file has that name: a pattern
+    got = ok(pack(s, ".", *names, scope="work", to_scope="raw", to_name="ab.zip"))
+    assert got.report["members"] == ["report a.csv", "report b.csv"]
+    e = error(pack(s, ".", "report [final].cvs", scope="work", to_scope="raw"))
+    assert e.code == "FILE_NOT_FOUND" and "`report [final].csv`" in e.hint
+    assert "`[` starts a pattern" in e.hint and "`[[]` matches a literal `[`" in e.hint
+    assert temp_scopes(s) == []
+
+
 def test_pack_a_name_that_matches_nothing_is_not_found(s, work):
     put(s, "in/orders.csv", SECRET)
     e = refused(s, pack(s, "in", "orders.csv", "ordres.csv"), "FILE_NOT_FOUND", work)

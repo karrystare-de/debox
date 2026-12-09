@@ -101,7 +101,8 @@ is the preview as a `pyarrow.Table` (None for an archive or a kind with no previ
 - The result is as strict as the file's place (`level`, and the result's classification).
   The preview is the call's value only: run history keeps `scope`, `path`, `kind`, `bytes`,
   `level`, `rows` and `members_total`, never a column or a cell.
-- A lake's files are refused (`LAKE_FILES_REFUSED`), as are a pattern and a folder. A file
+- A lake's files are refused (`LAKE_FILES_REFUSED`), as are a pattern and a folder (a name
+  holding `[` that a file has exactly is that file, as for unpack). A file
   another program holds open, or one you may not read, fails as a read does
   (`CSV_UNREADABLE`, `PARQUET_UNREADABLE`, `ARCHIVE_UNREADABLE`, `FILE_UNREADABLE`, ...).
   One the default options can't read (`CSV_BAD_ROW`, a broken archive) still shows its kind
@@ -235,9 +236,11 @@ On the CLI, Tab completes `dir`, then each name as an entry of it.
 - `names` are entries of `dir`: files, folders (packed with everything in them) or patterns
   (`*.csv`, leaving out dotfiles and `*.part`; a folder whose name matches is packed too).
   Each member keeps its path under `dir`, each folder's entries in name order; a file named
-  twice is packed once. A name with a folder in it is `INVALID_PARAMS`: put the folder in
-  `dir`. A name that matches nothing is `FILE_NOT_FOUND` with the close names, and so are
-  names that hold no file; a `dir` that is a file is `NOT_A_FOLDER`.
+  twice is packed once. An entry that has exactly a name given is that entry, even when the
+  name holds `[` (`report [final].csv`). A name with a folder in it is `INVALID_PARAMS`: put
+  the folder in `dir`. A name that matches nothing is `FILE_NOT_FOUND` with the close names
+  (for a name holding `[`, that `[[]` matches a literal `[`), and so are names that hold no
+  file; a `dir` that is a file is `NOT_A_FOLDER`.
 - Zips only: `to_name` must end in `.zip` (`ARCHIVE_FORMAT_UNSUPPORTED`). It defaults to
   `dir`'s last folder, or the scope's last name, with `.zip`, and may use `{date}`,
   `{time}` and `{run_id}`.
@@ -310,7 +313,8 @@ json={"types": {"amount": "decimal128(18, 2)", "qty": "int64"}})`.
 ### Patterns
 
 A `NAME` with `*`, `?` or `[` reads every regular file it matches in one folder (never its
-subfolders), sorted by name, as one table:
+subfolders), sorted by name, as one table. A file that has exactly that name is read instead
+(`'in/Invoice [2026-01].csv'` is that file):
 
 ```sh
 debox files fetch-all raw 'in/orders_*.csv' --add-file-column _file
@@ -326,8 +330,9 @@ debox files fetch-all raw 'in/orders_*.csv' --add-file-column _file
 - The rows take the level of the scope that holds the folder. A pattern never reads a child
   scope's files (they are in a subfolder), so a restricted `raw/hr` leaves
   `raw 'top_*.csv'` at `raw`'s level.
-- No match is `FILE_NOT_FOUND`, with close names from the folder. The plan lists the files,
-  so `debox runtimes explain` fails the same way.
+- No match is `FILE_NOT_FOUND`, with close names from the folder; for a name holding `[`
+  the hint adds that `[` starts a pattern and `[[]` matches a literal `[`. The plan lists the
+  files, so `debox runtimes explain` fails the same way.
 - Without an extension in the pattern, the files' own extensions give the format
   (`FORMAT_MIXED` when they differ); with none, pass `--format`. A terminal asks for it.
 

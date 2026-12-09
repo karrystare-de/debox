@@ -10,7 +10,6 @@ scope's files, never what is in them.
 
 from __future__ import annotations
 
-import difflib
 import errno
 import fnmatch
 import os
@@ -29,6 +28,7 @@ from debox.core.paths import same_name_key
 from debox.dispatch.files import check_folder
 from debox_files.archives import RATIO
 from debox_files.reading import unreadable
+from debox_files.sources import bracket_note, close_names, patterned
 from debox_files.writing import disk_full
 
 CHUNK = 2**20
@@ -131,19 +131,22 @@ def gather(
     root: Path, names: Sequence[str], *, scope: str, folder: str, lakes: Mapping[str, str]
 ) -> Gathered:
     """The files `names` take in `root` (`dir`'s folder; `folder` names it in messages), in
-    the order named, each folder's files in name order. `lakes` maps the real path of every
-    lake that may lie below to its scope's name."""
+    the order named, each folder's files in name order. An entry that has exactly a name
+    given is that entry, even when the name holds a pattern's character (`report [1].csv`).
+    `lakes` maps the real path of every lake that may lie below to its scope's name."""
     if not root.is_dir():
         raise _no_folder(root, scope, folder)
     entries = _entries(root, folder)
     by_name = {same_name_key(e.name): e for e in entries}
     walk = _Walk(scope, lakes)
     for name in names:
-        if any(c in name for c in "*?["):
+        one = by_name.get(same_name_key(name))
+        if one is not None:
+            matched = [one]
+        elif patterned(name):
             matched = [e for e in entries if _listed(e.name) and fnmatch.fnmatch(e.name, name)]
         else:
-            one = by_name.get(same_name_key(name))
-            matched = [one] if one is not None else []
+            matched = []
         if not matched:
             raise _not_found(scope, join(folder, name), name, [e.name for e in entries])
         for entry in matched:
@@ -289,12 +292,13 @@ def _no_folder(root: Path, scope: str, folder: str) -> DeboxError:
 
 
 def _not_found(scope: str, wanted: str, name: str, names: list[str]) -> DeboxError:
-    near = difflib.get_close_matches(name, names, n=3, cutoff=0.6)
+    near = close_names(name, names)
     return DeboxError(
         ErrorCategory.NOT_FOUND,
         "FILE_NOT_FOUND",
         f"no file or folder {wanted} in {scope}",
         (f"Did you mean {', '.join(f'`{n}`' for n in near)}? " if near else "")
+        + bracket_note(name)
         + f"To list them: debox storage search --scope {scope} --name '*'",
     )
 

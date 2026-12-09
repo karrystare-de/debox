@@ -20,7 +20,6 @@ from debox.contracts import Issue, Status
 from debox.core.checkout import feature_text
 from debox.core.classification import DEFAULT_LEVEL, strictest
 from debox.core.config import Classification, Config
-from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox.dispatch.files import check_folder, check_outside, fill_dir_template
 from debox.dispatch.wire import to_json
@@ -130,7 +129,7 @@ class Read(FetchHandler):
         a pattern matches."""
         if self._found is None:
             return super().source_label(params)
-        if sources.is_pattern(params):
+        if self._found.pattern:
             return f"every file {sources.relative(params)} matches"
         return self._found.inputs[0].label
 
@@ -298,8 +297,8 @@ class Show(Handler):
 
     def on_handle(self, request: Request) -> Outcome:
         p: ShowParams = request.params
-        source = _one_file(p.scope, p.dir, p.name, "show looks at")
-        item, level = sources.one_file(source, asker(self.context))
+        source = _one_file(p.scope, p.dir, p.name)
+        item, level = sources.one_file(source, asker(self.context), "show looks at")
         look = showing.look(item, scope=p.scope, reader=reader, config=self.context.config)
         report = {
             "scope": p.scope,
@@ -314,19 +313,12 @@ class Show(Handler):
         )
 
 
-def _one_file(scope: str, folder: str, name: str, op: str) -> SourceParams:
+def _one_file(scope: str, folder: str, name: str) -> SourceParams:
     """The one file a call in main names (show's, unpack's), checked as a read checks it:
-    a name holding a folder or none is INVALID_PARAMS, and so is a pattern."""
+    a name holding a folder or none is INVALID_PARAMS (a pattern is, once `sources.one_file`
+    finds no file has exactly that name)."""
     source = SourceParams(scope=scope, dir=folder, name=name)
     source.check()  # a name holding a folder; an empty one
-    if sources.is_pattern(source):
-        raise DeboxError(
-            ErrorCategory.INVALID_INPUT,
-            "INVALID_PARAMS",
-            f"`name` {name!r} is a pattern, and {op} one file",
-            f"Name one file; to list the files it matches: debox storage search --scope "
-            f"{scope} --name '{name}'",
-        )
     return source
 
 
@@ -373,7 +365,7 @@ class Unpack(_Staging):
 
     def on_handle(self, request: Request) -> Outcome:
         p: UnpackParams = request.params
-        source = _one_file(p.scope, p.dir, p.name, "unpack reads")
+        source = _one_file(p.scope, p.dir, p.name)
         if archives.kind_of(p.name) is None:
             raise archives.not_an_archive(sources.relative(source))
         now = datetime.now().astimezone()
@@ -383,7 +375,7 @@ class Unpack(_Staging):
         # the plan, before the archive is read: the target, then the source
         ask = asker(self.context)
         sources.refuse_lake(ask("storage.path", scope=p.to_scope, relative=folder), INTO_LAKE)
-        item, level = sources.one_file(source, ask)
+        item, level = sources.one_file(source, ask, "unpack reads")
         temp: Mapping[str, Any] | None = None
         try:
             with archives.opened(item.path, item.label) as archive:

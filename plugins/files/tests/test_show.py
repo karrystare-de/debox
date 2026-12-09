@@ -268,6 +268,23 @@ def test_show_refuses_a_lake_a_pattern_and_what_is_not_a_file(s):
     assert error(show(s, "a.csv", scope="nowhere")).code == "SCOPE_NOT_FOUND"
 
 
+def test_show_a_file_whose_name_holds_a_bracket(s):
+    """The file that has exactly the name given wins over a pattern reading; a name no file
+    has is a pattern, which show refuses, saying so."""
+    put(s, "in/report [final].csv", CSV)
+    res = ok(show(s, "in/report [final].csv"))
+    assert (res.report["path"], res.report["kind"]) == ("in/report [final].csv", "csv")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as z:
+        z.writestr("a.csv", "id\n1\n")
+    put(s, "in/inner[1].zip", buffer.getvalue())
+    assert ok(show(s, "in/inner[1].zip")).report["members_total"] == 1
+    e = error(show(s, "in/report [ab].csv"))
+    assert e.code == "INVALID_PARAMS" and "is a pattern" in e.message
+    assert e.hint.startswith("No file is named exactly 'report [ab].csv', and `[` starts a ")
+    assert "debox storage search --scope raw --name 'report [ab].csv'" in e.hint
+
+
 def test_show_splits_path(s, cli):
     put(s, "2026/a.csv", CSV)
     code, out, err = cli("files", "show", "raw", "2026/a.csv")

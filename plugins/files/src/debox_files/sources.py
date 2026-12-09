@@ -3,8 +3,8 @@
 Main plans a read with these functions, and the runtime finds the files again with the same
 ones: the questions they ask (`storage.path`) are answered from the ticket there, so the plan
 and the run see the same scope, level and files. A pattern (`orders_*.csv`) is one folder's
-regular files whose names match, in name order. Messages name files and columns, never what
-is in them.
+regular files whose names match, in name order; a name holding `*`, `?` or `[` that a file
+has exactly is that file. Messages name files and columns, never what is in them.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, get_args
@@ -52,12 +52,14 @@ class Input:
 
 @dataclass(frozen=True)
 class Found:
-    """The files a read takes, in order, their format, and the level of their rows."""
+    """The files a read takes, in order, their format, the level of their rows, and whether
+    a pattern found them."""
 
     inputs: tuple[Input, ...]
     format: str
     level: Classification
     warnings: tuple[Issue, ...] = ()
+    pattern: bool = False
 
 
 def _err(category: ErrorCategory, code: str, message: str, hint: str) -> DeboxError:
@@ -121,9 +123,38 @@ def options(params: SourceParams, fmt: str) -> Config | None:
     return params.options(fmt)
 
 
-def is_pattern(params: SourceParams) -> bool:
-    """Whether `name` is a pattern (`*`, `?` or `[`) over the files of one folder."""
-    return params.name is not None and any(c in params.name for c in "*?[")
+PATTERN = "*?["  # what makes a name a pattern, unless a file has exactly that name
+# what a name holding `[` that found nothing is told
+BRACKET_HINT = "`[` starts a pattern (`[ab]` is a or b); `[[]` matches a literal `[`."
+
+
+def patterned(name: str | None) -> bool:
+    """Whether `name` holds a pattern's character (`*`, `?` or `[`)."""
+    return name is not None and any(c in name for c in PATTERN)
+
+
+def is_pattern(params: SourceParams, answer: Mapping[str, Any]) -> bool:
+    """Whether `name` is a pattern over the files of its folder (`answer`, storage.path's of
+    the folder): it holds `*`, `?` or `[`, and no file there has exactly that name. A file
+    that has it is that file (`Invoice [2026-01].csv`)."""
+    return patterned(params.name) and not os.path.isfile(_file(params, answer))
+
+
+def _file(params: SourceParams, answer: Mapping[str, Any]) -> Path:
+    """The file `params` names, from `read_path`'s answer: the file's own, or for a name
+    holding a pattern's character its folder's, which holds it."""
+    path = Path(answer["path"])
+    return path / str(params.name) if patterned(params.name) else path
+
+
+def close_names(name: str, names: Iterable[str]) -> list[str]:
+    """Up to three of `names` close to `name`, never `name` itself."""
+    return difflib.get_close_matches(name, [n for n in names if n != name], n=3, cutoff=0.6)
+
+
+def bracket_note(name: str) -> str:
+    """BRACKET_HINT, and a space, for a name holding `[` that found nothing; else nothing."""
+    return f"{BRACKET_HINT} " if "[" in name else ""
 
 
 def _join(folder: str, name: str) -> str:
@@ -137,17 +168,19 @@ def relative(params: SourceParams) -> str:
 
 
 def read_path(params: SourceParams, ask: Ask) -> Mapping[str, Any]:
-    """The one question a read in a scope asks: `storage.path` of the file, or of a
-    pattern's folder. Its answer has the deepest scope holding it, that scope's kind and
-    level, and the level of everything under the path."""
-    where = params.dir.strip("/") if is_pattern(params) else relative(params)
+    """The one question a read in a scope asks: `storage.path` of the file, or of the
+    folder of a name holding a pattern's character (a pattern, or the file that has exactly
+    that name). Its answer has the deepest scope holding it, that scope's kind and level,
+    and the level of everything under the path. Main and the runtime ask the same."""
+    where = params.dir.strip("/") if patterned(params.name) else relative(params)
     return ask("storage.path", scope=params.scope, relative=where)
 
 
 def _place_level(params: SourceParams, answer: Mapping[str, Any]) -> Classification:
     """A file's level is its scope's; a pattern's is the level of the scope holding its
-    folder, since it reads that folder's files only, never a child scope's."""
-    return answer["scope_level"] if is_pattern(params) else answer["level"]
+    folder, since it reads that folder's files only, never a child scope's (and so is a
+    file's whose name holds a pattern's character: that scope holds it)."""
+    return answer["scope_level"] if patterned(params.name) else answer["level"]
 
 
 def level(params: SourceParams, ask: Ask) -> Classification:
@@ -171,17 +204,28 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
     or a pattern that matches none, is FILE_NOT_FOUND with the close names in its folder."""
     answer = read_path(params, ask)
     refuse_lake(answer)
-    if is_pattern(params):
+    if is_pattern(params, answer):
         return _pattern(params, answer)
     item, level_ = _one(params, answer)
     return Found((item,), params.source_format(), level_)
 
 
-def one_file(params: SourceParams, ask: Ask) -> tuple[Input, Classification]:
-    """The one file `params` names in a scope (not a pattern), and its level, refused as
-    `in_scope` refuses it, whatever its format (`files.show` looks at any file)."""
+def one_file(params: SourceParams, ask: Ask, reads: str) -> tuple[Input, Classification]:
+    """The one file `params` names in a scope, and its level, refused as `in_scope` refuses
+    it, whatever its format (`files.show` looks at any file). A pattern is INVALID_PARAMS:
+    `reads` says what the operation does with its one file ("show looks at")."""
     answer = read_path(params, ask)
     refuse_lake(answer)
+    if is_pattern(params, answer):
+        name = str(params.name)
+        exact = (
+            f"No file is named exactly {name!r}, and `[` starts a pattern. " if "[" in name else ""
+        )
+        raise _invalid(
+            f"`name` {name!r} is a pattern, and {reads} one file",
+            f"{exact}Name one file; to list the files it matches: debox storage search "
+            f"--scope {params.scope} --name '{name}'",
+        )
     return _one(params, answer)
 
 
@@ -207,7 +251,7 @@ def refuse_lake(answer: Mapping[str, Any], why: tuple[str, str] = READ_LAKE) -> 
 
 
 def _one(params: SourceParams, answer: Mapping[str, Any]) -> tuple[Input, Classification]:
-    path, label = Path(answer["path"]), relative(params)
+    path, label = _file(params, answer), relative(params)
     if not path.is_file():
         raise _missing(params, path, label)
     return Input.of(path, label), strictest(_place_level(params, answer), params.classification)
@@ -224,14 +268,14 @@ def _pattern(params: SourceParams, answer: Mapping[str, Any]) -> Found:
     inputs = tuple(Input.of(folder / n, _join(params.dir, n)) for n in names)
     level_ = strictest(_place_level(params, answer), params.classification)
     if not links:
-        return Found(inputs, fmt, level_)
+        return Found(inputs, fmt, level_, pattern=True)
     skipped = Issue(
         "LINKS_SKIPPED",
         f"skipped {links} link{'s' if links > 1 else ''} matching {wanted}",
         "A pattern reads regular files only; copy the file a link points at into the folder "
         "to read it.",
     )
-    return Found(inputs, fmt, level_, (skipped,))
+    return Found(inputs, fmt, level_, (skipped,), pattern=True)
 
 
 def _matching(folder: Path, pattern: str) -> tuple[list[str], int]:
@@ -342,13 +386,14 @@ def file_names(folder: Path) -> list[str]:
 
 def not_found(params: SourceParams, wanted: str, names: list[str]) -> DeboxError:
     """FILE_NOT_FOUND for `wanted` (the file or pattern, with its folder) in the scope, with
-    up to three close names from its folder's files."""
-    near = difflib.get_close_matches(str(params.name), names, n=3, cutoff=0.6)
+    up to three close names from its folder's files, and what `[` does in a name."""
+    near = close_names(str(params.name), names)
     listing = f"debox storage search --scope {params.scope} --name '*'"
     return _err(
         ErrorCategory.NOT_FOUND,
         "FILE_NOT_FOUND",
         f"no file {wanted} in {params.scope}",
         (f"Did you mean {', '.join(f'`{n}`' for n in near)}? " if near else "")
+        + bracket_note(str(params.name))
         + f"To list the files: {listing}",
     )
