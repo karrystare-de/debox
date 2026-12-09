@@ -313,9 +313,9 @@ class Fit:
     def __init__(self, table: str, given: pa.Schema, current: pa.Schema | None) -> None:
         import pyarrow as pa
 
-        for field in given:
-            if not held(stored(field.type)):
-                raise _not_in_delta(field.name, field.type)
+        unheld = [(field.name, field.type) for field in given if not held(stored(field.type))]
+        if unheld:  # all at once: one retry can cast them all
+            raise _not_in_delta(unheld)
         theirs = {} if current is None else {field.name: field.type for field in current}
         fields = [
             field.with_type(theirs[field.name] if field.name in theirs else stored(field.type))
@@ -370,7 +370,7 @@ class Fit:
         except pa.ArrowInvalid:
             raise _does_not_fit(self.table, name, given, to) from None
         except pa.ArrowNotImplementedError:  # the type, not a value: no kernel casts it
-            raise _not_in_delta(name, given) from None
+            raise _not_in_delta([(name, given)]) from None
 
 
 def _cast(values: pa.Array, to: pa.DataType) -> pa.Array:
@@ -396,13 +396,18 @@ def _does_not_fit(table: str, column: str, given: pa.DataType, to: pa.DataType) 
     )
 
 
-def _not_in_delta(column: str, type_: pa.DataType) -> DeboxError:
+def _not_in_delta(columns: list[tuple[str, pa.DataType]]) -> DeboxError:
+    """TYPE_NOT_IN_DELTA naming every column and its type: `t is time64[us] and d is
+    duration[us]`."""
+    said = [f"{name} is {type_}" for name, type_ in columns]
+    listed = said[0] if len(said) == 1 else f"{', '.join(said[:-1])} and {said[-1]}"
     return DeboxError(
         ErrorCategory.UNSUPPORTED,
         "TYPE_NOT_IN_DELTA",
-        f"{column} is {type_}, which a lake table can't hold",
-        "Cast it first (for a file, its `types` option: e.g. a time of day as `string`), or "
-        "leave the column out.",
+        f"{listed}, which a lake table can't hold",
+        "Cast them first: for a CSV, Excel, JSON or XML file, its `types` option (e.g. a time "
+        "of day as `string`); for a Parquet file or a table you pass, cast the columns before "
+        "you write them; or leave them out.",
     )
 
 

@@ -2850,11 +2850,15 @@ docs.
     table's type (`columns.fits`), naming the column and both types. *(Final fix:)* A column
     of a type Delta has none for (`columns.held`: float16, time, duration, interval, a decimal
     of more than 38 digits, a union, also inside a list, map or struct) is
-    `TYPE_NOT_IN_DELTA` (UNSUPPORTED, "<column> is <type>, which a lake table can't hold",
-    hint "Cast it first (for a file, its `types` option: e.g. a time of day as `string`), or
-    leave the column out."), before an append's columns are compared and before deltalake
-    sees a row (it refuses them with an error that names no column); a cast pyarrow has no
-    kernel for is the same code. A dictionary's values are cast to their plain type before it
+    `TYPE_NOT_IN_DELTA` (UNSUPPORTED). One refusal names every such column, "t is
+    time64[us] and d is duration[us], which a lake table can't hold" *(part 5: an Excel
+    sheet's time and duration were refused one retry at a time)*, with the hint "Cast them
+    first: for a CSV, Excel, JSON or XML file, its `types` option (e.g. a time of day as
+    `string`); for a Parquet file or a table you pass, cast the columns before you write
+    them; or leave them out." (a Parquet file has no `types` option). An Excel duration read
+    as `string` is Python's text for it (`1 day, 2:00:00`). It comes before an append's
+    columns are compared and before deltalake sees a row (it refuses them with an error
+    that names no column); a cast pyarrow has no kernel for is the same code. A dictionary's values are cast to their plain type before it
     is decoded (pyarrow has no `take` for a string view). A value that does not fit
     its column is `VALUE_DOES_NOT_FIT`, a null in a required column `NULL_IN_REQUIRED_COLUMN`,
     and a timestamp's part below the microsecond is cut with `TIMESTAMP_TRUNCATED`. See "A

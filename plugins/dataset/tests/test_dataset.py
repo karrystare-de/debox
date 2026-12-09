@@ -966,8 +966,9 @@ def test_a_timestamp_s_nanoseconds_are_cut_with_a_warning(s):
 
 
 NOT_IN_DELTA_HINT = (
-    "Cast it first (for a file, its `types` option: e.g. a time of day as `string`), or leave "
-    "the column out."
+    "Cast them first: for a CSV, Excel, JSON or XML file, its `types` option (e.g. a time of "
+    "day as `string`); for a Parquet file or a table you pass, cast the columns before you "
+    "write them; or leave them out."
 )
 NOT_IN_DELTA = {
     "float16": pa.array([None, None], pa.float16()),
@@ -1001,6 +1002,29 @@ def test_a_type_a_lake_table_cannot_hold_is_refused_by_the_dry_run_and_the_write
     assert ok(s.dispatch("dataset.show", table="sales.kept")).report["rows"] == 1
 
 
+def test_every_column_a_lake_table_cannot_hold_is_named_in_one_refusal(s):
+    """An Excel sheet's time and duration columns are refused together, in their order,
+    the dry run as the write: one retry can cast them all."""
+    rows = pa.table(
+        {
+            "id": [1],
+            "t": pa.array([1], pa.time64("us")),
+            "d": pa.array([1], pa.duration("us")),
+            "f": pa.array([None], pa.float16()),
+        }
+    )
+    for dry_run in (True, False):
+        e = error(write(s, "sales.e", rows, dry_run=dry_run))
+        assert (e.code, e.hint) == ("TYPE_NOT_IN_DELTA", NOT_IN_DELTA_HINT)
+        assert e.message == (
+            "t is time64[us], d is duration[us] and f is halffloat, which a lake table can't hold"
+        )
+    two = rows.drop_columns(["f"])
+    assert error(write(s, "sales.e", two)).message == (
+        "t is time64[us] and d is duration[us], which a lake table can't hold"
+    )
+
+
 def test_a_cast_pyarrow_has_no_kernel_for_is_refused_by_its_type():
     """No type found reaches it (each is refused first, or cast), so a stand-in array whose
     cast has no kernel: the column is named by its type, never pyarrow's text."""
@@ -1018,7 +1042,7 @@ def test_a_cast_pyarrow_has_no_kernel_for_is_refused_by_its_type():
         fit._column("v", NoKernel(), pa.string())
     e = raised.value
     assert (e.code, e.category) == ("TYPE_NOT_IN_DELTA", ErrorCategory.UNSUPPORTED)
-    assert e.message == "v is int64, which a lake table can't hold"
+    assert (e.message, e.hint) == ("v is int64, which a lake table can't hold", NOT_IN_DELTA_HINT)
     assert SENTINEL not in str(e) and e.__cause__ is None and e.__suppress_context__
 
 

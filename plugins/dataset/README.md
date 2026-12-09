@@ -69,9 +69,13 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 
   Delta has no type for the rest (`held`): float16, a time of day, a duration, an
   interval, a decimal of more than 38 digits, a union, and anything inside a list, map or
-  struct that is one of those. A column of one is `TYPE_NOT_IN_DELTA` (UNSUPPORTED), on a
-  first write, an append or an overwrite, before a row is read. Cast it first (a file's
-  `types` option: a time of day as `string`) or leave the column out.
+  struct that is one of those. Such columns are `TYPE_NOT_IN_DELTA` (UNSUPPORTED), all
+  named in one refusal ("t is time64[us] and d is duration[us], which a lake table can't
+  hold"), on a first write, an append or an overwrite, before a row is read. Cast them
+  first: for a CSV, Excel, JSON or XML file, its `types` option (a time of day as
+  `string`); for a Parquet file or a table you pass, cast the columns before you write
+  them; or leave them out. An Excel duration read as `string` is Python's text for it
+  (`1 day, 2:00:00`).
 
   An append takes those same rows again, and widenings that keep every value:
   - a wider integer or float;

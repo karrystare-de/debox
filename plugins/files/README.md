@@ -86,9 +86,11 @@ changes a value to fit it:
   file's ns timestamps, `uint8` and large strings).
 - Timestamps with more than six fraction digits lose the rest, with a `TIMESTAMP_TRUNCATED`
   warning: Delta keeps microseconds.
-- Delta has no time-of-day or duration type (an Excel time, or a CSV's `10:00:00`): such a
-  column fails with `TYPE_NOT_IN_DELTA` before anything is written. Read it as text with
-  `types` (`{"at": "string"}`), or leave it out.
+- Delta has no time-of-day or duration type (an Excel time, or a CSV's `10:00:00`): such
+  columns fail with `TYPE_NOT_IN_DELTA`, all named at once, before anything is written.
+  Read them as text with `types` (`{"at": "string", "took": "string"}`), or leave them
+  out. An Excel duration read as `string` is Python's text for it (`1 day, 2:00:00`). A
+  Parquet file has no `types` option: cast its columns before the file is written.
 
 For a recurring load, pin the number columns with `types` (decimals and whole numbers
 alike):
