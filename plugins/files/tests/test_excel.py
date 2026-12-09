@@ -8,6 +8,7 @@ import json
 import warnings
 import zipfile
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import openpyxl
@@ -82,6 +83,45 @@ def test_types_and_leading_zeros(s):
     (widened,) = res.warnings
     assert widened.code == "EXCEL_TYPE_WIDENED" and "`mixed`" in widened.message
     assert res.report["format"] == "xlsx"
+
+
+def test_types_sets_a_column_s_type_as_for_csv(s, monkeypatch):
+    """A mixed column is text by default; `types` reads it as the type named, each cell's
+    value cast as CSV's text is (an amount typed as text in one cell, a number in the next);
+    a cell that does not fit is EXCEL_CAST_FAILED naming its row, never its value. The hints
+    of EXCEL_TYPE_WIDENED and SCHEMA_DRIFT name `types`."""
+    rows = [["id", "amount"], [1, "12.50"], [2, 3], [3, 4.25], [4, None]]
+    book(s, "m.xlsx", rows)
+    res = ok(fetch(s, "m.xlsx"))
+    assert res.value.column("amount").to_pylist() == ["12.50", "3", "4.25", None]
+    (widened,) = res.warnings
+    assert widened.code == "EXCEL_TYPE_WIDENED"
+    assert widened.hint.startswith("Set its type with excel={'types': {'amount': '...'}}")
+    typed = {"types": {"amount": "decimal128(38, 2)", "id": "string"}}
+    res = ok(fetch(s, "m.xlsx", excel=typed))
+    assert res.value.schema.field("amount").type == pa.decimal128(38, 2)
+    assert res.value.column("amount").to_pylist() == [
+        Decimal("12.50"),
+        Decimal("3.00"),
+        Decimal("4.25"),
+        None,
+    ]
+    assert res.value.column("id").to_pylist() == ["1", "2", "3", "4"]
+    assert res.warnings == ()  # a column `types` sets is never widened
+    book(s, "c.xlsx", [["amount"], [1.5], ["hunter2"]])
+    res = fetch(s, "c.xlsx", excel={"types": {"amount": "decimal128(38, 2)"}})
+    e = error(res)
+    assert e.code == "EXCEL_CAST_FAILED"
+    assert e.message == (
+        "c.xlsx, column `amount` as decimal128(38, 2): sheet Data, row 3 holds a value that is "
+        "not one"
+    )
+    never_shown(s, res, "hunter2")
+    e = error(fetch(s, "c.xlsx", excel={"types": {"amont": "int64"}}))
+    assert (e.code, e.hint) == ("COLUMN_NOT_FOUND", "Did you mean `amount`? The file has 1 column.")
+    monkeypatch.setattr(excel_reader, "SAMPLE", 1)
+    e = error(fetch(s, "c.xlsx"))
+    assert e.code == "SCHEMA_DRIFT" and "excel={'types': {'amount': 'string'}}" in e.hint
 
 
 def test_1904_epoch(s):

@@ -7,11 +7,12 @@ defusedxml (installed with it), and so does this reader's own pass over the shee
 entity or an outside reference is XML_UNSAFE, never expanded.
 
 Options: `sheet` (a name, any case, or a position from 0; the first by default), `header_row`
-(from 1) or `range` (`B2:F100`, its first row the header), and `skip_rows` (rows below the
-header). The header's cells, up to its last one that is not empty, name the columns
-(`column_3` for an empty one, `a_2` for a second `a`: COLUMNS_RENAMED); cells right of them
-are left out with an EXCEL_CELLS_IGNORED warning. Blank rows are skipped. Rows are named by
-their number in the sheet.
+(from 1) or `range` (`B2:F100`, its first row the header), `skip_rows` (rows below the
+header) and `types` (as CSV's: a column's cells as text, cast; EXCEL_CAST_FAILED names the
+row of a cell that does not fit). The header's cells, up to its last one that is not empty,
+name the columns (`column_3` for an empty one, `a_2` for a second `a`: COLUMNS_RENAMED);
+cells right of them are left out with an EXCEL_CELLS_IGNORED warning. Blank rows are skipped.
+Rows are named by their number in the sheet.
 
 Dates use the workbook's own epoch (1900 or 1904), as openpyxl reads them. Text cells stay
 text, so `001` keeps its zeros. A merged area takes its top-left value (EXCEL_MERGED_CELLS).
@@ -41,13 +42,17 @@ from typing import TYPE_CHECKING, Any
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import ExcelOptions
-from debox.dispatch.files import MAX_COLUMN
+from debox.dispatch.files import MAX_COLUMN, arrow_type
 from debox_files.configs import FilesConfig
 from debox_files.reading import (
+    CastFailed,
     Tagged,
     Warn,
+    cast_failed,
+    cast_text,
     chunks,
     column_names,
+    no_typed_column,
     same_columns,
     unreadable,
     unsafe_xml,
@@ -180,10 +185,19 @@ class _Table:
         )
 
     def schema(self, sample: Sequence[_Row]) -> pa.Schema:
+        """The columns' types: those `types` names, else taken from the sample. A name
+        `types` gives that the sheet has not is COLUMN_NOT_FOUND."""
         import pyarrow as pa
 
+        for name in self.options.types:
+            if name not in self.names:
+                raise no_typed_column(self.inputs[0].label, name, self.names, "excel")
+        typed = {n: arrow_type(t) for n, t in self.options.types.items()}
         return pa.schema(
-            [(n, self._type(n, [r.values[i] for r in sample])) for i, n in enumerate(self.names)]
+            [
+                (n, typed[n] if n in typed else self._type(n, [r.values[i] for r in sample]))
+                for i, n in enumerate(self.names)
+            ]
         )
 
     def _type(self, name: str, values: list[Any]) -> pa.DataType:
@@ -193,18 +207,23 @@ class _Table:
                 Issue(
                     "EXCEL_TYPE_WIDENED",
                     f"`{name}`: {widened}; read as text",
-                    "To read it as another type, make every value in the column that kind in "
-                    "the workbook.",
+                    f"Set its type with excel={{'types': {{{name!r}: '...'}}}} (e.g. "
+                    "'decimal128(18, 2)'), or make every value in the column one kind in the "
+                    "workbook.",
                 )
             )
         return found
 
     def batch(self, rows: list[_Row], schema: pa.Schema) -> pa.RecordBatch:
-        """The rows, all from one workbook, as a batch of `schema`."""
+        """The rows, all from one workbook, as a batch of `schema`: a column `types` names
+        as its cells' text cast to the type (`cast_text`, as CSV's), any other cell by cell."""
         import pyarrow as pa
 
         arrays = []
         for i, field in enumerate(schema):
+            if field.name in self.options.types:
+                arrays.append(self._cast(rows, i, field))
+                continue
             values = []
             for row in rows:
                 value = convert(row.values[i], field.type)
@@ -214,6 +233,25 @@ class _Table:
             arrays.append(pa.array(values, type=field.type))
         return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
+    def _cast(self, rows: list[_Row], i: int, field: pa.Field) -> pa.Array:
+        """Column `i` of `rows` as text, then as `field`'s type; EXCEL_CAST_FAILED names the
+        sheet and the row of the first cell that does not fit, never its value."""
+        import pyarrow as pa
+
+        cells = [None if (v := row.values[i]) is None else text(v) for row in rows]
+        try:
+            return cast_text(pa.array(cells, pa.string()), field.type)
+        except CastFailed as failed:
+            first = rows[0 if failed.at is None else failed.at]
+            what = (
+                "text cannot be read as that type"
+                if failed.at is None
+                else f"sheet {self.sheets[first.index]}, row {first.number} holds a value that "
+                "is not one"
+            )
+            label = self.inputs[first.index].label
+            raise cast_failed("EXCEL_CAST_FAILED", label, field, what, "excel") from None
+
     def _drift(self, row: _Row, field: pa.Field) -> DeboxError:
         label = self.inputs[row.index].label
         return DeboxError(
@@ -221,8 +259,9 @@ class _Table:
             "SCHEMA_DRIFT",
             f"{label}, sheet {self.sheets[row.index]}, row {row.number}: `{field.name}` does "
             f"not fit {field.type}, the type taken from the first {SAMPLE:_} rows",
-            "Make the column hold one kind of value in the workbook (format its cells as Text "
-            "to read them all as text), then read it again.",
+            f"Set its type with excel={{'types': {{{field.name!r}: 'string'}}}} to read every "
+            "value as text (or another type they all fit), or make the column hold one kind of "
+            "value in the workbook, then read it again.",
         )
 
 

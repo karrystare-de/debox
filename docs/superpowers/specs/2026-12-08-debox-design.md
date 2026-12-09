@@ -3507,6 +3507,11 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   the file has; `SCHEMA_MISMATCH` names the differing columns only when the files share some,
   and otherwise "X shares no column with Y", CSV's hint adding `csv={'header': False}` as one
   cause.
+- **Excel `types`.** `ExcelOptions.types` has CSV's meaning: a column it names is read as its
+  cells' text (`cells.text`: `TRUE`, ISO dates, `2` for a whole 2.0) cast with
+  `reading.cast_text`; a cell that does not fit is `EXCEL_CAST_FAILED` (`reading.cast_failed`,
+  naming the sheet and the row), a name the sheet lacks `COLUMN_NOT_FOUND`. Such a column is
+  never widened, and the hints of `EXCEL_TYPE_WIDENED` and `SCHEMA_DRIFT` name `types`.
 
 ### db (`debox-db`)
 

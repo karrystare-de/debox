@@ -228,12 +228,14 @@ def column_number(letters: str) -> int:
 @dataclass(frozen=True, kw_only=True)
 class ExcelOptions(Config):
     """Excel workbooks. `sheet`: a name, or a position counted from 0 (None: the first);
-    `range` (`B2:F100`) reads those cells only, its first row the header."""
+    `range` (`B2:F100`) reads those cells only, its first row the header; `types`, as
+    CsvOptions.types, reads a column's cells as text cast to the type named."""
 
     sheet: str | int | None = None
     header_row: int = 1
     range: str | None = None
     skip_rows: int = 0  # rows after the header to skip before the data
+    types: Mapping[str, str] = field(default_factory=dict)  # as CsvOptions.types
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -270,6 +272,7 @@ class ExcelOptions(Config):
                 "Set `skip_rows` to the number of rows to skip below the header (0 for none).",
                 "INVALID_CONFIG",
             )
+        _check_types("ExcelOptions", self.types)
 
     def bounds(self) -> tuple[int, int, int, int] | None:
         """`range` as (first column, first row, last column, last row); None without one."""

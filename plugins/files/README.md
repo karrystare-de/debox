@@ -219,6 +219,11 @@ debox files fetch-all raw 'in/sales_*.xlsx' --excel '{"sheet": 0, "header_row": 
   `time64[us]`, durations `duration[us]`, booleans `bool`, text as written (`001` keeps its
   zeros). A mix is text, with `EXCEL_TYPE_WIDENED` naming the column. A later value the type
   cannot hold exactly is `SCHEMA_DRIFT` naming the sheet, row and column.
+- `types` sets a column's type, as for CSV: its cells are read as text (`TRUE`, ISO dates,
+  `2` for a whole number) and cast, so an amount typed as text in one cell and as a number in
+  the next reads as one decimal. A cell that does not fit is `EXCEL_CAST_FAILED`, naming the
+  sheet and the row, never the value:
+  `debox files fetch-all raw in/sales.xlsx --excel '{"types": {"amount": "decimal128(18, 2)"}}'`.
 - A merged area takes its top-left value (`EXCEL_MERGED_CELLS`). A formula with no saved
   value (a file written by a tool that does not calculate) is `FORMULA_NOT_CACHED`: open
   and save it in Excel or LibreOffice.
