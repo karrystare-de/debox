@@ -180,7 +180,11 @@ atomically; `--if-exists overwrite` or `skip` for a name that exists (`FILE_EXIS
 with free names). A path through a file (`a.txt/b.txt`) is `NOT_A_FOLDER`, for `mkdir` too.
 `--dry-run` runs the same checks (the scope, never a lake or a module's,
 its level, `--if-exists`, and the source given) and reports `would_write`,
-`would_overwrite` or `would_skip`, writing nothing. A table goes into a scope with
+`would_overwrite` or `would_skip`, writing nothing. Modules write many files at once with
+the hidden `storage.write_files` (`files.unpack` does): every target is checked before the
+first write, each staged file is then moved into place, and a failure once one is written is
+`PARTIAL`, naming the files written; run history keeps the counts, never the names. A table
+goes into a scope with
 `s.files.write(table, to_scope="work", to_name="orders.parquet")` (Parquet or CSV; see
 `plugins/files/README.md`), which replaced `storage.write_parquet`. `debox files show raw
 2026/orders.csv` looks at a file: its kind, size and level, and a preview. `debox files unpack

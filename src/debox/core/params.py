@@ -44,7 +44,8 @@ class Params:
     operation another field names: the CLI parses the words after it with that operation's
     own parser), ask (the CLI asks for the optional field in a terminal when it is not
     given, hidden when it is secret; Enter leaves it out), confirm (a terminal asks for the
-    value twice and compares, as for a passphrase whose typo can't be undone)."""
+    value twice and compares, as for a passphrase whose typo can't be undone), unrecorded
+    (run history keeps how many items the field holds, never the items: a batch's names)."""
 
 
 @dataclass(frozen=True)
@@ -355,15 +356,18 @@ def parse[P: Params](
 
 
 def sanitize(params: Params) -> dict[str, Any]:
-    """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>', and
-    the value of each key that names a secret (`SECRET_KEY`) in a mapping param, at any depth
-    of its mappings, lists and tuples."""
-    return {
-        f.name: _REDACTED
-        if f.metadata.get("secret") or f.name in ("binds", "values")
-        else _without_secret_keys(getattr(params, f.name))
-        for f in dataclasses.fields(params)
-    }
+    """Dict of params with secret fields and `binds`/`values` replaced by '<redacted>', an
+    `unrecorded` field by how many items it holds, and the value of each key that names a
+    secret (`SECRET_KEY`) in a mapping param, at any depth of its mappings, lists and tuples."""
+    return {f.name: _sanitized(f, getattr(params, f.name)) for f in dataclasses.fields(params)}
+
+
+def _sanitized(f: dataclasses.Field[Any], value: Any) -> Any:
+    if f.metadata.get("secret") or f.name in ("binds", "values"):
+        return _REDACTED
+    if f.metadata.get("unrecorded"):
+        return f"<{len(value)} not recorded>"
+    return _without_secret_keys(value)
 
 
 def _without_secret_keys(value: Any) -> Any:

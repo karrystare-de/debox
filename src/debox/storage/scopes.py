@@ -668,11 +668,14 @@ def not_this_session(message: str) -> DeboxError:
     )
 
 
-def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
-    """`staged` as a file inside a temp scope's folder, else NOT_STAGED. Judged on the
-    resolved path (links followed), so no link or `..` leads out of the temp scope. The
-    scope must belong to `session` (its row's session, not the module it was made for: the
-    plugin that writes the file is not the executor that made the scope)."""
+def _in_temp(
+    cat: Cat, tenant: TenantContext, staged: str, session: str, what: str, depth: int
+) -> Path:
+    """`staged` resolved, at least `depth` parts inside the temp root (1: a temp scope's own
+    folder), in a temp scope of `session`, else NOT_STAGED. Judged on the resolved path
+    (links followed), so no link or `..` leads out of the temp scope. The scope's row's
+    session decides, not the module it was made for: the plugin that writes the files is not
+    the executor that made the scope."""
     try:
         path = Path(staged).resolve()
         rel = path.relative_to(temp_root(tenant).resolve())
@@ -680,7 +683,7 @@ def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> P
         rel = None
     row = (
         rel
-        and len(rel.parts) > 1
+        and len(rel.parts) >= depth
         and cat.one(
             "SELECT name, session_id FROM scopes WHERE kind = 'temp' AND name = ?", (rel.parts[0],)
         )
@@ -689,12 +692,54 @@ def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> P
         raise _err(
             ErrorCategory.INVALID_INPUT,
             "NOT_STAGED",
-            "`staged` is not a file inside a temp scope",
+            f"`staged` is not a {what} inside a temp scope",
             "A runtime call stages its files in its temp scope (its `temp` folder); copy "
             "anything else in with --from-file instead.",
         )
     if row["session_id"] != session:
         raise not_this_session(f"temp scope {row['name']} belongs to another session")
+    return path
+
+
+def staged_folder(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
+    """`staged` as a folder of a temp scope of `session` (its own folder counts), resolved,
+    else NOT_STAGED (storage.write_files)."""
+    path = _in_temp(cat, tenant, staged, session, "folder", 1)
+    if not path.is_dir():
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            "`staged` is not a folder",
+            "Stage the files in a folder of the call's temp scope, each at its name, and pass "
+            "that folder.",
+        )
+    return path
+
+
+def staged_in(folder: Path, name: str) -> Path:
+    """The file `name` in `folder` (from staged_folder), judged on its resolved path, so no
+    link or `..` leads out of the folder: NOT_STAGED, or FILE_NOT_FOUND when it is missing."""
+    path = Path(os.path.realpath(folder / name))
+    if not os.path.normcase(path).startswith(os.path.normcase(folder) + os.sep):
+        raise _err(
+            ErrorCategory.INVALID_INPUT,
+            "NOT_STAGED",
+            f"the staged file {name!r} is not inside `staged`",
+            "Give each name as a path inside the staged folder, without '..' or a link out of it.",
+        )
+    if not path.is_file():
+        raise _err(
+            ErrorCategory.NOT_FOUND,
+            "FILE_NOT_FOUND",
+            f"the staged file {name!r} does not exist",
+            "Stage each file to write at its name in the staged folder before writing them.",
+        )
+    return path
+
+
+def staged_file(cat: Cat, tenant: TenantContext, staged: str, session: str) -> Path:
+    """`staged` as a file inside a temp scope's folder of `session`, else NOT_STAGED."""
+    path = _in_temp(cat, tenant, staged, session, "file", 2)
     if path.is_dir():
         raise _err(
             ErrorCategory.INVALID_INPUT,

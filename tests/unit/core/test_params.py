@@ -113,6 +113,20 @@ def test_sanitize_drops_secret_and_binds():
     assert out["table"] == "t" and "pw" not in str(out)
 
 
+@dataclass(frozen=True, kw_only=True)
+class Batch(Params):
+    names: tuple[str, ...] | list[str] = field(metadata={"help": "Paths.", "unrecorded": True})
+    scope: str = "work"
+
+
+def test_sanitize_counts_an_unrecorded_field():
+    """A batch's names (storage.write_files: one per file) are kept as how many, never the
+    names: 10,000 paths would make one run's row large and say little."""
+    out = sanitize(parse(Batch, {"names": ["a.csv", "d/b.csv"]}))
+    assert out == {"names": "<2 not recorded>", "scope": "work"}
+    assert "a.csv" not in str(out)
+
+
 def test_sanitize_redacts_secret_looking_keys_of_a_mapping():
     """Run history keeps no value under a key that looks like a secret, even one an operation
     refuses (the vault's SECRET_IN_SETTINGS): the call is recorded before it fails."""

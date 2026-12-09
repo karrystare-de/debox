@@ -17,6 +17,7 @@ from typing import Any, Literal
 from debox.contracts import Issue
 from debox.contracts import Status as ResultStatus
 from debox.core import jupyter
+from debox.core.classification import LEVELS
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.core.paths import LAKE_TOML, other_tenant_error
@@ -177,6 +178,40 @@ class WriteFileParams(Params):
             "help": "Only check where it would go (the scope, the level, --if-exists) and "
             "the source given; write nothing."
         },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class WriteFilesParams(Params):
+    scope: str = field(metadata=_SCOPE)
+    names: tuple[str, ...] = field(
+        metadata={
+            "help": "Each file's path under `dir` (run history keeps how many, not the names).",
+            "unrecorded": True,
+        }
+    )
+    dir: str = field(default="", metadata={"help": "The folder in the scope the names are under."})
+    staged: str | None = field(
+        default=None,
+        metadata={
+            "help": "A folder in the caller's temp scope holding each file at its name "
+            "(needed unless dry_run).",
+            "internal": True,
+        },
+    )
+    if_exists: IfExists = field(
+        default="fail",
+        metadata={"help": "What to do with a file that exists: fail, overwrite or skip."},
+    )
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Write data up to this level into a laxer scope, once."}
+    )
+    classification: Classification | None = field(
+        default=None, metadata={"help": "The files' level (from their producer).", "internal": True}
+    )
+    dry_run: bool = field(
+        default=False,
+        metadata={"help": "Only check every target and say what each write would do."},
     )
 
 
@@ -814,14 +849,15 @@ class WriteFile(_Storage):
 
 
 class _MoveStaged:
-    """The writer of a staged write: hashes the staged file and moves it to the staging
-    path. `restore` moves it back when the write fails after that."""
+    """The writer of a staged write: hashes the staged file (unless not `digest`) and moves
+    it to the staging path. `restore` moves it back when the write fails after that."""
 
-    def __init__(self, src: Path, report: dict[str, Any]) -> None:
-        self.src, self.report = src, report
+    def __init__(self, src: Path, report: dict[str, Any], *, digest: bool = True) -> None:
+        self.src, self.report, self.digest = src, report, digest
 
     def __call__(self, tmp: Path) -> None:
-        self.report["sha256"] = scopes.sha256_of(self.src)
+        if self.digest:
+            self.report["sha256"] = scopes.sha256_of(self.src)
         try:
             os.replace(self.src, tmp)
         except OSError as exc:
@@ -829,6 +865,206 @@ class _MoveStaged:
 
     def restore(self, tmp: Path) -> None:
         os.replace(tmp, self.src)
+
+
+@dataclass
+class _Target:
+    """One file of a write_files call: its name (under `dir`), its path in the scope
+    (`rel`), where it goes, and the action the checks found."""
+
+    name: str
+    rel: str
+    path: Path
+    action: str
+
+
+class WriteFiles(_Storage):
+    """Write many staged files into a scope in one call (modules only: files.unpack).
+
+    Every target is checked before the first write, as write_file checks one: the scope
+    (an owned scope or a lake is refused, a link out of the scope too), the level,
+    `if_exists` and a file on the way (NOT_A_FOLDER); two names for one file are refused,
+    and each staged file must be inside `staged`. Then each file is moved into place as
+    write_file moves one. A failure once a file is written is PARTIAL: the files written
+    stay, listed in `written`, for the person to keep or trash (A8). Run history keeps the
+    counts, never the names (`names` is `unrecorded`)."""
+
+    name = "storage.write_files"
+    params_cls = WriteFilesParams
+    hidden = True
+    history_keys = ("written_count", "skipped_count", "bytes", "dry_run")
+
+    def run(self, cat, files, p, r):
+        if p.staged is None and not p.dry_run:
+            raise _invalid(
+                "`staged` is needed to write: the folder holding the files",
+                "Stage the files in the call's temp scope at their names and pass "
+                "staged=FOLDER, or pass dry_run=True to only check the targets.",
+            )
+        targets, override = self.targets(cat, files, p, r)
+        sources = self.sources(cat, p, targets)
+        if p.dry_run:
+            report = _files_report(
+                p,
+                [t.rel for t in targets if t.action != "skipped"],
+                [t.rel for t in targets if t.action == "skipped"],
+                override,
+            )
+            report["actions"] = {t.rel: _WOULD[t.action] for t in targets}
+            return report
+        return self.write(files, p, targets, sources, override)
+
+    def targets(
+        self, cat: StorageCatalog, files: Path, p: WriteFilesParams, r: Request
+    ) -> tuple[list[_Target], dict[str, str] | None]:
+        """Every target checked, in order, with the override of the laxest scope: each file
+        has the one level, so the laxest target says the most."""
+        level = p.classification or "internal"  # a user's own value counts as internal
+        base = scopes.folder(files, p.scope)
+        targets: list[_Target] = []
+        given: dict[str, str] = {}  # real name under files/ -> the path given for it
+        override = None
+        for name in p.names:
+            rel = f"{p.dir.rstrip('/')}/{name}" if p.dir else name
+            try:
+                path, real = scopes.gate(cat, self.context.tenant, files, p.scope, rel, r.caller)
+                if not name or path == base:
+                    raise _invalid(
+                        f"{rel!r} is the folder `dir` names, not a file in it",
+                        "Give each file's path under `dir`, e.g. data/a.csv.",
+                    )
+                got = scopes.check_classification(cat, real, level, p.allow_classification)
+                action = scopes.write_action(path, p.if_exists)
+            except DeboxError as exc:
+                raise _naming(exc, rel) from None
+            if real in given:
+                raise _invalid(
+                    f"{given[real]!r} and {rel!r} are one file in {p.scope}",
+                    "Give each file once; where case does not matter, a.csv and A.CSV are one.",
+                )
+            given[real] = rel
+            override = _laxest(override, got)
+            targets.append(_Target(name, path.relative_to(base).as_posix(), path, action))
+        _file_and_folder(given)
+        return targets, override
+
+    def sources(
+        self, cat: StorageCatalog, p: WriteFilesParams, targets: list[_Target]
+    ) -> dict[str, Path]:
+        """The staged file of each target to write (none for a skip), checked before the
+        first write; none without `staged` (a dry run)."""
+        if p.staged is None:
+            return {}
+        session = self.context.dispatcher.session_id
+        folder = scopes.staged_folder(cat, self.context.tenant, p.staged, session)
+        return {t.rel: scopes.staged_in(folder, t.name) for t in targets if t.action != "skipped"}
+
+    def write(
+        self,
+        files: Path,
+        p: WriteFilesParams,
+        targets: list[_Target],
+        sources: dict[str, Path],
+        override: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Each staged file moved into place, as write_file moves one."""
+        written: list[str] = []
+        skipped = [t.rel for t in targets if t.action == "skipped"]
+        size = 0
+        problem = None
+        for t in (t for t in targets if t.action != "skipped"):
+            mover = _MoveStaged(sources[t.rel], {}, digest=False)
+            try:
+                action = scopes.write_atomic(files, t.path, p.if_exists, mover, mover.restore)
+            except (DeboxError, OSError) as exc:
+                error = _write_error(exc, t.rel)
+                if not written:
+                    raise error from None
+                problem = _partly(error, p.scope, len(written))
+                break
+            if action == "skipped":  # a file came meanwhile: if_exists="skip" keeps it
+                skipped.append(t.rel)
+            else:
+                written.append(t.rel)
+                size += t.path.stat().st_size
+        report = _files_report(p, written, skipped, override)
+        report["bytes"] = size
+        if problem is not None:
+            report[PARTIAL] = [problem]
+        return report
+
+
+def _files_report(
+    p: WriteFilesParams, written: list[str], skipped: list[str], override: dict[str, str] | None
+) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "scope": p.scope,
+        "written": written,
+        "skipped": skipped,
+        "written_count": len(written),
+        "skipped_count": len(skipped),
+    }
+    if override:
+        report["classification_override"] = override
+    if p.dry_run:
+        report["dry_run"] = True
+    return report
+
+
+def _laxest(kept: dict[str, str] | None, got: dict[str, str] | None) -> dict[str, str] | None:
+    if got is None:
+        return kept
+    if kept is None or LEVELS.index(got["scope"]) < LEVELS.index(kept["scope"]):
+        return got
+    return kept
+
+
+def _file_and_folder(given: dict[str, str]) -> None:
+    """INVALID_PARAMS when one name is a file and a folder of another (`x` and `x/a.csv`)."""
+    folders: dict[str, str] = {}
+    for real, rel in given.items():
+        parts = real.split("/")
+        for i in range(1, len(parts)):
+            folders.setdefault("/".join(parts[:i]), rel)
+    for real, rel in given.items():
+        if real in folders:
+            raise _invalid(
+                f"{rel!r} is a file and a folder: {folders[real]!r} is in it",
+                "Give each path once, either as a file or as a folder of others.",
+            )
+
+
+def _naming(exc: DeboxError, rel: str) -> DeboxError:
+    """`exc` about one file of many: its message names the file's path (`d/c.csv`) when it
+    names only the leaf, or nothing."""
+    if rel in exc.message:
+        return exc
+    return DeboxError(exc.category, exc.code, f"{rel}: {exc.message}", exc.hint)
+
+
+def _write_error(exc: DeboxError | OSError, rel: str) -> DeboxError:
+    if isinstance(exc, DeboxError):
+        return _naming(exc, rel)
+    return DeboxError(
+        ErrorCategory.RESOURCE,
+        "WRITE_FAILED",
+        f"{rel} could not be written ({exc.strerror or type(exc).__name__})",
+        "Check the disk has room and the folder can be written to.",
+    )
+
+
+def _partly(exc: DeboxError, scope: str, done: int) -> Issue:
+    """The error that stopped a batch once files were written, with what to do about them
+    (A8: nothing is deleted on its own)."""
+    were = "1 file before it was" if done == 1 else f"{done} files before it were"
+    return Issue(
+        exc.code,
+        f"{exc.message}; {were} written",
+        f"Trash them with debox storage trash {scope} PATH (each path in `written`), or keep "
+        "them and run the call again with --if-exists skip (if_exists='skip') once the cause "
+        f"is fixed. {exc.hint or ''}".rstrip(),
+        exc.category,
+    )
 
 
 class Trash(_Storage):
@@ -1630,6 +1866,7 @@ HANDLERS = (
     ResolvePath,
     Mkdir,
     WriteFile,
+    WriteFiles,
     Trash,
     Restore,
     TrashList,

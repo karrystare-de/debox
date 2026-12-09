@@ -424,9 +424,11 @@ debox code a module or plugin may import.
   - Allowed field types are `str`, `int`, `float`, `bool`, `None`, `Literal`,
     `Sequence`/`Mapping` of those, and nested `Config`.
   - Field help lives in `field(metadata={"help": ...})`. Other metadata keys used here:
-    `secret` (never recorded), `complete` (`"profile"`, `"scope"`, `"operation"`: what the
-    shell completes, and `"profile"` is also planned automatically), `params_of` (a dict of
-    another operation's params) and, in kits, `file`.
+    `secret` (never recorded), `unrecorded` (run history keeps how many items, as
+    `"<2 not recorded>"`, never the items: `storage.write_files`' `names`), `complete`
+    (`"profile"`, `"scope"`, `"operation"`: what the shell completes, and `"profile"` is also
+    planned automatically), `params_of` (a dict of another operation's params) and, in kits,
+    `file`.
   - `parse(cls, raw: Mapping) -> Params` refuses unknown, missing and wrongly typed keys with
     `INVALID_PARAMS`. It coerces only CLI strings for `int`/`float`/`bool`
     (`parse(..., from_cli=True)`). From any caller, a list is taken for a tuple field
@@ -434,7 +436,8 @@ debox code a module or plugin may import.
     whole type and what was given, with its items' types (`expected tuple[int, ...], got list
     of str`); the hint says what holds the values and what each one is, with an example
     (`Set ids to a list or tuple of int, e.g. ids=[1]`). Values are never echoed.
-  - `sanitize` drops secret fields and every bind value before a run is stored.
+  - `sanitize` drops secret fields and every bind value before a run is stored, and keeps an
+    `unrecorded` field as its count.
 - **`debox.core.tenant`:**
   - `TenantContext(name, root, environment, archived)`, frozen, with `catalog_path(module)`,
     `files_root`, `temp`.
@@ -657,6 +660,8 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
 - `write_file` (bytes, or a staged file; see "`storage.write_file`"; `dry_run=True` checks
   the target and writes nothing). An Arrow table is written by `files.write`, which replaced
   `storage.write_parquet` (the old name says so: `MOVED_OPERATIONS`);
+- `write_files` (hidden, for modules: many staged files in one call; see
+  "`storage.write_files`");
 - `path` (resolve for reading; `write=True` only for the owner), `search`;
 - `copy_in` (from another scope or an outside path into a scope; see "Files from outside
   debox");
@@ -730,6 +735,38 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   checks the target alone, which is how `files.write` asks before it reads a row.
 - Run history keeps `action` and `dry_run` (fix round 1), so a dry run's child run reads
   apart from the write in `debox runs show` and `runs list --where dry_run=true`.
+
+### `storage.write_files`
+
+Many staged files in one call (Task 24b fix round 1: `files.unpack` made two `write_file`
+child runs per member, 4,002 for 2,000 members). Hidden: modules call it, the CLI and the
+facades leave it out.
+- Params: `scope`, `names` (each file's path under `dir`), `dir=""`, `staged` (internal: a
+  folder in the caller's temp scope holding each file at its name, needed unless
+  `dry_run`), `if_exists`, `allow_classification`, `classification` (internal) and
+  `dry_run`.
+- **Every target is checked before the first write**, with `write_file`'s own code: the
+  gate (an owned scope `SCOPE_OWNED`, a lake `LAKE_READ_ONLY`, a link out of the scope
+  `PATH_OUTSIDE_SCOPE`), the level (`CLASSIFICATION_BLOCKED`), `write_action` (`FILE_EXISTS`,
+  `NOT_A_FOLDER`, a skip). Two names for one file (`x/../a.csv`, or `A.CSV` where case does
+  not matter, by the gate's real name) and a name that is a file and a folder of another are
+  `INVALID_PARAMS`. Then each staged file to write must be inside `staged` (`NOT_STAGED`;
+  `staged` itself must be a folder of a temp scope of the session) and exist
+  (`FILE_NOT_FOUND`). A refusal names the file's path in the scope; nothing is written.
+- **Then each file is moved into place** by `write_atomic` with `write_file`'s staged mover
+  (the hash left out: the report has none). A failure once a file is written is `PARTIAL`:
+  the error keeps its code and category (a plain `OSError` is `WRITE_FAILED`), its message
+  adds "N files before it were written", and its hint starts "Trash them with debox storage
+  trash SCOPE PATH (each path in `written`), or keep them and run the call again with
+  --if-exists skip". Nothing is deleted (A8). A failure before any write is the error as it
+  is.
+- `dry_run=True` runs every check (and the staged files', when `staged` is given) and writes
+  nothing; `actions` maps each path to `would_write`, `would_overwrite` or `would_skip`.
+- Report: `scope`, `written` and `skipped` (paths in the scope; a dry run's would-be),
+  `written_count`, `skipped_count`, `bytes` (written; none in a dry run),
+  `classification_override` (the laxest target's: every file has the one level), `dry_run`.
+  Run history keeps the counts, `bytes` and `dry_run`; the params row keeps `names` as
+  `"<N not recorded>"` (the `unrecorded` metadata), never the names.
 
 ### Temp scopes *(owner)*
 
@@ -860,7 +897,8 @@ after it.
   contract, and `artifacts` (the ids the operation touched).
 - The Dispatcher writes through the `RunStore` protocol that `runs` implements, injected when
   the session is built.
-- **Params are sanitized** before storing: secret fields and every bind value are dropped.
+- **Params are sanitized** before storing: secret fields and every bind value are dropped,
+  and an `unrecorded` field (a batch's names) is kept as how many it holds.
 - **History keys.** A handler names report keys that run history keeps (`history_keys`). A
   runtime call also keeps `runtime`, `installed` and `ticket_id`, never the ticket.
 - **Operations:** `runs.list`, `runs.show`, `runs.recent`. `runs.list --where KEY=VALUE`

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.unit.storage.storage_helpers import runtimes_module
 
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
@@ -546,24 +547,6 @@ def test_facade_takes_value_for_write_ops():
 
 
 # -- staged files and if_exists (Task 12) ---------------------------------------------------
-
-
-def runtimes_module() -> ModuleSpec:
-    """The executor's stand-in: `runtimes.call` child-dispatches a storage op (`staged` is
-    for modules, not for people) and passes the whole result on, errors included."""
-
-    class Call(Handler):
-        name = "runtimes.call"
-        module = "runtimes"
-        params_cls = CallParams
-        safety_tier = "S1"
-
-        def on_handle(self, request: Request) -> Outcome:
-            p = request.params
-            res = self.context.dispatch(p.op, value=request.value, check=False, **p.args)
-            return Outcome(res.status, res.report, res.warnings, res.errors)
-
-    return ModuleSpec("runtimes", ModuleConfig, (Call,))
 
 
 def write(d, value=None, **args):
