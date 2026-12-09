@@ -779,6 +779,11 @@ facades leave it out.
   there or was deleted by hand; the scope names are read once per call), when the file is
   itself a link, or when its last name is not a plain one (`..`, a drive). So a call refuses
   exactly what `write_file` would for each name (fix round 2; a test compares the two).
+  Shortcut (fix round 3, in `_Places`' docstring): the scope set and the per-folder
+  results are taken once per call, so a scope created, deleted, re-levelled or made a lake
+  during a long call is not seen. Upgrade if another writer can change scopes during a
+  call: a cheap fingerprint of the scopes taken with them and compared just before the
+  moves, re-gating every file if it changed.
 - **Then each file is moved into place** by `write_atomic` with `write_file`'s staged mover
   (the hash left out: the report has none). A failure once a file is written is `PARTIAL`:
   the error keeps its code and category (a plain `OSError` is `WRITE_FAILED`), its message

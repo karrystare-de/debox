@@ -1008,7 +1008,14 @@ class _Places:
     link, or when its last name is not a plain one (`..`, a drive, a backslash, a trailing
     dot or space that Windows drops). So a call refuses exactly what write_file would for
     each name. Names are checked before (`scopes.check_names`), so a last name that
-    Windows changes (a trailing dot or space, a stream) never comes here."""
+    Windows changes (a trailing dot or space, a stream) never comes here.
+
+    shortcut: the scope set and each folder's gate and level results are taken once per
+    call, so a scope created, deleted, re-levelled or made a lake while a long call stages
+    its files is not seen; its files go where the call's start judged them. Upgrade if
+    another writer can change scopes during a call: take a cheap fingerprint of the scopes
+    (a hash of every row's name, kind, status, classification and owner, one query) here,
+    compare it again just before the moves, and re-gate every file if it changed."""
 
     def __init__(
         self,
