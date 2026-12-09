@@ -113,6 +113,15 @@ class Read(FetchHandler):
     def source_warnings(self) -> Sequence[Issue]:
         return tuple(self._warnings)
 
+    def source_label(self, params: SourceParams) -> str:
+        """The file read (its path in the scope, or the outside file's name), or every file
+        a pattern matches."""
+        if self._found is None:
+            return super().source_label(params)
+        if sources.is_pattern(params):
+            return f"every file {sources.relative(params)} matches"
+        return self._found.inputs[0].label
+
     def source_classification(self, params: SourceParams) -> Classification | None:
         return None if self._found is None else self._found.level
 

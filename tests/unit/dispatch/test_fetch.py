@@ -393,6 +393,53 @@ def test_fetch_all_to_writes_every_row_so_it_takes_no_max_rows(s):
         assert res.status is Status.SUCCESS and res.report["written"]["rows"] == 5
 
 
+class Columnless(Count):
+    """A source that holds no records, so its one batch has no columns (a JSON `[]`)."""
+
+    module = "columnless"
+
+    def batches(self, params, context):
+        yield pa.RecordBatch.from_pylist([], schema=pa.schema([]))
+
+
+def test_fetch_all_to_writes_nothing_from_a_source_with_no_columns():
+    """No records give no columns, which no table can take: fetch_all(to=) writes nothing,
+    succeeds with NO_RECORDS, and leaves the table as it was; the report has `written` as a
+    write's, with no rows and no version made."""
+    spec = ModuleSpec("columnless", FetchConfig, Columnless.verbs())
+    with inline_session(modules=(spec, debox_echo.MODULE)) as s:
+        assert s.dispatch("storage.create", scope="work/sales", kind="lake").ok
+        res = s.dispatch("columnless.fetch_all", n=0, to="sales.orders")
+        assert res.status is Status.SUCCESS, res.errors
+        (w,) = res.warnings
+        assert w.code == "NO_RECORDS"
+        assert w.message == (
+            "the source holds no records: nothing was written, and sales.orders is unchanged"
+        )
+        assert w.hint == (
+            "Nothing to do if the export was empty today; otherwise check the file and its "
+            "records option."
+        )
+        assert dict(res.report["written"]) == {
+            "table": "sales.orders",
+            "version": None,
+            "rows": 0,
+            "mode": "append",
+            "created": False,
+            "dry_run": False,
+        }
+        assert res.metrics["rows"] == 0 and res.value is None
+        assert lake_tables(s) == []  # no table was made, nor registered
+        children = [c["operation"].strip() for c in run_of(s, res.run_id)["children"]]
+        assert "dataset.write" not in children
+        assert s.dispatch("echo.fetch_all", n=2, to="sales.orders").ok
+        res = s.dispatch("columnless.fetch_all", n=0, to="sales.orders", mode="overwrite")
+        assert res.status is Status.SUCCESS, res.errors
+        assert res.warnings[0].message.endswith("and sales.orders still holds its earlier rows")
+        shown = s.dispatch("dataset.show", table="sales.orders").raise_for_error().report
+        assert (shown["version"], shown["rows"]) == (0, 2)
+
+
 def test_an_archived_tenant_refuses_fetch_all_to_while_planning():
     """fetch_all is a read (S0), but `to=` plans a dataset.write child (S1): on an archived
     tenant the call is refused while planning, so no runtime writes a table nobody may

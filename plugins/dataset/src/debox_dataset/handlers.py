@@ -129,6 +129,7 @@ class Write(DatasetHandler):
         contract = _contract_of(ask, ref)
         delta = delta_engine()
         data = delta.arrow_value(request.value)
+        _check_columns(ref, data)
         override = _check_level(p, found)
         if contract.rules:
             return self._checked(request, found, data, contract, artifact, override)
@@ -438,6 +439,18 @@ def _no_real_write_in_a_dry_run(params: WriteParams, planner: Planner) -> None:
             "A dry run writes nothing, its children included: pass dry_run=True to "
             "dataset.write when the calling operation is a dry run (pass its own dry_run "
             "on), or run that operation without dry_run.",
+        )
+
+
+def _check_columns(ref: refs.TableRef, data: pa.Table | pa.RecordBatchReader) -> None:
+    """No table can hold rows with no columns: refused here, not by Delta (whose error
+    says only that the table was not written)."""
+    if not data.schema.names:
+        raise DeboxError(
+            ErrorCategory.INVALID_INPUT,
+            "NO_COLUMNS",
+            f"the rows passed have no columns, so {ref.name} was not written",
+            "Pass a table with at least one column.",
         )
 
 

@@ -242,6 +242,39 @@ def test_fetch_all_writes_to_a_lake_table_at_the_file_s_level(s):
     assert back.value.sort_by("id").select(["id", "note"]).equals(ORDERS)
 
 
+def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):
+    """JSON `[]`, an empty JSON Lines file and XML whose records' parent is empty hold no
+    records, so no columns: fetch_all(to=) writes nothing and says so (NO_RECORDS), into a
+    new table or an existing one, which keeps its rows whatever the mode."""
+    ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+    put(s, "in/day2.json", "[]")
+    put(s, "in/day2.jsonl", "")
+    put(s, "in/day2.xml", "<orders/>")
+    put(s, "in/p_1.json", "[]")
+    put(s, "in/p_2.json", "[]")
+    xml = {"xml": {"records": "orders/order"}}
+    for name, options in (("day2.json", {}), ("day2.jsonl", {}), ("day2.xml", xml)):
+        res = ok(fetch(s, f"in/{name}", to="sales.orders", **options))
+        (w,) = res.warnings
+        assert (w.code, w.message) == (
+            "NO_RECORDS",
+            f"in/{name} holds no records: nothing was written, and sales.orders is unchanged",
+        )
+        assert "records option" in w.hint
+        assert res.report["written"]["rows"] == 0 and res.report["written"]["version"] is None
+    res = ok(fetch(s, "in/p_*.json", to="sales.orders"))
+    assert res.warnings[0].message.startswith("every file in/p_*.json matches holds no records")
+    assert error(s.dispatch("dataset.show", table="sales.orders")).code == "TABLE_NOT_FOUND"
+    put(s, "in/day1.json", '[{"id": 1, "amount": 2.5}]')
+    ok(fetch(s, "in/day1.json", to="sales.orders"))
+    left = {"append": "is unchanged", "overwrite": "still holds its earlier rows"}
+    for mode, unchanged in left.items():
+        res = ok(fetch(s, "in/day2.json", to="sales.orders", mode=mode))
+        assert res.warnings[0].message.endswith(f"and sales.orders {unchanged}")
+    shown = ok(s.dispatch("dataset.show", table="sales.orders")).report
+    assert (shown["version"], shown["rows"]) == (0, 1)
+
+
 def test_a_stricter_level_the_calling_operation_passes_is_kept():
     """A6: a file in a temp scope is internal, unless the operation reading it (a shortcut
     reading its own download) passes its source's stricter level; so is an outside file."""

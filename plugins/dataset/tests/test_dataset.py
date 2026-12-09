@@ -846,6 +846,21 @@ def test_a_write_without_rows_is_refused_before_it_is_planned(s, monkeypatch):
     assert "debox dataset fetch-all sales.raw --to sales.orders" in e.hint
 
 
+def test_a_write_of_rows_with_no_columns_is_refused_before_delta_sees_it(s):
+    """No table can hold rows with no columns: NO_COLUMNS, not Delta's TABLE_NOT_WRITTEN,
+    and nothing is written, into a new table or an existing one."""
+    nothing = pa.table({})
+    e = error(write(s, "sales.orders", nothing))
+    assert (e.code, e.category) == ("NO_COLUMNS", ErrorCategory.INVALID_INPUT)
+    assert e.hint == "Pass a table with at least one column."
+    assert not (lake_folder(s) / "orders").exists() and lake_table_artifacts(s) == []
+    ok(write(s, "sales.orders", orders()))
+    for mode in ("append", "overwrite"):
+        assert error(write(s, "sales.orders", nothing, mode=mode)).code == "NO_COLUMNS"
+    shown = ok(s.dispatch("dataset.show", table="sales.orders")).report
+    assert (shown["version"], shown["rows"]) == (0, 2)
+
+
 def test_write_keys_take_a_list_from_python(s):
     e = error(write(s, "sales.orders", orders(), mode="merge", keys=["id"]))
     assert e.code == "MERGE_NOT_YET"  # past the params check

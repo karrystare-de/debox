@@ -144,7 +144,7 @@ def _join(folder: str, name: str) -> str:
     return f"{folder}/{name}" if folder else name
 
 
-def _relative(params: SourceParams) -> str:
+def relative(params: SourceParams) -> str:
     """The file (or pattern) joined to its folder with `/`, as messages name it."""
     return _join(params.dir, str(params.name))
 
@@ -153,8 +153,8 @@ def read_path(params: SourceParams, ask: Ask) -> Mapping[str, Any]:
     """The one question a read in a scope asks: `storage.path` of the file, or of a
     pattern's folder. Its answer has the deepest scope holding it, that scope's kind and
     level, and the level of everything under the path."""
-    relative = params.dir.strip("/") if is_pattern(params) else _relative(params)
-    return ask("storage.path", scope=params.scope, relative=relative)
+    where = params.dir.strip("/") if is_pattern(params) else relative(params)
+    return ask("storage.path", scope=params.scope, relative=where)
 
 
 def _place_level(params: SourceParams, answer: Mapping[str, Any]) -> Classification:
@@ -194,7 +194,7 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
         )
     if is_pattern(params):
         return _pattern(params, answer)
-    path, label = Path(answer["path"]), _relative(params)
+    path, label = Path(answer["path"]), relative(params)
     if not path.is_file():
         raise _missing(params, path, label)
     fmt = readable(params.source_format())
@@ -203,7 +203,7 @@ def in_scope(params: SourceParams, ask: Ask) -> Found:
 
 
 def _pattern(params: SourceParams, answer: Mapping[str, Any]) -> Found:
-    folder, wanted = Path(answer["path"]), _relative(params)
+    folder, wanted = Path(answer["path"]), relative(params)
     if not folder.is_dir():
         raise not_found(params, wanted, [])
     names, links = _matching(folder, str(params.name))
@@ -265,14 +265,14 @@ def _pattern_format(params: SourceParams, names: list[str]) -> str:
     found = {format_of(n) for n in names}
     if len(found) > 1:
         raise _invalid(
-            f"the pattern {_relative(params)} matches {_kinds(names)}",
+            f"the pattern {relative(params)} matches {_kinds(names)}",
             "Narrow the pattern to one kind of file (e.g. orders_*.csv), or pass format=.",
             "FORMAT_MIXED",
         )
     (fmt,) = found
     if fmt is None:
         raise _invalid(
-            f"cannot tell the format of the files {_relative(params)} matches",
+            f"cannot tell the format of the files {relative(params)} matches",
             f"Pass format= one of: {', '.join(get_args(FileFormat))} (e.g. format='csv').",
             "FORMAT_REQUIRED",
         )

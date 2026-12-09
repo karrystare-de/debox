@@ -231,6 +231,11 @@ class FetchHandler(Handler):
         what was skipped and the error's type, never its message: it can hold values."""
         return ()
 
+    def source_label(self, params: Params) -> str:
+        """Optional: how a message names the source (a file, a pattern's files), asked once
+        it is closed, as `source_report`. Default: "the source"."""
+        return "the source"
+
     def source_classification(self, params: Params) -> Classification | None:
         """Optional: the level of the data the source gives (the scope's or the lake's, the
         profile's), set on what fetch_one and fetch_all return (`Outcome.classification`) and
@@ -475,6 +480,8 @@ class FetchAll(_Verb):
             rows = reader.stream()  # the first batch is read: the source knows its level
             named = self.source_classification(params)
             _check_planned(self.name, level, named)
+            if not rows.schema.names:  # no records, so no columns, which no table can take
+                return self._nothing_written(params, reader, level, named)
             # a failed write comes back as its result, so its report (a contract's verdicts)
             # is the call's too
             written = self.context.dispatch(
@@ -509,6 +516,41 @@ class FetchAll(_Verb):
             errors=written.errors,
             metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
             classification=None if level is None and seen is None else strictest(level, seen),
+        )
+
+    def _nothing_written(
+        self,
+        params: Any,
+        reader: BatchReader,
+        level: Classification | None,
+        named: Classification | None,
+    ) -> Outcome:
+        """A source with no records has no columns: no write is dispatched, so the table is
+        left as it was (an overwrite would leave it with no columns), and the call succeeds
+        with NO_RECORDS. `written` has a write's shape: no rows, and no version made."""
+        problem = reader.close()
+        left = "still holds its earlier rows" if params.mode == "overwrite" else "is unchanged"
+        empty = Issue(
+            "NO_RECORDS",
+            f"{self.source_label(params)} holds no records: nothing was written, and "
+            f"{params.to} {left}",
+            "Nothing to do if the export was empty today; otherwise check the file and its "
+            "records option.",
+        )
+        written = {
+            "table": params.to,
+            "version": None,
+            "rows": 0,
+            "mode": params.mode,
+            "created": False,
+            "dry_run": False,
+        }
+        return Outcome(
+            Status.SUCCESS,
+            report={**self.source_report(), "written": written},
+            warnings=(empty, *((problem,) if problem else ()), *self.source_warnings()),
+            metrics={"rows": 0},
+            classification=None if level is None and named is None else strictest(level, named),
         )
 
 

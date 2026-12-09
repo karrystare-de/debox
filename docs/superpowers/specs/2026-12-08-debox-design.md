@@ -2819,6 +2819,8 @@ docs.
     compares it with the lake's level in `plan()` (PR 6a review: `CLASSIFICATION_BLOCKED`
     comes before a runtime starts, a value is sent or an SQL fetch's query runs; explain
     refuses it as it refuses `MERGE_NOT_YET`), and again in the runtime.
+  - A value with no columns is `NO_COLUMNS` (INVALID_INPUT, hint "Pass a table with at
+    least one column."), before Delta sees it *(PR 7a1 final review)*.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
     naming the columns, hint `--mode overwrite`. Each commit carries its run id
     (`debox.run_id`).
@@ -2930,6 +2932,15 @@ explain in `inline_session`.
   none was planned) is `CLASSIFICATION_NOT_PLANNED` before the write is dispatched: the
   source is closed, nothing is written, and the call keeps the source's level. A planned
   level stricter than the source's is allowed: the rows are written at the planned level.
+- **A source with no records writes nothing** *(PR 7a1 final review)*. Its first batch has
+  no columns (a JSON `[]`, an empty JSON Lines file, XML whose records' parent is empty), and
+  no table can take that: `fetch_all(to=)` dispatches no write, so the table is left as it
+  was, and succeeds with `NO_RECORDS`, "<source> holds no records: nothing was written, and
+  <table> is unchanged" ("still holds its earlier rows" when `mode` is overwrite), hint
+  "Nothing to do if the export was empty today; otherwise check the file and its records
+  option.". `written` has a write's keys: `rows` 0, `version` None (none was made),
+  `created` false. `FetchHandler.source_label(params)` (default "the source") names the
+  source; the files plugin's names the file, or "every file <pattern> matches".
 - **A child write's own `dry_run`** plans no deferred `artifacts.register` (it would never be
   applied), so a parent's explain lists none.
 - **`@last` and completion.** A real write to an existing table lists its artifact on the run

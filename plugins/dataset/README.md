@@ -58,6 +58,10 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **The level is the strictest lake's.** A query can read every active lake, so its rows
   are as strict as the strictest one, even when it reads only a looser lake's tables. A
   table that cannot be read is left out of the views with a `TABLE_SKIPPED` warning.
+- **A write needs columns.** A value with none (a file of no records read into a table)
+  is `NO_COLUMNS`, before Delta sees it: pass a table with at least one column. A
+  `fetch_all(to=)` whose source holds no records writes nothing and warns `NO_RECORDS`
+  instead, leaving the table as it was.
 - **Notes and contracts.** `annotate` and `contract` keep a note and quality rules with a
   table, in main's dataset catalog (`catalog.py`, keyed by the lake's scope id and the
   table's folder, so an alias change keeps them; `drop` hides them, `restore` brings them
