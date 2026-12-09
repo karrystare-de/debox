@@ -944,6 +944,73 @@ def test_move_busy_source_is_resource_busy(d, tmp_path, monkeypatch, winerror):
     assert src.read_bytes() == b"a,b\n1,2\n" and not (files() / "proj/a.csv").exists()
 
 
+def unreadable_source(monkeypatch, name: str, winerror: int | None) -> None:
+    """Make opening the source file `name` fail: with `winerror` 32 or 33 as Windows says
+    of a file another program holds open (Excel holds a CSV it shows), or a plain permission
+    error (errno 13, no winerror) as POSIX says of a file the user may not read."""
+    import builtins
+
+    from debox.storage import copying
+
+    def op(p, mode="r", *a, **k):
+        if Path(p).name == name and "r" in mode:
+            exc = PermissionError(errno.EACCES, "Permission denied")
+            if winerror is not None:
+                exc.winerror = winerror
+            raise exc
+        return builtins.open(p, mode, *a, **k)
+
+    monkeypatch.setattr(copying, "open", op, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("winerror", "code", "category"),
+    [
+        (32, "RESOURCE_BUSY", "RESOURCE"),  # a sharing violation
+        (33, "RESOURCE_BUSY", "RESOURCE"),  # a lock violation
+        (None, "SOURCE_NOT_READABLE", "PERMISSION"),
+    ],
+)
+def test_a_source_that_cannot_be_read_says_why(d, tmp_path, monkeypatch, winerror, code, category):
+    """A source file another program holds open is RESOURCE_BUSY, and one the user may not
+    read SOURCE_NOT_READABLE, each naming it, alone or in a folder: never a bug in debox."""
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    src = _drop(tmp_path)
+    folder = _xyz(tmp_path)
+    for name in ("a.csv", "y"):
+        unreadable_source(monkeypatch, name, winerror)
+        source = src if name == "a.csv" else folder
+        e = err(d.dispatch("storage.copy_in", scope="proj", source=str(source)), code)
+        assert e.category.value == category
+        named = str(src) if name == "a.csv" else f"y (in {folder})"
+        assert named in e.message
+        if code == "RESOURCE_BUSY":
+            assert "is open in another program" in e.message and "Excel" in e.hint
+        else:
+            assert e.hint == "Make the file readable to you, then run it again."
+        assert not (files() / "proj/a.csv").exists() and not (files() / "proj/f").exists()
+        assert _no_temp_files()
+        work = debox_home() / "tenants/acme/temp/copy"
+        assert not work.exists() or list(work.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' sharing modes")
+def test_a_source_another_program_holds_is_resource_busy_for_real(d, tmp_path):
+    """Held with no sharing, as Excel holds a CSV it shows: Python's open() says errno 13
+    alone, and the copy still tells it from a permission (RESOURCE_BUSY)."""
+    import _winapi
+
+    src = _drop(tmp_path)
+    ok(d.dispatch("storage.create", scope="proj", kind="project"))
+    handle = _winapi.CreateFile(str(src), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+    try:
+        e = err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "RESOURCE_BUSY")
+    finally:
+        _winapi.CloseHandle(handle)
+    assert f"{src} is open in another program" == e.message and "Excel" in e.hint
+    assert not (files() / "proj/a.csv").exists() and _no_temp_files()
+
+
 @pytest.mark.parametrize("winerror", [None, 5])  # POSIX, and Windows' access denied
 def test_move_without_permission_keeps_original(d, tmp_path, monkeypatch, winerror):
     from debox.storage import copying

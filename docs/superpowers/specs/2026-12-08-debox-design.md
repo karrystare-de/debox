@@ -2244,6 +2244,16 @@ mode="copy", confirm=False, dry_run=False)`.
   `MOVE_NOT_PERMITTED`: no copy falls back, as the delete would fail too. Windows also says
   access denied of a folder holding an open file, so that hint says to close such a program.
   Other storage operations keep `busy_error`'s default, where 5 is busy too.
+- **A source that can't be read.** Opening or reading a source file another program holds
+  open is `RESOURCE_BUSY` with `busy_error`'s hint, which names Excel (it holds a CSV it shows
+  with no sharing, the commonest case of an outside read); any other permission error is
+  `SOURCE_NOT_READABLE` (PERMISSION, hint: make the file readable to you). Both name the
+  file: the source as given, or a folder's file as `PATH (in SOURCE)`; a folder's copy fails
+  the same way through its staging, and nothing is copied. Python's `open()` reports a
+  sharing violation as errno 13 alone, as it reports access denied, so
+  `debox.core.paths.held_open` (Windows errors 32 and 33, `WIN_HELD_OPEN`) opens a file named
+  by such an error again through Windows' own `CreateFile` to tell them apart; `busy_error`
+  counts a file `held_open` as busy for every caller, and the files readers use the same test.
 - **Across disks** (`EXDEV`). The copy hashes the source as it reads it, then the staged copy is
   read again and its SHA-256 compared (`MOVE_VERIFY_FAILED`, INTERNAL), and the source's size
   and change time compared with those from before the copy, and a folder's listing with the

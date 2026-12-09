@@ -41,6 +41,38 @@ def path_too_long(exc: OSError, path: str | os.PathLike[str] | None = None) -> b
     return winerror == 3 and path is not None and len(os.fspath(path)) >= MAX_PATH
 
 
+WIN_HELD_OPEN = (32, 33)  # Windows' sharing and lock violations; access denied (5) is not one
+
+
+def held_open(exc: BaseException) -> bool:
+    """Whether `exc` is Windows refusing a file another program holds open: a sharing or a
+    lock violation (Excel holds a file it shows with no sharing). Python's open() reports
+    those as errno 13 alone, as it reports access denied, so a PermissionError without its
+    Windows error that names a file asks Windows again, opening the file for reading."""
+    if not isinstance(exc, PermissionError):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror is None and sys.platform == "win32" and isinstance(exc.filename, str):
+        winerror = _open_error(exc.filename)
+    return winerror in WIN_HELD_OPEN
+
+
+def _open_error(path: str) -> int | None:
+    """The Windows error that opening `path` for reading, sharing it every way, gives now;
+    None when it opens."""
+    import _winapi  # Windows' own CreateFile, which keeps the Windows error
+
+    share_all = 1 | 2 | 4  # FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE
+    try:
+        handle = _winapi.CreateFile(
+            path, _winapi.GENERIC_READ, share_all, 0, _winapi.OPEN_EXISTING, 0, 0
+        )
+    except OSError as exc:
+        return getattr(exc, "winerror", None)
+    _winapi.CloseHandle(handle)
+    return None
+
+
 @dataclass(frozen=True)
 class Place:
     area: Area  # above: the path holds DEBOX_HOME; tenant: another tenant's folder

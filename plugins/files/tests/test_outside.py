@@ -136,6 +136,35 @@ def test_an_outside_file_named_like_scope_colon_path_is_read(s, tmp_path, monkey
     assert res.report["inputs"][0]["outside"] == "raw:x.csv"
 
 
+@pytest.mark.parametrize(
+    ("winerror", "code"),
+    [(32, "RESOURCE_BUSY"), (None, "SOURCE_NOT_READABLE")],  # held open; not the user's to read
+)
+def test_an_outside_file_that_cannot_be_read_says_why(s, tmp_path, monkeypatch, winerror, code):
+    """On Windows a CSV open in Excel is held with no sharing, the commonest outside read
+    that fails: main's copy says so (RESOURCE_BUSY, naming Excel), as it says a file the user
+    may not read is SOURCE_NOT_READABLE, never a bug in debox."""
+    import builtins
+    import errno
+
+    source = tmp_path / "held.csv"
+    source.write_bytes(b"id\n1\n")
+
+    def op(p, mode="r", *a, **k):  # how storage.copy_in's open of the source fails
+        if Path(p) == source and "r" in mode:
+            exc = PermissionError(errno.EACCES, "Permission denied")
+            if winerror is not None:
+                exc.winerror = winerror
+            raise exc
+        return builtins.open(p, mode, *a, **k)
+
+    monkeypatch.setattr("debox.storage.copying.open", op, raising=False)
+    e = error(s.dispatch("files.fetch_all", outside=str(source)))
+    assert e.code == code and str(source) in e.message
+    assert "Excel" in e.hint if code == "RESOURCE_BUSY" else "readable to you" in e.hint
+    assert temp_files("held.csv") == []
+
+
 def test_outside_place_is_checked_before_its_format(s, tmp_path):
     (tmp_path / "drop").mkdir()
     for res in (

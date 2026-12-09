@@ -10,7 +10,7 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -19,7 +19,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.locks import try_lock
-from debox.core.paths import tenant_area
+from debox.core.paths import WIN_HELD_OPEN, tenant_area
 from debox.core.sizes import Progress, human_size
 from debox.core.tenant import TenantContext, case_insensitive
 from debox.dispatch.files import IfExists
@@ -347,14 +347,39 @@ def _without_existing(
     return [(s, r) for s, r in pairs if r not in there], kept
 
 
+def _source_error(exc: OSError, label: str) -> DeboxError | None:
+    """What an error opening or reading the source file `label` means: another program holds
+    it open (RESOURCE_BUSY; Excel holds a CSV it shows), or the user may not read it
+    (SOURCE_NOT_READABLE); None for anything else."""
+    if busy := busy_error(exc, label, codes=WIN_HELD_OPEN):
+        return busy
+    if isinstance(exc, PermissionError):
+        return _err(
+            ErrorCategory.PERMISSION,
+            "SOURCE_NOT_READABLE",
+            f"{label} can't be read: no permission to read it",
+            "Make the file readable to you, then run it again.",
+        )
+    return None
+
+
 class _Copier:
     """Copies files within a byte budget, counting what is read (files may grow meanwhile);
-    for a move it also hashes what it reads, so the copy can be checked against it."""
+    for a move it also hashes what it reads, so the copy can be checked against it. A source
+    file that can't be opened or read is named: the source itself (`root`), or a file of
+    the folder it is."""
 
     def __init__(
-        self, source: str, max_bytes: int, *, hashing: bool, progress: Progress | None
+        self,
+        source: str,
+        root: Path,
+        max_bytes: int,
+        *,
+        hashing: bool,
+        progress: Progress | None,
     ) -> None:
-        self.source, self.max_bytes, self.left = source, max_bytes, max_bytes
+        self.source, self.root = source, root
+        self.max_bytes, self.left = max_bytes, max_bytes
         self.digests: dict[Path, str] = {}
         self.hashing, self.progress = hashing, progress
 
@@ -362,10 +387,34 @@ class _Copier:
     def copied(self) -> int:
         return self.max_bytes - self.left
 
+    def _label(self, s: Path) -> str:
+        """The source file `s` as messages name it: the source as given, or its path in the
+        folder the source is."""
+        if s == self.root:
+            return self.source
+        return f"{s.relative_to(self.root).as_posix()} (in {self.source})"
+
+    @contextlib.contextmanager
+    def _reading(self, s: Path) -> Iterator[None]:
+        """Name an error opening or reading the source file `s` (`_source_error`)."""
+        try:
+            yield
+        except OSError as exc:
+            mapped = _source_error(exc, self._label(s))
+            if mapped is None:
+                raise
+            raise mapped from exc
+
     def __call__(self, s: Path, tmp: Path) -> None:
         digest = hashlib.sha256() if self.hashing else None
-        with open(s, "rb") as fi, open(tmp, "wb") as fo:
-            while chunk := fi.read(1 << 20):
+        with self._reading(s):
+            fi = open(s, "rb")  # noqa: SIM115 (the with below closes it)
+        with fi, open(tmp, "wb") as fo:
+            while True:
+                with self._reading(s):
+                    chunk = fi.read(1 << 20)
+                if not chunk:
+                    break
                 self.left -= len(chunk)
                 if self.left < 0:
                     raise _too_large(self.source, None, self.max_bytes)
@@ -422,7 +471,6 @@ MOVE_BUSY_HINT = (
     "Close the program using it, or copy instead (the default mode): debox storage copy-in "
     "SCOPE SOURCE."
 )
-WIN_BUSY = (32, 33)  # a sharing or a lock violation; access denied (5) is a permission
 
 
 def _rename(src: Path, dest: Path) -> None:
@@ -553,7 +601,7 @@ def _renamed(root: Path, src: Path, dest: Path) -> bool:
         _undo_dirs(made)
         if exc.errno == errno.EXDEV:
             return False
-        if busy := busy_error(exc, src.name, MOVE_BUSY_HINT, WIN_BUSY):
+        if busy := busy_error(exc, src.name, MOVE_BUSY_HINT, WIN_HELD_OPEN):
             raise busy from exc
         if isinstance(exc, PermissionError):  # a read-only folder, or another user's
             raise _err(
@@ -818,7 +866,7 @@ def copy_in(
         what = f"{verb} {human_size(total)} from {source} into {scope}:{report['path']}"
         _ask_first(what, child=caller is not None)
     progress = Progress(total) if total > warn_bytes / 8 else None
-    copier = _Copier(source, max_bytes, hashing=move, progress=progress)
+    copier = _Copier(source, src, max_bytes, hashing=move, progress=progress)
     stamps = {s: _stamp(s) for s, _ in pairs} if move else {}
     late: dict[Path, int] = {}  # files `skip` found there only when the merge came
     if not src.is_dir():

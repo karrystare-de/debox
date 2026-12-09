@@ -185,7 +185,9 @@ uv run debox storage copy-in inbox ~/drop/2026-12 --mode move     # a drop folde
 ```
 
 It streams, refuses paths inside `DEBOX_HOME` or another tenant, and copies at most
-`StorageConfig.max_copy_bytes` (10 GiB, `COPY_TOO_LARGE`). A name that exists is `FILE_EXISTS`
+`StorageConfig.max_copy_bytes` (10 GiB, `COPY_TOO_LARGE`). A source file another program holds
+open (Excel holds a CSV it shows) is `RESOURCE_BUSY`, and one you may not read
+`SOURCE_NOT_READABLE`; both name the file, and nothing is copied. A name that exists is `FILE_EXISTS`
 unless `--if-exists overwrite` (a folder is merged, and put back as it was if the merge fails) or
 `--if-exists skip` (what is there stays, listed under `skipped`, even a file that appears while
 the prompt below waits or the copy runs; `files` and `bytes` count only what was copied). A

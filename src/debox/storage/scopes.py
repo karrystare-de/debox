@@ -19,7 +19,7 @@ from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import SEGMENT, SEGMENT_RULE, is_reserved, slug
-from debox.core.paths import LAKE_TOML, OS_LITTER, other_tenant_error
+from debox.core.paths import LAKE_TOML, OS_LITTER, held_open, other_tenant_error
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
 from debox.storage import projects
 from debox.storage.catalog import StorageCatalog
@@ -703,8 +703,11 @@ def busy_error(
 ) -> DeboxError | None:
     """Windows refuses to replace or move a file another program holds open; `hint` replaces
     the default fix when the caller knows a better one, and `codes` are the Windows errors
-    that mean "busy" to the caller (access denied, 5, is one for most callers)."""
-    if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in codes:
+    that mean "busy" to the caller (access denied, 5, is one for most callers). A file held
+    open (`held_open`: a sharing or lock violation, also as Python's open() reports it, with
+    no Windows error) is busy to every caller."""
+    coded = isinstance(exc, PermissionError) and getattr(exc, "winerror", None) in codes
+    if coded or held_open(exc):
         return _err(
             ErrorCategory.RESOURCE,
             "RESOURCE_BUSY",
