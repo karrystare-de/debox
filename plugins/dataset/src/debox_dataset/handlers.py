@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -466,18 +466,18 @@ def _no_real_write_in_a_dry_run(params: WriteParams, planner: Planner) -> None:
 
 
 def _check_columns(ref: refs.TableRef, data: pa.Table | pa.RecordBatchReader) -> None:
-    """No table can hold rows with no columns, or with two columns of one name (Delta takes
-    `a` and `A` as one): refused here, not by Delta, whose error says only that the table
-    was not written, or by a pyarrow error that names no column."""
-    names = data.schema.names
-    if not names:
+    """No table can hold rows with no columns, or with two columns (or two fields of a
+    struct) of one name, as Delta takes `a` and `A` as one: refused here, not by Delta, whose
+    error says only that the table was not written, or by a pyarrow error that names no
+    column."""
+    if not data.schema.names:
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "NO_COLUMNS",
             f"the rows passed have no columns, so {ref.name} was not written",
             "Pass a table with at least one column.",
         )
-    if repeated := _repeated(names):
+    if repeated := _repeated(data.schema):
         raise DeboxError(
             ErrorCategory.INVALID_INPUT,
             "DUPLICATE_COLUMNS",
@@ -487,20 +487,35 @@ def _check_columns(ref: refs.TableRef, data: pa.Table | pa.RecordBatchReader) ->
         )
 
 
-def _repeated(names: list[str]) -> list[str]:
-    """Each name given more than once, ignoring case, in the order first given: `id twice`,
-    or `a and A` when the cases differ."""
+def _repeated(fields: Iterable[pa.Field], path: str = "") -> list[str]:
+    """Each name given more than once among `fields`, ignoring case, by its path, in the
+    order first given (`id twice`, or `a and A` when the cases differ); then those inside
+    each struct, also one in a list, map or dictionary (`s.a and s.A`)."""
     groups: dict[str, list[str]] = {}
-    for name in names:
-        groups.setdefault(name.casefold(), []).append(name)
-    said = []
+    for field in fields:
+        groups.setdefault(field.name.casefold(), []).append(path + field.name)
+    said: list[str] = []
     for group in (group for group in groups.values() if len(group) > 1):
         if len(set(group)) == 1:
             times = "twice" if len(group) == 2 else f"{len(group)} times"
             said.append(f"{group[0]} {times}")
         else:
             said.append(f"{', '.join(group[:-1])} and {group[-1]}")
+    for field in fields:
+        said += _repeated(_struct_fields(field.type), f"{path}{field.name}.")
     return said
+
+
+def _struct_fields(type_: pa.DataType) -> list[pa.Field]:
+    """The fields of the struct `type_` is or holds: in a list or dictionary its values', in
+    a map its entries' (`key`, `value`). None for any other type."""
+    import pyarrow as pa
+
+    while not pa.types.is_struct(type_):
+        type_ = getattr(type_, "value_type", None)  # every list kind, map, dictionary
+        if type_ is None:
+            return []
+    return list(type_)
 
 
 def _target(params: WriteParams) -> refs.TableRef:

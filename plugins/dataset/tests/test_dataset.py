@@ -996,22 +996,37 @@ def test_a_dictionary_of_string_views_is_written_twice_exactly(s):
     assert back.column("v").to_pylist() == [v for v in want for _ in (1, 2)]
 
 
+def _pair(first: str, second: str) -> pa.Array:
+    """A struct column of two uint8 fields: the cast into the table's int16 reads each."""
+    fields = [pa.field(first, pa.uint8()), pa.field(second, pa.uint8())]
+    return pa.StructArray.from_arrays([pa.array([1], pa.uint8())] * 2, fields=fields)
+
+
 @pytest.mark.parametrize(
     ("names", "repeated"),
     [
         (["id", "note", "id"], "id twice"),
         (["id", "Note", "note", "NOTE"], "Note, note and NOTE"),
         (["id", "id", "Id", "note", "note"], "id, id and Id; note twice"),
+        (["id", "s"], "s.a and s.A"),
+        (["id", "l"], "l.x twice"),
     ],
-    ids=["exact", "case-only", "both"],
+    ids=["exact", "case-only", "both", "in-a-struct", "in-a-list"],
 )
 @pytest.mark.parametrize("table", ["sales.new", "sales.kept"], ids=["first-write", "append"])
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "write"])
 def test_repeated_column_names_are_refused(s, names, repeated, table, dry_run):
-    """Delta takes `a` and `A` as one column: names repeated, exactly or in another case,
-    are refused before Delta sees the rows, and nothing is written."""
+    """Delta takes `a` and `A` as one column, in a struct too: names repeated, exactly or in
+    another case, are refused before Delta sees the rows, named by their path, and nothing
+    is written."""
     ok(write(s, "sales.kept", pa.table({"id": [0], "note": ["a"]})))
-    columns = [pa.array([1]) if n.casefold() == "id" else pa.array(["b"]) for n in names]
+    nested = {
+        "s": _pair("a", "A"),
+        "l": pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), _pair("x", "x")),
+    }
+    columns = [
+        nested.get(n, pa.array([1]) if n.casefold() == "id" else pa.array(["b"])) for n in names
+    ]
     rows = pa.Table.from_arrays(columns, names=names)
     e = error(write(s, table, rows, dry_run=dry_run))
     assert (e.code, e.category) == ("DUPLICATE_COLUMNS", ErrorCategory.INVALID_INPUT)

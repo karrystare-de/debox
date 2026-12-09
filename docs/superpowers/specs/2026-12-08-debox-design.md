@@ -2840,8 +2840,9 @@ docs.
     refuses it as it refuses `MERGE_NOT_YET`), and again in the runtime.
   - A value with no columns is `NO_COLUMNS` (INVALID_INPUT, hint "Pass a table with at
     least one column."), before Delta sees it *(PR 7a1 final review)*. *(Final fix:)* Delta
-    takes `a` and `A` as one column, so names repeated exactly or ignoring case are
-    `DUPLICATE_COLUMNS` (INVALID_INPUT, naming each repeated name, "id twice; a and A",
+    takes `a` and `A` as one column, so names repeated exactly or ignoring case, among the
+    columns or the fields of a struct (also one in a list, map or dictionary), are
+    `DUPLICATE_COLUMNS` (INVALID_INPUT, naming each by its path, "id twice; s.a and s.A",
     hint "Rename or drop one of each pair, then write again."), the same for the dry run
     and the write.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,

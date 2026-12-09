@@ -100,7 +100,8 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **A write needs columns.** A value with none (a file of no records read into a table)
   is `NO_COLUMNS`, before Delta sees it: pass a table with at least one column. Delta
   takes `a` and `A` as one column, so names repeated exactly or in another case (a CSV
-  header `id,ID`) are `DUPLICATE_COLUMNS`, naming them: rename or drop one of each pair. A
+  header `id,ID`, or two fields of a struct) are `DUPLICATE_COLUMNS`, naming them by path
+  (`s.a and s.A`): rename or drop one of each pair. A
   `fetch_all(to=)` whose source holds no records writes nothing and warns `NO_RECORDS`
   instead, leaving the table as it was.
 - **Notes and contracts.** `annotate` and `contract` keep a note and quality rules with a
