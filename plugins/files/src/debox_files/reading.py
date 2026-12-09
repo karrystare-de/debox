@@ -146,11 +146,15 @@ def _mismatch(message: str) -> DeboxError:
 
 def unreadable(code: str, label: str, exc: BaseException) -> DeboxError:
     """A file the reader could not read: the exception's type only, never its message (a
-    parser's message can quote the file's content)."""
+    parser's message can quote the file's content). A type named only `error` is named with
+    its module (`zlib.error`)."""
+    kind = type(exc).__name__
+    if kind == "error":
+        kind = f"{type(exc).__module__}.error"
     return DeboxError(
         ErrorCategory.INVALID_INPUT,
         code,
-        f"{label} could not be read ({type(exc).__name__})",
+        f"{label} could not be read ({kind})",
         "Check that the file is complete and in the format its name says; pass format= "
         "if the extension is wrong.",
     )

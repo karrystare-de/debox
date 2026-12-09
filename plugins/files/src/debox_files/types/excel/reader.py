@@ -30,6 +30,7 @@ from __future__ import annotations
 import difflib
 import itertools
 import zipfile
+import zlib
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, time
@@ -447,8 +448,18 @@ class _Sheet:
 
 
 def _failures() -> tuple[type[BaseException], ...]:
-    """What openpyxl and the XML parser raise on a damaged or unsafe workbook."""
+    """What zipfile, zlib, openpyxl and the XML parser raise on a damaged or unsafe workbook
+    (zlib.error for damaged zipped bytes, EOFError for a stream that ends too soon)."""
     from defusedxml.ElementTree import ParseError
     from openpyxl.utils.exceptions import InvalidFileException
 
-    return (OSError, ValueError, KeyError, zipfile.BadZipFile, InvalidFileException, ParseError)
+    return (
+        OSError,
+        ValueError,
+        KeyError,
+        EOFError,
+        zlib.error,
+        zipfile.BadZipFile,
+        InvalidFileException,
+        ParseError,
+    )

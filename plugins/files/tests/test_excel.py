@@ -275,3 +275,26 @@ def test_excel_options_pass_as_json(s, cli):
     )
     assert code == 0, err
     assert json.loads(out)["report"]["options"] == options
+
+
+def test_a_broken_deflate_stream_is_unreadable(s, monkeypatch):
+    """A sheet whose zipped bytes are damaged (zlib's error), or end before their stream does
+    (EOFError), is EXCEL_UNREADABLE, as any other damage."""
+    path = book(s, "z.xlsx", [["id", "secret"], *[[i, f"hunter2 {i}"] for i in range(50)]])
+    data = bytearray(path.read_bytes())
+    with zipfile.ZipFile(path) as z:
+        at = z.getinfo("xl/worksheets/sheet1.xml").header_offset
+    name, extra = (int.from_bytes(data[at + n : at + n + 2], "little") for n in (26, 28))
+    data[at + 30 + name + extra] = 0xFF  # the first deflate block: a type that does not exist
+    path.write_bytes(bytes(data))
+    res = fetch(s, "z.xlsx")
+    e = error(res)
+    assert e.code == "EXCEL_UNREADABLE" and "z.xlsx" in e.message and "(zlib.error)" in e.message
+    never_shown(s, res, "hunter2")
+
+    def ended(*args, **kwargs):
+        raise EOFError("Compressed file ended before the end-of-stream marker was reached")
+
+    book(s, "e.xlsx", [["id"], [1]])
+    monkeypatch.setattr(openpyxl, "load_workbook", ended)
+    assert error(fetch(s, "e.xlsx")).code == "EXCEL_UNREADABLE"
