@@ -721,6 +721,11 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
 - `if_exists` is `fail` (`FILE_EXISTS`, listing the files), `overwrite` or `skip`.
 - Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action` (`written`,
   `overwritten` or `skipped`). A skipped file reports what is on disk.
+- `dry_run=True` (Task 24a) runs the gate, the level check and `if_exists`, and the source
+  given (a missing `from_file`, text for bytes, a `staged` path outside a temp scope), then
+  writes nothing: `action` is `would_write`, `would_overwrite` or `would_skip` (with the
+  `size` and `sha256` of what is there), or it fails as the write would. With no source it
+  checks the target alone, which is how `files.write` asks before it reads a row.
 
 ### Temp scopes *(owner)*
 
@@ -3365,8 +3370,9 @@ Ported from `git show dc3289409f21:src/debox/modules/files/`.
     already in. A notebook reading a CSV pays for a worker start; measure it along with the
     warm-worker question (see "Left to the builder").
 - **In main:**
-  - `show(scope, dir, name)` (S0): kind, size, members, and a preview for text, CSV, JSON and
-    Parquet (pyarrow is in main). It was `inspect`.
+  - `show(scope, dir, name)` (S0): kind, size, level, members, and a preview for text, CSV,
+    JSON and Parquet (pyarrow is in main). It was `inspect`. See "Settled when it was built
+    (Task 24a)".
   - `write(value, format="parquet", csv={}, parquet={}, +FileTarget)` (S1): Arrow → a file.
     It replaced `storage.write_parquet` *(call: storage only manages files)*. pyarrow is in
     main, so a notebook's table never travels to a runtime to be saved.
@@ -3540,6 +3546,76 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   always `records`, which has none.
 - **`FORMAT_MIXED`** names the kinds of file a pattern matched, by extension: "the pattern
   y/a_* matches .csv and .json files" (and "files with no extension").
+
+#### Settled when it was built (Task 24a)
+
+`files.write` and `files.show`, in main; `storage.write_parquet` retired.
+
+- **`files.write(value, format="parquet"|"csv", csv=, parquet=, allow_classification=,
+  +FileTarget)`** (S1). `WriteParams(FileTarget)` makes `to_name` required: a value has no
+  name to take, so `fill_name_template(source_name=None)` fills only `{date}`, `{time}` and
+  `{run_id}`. A name holding a folder is `INVALID_PARAMS` (put it in `to_dir`), one
+  `safe_name` would change is `INVALID_NAME`, and an extension naming another format is
+  `INVALID_PARAMS` with the right name (`format` decides; an extension no format claims is
+  kept). The value is a Table, a RecordBatch, a RecordBatchReader (as it is, so a
+  producer's own error type survives) or any Arrow stream; anything else is
+  `INVALID_PARAMS`, and none at all `VALUE_REQUIRED` (the CLI's answer too).
+  - **CSV** maps `delimiter`, `header` and the first `null_values` (written for a null)
+    onto `pyarrow.csv.CSVWriter`. `encoding` is `utf-8`, or `utf-8-sig`, which writes a BOM
+    first (A10). pyarrow quotes with `"` only, and `skip_rows` and `types` are for reading,
+    so all three are refused with a hint, as are a delimiter of `"` or a line end and a null
+    string holding one, which pyarrow would write into a broken file without a word.
+  - **Parquet** `compression` is checked against the codecs pyarrow writes (`none`,
+    `snappy`, `gzip`, `brotli`, `lz4`, `lz4_raw`, `zstd`, if built in), any case, with the
+    close name. The other format's option block is refused.
+  - **A column the format cannot hold** (CSV: a list, a struct, a map; Parquet: a union) is
+    `TYPE_NOT_WRITABLE` naming each such column, found by opening a writer on an empty
+    buffer per column before a row is read.
+  - **Order** *(call)*: the call's checks, then `storage.write_file(dry_run=True)` as a
+    child, then the write. A refused write, and a skipped one, read no row of the value (a
+    stream stays unread), and a dry run stops there and makes no temp scope. Otherwise the
+    file is made in a temp scope (`storage.temp_create`, the call's session), moved into
+    place by `storage.write_file(staged=)`, and the temp scope discarded in a `finally` on
+    every path (one storage can't remove is a `TEMP_NOT_REMOVED` warning; the session's
+    sweep takes it later).
+  - A value that fails while it is read is `VALUE_STREAM_FAILED` (INVALID_INPUT), naming the
+    error's type only, as `storage.write_parquet` said it.
+  - The report: `scope`, `path` (in the scope), `format`, `rows` (not for a skip),
+    `bytes`, `sha256`, `action`, `classification` (`internal`: a user's own value) and
+    `classification_override`. History keeps them but the override.
+  - The facade's `write` takes the table first (`FilesFacade`, the module's `facade`
+    hook): `s.files.write(table, to_scope="work", to_name="orders.parquet")`. The hints say
+    `s.files.write(...)`, the session spelling every other hint uses; there is no
+    `debox.api.files`.
+- **`files.show(scope, dir, name)`** (S0). The kind comes from the extension (a read's
+  formats, `zip`, and `tar` for `.tar` and its compressed forms), else from the first 64
+  KiB: `text` when it decodes as UTF-8 (a BOM allowed) with no NUL, else `binary`. By kind:
+  CSV, JSON and JSON Lines through their readers with the default options, their columns
+  and first 20 rows; Parquet's columns and row count from the footer, and its first 20
+  rows; text's first 20 lines (a table with one column, `line`); an archive's members,
+  folders left out (name, bytes; the first 1,000, and `members_total`); xlsx and xml only
+  kind and size, with a `NO_PREVIEW` warning, hint "Read it with debox files fetch-many
+  SCOPE PATH" (A9).
+  - The preview is the call's `value`; the result's classification is the file's level.
+    History keeps `scope`, `path`, `kind`, `bytes`, `level`, `rows` and `members_total`.
+  - `Handler.previews` (and `OperationInfo.previews`): the CLI prints the preview after
+    the report, a blank line between, and `--json` adds its rows as `value`, JSON-safe as a
+    fetch's. In a notebook the report is an `Item` and the preview `.result.value`.
+  - It finds its file as a read does (`sources.one_file`, sharing `in_scope`'s checks): a
+    lake's files are `LAKE_FILES_REFUSED`, a missing file `FILE_NOT_FOUND` with close
+    names, a folder `NOT_A_FILE`; a pattern is refused. A file held open or not readable
+    fails with the readers' codes and hints (`ARCHIVE_UNREADABLE` and `FILE_UNREADABLE` for
+    an archive and a sniffed file). Content the look can't read *(call)* is a warning with
+    the reader's code and message, its hint adding where to pass the options `show` does
+    not take; the kind and size are still reported.
+  - A CSV is typed from all of its values, so its preview reads the whole file.
+- **The CLI splits `DIR/NAME`** for any params with `scope`, `dir` and `name` (G21), so
+  `debox files show raw 2026/a.csv` works.
+- **`storage.write_parquet` is gone.** `MOVED_OPERATIONS = {"storage.write_parquet":
+  "files.write"}` (`dispatch/dispatcher.py`, with `moved_hint`) is read before close names by
+  the Dispatcher's `UNKNOWN_OPERATION`, the facade's `__getattr__` and the CLI's invalid
+  choice, so each says "storage.write_parquet moved: use files.write (s.files.write(table,
+  ...))". With one writer left, storage's `_Write` base folded into `WriteFile`.
 
 #### Settled in the final review (PR 7a1)
 
