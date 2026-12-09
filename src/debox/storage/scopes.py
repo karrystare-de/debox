@@ -709,15 +709,17 @@ def write_action(path: Path, if_exists: str) -> Literal["written", "overwritten"
 
 def _no_file_on_the_way(path: Path) -> None:
     """NOT_A_FOLDER when the nearest part of `path` that exists is a file (`a.txt` for
-    `a.txt/b.txt`): nothing can be made inside it."""
+    `a.txt/deeper/b.txt`): nothing can be made inside it. The message names the rest of the
+    path, from that file on (`deeper/b.txt`)."""
     for parent in path.parents:
         if parent.exists():
             if parent.is_dir():
                 return
+            inside = path.relative_to(parent).as_posix()
             raise _err(
                 ErrorCategory.CONFLICT,
                 "NOT_A_FOLDER",
-                f"{parent.name} is a file, not a folder: {path.name} can't go inside it",
+                f"{parent.name} is a file, not a folder: {inside} can't go inside it",
                 f"Pick another folder for it, or move the file {parent.name} out of the way first.",
             )
 

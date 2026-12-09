@@ -212,14 +212,15 @@ def test_a_path_through_a_file_is_refused_alike(d):
     same NOT_A_FOLDER, and mkdir too; the file stays as it was."""
     ok(d.dispatch("storage.create", scope="work"))
     ok(d.dispatch("storage.write_file", b"x", scope="work", path="a.txt"))
-    for path in ("a.txt/b.txt", "a.txt/deeper/b.txt"):
+    for path, inside in (("a.txt/b.txt", "b.txt"), ("a.txt/deeper/b.txt", "deeper/b.txt")):
         for dry_run in (True, False):
             res = d.dispatch("storage.write_file", b"y", scope="work", path=path, dry_run=dry_run)
             e = err(res, "NOT_A_FOLDER")
-            assert e.category == "CONFLICT" and "a.txt is a file, not a folder" in e.message
+            assert e.category == "CONFLICT"
+            assert e.message == f"a.txt is a file, not a folder: {inside} can't go inside it"
             assert "move the file a.txt" in e.hint
-    e = err(d.dispatch("storage.mkdir", scope="work", path="a.txt/sub"), "NOT_A_FOLDER")
-    assert "a.txt is a file" in e.message
+    e = err(d.dispatch("storage.mkdir", scope="work", path="a.txt/sub/deeper"), "NOT_A_FOLDER")
+    assert e.message == "a.txt is a file, not a folder: sub/deeper can't go inside it"
     assert (files() / "work" / "a.txt").read_bytes() == b"x"
     assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt"]
 
