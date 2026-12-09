@@ -71,6 +71,22 @@ def test_fetch_all_to_plans_the_dataset_write(s):
         assert "opened" not in res.report  # refused while planning: no runtime ran
 
 
+def test_fetch_all_takes_a_list_for_its_keys(s):
+    """`keys` is a tuple field: a list from Python is taken and planned as the tuple is (the
+    dataset.write child refuses the merge), and a list of the wrong items is refused with a
+    hint that names what each key must be."""
+    res = s.dispatch("echo.fetch_all", n=3, to="sales.orders", mode="merge", keys=["id"])
+    assert res.status is Status.FAILED
+    (e,) = res.errors
+    assert e.code == "MERGE_NOT_YET", e.message
+
+    bad = s.dispatch("echo.fetch_all", n=3, to="sales.orders", mode="merge", keys=[1])
+    (e,) = bad.errors
+    assert e.code == "INVALID_PARAMS"
+    assert "`keys`: expected tuple[str, ...], got list of int" in e.message
+    assert e.hint.startswith('Set `keys` to a list or tuple of str, e.g. `keys=["id"]`.')
+
+
 def test_fetch_one_closes_source_and_keeps_columns_when_empty(s):
     res = s.dispatch("echo.fetch_one", n=9)
     assert res.status is Status.SUCCESS, res.errors

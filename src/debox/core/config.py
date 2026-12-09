@@ -86,10 +86,20 @@ def _hint(value: Any, annotation: Any, field: str) -> str:
     return f"Set `{field}` to a value of type {_name(annotation)}."
 
 
+def mismatch(value: Any, annotation: Any) -> str:
+    """`expected tuple[int, ...], got list of str`: the field's whole type, and the type of
+    what was given with its items' types, so a wrong item is told from a wrong container.
+    Never the values themselves."""
+    got = type(value).__name__
+    if isinstance(value, list | tuple | set | frozenset) and value:
+        got += " of " + ", ".join(sorted({type(v).__name__ for v in value}))
+    return f"expected {_type_text(annotation)}, got {got}"
+
+
 def _list_form(annotation: Any, field: str) -> str | None:
     """The hint for a field that takes several values (`Sequence[str]`, `tuple[int, ...]`):
-    a list, with an example, as a bare value is the usual mistake."""
-
+    what holds them, what each one is, and an example, as a bare value or a wrong item is
+    the usual mistake."""
     union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
     for candidate in typing.get_args(annotation) if union else (annotation,):
         origin = typing.get_origin(candidate) or candidate
@@ -98,32 +108,50 @@ def _list_form(annotation: Any, field: str) -> str | None:
             and origin not in (str, bytes)
             and issubclass(origin, Sequence | Set)
         ):
-            args = typing.get_args(candidate)
-            if (example := _list_example(args[0] if args else str)) is None:
-                return f"Set `{field}` to a list of values."
-            return f"Set `{field}` to a list, e.g. `{field}={example}`."
+            return _several(field, origin, typing.get_args(candidate))
     return None
 
 
-def _list_example(element: Any) -> str | None:
-    """A list literal for a list of `element`s; None where no example would be right."""
-    scalar = {str: '["id"]', int: "[1]", float: "[1.0]"}.get(element)
+# What a field of each type takes: a list stands for a tuple (`list_as_tuple`).
+_HOLDERS: dict[type, str] = {list: "a list", tuple: "a list or tuple", Sequence: "a list or tuple"}
+
+
+def _several(field: str, origin: type, args: tuple[Any, ...]) -> str:
+    if origin is tuple and args and args[-1] is not Ellipsis:  # tuple[str, int]: one of each
+        items = f"{len(args)} values ({', '.join(_type_text(a) for a in args)})"
+        examples = [_example(a) for a in args]
+    else:
+        item = args[0] if args else Any
+        items = "values" if item is Any else _type_text(item)
+        examples = [_example(item)]
+    holder = _HOLDERS.get(origin)
+    if holder is None:  # a set: a list is not taken for it, so no list example
+        return f"Set `{field}` to a {origin.__name__} of {items}."
+    if None in examples:
+        return f"Set `{field}` to {holder} of {items}."
+    return f"Set `{field}` to {holder} of {items}, e.g. `{field}=[{', '.join(examples)}]`."
+
+
+def _example(element: Any) -> str | None:
+    """One value of type `element` as Python writes it; None where no example would be
+    right."""
+    scalar = {str: '"id"', int: "1", float: "1.0"}.get(element)
     if scalar is not None:
         return scalar
     origin = typing.get_origin(element) or element
     if isinstance(origin, type) and issubclass(origin, Mapping):
-        return '[{"key": "value"}]'
+        return '{"key": "value"}'
     return None
 
 
-def _json_list_as_tuple(value: Any, annotation: Any) -> Any:
-    """A list as a tuple when the field takes a tuple and not the list itself; anything else
-    as it is, for the type check to report."""
+def list_as_tuple(value: Any, annotation: Any) -> Any:
+    """A list as a tuple where the field takes that tuple and not the list (`ids=[1, 2]` for
+    `tuple[int, ...]`): Python callers and JSON pass lists, and a frozen dataclass stays
+    hashable only with the tuple. Anything else as it is, for the type check to report."""
     if not isinstance(value, list) or check_type(value, annotation):
         return value
-    union = typing.get_origin(annotation) in (typing.Union, types.UnionType)
-    arms = typing.get_args(annotation) if union else (annotation,)
-    return tuple(value) if any((typing.get_origin(a) or a) is tuple for a in arms) else value
+    as_tuple = tuple(value)
+    return as_tuple if check_type(as_tuple, annotation) else value
 
 
 def _check_keys(cls: type, keys: Any) -> None:
@@ -201,13 +229,13 @@ class Config:
     def __post_init__(self) -> None:
         hints = _hints(type(self))
         for f in dataclasses.fields(self):
-            value = getattr(self, f.name)
+            value = list_as_tuple(getattr(self, f.name), hints[f.name])
+            object.__setattr__(self, f.name, value)  # frozen: the tuple a list stood for
             if not check_type(value, hints[f.name]):
                 raise DeboxError(
                     ErrorCategory.INVALID_INPUT,
                     "INVALID_CONFIG",
-                    f"{type(self).__name__}.{f.name}: expected {_name(hints[f.name])}, "
-                    f"got {type(value).__name__}",
+                    f"{type(self).__name__}.{f.name}: {mismatch(value, hints[f.name])}",
                     hint=_hint(value, hints[f.name], f.name),
                 )
 
@@ -216,9 +244,8 @@ class Config:
         """Build from a mapping, such as parsed JSON: a list is taken for a tuple field,
         since JSON has no tuples (`{"null_values": ["", "NA"]}`)."""
         _check_keys(cls, data)
-        hints = _hints(cls)
-        _check_required(cls, data, hints)
-        return cls(**{k: _json_list_as_tuple(v, hints[k]) for k, v in data.items()})
+        _check_required(cls, data, _hints(cls))
+        return cls(**data)
 
     def replace(self, **changes: Any) -> Self:
         _check_keys(type(self), changes)
