@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 Warn = Callable[[Issue], None]
 Tagged = Iterator[tuple[int, "pa.RecordBatch"]]
+INT64 = (-(2**63), 2**63 - 1)  # the whole numbers int64 holds
 
 
 class FromInput(Protocol):

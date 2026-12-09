@@ -36,13 +36,11 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import JsonOptions
 from debox.dispatch.files import arrow_type
-from debox_files.reading import Tagged, Warn, chunks, same_columns
+from debox_files.reading import INT64, Tagged, Warn, chunks, same_columns
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
     import pyarrow as pa
-
-INT64 = (-(2**63), 2**63 - 1)
 
 
 @dataclass(frozen=True)

@@ -47,6 +47,7 @@ from debox_files.reading import (
     Warn,
     cast_failed,
     cast_text,
+    chunks,
     no_typed_column,
     same_columns,
     unreadable,
@@ -68,6 +69,13 @@ UNSAFE_HINT = (
 Row = dict[str, str | None]
 
 
+@dataclass(frozen=True)
+class _Record:
+    index: int  # the input it came from
+    number: int  # its place among the file's records, from 1
+    row: Row
+
+
 def read(inputs: Sequence[Input], options: XmlOptions, size: int, warn: Warn) -> Tagged:
     """The records of every file, in order, in the first file's columns."""
     import pyarrow as pa
@@ -79,16 +87,11 @@ def read(inputs: Sequence[Input], options: XmlOptions, size: int, warn: Warn) ->
     for index in found[1:]:
         same_columns(inputs[found[0]], inputs[index], names, list(scans[index].names))
     schema = _schema(names, options, inputs[found[0]].label if found else "")
-    for index in found:
-        item = inputs[index]
-        rows: list[tuple[int, Row]] = []
-        for record in _walk(item, path):
-            rows.append(record)
-            if len(rows) >= size:
-                yield index, _batch(item, rows, schema)
-                rows = []
-        if rows:
-            yield index, _batch(item, rows, schema)
+    records = (
+        _Record(index, number, row) for index in found for number, row in _walk(inputs[index], path)
+    )
+    for chunk in chunks(records, size):
+        yield chunk[0].index, _batch(inputs[chunk[0].index], chunk, schema)
     if not found:  # no record in any file: no columns, no rows
         yield 0, pa.RecordBatch.from_pylist([], schema=schema)
 
@@ -343,13 +346,13 @@ def _schema(names: list[str], options: XmlOptions, label: str) -> pa.Schema:
     return pa.schema([(n, types.get(n, pa.string())) for n in names])
 
 
-def _batch(item: Input, rows: list[tuple[int, Row]], schema: pa.Schema) -> pa.RecordBatch:
+def _batch(item: Input, rows: list[_Record], schema: pa.Schema) -> pa.RecordBatch:
     """Rows of one file as `schema`; XML_CAST_FAILED names the record a value would not fit."""
     import pyarrow as pa
 
     arrays = []
     for target in schema:
-        column = pa.array([row.get(target.name) for _, row in rows], pa.string())
+        column = pa.array([r.row.get(target.name) for r in rows], pa.string())
         if not pa.types.is_string(target.type):
             try:
                 column = cast_text(column, target.type)
@@ -357,7 +360,7 @@ def _batch(item: Input, rows: list[tuple[int, Row]], schema: pa.Schema) -> pa.Re
                 what = (
                     "text cannot be read as that type"
                     if failed.at is None
-                    else f"record {rows[failed.at][0]} holds a value that is not one"
+                    else f"record {rows[failed.at].number} holds a value that is not one"
                 )
                 raise cast_failed("XML_CAST_FAILED", item.label, target, what, "xml") from None
         arrays.append(column)

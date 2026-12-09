@@ -29,18 +29,17 @@ from __future__ import annotations
 
 import difflib
 import itertools
-import re
 import zipfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import ExcelOptions
-from debox.dispatch.files import cell_range, column_number
 from debox_files.reading import (
+    INT64,
     Tagged,
     Warn,
     chunks,
@@ -50,19 +49,26 @@ from debox_files.reading import (
     unsafe_xml,
 )
 from debox_files.sources import Input, xls_refused
+from debox_files.types.excel.cells import (
+    EXACT,
+    MISFIT,
+    NS,
+    Merges,
+    convert,
+    kind,
+    letters,
+    row_number,
+    text,
+    uncached,
+)
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
-NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 SAMPLE = 10_000  # the data rows the column types are taken from
 OLE2 = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"  # how an Excel 97-2003 (.xls) file starts
-INT64 = (-(2**63), 2**63 - 1)
-EXACT = 2**53  # the whole numbers a double holds exactly
 CODE = "EXCEL_UNREADABLE"
 RESAVE = "Open the workbook in Excel or LibreOffice and save it again, then read the new file."
-_CELL = re.compile(r"^\$?([A-Za-z]{1,3})\$?\d+$")
-_MISFIT = object()  # a value the column's type cannot hold
 
 
 @dataclass(frozen=True)
@@ -143,7 +149,7 @@ class _Table:
                 "EXCEL_CELLS_IGNORED",
                 f"{sheet.where}: {sheet.ignored} cell{'s' if many else ''} right of the "
                 f"header's last column {'were' if many else 'was'} not read (the first in "
-                f"row {row}, column {_letters(column)})",
+                f"row {row}, column {letters(column)})",
                 f"Give the column a header in row {sheet.header_row} to read it, or set "
                 "excel={'range': ...} to the cells of the table (e.g. 'A1:F100').",
             )
@@ -160,7 +166,7 @@ class _Table:
         import pyarrow as pa
 
         present = [v for v in values if v is not None]
-        kinds = {_kind(v) for v in present}
+        kinds = {kind(v) for v in present}
         if not kinds:
             return pa.string()
         if kinds == {"bool"}:
@@ -206,8 +212,8 @@ class _Table:
         for i, field in enumerate(schema):
             values = []
             for row in rows:
-                value = _convert(row.values[i], field.type)
-                if value is _MISFIT:
+                value = convert(row.values[i], field.type)
+                if value is MISFIT:
                     raise self._drift(row, field)
                 values.append(value)
             arrays.append(pa.array(values, type=field.type))
@@ -238,7 +244,7 @@ class _Sheet:
         self.title = ""
         self.names: list[str] = []
         self.renamed: list[str] = []
-        self.merges = _Merges((), self.first_col, self.last_col, self.header_row, self.last_row)
+        self.merges = Merges((), self.first_col, self.last_col, self.header_row, self.last_row)
         self.ignored = 0  # cells right of the header that hold a value
         self.first_ignored: tuple[int, int] | None = None  # (row, column) of the first
         self._book: Any = None
@@ -281,8 +287,8 @@ class _Sheet:
             raise self._failure(exc) from None
         sheet = self._pick(self._book.worksheets)
         self.title = sheet.title
-        uncached, merged = self._scan(sheet._worksheet_path)
-        self.merges = _Merges(merged, self.first_col, self.last_col, self.header_row, self.last_row)
+        unsaved, merged = self._scan(sheet._worksheet_path)
+        self.merges = Merges(merged, self.first_col, self.last_col, self.header_row, self.last_row)
         sheet.reset_dimensions()  # a sheet's stated size can be wrong; read every cell it has
         self._stream = sheet.iter_rows(
             min_row=self.header_row,
@@ -293,9 +299,9 @@ class _Sheet:
         )
         self._header()
         width = len(self.names)
-        bad = [(r, c) for r, c in uncached if self.first_col <= c < self.first_col + width]
+        bad = [(r, c) for r, c in unsaved if self.first_col <= c < self.first_col + width]
         if bad:
-            cells = ", ".join(f"{_letters(c)}{r}" for r, c in bad[:3])
+            cells = ", ".join(f"{letters(c)}{r}" for r, c in bad[:3])
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
                 "FORMULA_NOT_CACHED",
@@ -335,7 +341,7 @@ class _Sheet:
         through defusedxml, forgetting each row once it is read."""
         from defusedxml.ElementTree import iterparse
 
-        uncached: list[tuple[int, int]] = []
+        unsaved: list[tuple[int, int]] = []
         merged: list[str] = []
         number = 0
         data = None
@@ -346,16 +352,16 @@ class _Sheet:
                         if el.tag == NS + "sheetData":
                             data = el
                     elif el.tag == NS + "row":
-                        number = _number(el.get("r"), number + 1)
+                        number = row_number(el.get("r"), number + 1)
                         if self._read(number):
-                            uncached.extend((number, c) for c in _uncached(el))
+                            unsaved.extend((number, c) for c in uncached(el))
                         if data is not None:
                             data.clear()
                     elif el.tag == NS + "mergeCell":
                         merged.append(el.get("ref") or "")
         except _failures() as exc:
             raise self._failure(exc) from None
-        return uncached, merged
+        return unsaved, merged
 
     def _read(self, number: int) -> bool:
         """Whether row `number` is the header or below it, inside `range`."""
@@ -364,7 +370,7 @@ class _Sheet:
     def _header(self) -> None:
         header = self._next()
         cells = self.merges.fill(self.header_row, list(header or ()))
-        texts = [None if v is None else _text(v).strip() or None for v in cells]
+        texts = [None if v is None else text(v).strip() or None for v in cells]
         named = [i for i, t in enumerate(texts) if t is not None]
         if not named:
             raise DeboxError(
@@ -416,151 +422,9 @@ class _Sheet:
         return unreadable(CODE, self.item.label, exc)
 
 
-class _Merges:
-    """The merged areas over the cells read. In read-only mode openpyxl gives an area's value
-    to its top-left cell only; every other cell of the area takes it here, row by row, with
-    only the areas over the current row held."""
-
-    def __init__(
-        self,
-        refs: Iterable[str],
-        first_col: int,
-        last_col: int | None,
-        first_row: int,
-        last_row: int | None,
-    ) -> None:
-        self.first_col = first_col
-        areas = [a for a in map(cell_range, refs) if a is not None]
-        self.areas = sorted(
-            (
-                a
-                for a in areas
-                if a[2] >= first_col
-                and (last_col is None or a[0] <= last_col)
-                and a[3] >= first_row
-                and (last_row is None or a[1] <= last_row)
-            ),
-            key=lambda a: a[1],
-        )
-        self.last_col = last_col
-        self.any = bool(self.areas)
-        self._next = 0
-        self._open: list[tuple[tuple[int, int, int, int], list[Any]]] = []  # area, its value
-
-    def fill(self, number: int, values: list[Any]) -> list[Any]:
-        """Row `number`'s `values` (from the first column read) with its merged cells filled."""
-        while self._next < len(self.areas) and self.areas[self._next][1] <= number:
-            self._open.append((self.areas[self._next], [None]))
-            self._next += 1
-        self._open = [(a, v) for a, v in self._open if a[3] >= number]
-        for (c1, r1, c2, _), value in self._open:
-            if number == r1:
-                at = c1 - self.first_col
-                value[0] = values[at] if 0 <= at < len(values) else None
-            last = c2 if self.last_col is None else min(c2, self.last_col)
-            for column in range(max(c1, self.first_col), last + 1):
-                if (number, column) == (r1, c1):
-                    continue
-                at = column - self.first_col
-                if at >= len(values):
-                    values.extend([None] * (at + 1 - len(values)))
-                values[at] = value[0]
-        return values
-
-
 def _failures() -> tuple[type[BaseException], ...]:
     """What openpyxl and the XML parser raise on a damaged or unsafe workbook."""
     from defusedxml.ElementTree import ParseError
     from openpyxl.utils.exceptions import InvalidFileException
 
     return (OSError, ValueError, KeyError, zipfile.BadZipFile, InvalidFileException, ParseError)
-
-
-def _uncached(row: Any) -> Iterator[int]:
-    """The columns of the formula cells in `row` (an XML element) with no saved value. A text
-    formula's saved value may be empty (`t="str"`, `<v></v>`): that is a value, ""."""
-    column = 0
-    for cell in row.findall(NS + "c"):
-        column = _column(cell.get("r"), column + 1)
-        if cell.find(NS + "f") is None:
-            continue
-        saved = cell.find(NS + "v")
-        if saved is None or (not (saved.text or "").strip() and cell.get("t") != "str"):
-            yield column
-
-
-def _number(text: str | None, default: int) -> int:
-    return int(text) if text and text.isdigit() else default
-
-
-def _column(ref: str | None, default: int) -> int:
-    match = _CELL.match(ref or "")
-    return column_number(match[1]) if match else default
-
-
-def _letters(column: int) -> str:
-    from openpyxl.utils.cell import get_column_letter
-
-    return get_column_letter(column) if column >= 1 else "?"
-
-
-def _kind(value: Any) -> str:
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, int):
-        return "int"
-    if isinstance(value, float):
-        return "float"
-    if isinstance(value, datetime):
-        return "datetime"
-    if isinstance(value, date):
-        return "date"
-    if isinstance(value, time):
-        return "time"
-    if isinstance(value, timedelta):
-        return "duration"
-    return "str"
-
-
-def _text(value: Any) -> str:
-    """A cell's value as text: TRUE/FALSE, ISO dates and times, 2 for a whole 2.0."""
-    if isinstance(value, bool):
-        return "TRUE" if value else "FALSE"
-    if isinstance(value, datetime | date | time):
-        return value.isoformat()
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value)
-
-
-def _convert(value: Any, type_: pa.DataType) -> Any:
-    """`value` as a value of `type_`, or _MISFIT when the type cannot hold it exactly: text is
-    never read as a number, nor a date with a time of day as a day."""
-    import pyarrow as pa
-
-    if value is None:
-        return None
-    if pa.types.is_string(type_):
-        return value if isinstance(value, str) else _text(value)
-    kind = _kind(value)
-    if pa.types.is_boolean(type_):
-        return value if kind == "bool" else _MISFIT
-    if pa.types.is_integer(type_):
-        return value if kind == "int" and INT64[0] <= value <= INT64[1] else _MISFIT
-    if pa.types.is_floating(type_):
-        if kind == "float" or (kind == "int" and abs(value) <= EXACT):
-            return float(value)
-        return _MISFIT
-    if pa.types.is_date32(type_):
-        if kind == "datetime" and value.time() == time(0):
-            return value.date()
-        return value if kind == "date" else _MISFIT
-    if pa.types.is_timestamp(type_):
-        if kind == "date":
-            return datetime.combine(value, time(0))
-        return value if kind == "datetime" else _MISFIT
-    if pa.types.is_time(type_):
-        return value if kind == "time" else _MISFIT
-    if pa.types.is_duration(type_):
-        return value if kind == "duration" else _MISFIT
-    return _MISFIT
