@@ -198,9 +198,10 @@ in a scope is ever a link: a folder's links are copied as the files they point a
 inside it, else skipped (`skipped_links`). In a terminal, a copy of more than
 `StorageConfig.copy_warn_bytes` (1 GiB) asks first, `Copy 3.4 GiB from ~/drop/big.csv into
 inbox:big.csv? [y/N]`, once every check has passed, so a yes is never followed by a refusal (no
-is `COPY_NOT_CONFIRMED`; when a run stages an outside file this way, its hint says to copy the
-file in first with `--confirm`); `--confirm` skips the question, and scripts, CI and notebooks
-are never asked. A copy of more than
+is `COPY_NOT_CONFIRMED`; when a run stages an outside file this way, it asks `Copy
+~/drop/big.csv (3.4 GiB) into this call's temp folder, to read it? [y/N]`, and its hint says to
+copy the file in first with `--confirm`); `--confirm` skips the question, and scripts, CI and
+notebooks are never asked. A copy of more than
 an eighth of it shows `copying 1.2 GiB of 3.4 GiB (35%)` on the terminal, at most once a second.
 `--dry-run` runs the same checks and reports `files`, `bytes`, `size`, `would_prompt` and `mode`,
 copying nothing.

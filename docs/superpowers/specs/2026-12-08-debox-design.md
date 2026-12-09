@@ -2284,7 +2284,13 @@ mode="copy", confirm=False, dry_run=False)`.
   which has no `--confirm` of its own, to copy the file in first with `debox storage copy-in
   SCOPE PATH --confirm`). `confirm=True` skips it; a caller off a terminal is not asked and
   proceeds, so scripts never hang. A rename is never asked about. The prompt also fires inside
-  `planner.stage`'s child call, in main, where nothing is held while it waits.
+  `planner.stage`'s child call, in main, where nothing is held while it waits; into a temp
+  scope it says why, never the scope's id: `Copy SOURCE (3.4 GiB) into this call's temp
+  folder, to read it? [y/N]` *(PR 7a1 final review)*.
+- **The cap.** `COPY_TOO_LARGE` gives sizes as people read them, `SOURCE holds 12.3 GiB,
+  over the 10.0 GiB copy limit` (or `grew past the ... copy limit while it was copied`); a
+  folder's hint says to copy a smaller folder or raise `StorageConfig.max_copy_bytes`, a
+  file's names that limit and its value to raise *(PR 7a1 final review)*.
 - **Dry run** runs the same checks, asks nothing, moves nothing, and reports `dry_run`, `files`,
   `bytes`, `size` (readable), `would_prompt` (whether this call would ask) and `mode`.
 - **Progress** goes to stderr only when it is a terminal, for copies of more than an eighth of

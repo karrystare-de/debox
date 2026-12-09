@@ -136,15 +136,21 @@ def _total(pairs: list[tuple[Path, Path]]) -> int:
     return sum(s.stat().st_size for s, _ in pairs)
 
 
-def _too_large(source: str, total: int | None, max_bytes: int) -> DeboxError:
-    return _err(
-        ErrorCategory.RESOURCE,
-        "COPY_TOO_LARGE",
-        f"{source} holds {'more than ' if total is None else ''}"
-        f"{max_bytes if total is None else total} bytes, over the {max_bytes}-byte limit",
-        "Copy a smaller folder, or raise StorageConfig max_copy_bytes "
-        "(debox.session(storage=StorageConfig(max_copy_bytes=N))).",
+def _too_large(source: str, total: int | None, max_bytes: int, *, folder: bool) -> DeboxError:
+    """COPY_TOO_LARGE: `source` holds `total` bytes, or grew past `max_bytes` while it was
+    copied (`total` None). A folder can be copied a part at a time; a file cannot."""
+    limit = human_size(max_bytes)
+    if total is None:
+        message = f"{source} grew past the {limit} copy limit while it was copied"
+    else:
+        message = f"{source} holds {human_size(total)}, over the {limit} copy limit"
+    session = "debox.session(storage=StorageConfig(max_copy_bytes=N))"
+    hint = (
+        f"Copy a smaller folder, or raise StorageConfig.max_copy_bytes ({session})."
+        if folder
+        else f"Raise StorageConfig.max_copy_bytes ({limit} now) above the file's size: {session}."
     )
+    return _err(ErrorCategory.RESOURCE, "COPY_TOO_LARGE", message, hint)
 
 
 def _replace(a: Path, b: Path) -> None:
@@ -417,7 +423,7 @@ class _Copier:
                     break
                 self.left -= len(chunk)
                 if self.left < 0:
-                    raise _too_large(self.source, None, self.max_bytes)
+                    raise _too_large(self.source, None, self.max_bytes, folder=s != self.root)
                 if digest is not None:
                     digest.update(chunk)
                 fo.write(chunk)
@@ -852,7 +858,7 @@ def copy_in(
     if dry_run:  # what the run would do, after the same checks: nothing is asked or done
         copies = bool(pairs) and not (move and renamable and _same_disk(src, dest))
         if copies and total > max_bytes:
-            raise _too_large(source, total, max_bytes)
+            raise _too_large(source, total, max_bytes, folder=src.is_dir())
         asks = copies and _asks(total, warn_bytes, confirm)
         return Copied({**report, "dry_run": True, "size": human_size(total), "would_prompt": asks})
     if exists and if_exists == "skip" and not pairs:
@@ -860,10 +866,12 @@ def copy_in(
     if move and renamable and _renamed(root, src, dest):
         return Copied(report, warnings=_write_bits_cleared(dest, f"{scope}:{report['path']}"))
     if total > max_bytes:
-        raise _too_large(source, total, max_bytes)
+        raise _too_large(source, total, max_bytes, folder=src.is_dir())
     if _asks(total, warn_bytes, confirm):
         verb = "Move" if move else "Copy"
         what = f"{verb} {human_size(total)} from {source} into {scope}:{report['path']}"
+        if get(cat, scope)["kind"] == "temp":  # planner.stage's copy, for a run to read
+            what = f"Copy {source} ({human_size(total)}) into this call's temp folder, to read it"
         _ask_first(what, child=caller is not None)
     progress = Progress(total) if total > warn_bytes / 8 else None
     copier = _Copier(source, src, max_bytes, hashing=move, progress=progress)

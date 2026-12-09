@@ -109,7 +109,17 @@ debox files fetch-all --outside D:/drop/orders.csv
 
 Main copies the file into the call's temp scope (`storage.copy_in`), and the runtime reads the
 copy; the original is untouched. It is copied last, once every check of the call has passed
-(a `--to` table's too), so a refused call copies nothing. The rows are internal. A `READ_FROM_OUTSIDE` warning says how
+(a `--to` table's too), so a refused call copies nothing. The rows are internal.
+
+- A file over 1 GiB (`StorageConfig.copy_warn_bytes`) asks first, in a terminal: `Copy
+  D:/drop/orders.csv (3.4 GiB) into this call's temp folder, to read it? [y/N]`. No is
+  `COPY_NOT_CONFIRMED`: nothing was copied or read; copy the file in once with `debox storage
+  copy-in SCOPE PATH --confirm` and read it from the scope. Scripts, CI and notebooks are
+  never asked.
+- A file over 10 GiB (`StorageConfig.max_copy_bytes`) is `COPY_TOO_LARGE`, before anything is
+  copied.
+- A file another program holds open (Excel holds a file it shows) is `RESOURCE_BUSY`, and one
+  you may not read `SOURCE_NOT_READABLE`. A `READ_FROM_OUTSIDE` warning says how
 to read the file more than once: copy it in once with `debox storage copy-in SCOPE PATH`.
 `--outside` must name a file outside `DEBOX_HOME`: a folder (`OUTSIDE_NOT_A_FILE`), another
 tenant's folder (`OTHER_TENANT_PATH`), this tenant's scopes or debox's own state are refused

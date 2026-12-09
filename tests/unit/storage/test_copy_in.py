@@ -90,8 +90,18 @@ def test_size_guard(make_d, tmp_path):
     (src / "b").write_bytes(b"x" * 6)
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
     e = err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_TOO_LARGE")
-    assert "max_copy_bytes" in e.hint
+    assert e.message == f"{src} holds 12 B, over the 10 B copy limit"
+    assert e.hint.startswith("Copy a smaller folder, or raise StorageConfig.max_copy_bytes")
     assert not (files() / "proj/big").exists()
+    # a file has no smaller part to copy: the hint names the limit to raise
+    one = tmp_path / "one.csv"
+    one.write_bytes(b"x" * 2048)
+    e = err(d.dispatch("storage.copy_in", scope="proj", source=str(one)), "COPY_TOO_LARGE")
+    assert e.message == f"{one} holds 2.0 KiB, over the 10 B copy limit"
+    assert e.hint == (
+        "Raise StorageConfig.max_copy_bytes (10 B now) above the file's size: "
+        "debox.session(storage=StorageConfig(max_copy_bytes=N))."
+    )
 
 
 @POSIX
@@ -179,7 +189,8 @@ def test_size_cap_while_copying(make_d, tmp_path, monkeypatch):
     (src / "b").write_bytes(b"x" * 6)
     monkeypatch.setattr(copying, "_total", lambda pairs: 0)  # files grew after the check
     ok(d.dispatch("storage.create", scope="proj", kind="project"))
-    err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_TOO_LARGE")
+    e = err(d.dispatch("storage.copy_in", scope="proj", source=str(src)), "COPY_TOO_LARGE")
+    assert e.message == f"{src} grew past the 10 B copy limit while it was copied"
     assert not (files() / "proj/grow").exists()
     assert not [p for p in (files() / "proj").rglob("*") if p.name.endswith(".tmp")]
 
@@ -1194,7 +1205,9 @@ def test_not_confirmed_in_a_child_call(make_d, tmp_path, monkeypatch):
         as_(d, "runtimes", "storage.copy_in", scope=made["scope"], source=str(src)),
         "COPY_NOT_CONFIRMED",
     )
-    assert asked and e.hint.startswith(  # the child's hint, then which child run it was
+    # a staged read's question says why, and names no temp scope id
+    assert asked == [f"Copy {src} (8 B) into this call's temp folder, to read it? [y/N] "]
+    assert e.hint.startswith(  # the child's hint, then which child run it was
         "Nothing was copied. Copy it in first with debox storage copy-in SCOPE PATH "
         "--confirm, then read it from the scope."
     )
