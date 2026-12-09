@@ -827,6 +827,67 @@ def test_staged_file_comes_back_when_the_final_replace_fails(d, monkeypatch):
     assert [p.name for p in (files() / "work").iterdir()] == ["a"]  # no temp left
 
 
+def test_write_file_dry_run_checks_everything_writes_nothing(d, tmp_path):
+    """G18: a dry run runs the write's gate, its classification check and `if_exists`, and
+    fails exactly as the write would; it writes nothing, makes no folder and moves no staged
+    file. A source given is checked too; with none, the target alone is."""
+    import hashlib
+
+    ok(d.dispatch("storage.create", scope="work"))
+    ok(d.dispatch("storage.write_file", b"one", scope="work", path="a.txt"))
+
+    def dry(value=None, **args):
+        return d.dispatch("storage.write_file", value, scope="work", dry_run=True, **args)
+
+    got = ok(dry(b"new", path="in/b.txt"))
+    assert got["action"] == "would_write" and got["dry_run"] is True
+    assert got["rel_path"] == "in/b.txt" and got["path"] == str(files() / "work" / "in" / "b.txt")
+    assert not (files() / "work" / "in").exists()  # no folder made for it
+    assert ok(dry(path="c.txt"))["action"] == "would_write"  # no source: the target alone
+    e = err(dry(b"two", path="a.txt"), "FILE_EXISTS")  # as the write says it
+    assert "--if-exists overwrite" in e.hint
+    assert ok(dry(b"two", path="a.txt", if_exists="overwrite"))["action"] == "would_overwrite"
+    skip = ok(dry(b"two", path="a.txt", if_exists="skip"))
+    assert skip["action"] == "would_skip"  # and what is there, as a skip says
+    assert skip["size"] == 3 and skip["sha256"] == hashlib.sha256(b"one").hexdigest()
+    (files() / "work" / "dir").mkdir()
+    err(dry(b"x", path="dir", if_exists="skip"), "FILE_EXISTS")
+    assert (files() / "work" / "a.txt").read_bytes() == b"one"
+
+    # the gate: lakes, owned scopes and paths outside the scope
+    ok(d.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    err(
+        d.dispatch("storage.write_file", b"x", scope="lakes/sales", path="a", dry_run=True),
+        "LAKE_READ_ONLY",
+    )
+    ensure(d)
+    res = as_(d, "pipeline", "storage.write_file", b"x", scope="pipeline", path="a", dry_run=True)
+    err(res, "SCOPE_OWNED")
+    err(dry(b"x", path="../x"), "PATH_OUTSIDE_SCOPE")
+    err(dry(b"x", path=""), "INVALID_PARAMS")
+
+    # the level: blocked as the write is, and an override recorded
+    ok(d.dispatch("storage.create", scope="open", classification="public"))
+    open_ = {"scope": "open", "path": "a.txt", "dry_run": True}
+    err(d.dispatch("storage.write_file", b"x", **open_), "CLASSIFICATION_BLOCKED")
+    got = ok(d.dispatch("storage.write_file", b"x", allow_classification="internal", **open_))
+    assert got["classification_override"] == {
+        "value": "internal",
+        "scope": "public",
+        "allowed": "internal",
+    }
+    assert list((files() / "open").iterdir()) == []
+
+    # a source given is checked: a missing file, text for bytes; a staged file stays put
+    err(dry(path="x", from_file=str(tmp_path / "no")), "FILE_NOT_FOUND")
+    err(dry("text", path="x"), "INVALID_PARAMS")
+    src = staged_file(d)
+    got = ok(write(d, scope="work", path="s.bin", staged=str(src), dry_run=True))
+    assert got["action"] == "would_write" and src.exists()
+    err(write(d, scope="work", path="s.bin", staged=str(tmp_path), dry_run=True), "NOT_STAGED")
+    assert sorted(p.name for p in (files() / "work").iterdir()) == ["a.txt", "dir"]
+
+
 def test_write_parquet_skip_reports_no_rows(d):
     ok(d.dispatch("storage.create", scope="work"))
     table = pa.table({"a": [1, 2, 3]})

@@ -175,6 +175,13 @@ class WriteFileParams(WriteParams):
             "internal": True,
         },
     )
+    dry_run: bool = field(
+        default=False,
+        metadata={
+            "help": "Only check where it would go (the scope, the level, --if-exists) and "
+            "the source given; write nothing."
+        },
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -698,6 +705,8 @@ class _Write(_Storage):
             )
         level = p.classification or "internal"  # a user's own value counts as internal
         override = scopes.check_classification(cat, name, level, p.allow_classification)
+        if getattr(p, "dry_run", False):
+            return _dry_run(files, path, p, report, override)
         restore = getattr(writer, "restore", None)  # a staged file goes back if the write fails
         action = scopes.write_atomic(files, path, p.if_exists, writer, restore)
         if action == "skipped":  # say what is there, not what was refused
@@ -717,8 +726,34 @@ class _Write(_Storage):
 
     def prepare(
         self, p: Any, r: Request, cat: StorageCatalog
-    ) -> tuple[Callable[[Path], None], dict[str, Any]]:
+    ) -> tuple[Callable[[Path], None] | None, dict[str, Any]]:
+        """The writer of the bytes and the report so far; checking the source given. A dry
+        run with no source has no writer."""
         raise NotImplementedError
+
+
+# what a dry run says a write would do
+_WOULD = {"written": "would_write", "overwritten": "would_overwrite", "skipped": "would_skip"}
+
+
+def _dry_run(
+    files: Path, path: Path, p: Any, report: dict[str, Any], override: dict[str, str] | None
+) -> dict[str, Any]:
+    """A write's report once its checks passed, with nothing written: the action it would
+    take (`if_exists` decides it, and fails, as the write does); a skip says what is there."""
+    action = scopes.write_action(path, p.if_exists)
+    report.update(
+        path=str(path),
+        scope=p.scope,
+        rel_path=path.relative_to(scopes.folder(files, p.scope)).as_posix(),
+        action=_WOULD[action],
+        dry_run=True,
+    )
+    if action == "skipped":
+        report.update(size=path.stat().st_size, sha256=scopes.sha256_of(path))
+    if override:
+        report["classification_override"] = override
+    return report
 
 
 class WriteFile(_Write):
@@ -732,6 +767,9 @@ class WriteFile(_Write):
         data = r.value
         if p.staged is not None:
             return self.move_staged(cat, p, r)
+        if p.dry_run and data is None and not p.from_file:
+            return None, {}  # no source: the dry run checks the target alone
+
         if data is None and p.from_file:
             src = Path(p.from_file).expanduser()
             t = self.context.tenant

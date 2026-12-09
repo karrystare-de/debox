@@ -578,27 +578,11 @@ def write_atomic(
     name differs only in case exists, because the volume says so. When `write` moved its
     source in (a staged file), `restore(tmp)` gives it back if the final replace fails; if
     that fails too, the staged data stays in the temp file rather than be deleted."""
-    if path.is_dir() or (path.exists() and if_exists == "fail"):
-        stem, suffix = path.stem, path.suffix
-        free = _free(stem, lambda n: path.with_name(n + suffix).exists())
-        names = ", ".join(n + suffix for n in free)
-        raise _err(
-            ErrorCategory.CONFLICT,
-            "FILE_EXISTS",
-            f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
-            (
-                ""
-                if path.is_dir()
-                else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
-                "--if-exists skip to keep it, or "
-            )
-            + f"use a free name: {names}.",
-        )
-    if path.exists() and if_exists == "skip":
-        return "skipped"
+    action = write_action(path, if_exists)
+    if action == "skipped":
+        return action
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
     # for no-overwrite writes if two writers ever share a scope.
-    overwrote = path.exists()
     made = _mkdirs(files, path.parent)
     tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
     wrote = False
@@ -619,7 +603,32 @@ def write_atomic(
         if busy := busy_error(exc, path.name):
             raise busy from exc
         raise
-    return "overwritten" if overwrote else "written"
+    return action
+
+
+def write_action(path: Path, if_exists: str) -> Literal["written", "overwritten", "skipped"]:
+    """What a write to `path` does with `if_exists`, as `write_atomic` (and a dry run) decide
+    it: FILE_EXISTS for a folder, and for a file with `fail` (with free names); a file is
+    `skipped` with `skip` and `overwritten` with `overwrite`."""
+    if path.is_dir() or (path.exists() and if_exists == "fail"):
+        stem, suffix = path.stem, path.suffix
+        free = _free(stem, lambda n: path.with_name(n + suffix).exists())
+        names = ", ".join(n + suffix for n in free)
+        raise _err(
+            ErrorCategory.CONFLICT,
+            "FILE_EXISTS",
+            f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
+            (
+                ""
+                if path.is_dir()
+                else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
+                "--if-exists skip to keep it, or "
+            )
+            + f"use a free name: {names}.",
+        )
+    if not path.exists():
+        return "written"
+    return "skipped" if if_exists == "skip" else "overwritten"
 
 
 def sha256_of(path: Path) -> str:
