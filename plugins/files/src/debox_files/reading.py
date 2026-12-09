@@ -87,13 +87,11 @@ def _check_names(
 ) -> None:
     for name in columns or ():
         if name not in names:
-            near = difflib.get_close_matches(name, names, n=1)
             raise DeboxError(
                 ErrorCategory.INVALID_INPUT,
                 "COLUMN_NOT_FOUND",
                 f"{label} has no column `{name}`",
-                (f"Did you mean `{near[0]}`? " if near else "")
-                + f"Its columns: {', '.join(names)}.",
+                near_column(name, names) + f"The file has {_columns(len(names))}.",
             )
     if file_column is not None and file_column in (columns if columns is not None else names):
         raise DeboxError(
@@ -122,13 +120,41 @@ def column_names(header: Sequence[str | None] | None, count: int) -> tuple[list[
     return names, renamed
 
 
-def same_columns(first: Input, item: Input, want: Sequence[str], got: Sequence[str]) -> None:
+def near_column(name: str, names: Sequence[str]) -> str:
+    """The hint's "Did you mean `amount`? " for a close name, else nothing. Only a close name
+    is ever given: a file with no header row read with one takes its first row for the names, so
+    the whole list could be values (card numbers)."""
+    near = difflib.get_close_matches(name, names, n=1)
+    return f"Did you mean `{near[0]}`? " if near else ""
+
+
+def _columns(count: int) -> str:
+    return f"{count} column" + ("" if count == 1 else "s")
+
+
+def same_columns(
+    first: Input,
+    item: Input,
+    want: Sequence[str],
+    got: Sequence[str],
+    *,
+    no_header: str | None = None,
+) -> None:
     """A file of a pattern must have the first file's columns (in any order):
-    SCHEMA_MISMATCH naming the file and the columns that differ."""
+    SCHEMA_MISMATCH naming the file and the columns that differ. Files that share no
+    column are named without any: their names may be values, from files with no header row
+    (whose option `no_header` gives, `csv={'header': False}`, as a cause in the hint)."""
     missing = [n for n in want if n not in got]
     extra = [n for n in got if n not in want]
     if not missing and not extra:
         return
+    if not set(want) & set(got):
+        cause = (
+            f" Files with no header row share no column names: read them with {no_header}."
+            if no_header
+            else ""
+        )
+        raise _mismatch(f"{item.label} shares no column with {first.label}", cause)
     parts = [f"has no {_names(missing)}"] if missing else []
     parts += [f"has {_names(extra)}, which {first.label} has not"] if extra else []
     raise _mismatch(f"{item.label} {' and '.join(parts)}")
@@ -144,13 +170,13 @@ def _names(names: Sequence[str]) -> str:
     return ("column " if len(names) == 1 else "columns ") + ", ".join(f"`{n}`" for n in names)
 
 
-def _mismatch(message: str) -> DeboxError:
+def _mismatch(message: str, cause: str = "") -> DeboxError:
     return DeboxError(
         ErrorCategory.INVALID_INPUT,
         "SCHEMA_MISMATCH",
         f"the files do not share one set of columns: {message}",
         "Every file a pattern matches is read as one table: read the odd file on its own, "
-        "or narrow the pattern to the files that match.",
+        "or narrow the pattern to the files that match." + cause,
     )
 
 
@@ -275,11 +301,11 @@ def cast_failed(code: str, label: str, field: pa.Field, what: str, block: str) -
 
 
 def no_typed_column(label: str, name: str, names: Sequence[str], block: str) -> DeboxError:
-    """COLUMN_NOT_FOUND for a column `types` names that the file has not, with the close one."""
-    near = difflib.get_close_matches(name, names, n=1)
+    """COLUMN_NOT_FOUND for a column `types` names that the file has not, with the close one
+    (`near_column`) and how many columns the file has."""
     return DeboxError(
         ErrorCategory.INVALID_INPUT,
         "COLUMN_NOT_FOUND",
         f"{label} has no column `{name}`, which {block} types names",
-        (f"Did you mean `{near[0]}`? " if near else "") + f"Its columns: {', '.join(names)}.",
+        near_column(name, names) + f"The file has {_columns(len(names))}.",
     )

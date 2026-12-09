@@ -38,7 +38,15 @@ from debox.core.errors import DeboxError, ErrorCategory
 from debox.dispatch import JsonOptions
 from debox.dispatch.files import arrow_type
 from debox_files.configs import FilesConfig
-from debox_files.reading import INT64, Tagged, Warn, chunks, same_columns, unreadable
+from debox_files.reading import (
+    INT64,
+    Tagged,
+    Warn,
+    chunks,
+    near_column,
+    same_columns,
+    unreadable,
+)
 from debox_files.sources import Input
 
 if TYPE_CHECKING:
@@ -266,13 +274,12 @@ class _Plan:
         names = schema.names
         for name in self.options.types:
             if name not in names:
-                near = difflib.get_close_matches(name, names, n=1)
                 raise _bad(
                     "COLUMN_NOT_FOUND",
                     f"{label} has no column `{name}`, which json types names",
-                    (f"Did you mean `{near[0]}`? " if near else "")
-                    + f"The columns of the first {self.options.sample_rows:_} records: "
-                    f"{', '.join(names)} (a key first seen later needs a larger sample_rows).",
+                    near_column(name, names)
+                    + f"The first {self.options.sample_rows:_} records have {len(names)} "
+                    "keys (a key first seen later needs a larger sample_rows).",
                 )
         types = {n: arrow_type(t) for n, t in self.options.types.items()}
         return pa.schema([pa.field(f.name, types.get(f.name, f.type)) for f in schema])

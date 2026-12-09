@@ -53,7 +53,9 @@ In Python: `s.files.fetch_all(scope="raw", dir="2026", name="orders.csv")`.
 - A lake's files are refused (`LAKE_FILES_REFUSED`): they are its tables' versions, deleted
   rows included. Read a table with `debox dataset fetch-all sales.orders`.
 - `--columns` picks and orders the columns; a wrong name is `COLUMN_NOT_FOUND` with the close
-  one. `--add-file-column NAME` adds a text column with each row's file (`dir/name`).
+  one and how many columns the file has, never the whole list: a file with no header row read
+  with the default `header: true` takes its first row, values, for names.
+  `--add-file-column NAME` adds a text column with each row's file (`dir/name`).
 - `--to` with a file that holds no records (a JSON `[]`, an empty JSON Lines file, XML whose
   records' parent is empty) writes nothing and warns `NO_RECORDS`: the table is left as it
   was, also with `--mode overwrite`, and `written` says `rows: 0`.
@@ -92,7 +94,10 @@ debox files fetch-all raw 'in/orders_*.csv' --add-file-column _file
 - Dotfiles, `*.part` files, folders and links are left out; a `LINKS_SKIPPED` warning counts
   the links. Matching ignores case on Windows, as its file system does.
 - The files need the same columns, in any order (each is put in the first file's order);
-  otherwise `SCHEMA_MISMATCH` names the first file that differs and the columns.
+  otherwise `SCHEMA_MISMATCH` names the first file that differs and the columns. Files that
+  share no column are named without any (their names may be a first row of values), and for
+  CSV the hint gives one cause: files with no header row, read them with
+  `--csv '{"header": false}'`.
 - The rows take the level of the scope that holds the folder. A pattern never reads a child
   scope's files (they are in a subfolder), so a restricted `raw/hr` leaves
   `raw 'top_*.csv'` at `raw`'s level.

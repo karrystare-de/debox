@@ -3501,6 +3501,12 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   program that has it open (Excel holds a file it shows), then read it again."; any other
   permission error PERMISSION, hint "Make the file readable to you, then read it again.";
   anything else keeps the hint about a broken file or a wrong format.
+- **Header names can be values.** A file with no header row read with `header=True` takes
+  its first row for names, so no message lists a file's names whole: `COLUMN_NOT_FOUND`
+  (`--columns`, `types`) gives only a close name (`reading.near_column`) and how many columns
+  the file has; `SCHEMA_MISMATCH` names the differing columns only when the files share some,
+  and otherwise "X shares no column with Y", CSV's hint adding `csv={'header': False}` as one
+  cause.
 
 ### db (`debox-db`)
 

@@ -77,7 +77,9 @@ def read(inputs: Sequence[Input], options: CsvOptions, config: FilesConfig, warn
     files = [_File(item, options) for item in inputs]
     first = files[0]
     for other in files[1:]:
-        same_columns(first.item, other.item, first.names, other.names)
+        same_columns(
+            first.item, other.item, first.names, other.names, no_header="csv={'header': False}"
+        )
     _warn_about_names(first, options, warn)
     schema = pa.schema(_plan(files, options, warn).items())
     any_rows = False

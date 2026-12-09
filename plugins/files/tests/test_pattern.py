@@ -70,6 +70,41 @@ def test_pattern_schema_mismatch_names_file(s):
     never_shown(s, res, "hunter3")
 
 
+CARD_1, CARD_2 = "4111111111111111", "5500005555555559"
+
+
+def test_headerless_files_name_no_header_value(s):
+    """Files with no header row, read with the default header=True, take their first row
+    for names, so the names are values: files that share no column name none of them, with
+    header=False as a cause; COLUMN_NOT_FOUND names only close names and how many there are."""
+    put(s, "h_1.csv", f"{CARD_1},12.50\n4000000000000002,3.00\n")
+    put(s, "h_2.csv", f"{CARD_2},7.25\n")
+    res = fetch(s, "h_*.csv")
+    e = error(res)
+    assert e.code == "SCHEMA_MISMATCH"
+    assert e.message.endswith(": h_2.csv shares no column with h_1.csv")
+    assert "csv={'header': False}" in e.hint
+    never_shown(s, res, CARD_1, CARD_2, "12.50", "7.25")
+    res = fetch(s, "h_1.csv", columns=("amount",))
+    e = error(res)
+    assert e.code == "COLUMN_NOT_FOUND" and e.hint == "The file has 2 columns."
+    never_shown(s, res, CARD_1, "12.50")
+    res = fetch(s, "h_1.csv", csv={"types": {"amount": "decimal128(10, 2)"}})
+    e = error(res)
+    assert e.code == "COLUMN_NOT_FOUND" and e.hint == "The file has 2 columns."
+    never_shown(s, res, CARD_1, "12.50")
+    # files that share some columns still name the ones that differ
+    put(s, "p_1.csv", "id,amount\n1,2\n")
+    put(s, "p_2.csv", "id,amt\n1,2\n")
+    e = error(fetch(s, "p_*.csv"))
+    assert "has no column `amount` and has column `amt`" in e.message
+    assert "header" not in e.hint
+    # and a near name is offered, without the rest
+    put(s, "n.csv", "id,amount,note\n1,2,x\n")
+    e = error(fetch(s, "n.csv", columns=("amont",)))
+    assert e.hint == "Did you mean `amount`? The file has 3 columns."
+
+
 def test_no_match_suggests_close_names(s):
     put(s, "in/orders_1.csv", "id\n1\n")
     e = error(fetch(s, "in/order_*.csv"))

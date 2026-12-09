@@ -238,7 +238,7 @@ def test_xml_errors_never_show_a_value(s):
     never_shown(s, res, "hunter2")
     res = fetch(s, "c.xml", **xml(records="orders/order", types={"m": "int64"}))
     e = error(res)
-    assert e.code == "COLUMN_NOT_FOUND" and "Its columns: n." in e.hint
+    assert e.code == "COLUMN_NOT_FOUND" and e.hint == "The file has 1 column."
 
 
 def test_xml_nested_too_deep_is_refused(s):
