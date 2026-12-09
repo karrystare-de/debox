@@ -32,9 +32,9 @@ from plugins.files.tests.files_helpers import (
 
 import debox_files
 from debox.contracts import Status
-from debox.core.errors import ErrorCategory
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.testing import inline_session
-from debox_files import archives
+from debox_files import archives, packing
 from debox_files.configs import FilesConfig
 
 SECRET = b"id,name\n1,hunter2\n"  # a member's content: never in a message or run history
@@ -987,3 +987,110 @@ def test_pack_from_the_cli(s, work, cli, capsys):
         cli("files", "pack", "--help")
     words = " ".join(capsys.readouterr().out.split())  # argparse wraps the help
     assert "skips links, refuses lakes" in words
+
+
+# -- what pack writes, unpack accepts (fix round 1) -----------------------------------------
+
+PACK_HINT = "Rename it, or leave it out of `names`; debox could not unpack an archive holding it."
+
+
+def never_read(monkeypatch) -> None:
+    """Fail the test if pack opens a file to read it."""
+
+    def add(*args, **kwargs):
+        raise AssertionError("a file was read")
+
+    monkeypatch.setattr(packing, "_add", add)
+
+
+def test_pack_refuses_a_name_unpack_would_refuse(s, work, monkeypatch):
+    """A 90-character CJK name is 266 UTF-8 bytes, past the 255 a name may have elsewhere:
+    unpack would refuse the zip, so pack refuses it before any file is read."""
+    name = "数" * 86 + ".csv"
+    try:
+        put(s, f"in/{name}", SECRET)
+    except OSError:
+        pytest.skip("this file system refuses the name itself (255 bytes at most)")
+    put(s, "in/a.csv", SECRET)
+    never_read(monkeypatch)
+    for dry_run in (True, False):
+        e = refused(s, pack(s, "in", "*.csv", dry_run=dry_run), "ARCHIVE_UNSAFE_NAME", work)
+        assert e.message.startswith("in.zip: member '数数") and e.hint == PACK_HINT
+
+
+def test_pack_refuses_a_case_pair(s, work, monkeypatch):
+    """Two files one name where case does not matter: only a case-sensitive file system holds
+    both, and the zip could not be unpacked on Windows or macOS."""
+    put(s, "in/A.csv", SECRET)
+    if (folder(s) / "in" / "a.csv").exists():
+        pytest.skip("this file system ignores case: it can't hold the pair")
+    put(s, "in/a.csv", SECRET)
+    never_read(monkeypatch)
+    e = refused(s, pack(s, "in", "A.csv", "a.csv"), "ARCHIVE_UNSAFE_MEMBER", work)
+    assert "'A.csv' and 'a.csv'" in e.message and e.hint == PACK_HINT
+
+
+def test_pack_holds_its_members_to_unpack_s_listing():
+    """The listing's rules on pack's side, everywhere: the same codes, pack's hints."""
+    cap = FilesConfig().max_unpack_bytes
+    with pytest.raises(DeboxError) as caught:
+        archives.packable([("A.csv", 1), ("d/x.csv", 1), ("a.csv", 1)], "x.zip", cap)
+    assert caught.value.code == "ARCHIVE_UNSAFE_MEMBER" and caught.value.hint == PACK_HINT
+    for bad, code in [("con.csv", "ARCHIVE_UNSAFE_NAME"), ("a\\b.csv", "ARCHIVE_UNSAFE_PATH")]:
+        with pytest.raises(DeboxError) as caught:
+            archives.packable([(bad, 1)], "x.zip", cap)
+        assert caught.value.code == code and caught.value.hint == PACK_HINT
+    archives.packable([("A.csv", 1), ("d/a.csv", 1)], "x.zip", cap)  # no error
+
+
+def test_pack_refuses_more_members_than_unpack_takes(s, work, monkeypatch):
+    """More than MAX_MEMBERS (patched to 2): refused before a file is read, with a hint
+    about splitting."""
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/b.csv", SECRET)
+    put(s, "in/c.csv", SECRET)
+    never_read(monkeypatch)
+    monkeypatch.setattr(archives, "MAX_MEMBERS", 2)
+    e = refused(s, pack(s, "in", "*.csv"), "ARCHIVE_TOO_MANY_MEMBERS", work)
+    assert "several zips" in e.hint
+
+
+def test_pack_refuses_more_bytes_than_unpack_takes(monkeypatch):
+    """More than max_unpack_bytes in all: refused before a file is read."""
+    never_read(monkeypatch)
+    with capped(max_unpack_bytes=2 * len(SECRET)) as small:
+        ok(small.dispatch("storage.create", scope="work"))
+        target = folder(small, "work")
+        for n in "abc":
+            put(small, f"in/{n}.csv", SECRET)
+        e = refused(small, pack(small, "in", "*.csv"), "ARCHIVE_TOO_LARGE", target)
+        assert "several zips" in e.hint and "max_unpack_bytes" in e.hint
+
+
+def methods(path: Path) -> dict[str, int]:
+    with zipfile.ZipFile(path) as z:
+        return {i.filename: i.compress_type for i in z.infolist()}
+
+
+def test_pack_stores_what_deflate_shrinks_more_than_unpack_allows(s, work):
+    """A repeated-line CSV deflates over 500:1, which unpack calls a bomb: pack stores it
+    (and any file that deflates past 100:1, whatever its size, so the total passes too),
+    then unpack takes the zip."""
+    lines = b"id,name,amount\n" + b"1,same row every time,10.00\n" * (4 * 2**20 // 28)
+    put(s, "in/big.csv", lines)
+    put(s, "in/a.csv", SECRET)
+    for i in range(3):
+        put(s, f"in/zeros/{i}.bin", b"\0" * 2**20)  # each at the limit: the total is a bomb
+    res = ok(pack(s, "in", "big.csv", "a.csv", "zeros"))
+    assert methods(work / "in.zip") == {
+        "big.csv": zipfile.ZIP_STORED,
+        "a.csv": zipfile.ZIP_DEFLATED,
+        "zeros/0.bin": zipfile.ZIP_STORED,
+        "zeros/1.bin": zipfile.ZIP_STORED,
+        "zeros/2.bin": zipfile.ZIP_STORED,
+    }
+    assert res.report["member_count"] == 5
+    ok(s.dispatch("storage.create", scope="back"))
+    ok(unpack(s, "in.zip", scope="work", to_scope="back"))
+    back = folder(s, "back")
+    assert (back / "big.csv").read_bytes() == lines and (back / "a.csv").read_bytes() == SECRET

@@ -3865,8 +3865,8 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   - Order: the params; the files (listed and sized, none read), since the level decides
     the target's check; `storage.write_file(dry_run=True)`; the archive being replaced
     (`if_exists="overwrite"`, the target's path from that check) is left out of the members
-    (`os.path.samefile`), so it is never packed into itself. A dry run stops there; a skip
-    packs nothing. Otherwise the zip is built in the call's temp scope (deflate,
+    (`os.path.samefile`), so it is never packed into itself; then the members held to
+    unpack's listing (fix round 1, below). A dry run stops there; a skip packs nothing. Otherwise the zip is built in the call's temp scope (deflate,
     `ZipInfo.from_file(strict_timestamps=False)`, each file copied in chunks), moved into
     place with `staged=`, and the temp scope discarded in a `finally`. A file that can't be
     read is `FILE_UNREADABLE` with the readers' hints; a full disk `DISK_FULL`.
@@ -3875,6 +3875,18 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     `sha256` (the zip's; a skip's are what is there, a dry run's none), `action`,
     `classification`, `classification_override`, `dry_run`. History keeps the scalars
     (`members` is a list, so `member_count` is there, as a read's `input_count`).
+  - Whatever pack writes, unpack accepts (fix round 1). `archives.packable` runs each
+    member (its name in the zip, its size) through unpack's `_Listing.add` before a file is
+    read: the codes are the listing's (`ARCHIVE_UNSAFE_NAME`, `ARCHIVE_UNSAFE_PATH`,
+    `ARCHIVE_UNSAFE_MEMBER`, `ARCHIVE_TOO_MANY_MEMBERS`, `ARCHIVE_TOO_LARGE`), the hints
+    pack's ("Rename it, or leave it out of `names`; debox could not unpack an archive
+    holding it."; split into several zips for the two limits). A file deflate shrinks by
+    more than `RATIO` is `ZIP_STORED`, whatever its size, so every member and the total
+    stay within the ratio rule: `packing._method` deflates the open file as zipfile does
+    (`zlib.compressobj(Z_DEFAULT_COMPRESSION, DEFLATED, -15)`) and stops once the output
+    so far times `RATIO` reaches the file's size, then rewinds it. Its cost, measured: 44
+    MiB of CSV (3:1) packs in 3.28 s against 3.12 s, random bytes 1.23 s against 1.21 s,
+    and zeros 0.28 s (read once to measure, then stored) against 0.25 s deflated.
 - **Shared.** Both stage in a temp scope as `files.write` does (a `_Staging` base: create,
   discard with a warning). `writing.disk_full` and `reading.BROKEN_HINT` are shared;
   `sources.refuse_lake` is public for pack.

@@ -14,6 +14,7 @@ import errno
 import fnmatch
 import os
 import zipfile
+import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,7 @@ from debox.contracts import Issue
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.paths import same_name_key
 from debox.dispatch.files import check_folder
+from debox_files.archives import RATIO
 from debox_files.reading import unreadable
 from debox_files.writing import disk_full
 
@@ -265,9 +267,10 @@ def _not_found(scope: str, wanted: str, name: str, names: list[str]) -> DeboxErr
 
 
 def build(files: Sequence[Packed], path: Path, *, folder: str) -> None:
-    """Write `files` into a new zip at `path` (in the call's temp scope), deflated. A file
-    that cannot be read is FILE_UNREADABLE with the readers' hints (`folder` is `dir`, to
-    name it); the disk filling up is DISK_FULL."""
+    """Write `files` into a new zip at `path` (in the call's temp scope), deflated, or
+    stored where deflate shrinks a file past unpack's ratio rule. A file that cannot be read
+    is FILE_UNREADABLE with the readers' hints (`folder` is `dir`, to name it); the disk
+    filling up is DISK_FULL."""
     try:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for item in files:
@@ -284,10 +287,35 @@ def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> None:
         source = item.path.open("rb")
     except OSError as exc:
         raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
-    info.compress_type = zipfile.ZIP_DEFLATED
-    with source, archive.open(info, "w") as out:
-        while chunk := _read(source, label):
-            out.write(chunk)
+    with source:
+        info.compress_type = _method(source, item.size, label)
+        _rewind(source, label)
+        with archive.open(info, "w") as out:
+            while chunk := _read(source, label):
+                out.write(chunk)
+
+
+def _method(source: IO[bytes], size: int, label: str) -> int:
+    """ZIP_STORED for a file deflate shrinks by more than RATIO, whatever its size (unpack
+    calls such a member, or a zip of them, a bomb), else ZIP_DEFLATED. Measured by deflating
+    it as zipfile does, and stopped once the file can no longer pass RATIO: a file that
+    compresses as data does is read a few per cent of the way, one that passes RATIO whole."""
+    squeeze = zlib.compressobj(zlib.Z_DEFAULT_COMPRESSION, zlib.DEFLATED, -15)
+    packed = read = 0
+    while chunk := _read(source, label):
+        read += len(chunk)
+        packed += len(squeeze.compress(chunk))
+        if packed * RATIO >= max(size, read):
+            return zipfile.ZIP_DEFLATED
+    packed += len(squeeze.flush())
+    return zipfile.ZIP_STORED if read > RATIO * packed else zipfile.ZIP_DEFLATED
+
+
+def _rewind(source: IO[bytes], label: str) -> None:
+    try:
+        source.seek(0)
+    except OSError as exc:
+        raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
 
 
 def _read(source: IO[bytes], label: str) -> bytes:

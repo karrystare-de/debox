@@ -43,7 +43,7 @@ import tarfile
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
@@ -128,7 +128,7 @@ class Member:
     name: str
     path: str
     size: int
-    entry: zipfile.ZipInfo | tarfile.TarInfo
+    entry: zipfile.ZipInfo | tarfile.TarInfo | None  # None: a file pack will add
 
 
 @dataclass(frozen=True)
@@ -141,7 +141,7 @@ class _Entry:
     packed: int | None  # a zip member's compressed size; a tar's members have none
     encrypted: bool
     readable: bool  # compressed in a way the library reads
-    entry: zipfile.ZipInfo | tarfile.TarInfo
+    entry: zipfile.ZipInfo | tarfile.TarInfo | None  # None: a file pack will add
 
 
 def _mode_kind(mode: int) -> str:
@@ -281,6 +281,36 @@ def opened(path: Path, label: str) -> Iterator[Archive]:
             raise _broken(label, exc) from None
         with handle:
             yield Archive(handle, label, os.fstat(file.fileno()).st_size)
+
+
+PACK_HINT = "Rename it, or leave it out of `names`; debox could not unpack an archive holding it."
+
+
+def packable(files: Iterable[tuple[str, int]], label: str, cap: int) -> None:
+    """What files.pack is to write into `label` (each file's name in the zip and its size)
+    held to unpack's listing: the names and their paths, two that are one file where case
+    does not matter, MAX_MEMBERS and `cap` (max_unpack_bytes). Whatever pack writes, unpack
+    accepts. The codes are the listing's; the hints say what to do on pack's side."""
+    listing = _Listing(label, cap, None)
+    try:
+        for name, size in files:
+            listing.add(_Entry(name, "file", size, None, False, True, None))
+    except DeboxError as exc:
+        raise DeboxError(exc.category, exc.code, exc.message, _pack_hint(exc.code)) from None
+
+
+def _pack_hint(code: str) -> str:
+    if code == "ARCHIVE_TOO_MANY_MEMBERS":
+        return (
+            f"Pack at most {MAX_MEMBERS:,} files in one zip: name fewer, in several zips; "
+            "debox could not unpack more."
+        )
+    if code == "ARCHIVE_TOO_LARGE":
+        return (
+            "Pack fewer files, in several zips, or raise the limit: "
+            "debox.session(files=FilesConfig(max_unpack_bytes=N)); debox could not unpack more."
+        )
+    return PACK_HINT
 
 
 class _Listing:

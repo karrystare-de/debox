@@ -250,6 +250,18 @@ In Python: `s.files.pack(scope="raw", dir="in", names=["a.csv", "2026"], to_scop
   a file is read. The zip is made in the call's temp scope, then moved into place; the temp
   scope goes on every path. An archive replaced with `--if-exists overwrite` is never packed
   into itself.
+- Whatever `pack` writes, `unpack` takes. Before a file is read, the members are held to
+  unpack's listing, with its codes: a name Windows refuses (`ARCHIVE_UNSAFE_NAME`: a
+  reserved name, a trailing dot, more than 255 bytes), a backslash in a name
+  (`ARCHIVE_UNSAFE_PATH`), two files that are one where case does not matter
+  (`ARCHIVE_UNSAFE_MEMBER`), more than 10,000 files (`ARCHIVE_TOO_MANY_MEMBERS`) or more
+  than `max_unpack_bytes` in all (`ARCHIVE_TOO_LARGE`). Rename the file, leave it out of
+  `names`, or pack in several zips.
+- A file deflate shrinks by more than 100 times (a CSV of one repeated line, zeros) is
+  stored, not deflated, so no member, and no zip, passes unpack's bomb rule. Pack finds out
+  by deflating the file first, stopping as soon as it can no longer pass the rule: a file
+  that compresses as data does is read a few per cent of the way (44 MiB of CSV took 5%
+  longer to pack).
 - A file another program holds open, or one you may not read, is `FILE_UNREADABLE` with the
   readers' hints; a full disk is `DISK_FULL`. Nothing is written.
 - The report: `scope`, `to_scope`, `path` (the zip in `to_scope`), `members` (their paths in

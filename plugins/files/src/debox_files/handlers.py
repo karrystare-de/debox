@@ -521,10 +521,12 @@ class Pack(_Staging):
     and named in a LINK_SKIPPED warning; a lake, or one inside a folder named, is refused;
     an archive replaced (if_exists="overwrite") is never packed into itself. The zip takes
     the strictest level of what it holds: `allow_classification` lets it into a laxer
-    scope, once. Storage checks the target (the scope, its level, `if_exists`) before a
-    file is read; the zip is made in a temp scope, then moved into place by
-    `storage.write_file`. `dry_run=True` lists the members and their size, and writes
-    nothing.
+    scope, once. Whatever pack writes, unpack accepts: before a file is read, storage checks
+    the target (the scope, its level, `if_exists`) and the members are held to unpack's
+    listing (a name Windows refuses, two that are one file where case does not matter, at
+    most 10,000, `max_unpack_bytes`); a file deflate shrinks past 100:1 is stored. The zip
+    is made in a temp scope, then moved into place by `storage.write_file`. `dry_run=True`
+    lists the members and their size, and writes nothing.
     """
 
     name = "files.pack"
@@ -567,6 +569,9 @@ class Pack(_Staging):
         files = packing.without(got.files, Path(checked["path"]))
         if not files:
             raise packing.nothing_to_pack(p.scope, folder, names)
+        # whatever pack writes, unpack accepts: its listing's rules, before a file is read
+        cap = self.context.config.max_unpack_bytes
+        archives.packable(((f.name, f.size) for f in files), checked["rel_path"], cap)
         warnings = (packing.skipped(got.skipped),) if got.skipped else ()
         if p.dry_run or checked["action"] == "would_skip":
             done = checked if p.dry_run else {**checked, "action": "skipped"}
