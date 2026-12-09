@@ -871,6 +871,38 @@ def test_a_null_in_a_required_column_is_refused_by_the_dry_run_and_the_write(s):
     ok(write(s, "sales.t", rows.filter(pa.compute.is_valid(rows.column("id")))))
 
 
+def test_a_null_in_a_struct_s_required_field_is_refused_by_the_dry_run_and_the_write(s):
+    """A struct field the table requires is named by its path: an x of None under a t that
+    is there is missing; under a t or an s that is not (a null struct), it is not."""
+    inner = pa.struct([pa.field("x", pa.int64(), nullable=False), ("y", pa.string())])
+    schema = pa.schema([("id", pa.int64()), ("s", pa.struct([("t", inner)]))])
+    first = pa.table({"id": [0], "s": [{"t": {"x": 1, "y": "a"}}]}, schema=schema)
+    ok(write(s, "sales.t", first))
+
+    def given(x: list[int | None]) -> pa.Table:
+        t = pa.StructArray.from_arrays(
+            [pa.array(x, pa.int64()), pa.array(["b", "c", "d", "e", "f"])],
+            names=["x", "y"],
+            mask=pa.array([False, False, True, False, False]),  # row 2: no t, its x 7 unseen
+        )
+        mask = pa.array([False, False, False, False, True])  # row 4: no s at all
+        return pa.table({"id": range(1, 6), "s": pa.StructArray.from_arrays([t], ["t"], mask=mask)})
+
+    for dry_run in (True, False):
+        e = error(write(s, "sales.t", given([2, None, 7, None, None]), dry_run=dry_run))
+        assert (e.code, e.category) == ("NULL_IN_REQUIRED_COLUMN", ErrorCategory.INVALID_INPUT)
+        assert e.message == (
+            "sales.t's s.t.x field is required, and 2 rows have none; nothing was written"
+        )
+        assert e.hint == (
+            "Fill or drop the rows with no s.t.x, or replace the table with --mode overwrite."
+        )
+    assert ok(s.dispatch("dataset.show", table="sales.t")).report["rows"] == 1
+    ok(write(s, "sales.t", given([2, 3, 7, 5, None])))
+    back = ok(read(s, "sales.t")).value.sort_by("id").column("s").to_pylist()
+    assert [row and row["t"] and row["t"]["x"] for row in back] == [1, 2, 3, None, 5, None]
+
+
 def test_a_timestamp_s_nanoseconds_are_cut_with_a_warning(s):
     """Delta keeps microseconds: a timestamp's sub-microsecond part is the one change the
     write makes, on a first write and on an append, with TIMESTAMP_TRUNCATED naming each

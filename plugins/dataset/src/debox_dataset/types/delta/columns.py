@@ -14,7 +14,7 @@ value (1.5 into int64 is 1, a number into text is text).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import TYPE_CHECKING
 
 from debox.core.errors import DeboxError, ErrorCategory
@@ -297,7 +297,8 @@ class Fit:
     table has (an append), the table's own type; otherwise the type Delta keeps for it
     (`stored`). Nothing changes on the way in, unseen:
 
-    - a null in a column the table requires is NULL_IN_REQUIRED_COLUMN;
+    - a null in a column the table requires, or in a struct field it requires where the
+      struct is there, is NULL_IN_REQUIRED_COLUMN, named by its path (`s.t.x`);
     - a timestamp's part below the microsecond is cut, as Delta keeps no less, and counted
       in `truncated` (TIMESTAMP_TRUNCATED), the one change a write makes;
     - any other value the safe cast would change is VALUE_DOES_NOT_FIT.
@@ -319,18 +320,18 @@ class Fit:
         ]
         self.schema: pa.Schema = pa.schema(fields, metadata=given.metadata)
         self.table = table
-        required = () if current is None else [f.name for f in current if not f.nullable]
-        self.required = frozenset(required)
+        required = () if current is None else _required(current)
+        self.required: tuple[tuple[str, ...], ...] = tuple(sorted(required))
         self.truncated: dict[str, int] = {}
 
     def require(self, rows: pa.Table | pa.RecordBatch, *, every: bool) -> None:
-        """NULL_IN_REQUIRED_COLUMN when a column the table requires has a null in `rows`;
-        `every` when they are all the rows, so the count is theirs."""
-        for name in sorted(self.required):
-            indices = rows.schema.get_all_field_indices(name)
-            nulls = sum(rows.column(i).null_count for i in indices)
+        """NULL_IN_REQUIRED_COLUMN when a column or struct field the table requires has a
+        null in `rows`; `every` when they are all the rows, so the count is theirs."""
+        for path in self.required:
+            indices = rows.schema.get_all_field_indices(path[0])
+            nulls = sum(_missing(rows.column(i), path[1:]) for i in indices)
             if nulls:
-                raise _null_in_required(self.table, name, nulls, every=every)
+                raise _null_in_required(self.table, path, nulls, every=every)
 
     def __call__(self, batch: pa.RecordBatch) -> pa.RecordBatch:
         import pyarrow as pa
@@ -360,11 +361,24 @@ class Fit:
             if _holds(values.type, pa.types.is_integer) and _holds(to, pa.types.is_decimal):
                 # pyarrow refuses int64 into decimal128(38, 20) outright, even for 5
                 values = values.cast(_retyped(values.type, _as_decimal), safe=True)
-            return values.cast(to, safe=True)
+            return _cast(values, to)
         except pa.ArrowInvalid:
             raise _does_not_fit(self.table, name, given, to) from None
         except pa.ArrowNotImplementedError:  # the type, not a value: no kernel casts it
             raise _not_in_delta(name, given) from None
+
+
+def _cast(values: pa.Array, to: pa.DataType) -> pa.Array:
+    """`values` cast to `to` with a safe cast; a struct field by field, into `to`'s fields
+    with its own nulls kept. A field `to` requires can hold a null under a null struct
+    (Parquet puts one there), where nothing is missing; pyarrow's cast, and its view,
+    refuse such a field, and `Fit.require` has already refused one that is missing."""
+    import pyarrow as pa
+
+    if not (pa.types.is_struct(values.type) and pa.types.is_struct(to)):
+        return values.cast(to, safe=True)
+    children = [_cast(values.field(field.name), field.type) for field in to]
+    return pa.StructArray.from_arrays(children, fields=list(to), mask=values.is_null())
 
 
 def _does_not_fit(table: str, column: str, given: pa.DataType, to: pa.DataType) -> DeboxError:
@@ -387,12 +401,47 @@ def _not_in_delta(column: str, type_: pa.DataType) -> DeboxError:
     )
 
 
-def _null_in_required(table: str, column: str, nulls: int, *, every: bool) -> DeboxError:
+def _required(fields: Iterable[pa.Field], path: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
+    """The path of each column the table requires, and of each field it requires inside a
+    struct, at any depth: `("s", "t", "x")`."""
+    import pyarrow as pa
+
+    for field in fields:
+        here = (*path, field.name)
+        if not field.nullable:
+            yield here
+        if pa.types.is_struct(field.type):
+            yield from _required(field.type, here)
+
+
+def _missing(values: pa.Array | pa.ChunkedArray, path: tuple[str, ...]) -> int:
+    """How many rows of a column have no value at `path` (struct fields in it; none: the
+    column itself) where every struct on the way is there: a null struct misses nothing.
+    A column that is no struct there is left to the cast."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if not path:
+        return values.null_count
+    parent = values
+    for name in path[:-1]:
+        if not pa.types.is_struct(parent.type):
+            return 0
+        parent = pc.struct_field(parent, name)  # null where a struct on the way is
+    if not pa.types.is_struct(parent.type):
+        return 0
+    child = pc.struct_field(parent, path[-1])
+    return pc.sum(pc.and_(pc.is_null(child), pc.is_valid(parent))).as_py() or 0
+
+
+def _null_in_required(table: str, path: tuple[str, ...], nulls: int, *, every: bool) -> DeboxError:
     rows = f"{nulls} row has" if nulls == 1 else f"{nulls} rows have"
+    name = ".".join(path)
+    kind = "column" if len(path) == 1 else "field"
     return DeboxError(
         ErrorCategory.INVALID_INPUT,
         "NULL_IN_REQUIRED_COLUMN",
-        f"{table}'s {column} column is required, and {'' if every else 'at least '}{rows} "
+        f"{table}'s {name} {kind} is required, and {'' if every else 'at least '}{rows} "
         "none; nothing was written",
-        f"Fill or drop the rows with no {column}, or replace the table with --mode overwrite.",
+        f"Fill or drop the rows with no {name}, or replace the table with --mode overwrite.",
     )

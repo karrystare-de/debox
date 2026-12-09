@@ -3600,7 +3600,13 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     - A null in a column the table requires is `NULL_IN_REQUIRED_COLUMN` (INVALID_INPUT),
       naming the column and how many rows have none. The count covers a whole Table, but
       only "at least" for a reader, which is read a batch at a time. Hint "Fill or drop the
-      rows with no <column>, or replace the table with --mode overwrite.".
+      rows with no <column>, or replace the table with --mode overwrite.". *(Final fix:)* So is
+      a null in a field the table requires inside a struct, at any depth through structs,
+      counted only where every struct on the way is there, and named by its path ("sales.t's
+      s.t.x field is required"). deltalake checks no nested field itself. A struct is cast
+      field by field into the table's fields, because pyarrow's cast refuses a required
+      field that holds a null under a null struct, which a Parquet file puts there. Lists
+      and maps are cast whole, so a null in a required list item stays `VALUE_DOES_NOT_FIT`.
     - A timestamp's part below the microsecond is the one change made: Delta keeps no less,
       and a file (a SQL Server `datetime2(7)` export) has no other way in. It is cut and
       counted, and the warning `TIMESTAMP_TRUNCATED` names each column and how many values,
