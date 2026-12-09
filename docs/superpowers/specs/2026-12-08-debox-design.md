@@ -2111,7 +2111,14 @@ in `debox.dispatch` hold them *(call on the names)*.
   checked there.
 - **`outside`** is planned with `planner.stage(path)`: storage copies the file into the call's
   temp scope (`storage.copy_in`, with its outside-path checks) before the worker starts. It
-  never copies during `runtimes.explain` or a dry run.
+  never copies during `runtimes.explain` or a dry run. *(PR 7a1 final review)* The copy is
+  the plan's last step, in the `FetchHandler.stage_source` hook the verbs plan after the
+  source's `plan()` and `fetch_all`'s `to=` write, so a call that write refuses
+  (`LAKE_NOT_FOUND`, `CLASSIFICATION_BLOCKED`) asks nothing and copies nothing. (Calling
+  `super().plan` before `planner.stage` in the source's `plan()` would not do it: the
+  source's `super()` is `FetchHandler`, and `fetch_all` plans its write once the source's
+  plan has returned.) `planner.stage` itself still copies at once, so a plan can stage a file
+  and then plan a child that reads it (a shortcut's download).
 - **In the CLI,** a file can be given as one `dir/name` argument, split at the last `/`
   *(call)*: `debox files fetch-all landing 2026/12/orders.csv`. The `json` options block is
   `--json-opts` there, because `--json` is the global flag. Only an option block (a `Config`

@@ -276,6 +276,10 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   such as a part it skipped; each verb adds them to the call's warnings once the source is
   closed, like `source_report()`. The dataset plugin's SQL fetch names a lake table it could
   not read (`TABLE_SKIPPED`) and queries the rest.
+- **`stage_source(params, planner)`** (optional, a classmethod) copies what the source
+  reads into the call's temp scope (`planner.stage`). The verbs plan it last, after the
+  source's `plan()` and `fetch_all`'s `to=` write, so a call refused by any check asks and
+  copies nothing; keep the source's checks in `plan()`. The files plugin stages `outside=`.
 - **`source_label(params)`** (optional, default "the source") names the source in a
   message, asked once it is closed: the files plugin names the file, or every file a
   pattern matches.

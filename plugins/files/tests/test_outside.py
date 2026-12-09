@@ -103,6 +103,21 @@ def test_outside_format_is_checked_before_copying(s, tmp_path):
     assert copies == []
 
 
+def test_outside_to_is_checked_before_copying(s, tmp_path):
+    """The call's own `to=` write is planned before the file is copied, so a refused write
+    asks nothing (copy_in asks before a large copy) and copies nothing: a missing lake, or a
+    lake looser than the rows."""
+    source = tmp_path / "orders.csv"
+    source.write_text("id\n1\n", encoding="utf-8")
+    e = error(s.dispatch("files.fetch_all", outside=str(source), to="nolake.orders"))
+    assert e.code == "LAKE_NOT_FOUND"
+    ok(s.dispatch("storage.create", scope="pub", kind="lake", classification="public"))
+    e = error(s.dispatch("files.fetch_all", outside=str(source), to="pub.orders"))
+    assert e.code == "CLASSIFICATION_BLOCKED"
+    copies = s.dispatch("runs.list", operation="storage.copy_in", all=True).report["runs"]
+    assert copies == [] and temp_files("orders.csv") == []
+
+
 def test_missing_outside_file_is_not_found(s, tmp_path):
     e = error(s.dispatch("files.fetch_all", outside=str(tmp_path / "gone.csv")))
     assert e.code == "FILE_NOT_FOUND"

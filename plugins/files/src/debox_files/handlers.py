@@ -75,7 +75,6 @@ class Read(FetchHandler):
             check_outside(planner.context.tenant, params.outside)  # where, then what
             fmt = sources.readable(params.source_format())  # before anything is copied
             sources.options(params, fmt)
-            planner.stage(params.outside)
         else:
             fmt = sources.in_scope(params, planner.ask).format
             sources.options(params, fmt)
@@ -83,6 +82,13 @@ class Read(FetchHandler):
         if extra is not None:  # the packages that read it, which main never installs
             planner.feature(feature_text(cls.module, [extra]))
         super().plan(params, planner)
+
+    @classmethod
+    def stage_source(cls, params: SourceParams, planner: Planner) -> None:
+        """An outside file is copied into the call's temp scope, once the call's checks (its
+        `to=` write's too) have passed: a refused call asks nothing and copies nothing."""
+        if params.outside is not None:
+            planner.stage(params.outside)
 
     def batches(self, params: SourceParams, context: HandlerContext) -> Iterator[pa.RecordBatch]:
         self._found, self._warnings = None, []

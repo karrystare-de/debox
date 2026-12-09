@@ -108,7 +108,8 @@ debox files fetch-all --outside D:/drop/orders.csv
 ```
 
 Main copies the file into the call's temp scope (`storage.copy_in`), and the runtime reads the
-copy; the original is untouched. The rows are internal. A `READ_FROM_OUTSIDE` warning says how
+copy; the original is untouched. It is copied last, once every check of the call has passed
+(a `--to` table's too), so a refused call copies nothing. The rows are internal. A `READ_FROM_OUTSIDE` warning says how
 to read the file more than once: copy it in once with `debox storage copy-in SCOPE PATH`.
 `--outside` must name a file outside `DEBOX_HOME`: a folder (`OUTSIDE_NOT_A_FILE`), another
 tenant's folder (`OTHER_TENANT_PATH`), this tenant's scopes or debox's own state are refused

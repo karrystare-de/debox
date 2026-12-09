@@ -264,6 +264,13 @@ class FetchHandler(Handler):
         return None
 
     @classmethod
+    def stage_source(cls, params: Params, planner: Planner) -> None:
+        """Optional: copy what the source reads into the call's temp scope (`planner.stage`,
+        which asks before a large copy). The verbs plan it last, once every other check of
+        the call has passed (`fetch_all`'s `to=` write's too), so a refused call asks
+        nothing and copies nothing; check the source in `plan()`."""
+
+    @classmethod
     def verbs(cls) -> tuple[type[Handler], type[Handler], type[Handler]]:
         """`<module>.fetch_one`, `fetch_many` and `fetch_all`, built from this source."""
         return (_verb(cls, FetchOne), _verb(cls, FetchMany), _verb(cls, FetchAll))
@@ -280,6 +287,18 @@ class _Verb(FetchHandler):
         """The verb's own params, made fresh for each module (a dataclass field is not
         shared between classes)."""
         return []
+
+    @classmethod
+    def plan(cls, params: Any, planner: Planner) -> None:
+        """The source's plan, then what the verb writes, then the source's copy: last, so
+        nothing is copied for a call a check refuses."""
+        super().plan(params, planner)
+        cls._plan_write(params, planner)
+        cls.stage_source(params, planner)
+
+    @classmethod
+    def _plan_write(cls, params: Any, planner: Planner) -> None:
+        """fetch_all's `to=` write; the other verbs write nothing."""
 
     def _config(self) -> FetchConfig:
         config = self.context.config
@@ -433,6 +452,9 @@ class FetchAll(_Verb):
                 f"rows with {cls.module}.fetch_many and write those with dataset.write.",
             )
         super().plan(params, planner)
+
+    @classmethod
+    def _plan_write(cls, params: Any, planner: Planner) -> None:
         if params.to is not None:
             level = cls.planned_classification(params, planner.ask)
             origin = cls.classification_origin(params, planner.ask)
