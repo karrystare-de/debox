@@ -185,6 +185,23 @@ def test_restore_scope_as_another_name(d):
     assert ok(d.dispatch("storage.show", scope="work-2"))["children"] == ["work-2/q3"]
 
 
+def test_restore_keeps_a_scope_s_own_name_made_before_the_dot_rule(d):
+    """A scope named before scope names refused a trailing dot (`x.`) is still restored
+    under its own name; only a new name (--as, --to) must follow today's rule."""
+    ok(d.dispatch("storage.create", scope="old"))
+    with StorageCatalog.for_tenant(resolve_tenant(debox_home(), "acme")) as cat:
+        cat.execute("UPDATE scopes SET name = 'old.' WHERE name = 'old'")
+    if sys.platform != "win32":  # Windows drops the dot: `old.` is the folder `old` there
+        (files() / "old").rename(files() / "old.")
+    tid = ok(d.dispatch("storage.trash", scope="old."))["trash_id"]
+    rep = ok(d.dispatch("storage.restore", trash_id=tid))
+    assert rep["scope"] == "old."
+    assert ok(d.dispatch("storage.show", scope="old."))["children"] == []
+    tid = ok(d.dispatch("storage.trash", scope="old."))["trash_id"]
+    e = err(d.dispatch("storage.restore", trash_id=tid, as_="new."), "INVALID_NAME")
+    assert "ends in a dot" in e.message
+
+
 def test_unknown_trash_id(d):
     e = err(d.dispatch("storage.restore", trash_id="nope"), "TRASH_NOT_FOUND")
     assert "trash_list" in e.hint

@@ -513,7 +513,8 @@ def _restore_scope(cat, files, item, data, as_, to, allow, caller, reserved) -> 
         check_not_temp(get(cat, to), "restoring into it")
     parent = old.rpartition("/")[0] if to is None else to
     new = f"{parent}/{as_ or old.rpartition('/')[2]}".lstrip("/")
-    check_scope(new)
+    if new != old:  # its own name passed the rule it was made under (e.g. `x.` before 7a2)
+        check_scope(new)
     _sealed_ancestor(cat, new)
     check_not_owned(cat, new, caller)
     check_reserved(cat, files, new, caller, reserved)
