@@ -217,6 +217,7 @@ In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="wo
 | `ARCHIVE_TOO_LARGE` | the members declare more than `max_unpack_bytes` (10 GiB) in all; listing stops there | Raise it for a session (see [Limits](#limits-filesconfig)) |
 | `ARCHIVE_SIZE_MISMATCH` | a member holds more or less than its header declares | Make the archive again from the original files |
 | `DISK_FULL` | the disk filled up while a member was copied out | Free space on the disk that holds `DEBOX_HOME` |
+| `PATH_TOO_LONG` | a member's path, copied out or where it lands, is longer than the system allows (Windows limits paths to 260 characters while long paths are off, its default) | Enable long paths, or set `DEBOX_HOME` to a shorter folder (the hint says how). A dry run can't tell whether they are on, so it lists such a member as one it would write |
 
 The bomb rule is the one the Excel reader holds a workbook's parts to (`WORKBOOK_UNSAFE`).
 

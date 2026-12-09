@@ -19,7 +19,14 @@ from debox.core import classification
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.ids import new_id
 from debox.core.names import RESERVED_TEXT, SEGMENT, SEGMENT_RULE, is_reserved, slug
-from debox.core.paths import LAKE_TOML, OS_LITTER, held_open, other_tenant_error
+from debox.core.paths import (
+    LAKE_TOML,
+    LONG_PATHS_HINT,
+    OS_LITTER,
+    held_open,
+    other_tenant_error,
+    path_too_long,
+)
 from debox.core.tenant import TenantContext, case_insensitive, path_in_other_tenant
 from debox.dispatch.files import safe_name
 from debox.storage import projects
@@ -175,14 +182,21 @@ def _check_inside(files: Path, path: Path) -> None:
 
 
 def _mkdirs(files: Path, path: Path) -> list[Path]:
-    """Make path and its missing parents at 0700; returns what it made, outermost first."""
+    """Make path and its missing parents at 0700; returns what it made, outermost first.
+    One that can't be made (a path too long) leaves none of them behind."""
     _check_inside(files, path)
     rel = path.relative_to(files)
     chain = [*(files / p for p in reversed(rel.parents) if p != Path(".")), path]
     made = [p for p in chain if not p.exists()]
-    for p in made:
-        p.mkdir(mode=0o700)
-        p.chmod(0o700)  # mkdir's mode is masked by umask
+    done: list[Path] = []
+    try:
+        for p in made:
+            p.mkdir(mode=0o700)
+            done.append(p)
+            p.chmod(0o700)  # mkdir's mode is masked by umask
+    except BaseException:
+        _undo_dirs(done)
+        raise
     return made
 
 
@@ -615,16 +629,19 @@ def write_atomic(
     called (`skip`); a folder is always an error. On a case-insensitive volume a file whose
     name differs only in case exists, because the volume says so. When `write` moved its
     source in (a staged file), `restore(tmp)` gives it back if the final replace fails; if
-    that fails too, the staged data stays in the temp file rather than be deleted."""
+    that fails too, the staged data stays in the temp file rather than be deleted. A path
+    longer than the system allows (Windows' long paths off) is PATH_TOO_LONG, and no folder
+    made for it stays."""
     action = write_action(path, if_exists)
     if action == "skipped":
         return action
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
     # for no-overwrite writes if two writers ever share a scope.
-    made = _mkdirs(files, path.parent)
+    made: list[Path] = []
     tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
     wrote = False
     try:
+        made = _mkdirs(files, path.parent)
         write(tmp)
         wrote = True
         os.replace(tmp, path)
@@ -640,8 +657,27 @@ def write_atomic(
         _undo_dirs(made)
         if busy := busy_error(exc, path.name):
             raise busy from exc
+        if too_long := too_long_error(exc, path.name, tmp):
+            raise too_long from exc
         raise
     return action
+
+
+def too_long_error(exc: BaseException, name: str, *paths: Path) -> DeboxError | None:
+    """PATH_TOO_LONG when `exc` failed because a path is longer than the system allows
+    (`core.paths.path_too_long`: a deep folder while Windows' long paths are off): `name` is
+    the file being written, `paths` the paths it made (the error's own are judged too)."""
+    if not isinstance(exc, OSError):
+        return None
+    named = [p for p in (*paths, exc.filename, exc.filename2) if isinstance(p, str | os.PathLike)]
+    if not (path_too_long(exc) or any(path_too_long(exc, p) for p in named)):
+        return None
+    return _err(
+        ErrorCategory.RESOURCE,
+        "PATH_TOO_LONG",
+        f"{name} can't be written: its path is longer than the system allows",
+        LONG_PATHS_HINT,
+    )
 
 
 def write_action(path: Path, if_exists: str) -> Literal["written", "overwritten", "skipped"]:

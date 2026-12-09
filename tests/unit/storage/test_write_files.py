@@ -14,6 +14,8 @@ from tests.unit.storage.storage_helpers import (  # noqa: F401 (pytest fixtures)
     d_fixture,
     err,
     files,
+    folder_of_length,
+    long_paths_off,
     make_d_fixture,
     ok,
     runtimes_module,
@@ -21,6 +23,7 @@ from tests.unit.storage.storage_helpers import (  # noqa: F401 (pytest fixtures)
 
 from debox.contracts import Status
 from debox.core.params import sanitize
+from debox.core.paths import LONG_PATHS_HINT
 from debox.core.tenant import case_insensitive
 from debox.storage import scopes
 from debox.storage.handlers import WriteFiles, WriteFilesParams
@@ -420,3 +423,28 @@ def test_names_are_paths_under_dir(d, work):
     got = ok(write(d, ["a.csv"], dir="2026/q3", staged=str(staged)))
     assert got["written"] == ["2026/q3/a.csv"] and (work / "2026" / "q3" / "a.csv").exists()
     assert os.listdir(staged) == []
+
+
+LONG_NAME = "a_file_name_long_enough_to_pass_the_limit.csv"
+
+
+@pytest.mark.parametrize("past", ["folder", "file"])
+def test_a_path_past_the_limit_is_path_too_long(d, work, monkeypatch, past):
+    """With Windows' long paths off (its default), a target past MAX_PATH can't be made:
+    PATH_TOO_LONG with how to turn them on, from write_file and write_files alike, and no
+    folder made for it stays. `folder`: a folder of the path is past it, so making it fails;
+    `file`: the folder fits and the file does not, so writing or moving it in fails."""
+    staged = stage(d, {LONG_NAME: b"aa"})
+    dir_ = folder_of_length(work, 300 if past == "folder" else 240)
+    long_paths_off(monkeypatch)
+    for res in (
+        d.dispatch("storage.write_file", b"x", scope="work", path=f"{dir_}/{LONG_NAME}"),
+        write(d, [LONG_NAME], dir=dir_, staged=str(staged)),
+    ):
+        e = err(res, "PATH_TOO_LONG")
+        assert e.category == "RESOURCE" and e.hint == LONG_PATHS_HINT
+        assert e.message.endswith(
+            f"{LONG_NAME} can't be written: its path is longer than the system allows"
+        )
+        assert list(work.rglob("*")) == []
+    assert tree(staged) == {LONG_NAME: b"aa"}  # the staged file stays where it was

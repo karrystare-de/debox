@@ -4,6 +4,10 @@ replaces tests/unit/conftest.py in sys.modules and breaks its type hints."""
 
 from __future__ import annotations
 
+import errno
+import os
+import pathlib
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +17,7 @@ import pytest
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
 from debox.core.params import Params
+from debox.core.paths import MAX_PATH
 from debox.core.tenant import debox_home, resolve_tenant
 from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Request
 from debox.storage import MODULE
@@ -77,6 +82,46 @@ def err(res, code):
 
 def as_(d, who, op, value=None, **args):
     return d.dispatch(f"{who}.call", value=value, op=op, args=args)
+
+
+def long_paths_off(monkeypatch) -> None:
+    """Windows with long paths off (its default), on any system: making a folder, opening a
+    file or moving one at a path of MAX_PATH characters or more fails as it does there
+    (winerror 3, "path not found"; ENAMETOOLONG elsewhere, where winerror does not exist)."""
+
+    def refuse(*paths) -> None:
+        for path in paths:
+            if len(os.fspath(path)) >= MAX_PATH:
+                if sys.platform == "win32":
+                    raise OSError(errno.ENOENT, "The system cannot find the path", str(path), 3)
+                raise OSError(errno.ENAMETOOLONG, "File name too long", str(path))
+
+    real_mkdir, real_open, real_replace = pathlib.Path.mkdir, pathlib.Path.open, os.replace
+
+    def mkdir(self, *args, **kw):
+        refuse(self)
+        return real_mkdir(self, *args, **kw)
+
+    def open_(self, *args, **kw):
+        refuse(self)
+        return real_open(self, *args, **kw)
+
+    def replace(src, dst, *args, **kw):
+        refuse(src, dst)
+        return real_replace(src, dst, *args, **kw)
+
+    monkeypatch.setattr(pathlib.Path, "mkdir", mkdir)
+    monkeypatch.setattr(pathlib.Path, "open", open_)
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def folder_of_length(base: Path, length: int) -> str:
+    """A relative folder (names of at most 50 characters, `/` between them) whose path under
+    `base` is `length` characters long."""
+    need = length - len(str(base))  # each name takes its length and a separator
+    count = -(-need // 51)
+    size, extra = divmod(need - count, count)
+    return "/".join("d" * (size + (1 if i < extra else 0)) for i in range(count))
 
 
 def lake_table(d, lake: str = "sales", table: str = "orders") -> Path:

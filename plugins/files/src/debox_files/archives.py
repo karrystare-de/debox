@@ -50,6 +50,7 @@ from pathlib import Path, PureWindowsPath
 from typing import IO
 
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.paths import LONG_PATHS_HINT, path_too_long
 from debox.core.sizes import human_size
 from debox.dispatch.files import check_folder, safe_name
 from debox_files.reading import BROKEN_HINT, unreadable
@@ -227,7 +228,10 @@ class Archive:
         listing checked (and storage.write_files checks again where it lands)."""
         for member in files:
             path = folder / member.path
-            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise self._unwritable(member, path, exc) from None
             self._copy(member, path)
 
     def _copy(self, member: Member, path: Path) -> None:
@@ -241,11 +245,25 @@ class Archive:
                         raise _mismatch(self.label, member, "more")
                     out.write(chunk)
         except OSError as exc:  # the copy's own side: reading the archive raises DeboxError
-            if exc.errno == errno.ENOSPC:
-                raise disk_full(member.path) from None
-            raise
+            raise self._unwritable(member, path, exc) from None
         if copied < member.size:
             raise _mismatch(self.label, member, "less")
+
+    def _unwritable(self, member: Member, path: Path, exc: OSError) -> BaseException:
+        """Why `member` could not be copied out to `path`: the disk is full (DISK_FULL), or
+        its path is longer than the system allows (PATH_TOO_LONG: Windows' long paths off);
+        else `exc` as it is."""
+        if exc.errno == errno.ENOSPC:
+            return disk_full(member.path)
+        if path_too_long(exc, path):
+            return _err(
+                "PATH_TOO_LONG",
+                f"{self.label}: member {shown(member.name)} can't be copied out: its path is "
+                "longer than the system allows",
+                LONG_PATHS_HINT,
+                ErrorCategory.RESOURCE,
+            )
+        return exc
 
     def _open(self, member: Member) -> IO[bytes]:
         label = f"{self.label}: member {shown(member.name)}"

@@ -178,6 +178,8 @@ code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the 
 `debox storage write-file SCOPE PATH --from-file FILE` writes a file's bytes into a scope,
 atomically; `--if-exists overwrite` or `skip` for a name that exists (`FILE_EXISTS` otherwise,
 with free names). A path through a file (`a.txt/b.txt`) is `NOT_A_FOLDER`, for `mkdir` too.
+A path longer than Windows allows while long paths are off (its default, 260 characters) is
+`PATH_TOO_LONG`, its hint saying how to turn them on; no folder made for it stays.
 A name Windows refuses or would change (`b.csv:stream`, `b?.csv`, `nul`, `com0.txt`, a trailing
 dot or space) is `INVALID_NAME`, on every platform, before anything is written: for
 `write-file`, `mkdir` and `copy-in` (every name in a copied folder too), dry runs included. A

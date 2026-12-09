@@ -31,10 +31,12 @@ from plugins.files.tests.files_helpers import (
     ok,
     put,
 )
+from tests.unit.storage.storage_helpers import folder_of_length, long_paths_off
 
 import debox_files
 from debox.contracts import Status
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.paths import LONG_PATHS_HINT
 from debox.testing import inline_session
 from debox_files import archives, packing
 from debox_files.configs import FilesConfig
@@ -615,6 +617,36 @@ def test_a_full_disk_while_copying_out_is_disk_full(s, work, monkeypatch):
     monkeypatch.setattr(Path, "open", open_)
     e = refused(s, unpack(s, "in/a.zip"), "DISK_FULL", work)
     assert e.category == ErrorCategory.RESOURCE and "a.csv" in e.message
+
+
+DEEP = "/".join(["folder_" + "x" * 40] * 5) + "/a.csv"  # 239 characters, wherever it lands
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["real", "dry"])
+@pytest.mark.parametrize("past", ["member", "to_dir"])
+def test_unpack_past_the_path_limit(s, work, monkeypatch, past, dry_run):
+    """With Windows' long paths off (its default), a path past MAX_PATH can't be made:
+    PATH_TOO_LONG with how to turn them on, whether unpack copies the member out into its
+    temp scope (`member`: a deep member) or storage moves it into place (`to_dir`: a deep
+    target folder). The temp scope goes and nothing is written, no folder either. A dry run
+    can't tell whether long paths are on: it says what it would write, and writes nothing."""
+    if past == "member":
+        put(s, "in/deep.zip", zipped({DEEP: SECRET}))
+        params = {}
+    else:
+        put(s, "in/deep.zip", zipped({"a.csv": SECRET}))
+        params = {"to_dir": folder_of_length(work, 300)}
+    long_paths_off(monkeypatch)
+    res = unpack(s, "in/deep.zip", dry_run=dry_run, **params)
+    if dry_run:
+        assert ok(res).report["dry_run"] is True and len(res.report["written"]) == 1
+        assert temp_scopes(s) == []
+    else:
+        e = refused(s, res, "PATH_TOO_LONG", work)
+        assert e.category == ErrorCategory.RESOURCE and e.hint.startswith(LONG_PATHS_HINT)
+        assert "longer than the system allows" in e.message
+    assert list(work.rglob("*")) == []
+    never_shown(s, res, HIDDEN)
 
 
 def test_too_many_members(s, work, monkeypatch):

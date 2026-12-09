@@ -744,6 +744,12 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   `core/names.py`) or more than 255 bytes. Before, `nul` and a NUL character failed in the
   file system as `UNEXPECTED_ERROR`. `..`, a drive and an absolute path stay the gate's
   (`PATH_OUTSIDE_SCOPE`).
+- A path longer than the system allows (`core.paths.path_too_long`: winerror 206, or 3 for
+  a path of 260 characters or more while Windows' long paths are off; `ENAMETOOLONG`) is
+  `PATH_TOO_LONG` (RESOURCE) with `LONG_PATHS_HINT`, whether making a folder, writing the
+  file or moving a staged one in fails (`write_atomic`, final fix round; before, it was
+  `UNEXPECTED_ERROR`). No folder made for it stays: `_mkdirs` undoes what it made when one
+  fails. Core can't tell whether long paths are on, so a dry run says `would_write`.
 - Its report has `path`, `scope`, `rel_path`, `size`, `sha256` and `action` (`written`,
   `overwritten` or `skipped`). A skipped file reports what is on disk.
 - `dry_run=True` (Task 24a) runs the gate, the level check and `if_exists`, and the source
@@ -790,7 +796,7 @@ facades leave it out.
   adds "N files before it were written", and its hint starts "Trash them with debox storage
   trash SCOPE PATH (each path in `written`), or keep them and run the call again with
   --if-exists skip". Nothing is deleted (A8). A failure before any write is the error as it
-  is.
+  is; a path too long is `PATH_TOO_LONG`, as for `write_file`.
 - `dry_run=True` runs every check (and the staged files', when `staged` is given) and writes
   nothing; `actions` maps each path to `would_write`, `would_overwrite` or `would_skip`.
 - Report: `scope`, `written` and `skipped` (paths in the scope as given, `dir/name`, so a
@@ -3854,7 +3860,11 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
      after `check_folder` (`out/` and `out//` are `out`; fix round 2);
   5. every member to write copied into the call's temp scope at its path (checked by the
      listing, and again by storage where it lands), its bytes counted against its header:
-     more or fewer is `ARCHIVE_SIZE_MISMATCH`; a full disk `DISK_FULL`. The archive is
+     more or fewer is `ARCHIVE_SIZE_MISMATCH`; a full disk `DISK_FULL`; a path longer than
+     the system allows (`core.paths.path_too_long`: Windows' long paths off, its default)
+     `PATH_TOO_LONG` (RESOURCE) with `LONG_PATHS_HINT`, as storage's write gives it where the
+     member lands (final fix round). Core can't tell whether long paths are on, so the dry
+     run lists such a member as one it would write. The archive is
      closed before the next step, since a member may replace it (`if_exists="overwrite"`);
   6. `storage.write_files(staged=<the temp scope>)`. A failure once one is written is
      `PARTIAL` (fix round 1: storage's own, see "`storage.write_files`"): the error keeps
