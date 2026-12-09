@@ -1,0 +1,310 @@
+"""files.write: the call's value (an Arrow table or stream) as a Parquet or CSV file in a
+scope, made in a temp scope and moved into place by storage.write_file, which checks the
+scope, the level and if_exists. The cases storage.write_parquet had moved here with it."""
+
+from __future__ import annotations
+
+import codecs
+import decimal
+import hashlib
+import inspect
+import os
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from plugins.files.tests.files_helpers import error, fetch, folder, never_shown, ok
+
+ORDERS = pa.table({"id": [1, 2, 3], "name": ["a", "b", "c"]})
+
+
+@pytest.fixture
+def work(s):
+    ok(s.dispatch("storage.create", scope="work"))
+    return folder(s, "work")
+
+
+def write(s, value=None, **params):
+    params.setdefault("to_scope", "work")
+    return s.dispatch("files.write", value, **params)
+
+
+def temp_scopes(s) -> list[str]:
+    return [r["name"] for r in ok(s.dispatch("storage.list", kind="temp")).report["scopes"]]
+
+
+def batches_of(pulled: list[int], count: int = 3):
+    """A stream of `count` batches that notes each one as it is pulled."""
+
+    def batches():
+        for i in range(count):
+            pulled.append(i)
+            yield pa.record_batch({"id": [i, i + 10]})
+
+    return pa.RecordBatchReader.from_batches(pa.schema({"id": pa.int64()}), batches())
+
+
+def test_write_parquet_via_storage(s, work):
+    res = ok(write(s, ORDERS, to_dir="t", to_name="one.parquet"))
+    target = work / "t" / "one.parquet"
+    assert pq.read_table(target).equals(ORDERS)
+    report = res.report
+    assert report["scope"] == "work" and report["path"] == "t/one.parquet"
+    assert report["format"] == "parquet" and report["rows"] == 3
+    assert report["action"] == "written" and report["classification"] == "internal"
+    assert report["bytes"] == target.stat().st_size > 0
+    assert report["sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
+    assert "classification_override" not in report
+    # storage checked it, then moved it into place: child runs of this one
+    runs = ok(s.dispatch("runs.list", operation="storage.write_file", all=True)).report["runs"]
+    assert runs and {r["parent"] for r in runs} == {res.run_id}
+    assert temp_scopes(s) == []
+
+    pulled: list[int] = []
+    got = ok(write(s, batches_of(pulled), to_name="two.parquet")).report
+    assert got["rows"] == 6 and pulled == [0, 1, 2]
+    assert pq.read_table(work / "two.parquet").num_rows == 6
+    batch = pa.record_batch({"id": [7]})  # a single batch is an Arrow stream too
+    assert ok(write(s, batch, to_name="three.parquet")).report["rows"] == 1
+
+    e = error(write(s, b"x", to_name="x.parquet"))
+    assert e.code == "INVALID_PARAMS" and "Arrow" in e.message and "s.files.write" in e.hint
+    assert not (work / "x.parquet").exists() and temp_scopes(s) == []
+
+
+def test_write_needs_a_value_from_python(s, work, cli):
+    e = error(write(s, to_name="a.parquet"))
+    assert e.code == "VALUE_REQUIRED" and "s.files.write(table" in e.hint
+    code, out, err = cli("files", "write", "--to-scope", "work", "--to-name", "a.parquet")
+    assert code == 2 and "error VALUE_REQUIRED" in err and "s.files.write(table" in err
+    assert list(work.iterdir()) == []
+
+
+def test_the_facade_takes_the_table_first(s, work):
+    params = inspect.signature(s.files.write).parameters
+    names = list(params)
+    assert names[0] == "value" and params["value"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert {"to_scope", "to_dir", "to_name", "format", "csv", "parquet"} <= set(names)
+    assert params["to_scope"].kind is inspect.Parameter.KEYWORD_ONLY
+    got = s.files.write(ORDERS, to_scope="work", to_name="a.parquet")
+    assert got["rows"] == 3 and pq.read_table(work / "a.parquet").equals(ORDERS)
+    assert s.files.write(value=ORDERS, to_scope="work", to_name="b.parquet")["rows"] == 3
+    assert "fetch_all" in dir(s.files) and "write(value" in repr(s.files)
+    assert s.files.fetch_all(scope="work", name="a.parquet").equals(ORDERS)
+
+
+def test_write_csv_options(s, work):
+    table = pa.table({"id": [1, 2], "note": ["x", None]})
+    csv = {"delimiter": ";", "header": False, "null_values": ["NA", ""]}
+    got = ok(write(s, table, to_name="a.csv", format="csv", csv=csv)).report
+    assert got["format"] == "csv" and got["rows"] == 2
+    assert (work / "a.csv").read_bytes() == b'1;"x"\n2;NA\n'  # a null is the first null value
+    ok(write(s, table, to_name="b.csv", format="csv"))
+    assert (work / "b.csv").read_bytes() == b'"id","note"\n1,"x"\n2,\n'
+
+    def refused(csv: dict, *words: str) -> None:
+        e = error(write(s, table, to_name="c.csv", format="csv", csv=csv))
+        assert e.code == "INVALID_PARAMS", csv
+        for word in words:
+            assert word in e.message + e.hint, (csv, word)
+
+    refused({"quote": "'"}, "quote")
+    refused({"skip_rows": 1}, "skip_rows")
+    refused({"encoding": "cp1252"}, "utf-8-sig", "BOM")
+    refused({"types": {"id": "string"}}, "types", "cast")
+    refused({"delimiter": '"'}, "delimiter")
+    refused({"null_values": ['"NA"']}, "null")
+    e = error(write(s, table, to_name="c.csv", format="csv", parquet={"compression": "gzip"}))
+    assert e.code == "INVALID_PARAMS" and "format='parquet'" in e.hint
+    e = error(write(s, table, to_name="c.parquet", csv={"delimiter": ";"}))
+    assert e.code == "INVALID_PARAMS" and "format='csv'" in e.hint
+    assert not (work / "c.csv").exists() and temp_scopes(s) == []
+
+
+def test_utf_8_sig_writes_a_bom(s, work):
+    table = pa.table({"a": ["é"]})
+    ok(write(s, table, to_name="a.csv", format="csv", csv={"encoding": "utf-8-sig"}))
+    text = '"a"\n"é"\n'.encode()
+    assert (work / "a.csv").read_bytes() == codecs.BOM_UTF8 + text
+    ok(write(s, table, to_name="b.csv", format="csv", csv={"encoding": "UTF8"}))  # no BOM
+    assert (work / "b.csv").read_bytes() == text
+
+
+def test_a_csv_round_trip_keeps_leading_zeros_and_exact_decimals(s, work):
+    amounts = pa.array([decimal.Decimal("1.50"), decimal.Decimal("20.25")], pa.decimal128(10, 2))
+    table = pa.table({"code": ["007", "010"], "amount": amounts})
+    ok(write(s, table, to_name="orders.csv", format="csv"))
+    back = ok(fetch(s, "orders.csv", scope="work")).value
+    assert back.column("code").to_pylist() == ["007", "010"]
+    assert back.column("amount").to_pylist() == [decimal.Decimal("1.50"), decimal.Decimal("20.25")]
+    assert pa.types.is_decimal(back.schema.field("amount").type)
+
+
+def test_a_column_the_format_cannot_hold_is_named(s, work):
+    table = pa.table({"id": [1], "tags": [["a", "b"]], "where": [{"x": 1}]})
+    e = error(write(s, table, to_name="a.csv", format="csv"))
+    assert e.code == "TYPE_NOT_WRITABLE"
+    assert "`tags`" in e.message and "`where`" in e.message and "`id`" not in e.message
+    assert "format='parquet'" in e.hint
+    assert ok(write(s, table, to_name="a.parquet")).report["rows"] == 1  # Parquet holds them
+    assert not (work / "a.csv").exists() and temp_scopes(s) == []
+
+
+def test_parquet_compression(s, work):
+    ok(write(s, ORDERS, to_name="a.parquet", parquet={"compression": "SNAPPY"}))
+    meta = pq.ParquetFile(work / "a.parquet").metadata
+    assert meta.row_group(0).column(0).compression == "SNAPPY"
+    ok(write(s, ORDERS, to_name="b.parquet"))  # zstd by default
+    assert pq.ParquetFile(work / "b.parquet").metadata.row_group(0).column(0).compression == "ZSTD"
+    e = error(write(s, ORDERS, to_name="c.parquet", parquet={"compression": "zsdt"}))
+    assert e.code == "INVALID_PARAMS" and "Did you mean `zstd`?" in e.hint
+    assert "snappy" in e.hint and not (work / "c.parquet").exists()
+
+
+def test_a_name_whose_extension_says_another_format_is_refused(s, work):
+    e = error(write(s, ORDERS, to_name="orders.csv"))  # format is parquet by default
+    assert e.code == "INVALID_PARAMS" and "orders.parquet" in e.hint and "format='csv'" in e.hint
+    e = error(write(s, ORDERS, to_name="orders.json", format="csv"))
+    assert e.code == "INVALID_PARAMS" and "orders.csv" in e.hint
+    ok(write(s, ORDERS, to_name="orders.dat"))  # an extension no format claims: as asked
+    assert list(work.iterdir()) == [work / "orders.dat"]
+
+
+def test_write_needs_a_file_name(s, work):
+    e = error(s.dispatch("files.write", ORDERS, to_scope="work"))
+    assert e.code == "INVALID_PARAMS" and "to_name" in e.message
+    for name in ("", "."):
+        e = error(write(s, ORDERS, to_name=name))
+        assert e.code == "INVALID_NAME" and "file name" in e.hint
+    e = error(write(s, ORDERS, to_name="2026/a.parquet"))
+    assert e.code == "INVALID_PARAMS" and "to_dir" in e.hint
+    e = error(write(s, ORDERS, to_name="a?.parquet"))
+    assert e.code == "INVALID_NAME"
+    e = error(write(s, ORDERS, to_name="a.parquet", to_dir="../out"))
+    assert e.code == "INVALID_PARAMS"
+    assert list(work.iterdir()) == [] and temp_scopes(s) == []
+
+
+def test_templates_fill_the_run_and_the_date(s, work):
+    res = ok(write(s, ORDERS, to_dir="out/{date}", to_name="orders_{run_id}.parquet"))
+    path = res.report["path"]
+    assert path.startswith("out/2") and path.endswith(f"/orders_{res.run_id}.parquet")
+    assert (work / path).is_file()
+    e = error(write(s, ORDERS, to_name="{stem}.parquet"))
+    assert e.code == "INVALID_PARAMS" and "{stem}" in e.message and "{run_id}" in e.hint
+
+
+def test_write_classification_blocked_and_override_recorded(s):
+    ok(s.dispatch("storage.create", scope="open", classification="public"))
+    pulled: list[int] = []
+    e = error(write(s, batches_of(pulled), to_scope="open", to_name="a.parquet"))
+    assert e.code == "CLASSIFICATION_BLOCKED"  # a user's own value counts as internal
+    assert "allow_classification=internal" in e.hint
+    assert "debox storage mark open --classification internal" in e.hint
+    assert pulled == [] and temp_scopes(s) == []  # refused before a row is read
+    e = error(write(s, ORDERS, to_scope="open", to_name="a.parquet", allow_classification="public"))
+    assert e.code == "CLASSIFICATION_BLOCKED"
+    assert list(folder(s, "open").iterdir()) == []
+    got = ok(
+        write(s, ORDERS, to_scope="open", to_name="a.parquet", allow_classification="restricted")
+    ).report
+    assert got["classification_override"] == {
+        "value": "internal",
+        "scope": "public",
+        "allowed": "restricted",
+    }
+    assert got["classification"] == "internal" and got["action"] == "written"
+
+    # the strictest level up the chain counts; none set anywhere means internal
+    ok(s.dispatch("storage.create", scope="vault", classification="restricted"))
+    ok(s.dispatch("storage.create", scope="vault/pub", classification="public"))
+    ok(s.dispatch("storage.create", scope="plain"))
+    for scope in ("vault/pub", "plain"):
+        got = ok(write(s, ORDERS, to_scope=scope, to_name="x.parquet")).report
+        assert "classification_override" not in got, scope
+
+
+def test_write_if_exists_skip(s, work):
+    first = ok(write(s, ORDERS, to_name="t.parquet")).report
+    e = error(write(s, ORDERS, to_name="t.parquet"))
+    assert e.code == "FILE_EXISTS" and "--if-exists overwrite" in e.hint
+    pulled: list[int] = []
+    got = ok(write(s, batches_of(pulled), to_name="t.parquet", if_exists="skip")).report
+    assert got["action"] == "skipped" and "rows" not in got  # what is there, not what was not
+    assert got["bytes"] == first["bytes"] and got["sha256"] == first["sha256"]
+    assert pulled == [] and pq.read_table(work / "t.parquet").equals(ORDERS)
+    got = ok(write(s, batches_of(pulled), to_name="t.parquet", if_exists="overwrite")).report
+    assert got["action"] == "overwritten" and got["rows"] == 6
+    assert pq.read_table(work / "t.parquet").num_rows == 6
+    assert temp_scopes(s) == []
+
+
+def test_write_dry_run_checks_and_writes_nothing(s, work):
+    pulled: list[int] = []
+    got = ok(write(s, batches_of(pulled), to_name="a.parquet", dry_run=True)).report
+    assert got["action"] == "would_write" and got["dry_run"] is True and "rows" not in got
+    assert got["path"] == "a.parquet" and pulled == []
+    assert list(work.iterdir()) == [] and temp_scopes(s) == []
+    ok(write(s, ORDERS, to_name="a.parquet"))
+    assert error(write(s, ORDERS, to_name="a.parquet", dry_run=True)).code == "FILE_EXISTS"
+    got = ok(write(s, ORDERS, to_name="a.parquet", if_exists="skip", dry_run=True)).report
+    assert got["action"] == "would_skip"
+    ok(s.dispatch("storage.create", scope="open", classification="public"))
+    e = error(write(s, ORDERS, to_scope="open", to_name="a.parquet", dry_run=True))
+    assert e.code == "CLASSIFICATION_BLOCKED"
+    table = pa.table({"tags": [["a"]]})
+    e = error(write(s, table, to_name="b.csv", format="csv", dry_run=True))
+    assert e.code == "TYPE_NOT_WRITABLE"
+    assert list(folder(s, "open").iterdir()) == [] and temp_scopes(s) == []
+
+
+def test_a_lake_or_a_missing_scope_is_refused(s):
+    ok(s.dispatch("storage.create", scope="lakes/sales", kind="lake"))
+    e = error(write(s, ORDERS, to_scope="lakes/sales", to_name="a.parquet"))
+    assert e.code == "LAKE_READ_ONLY"
+    assert error(write(s, ORDERS, to_scope="nowhere", to_name="a.parquet")).code == (
+        "SCOPE_NOT_FOUND"
+    )
+    assert temp_scopes(s) == []
+
+
+def test_value_stream_failure_is_typed_and_cleaned_up(s, work):
+    before = temp_scopes(s)
+
+    def batches():
+        yield pa.record_batch({"id": [1]})
+        raise RuntimeError("source went away: secret=hunter2")
+
+    reader = pa.RecordBatchReader.from_batches(pa.schema({"id": pa.int64()}), batches())
+    res = write(s, reader, to_dir="t", to_name="x.parquet")
+    e = error(res)
+    assert e.code == "VALUE_STREAM_FAILED"
+    assert e.category == "INVALID_INPUT" and "RuntimeError" in e.message
+    assert "hunter2" not in e.message + e.hint and "data source" in e.hint
+    never_shown(s, res, "hunter2")
+    assert list(work.iterdir()) == []
+    assert temp_scopes(s) == before == []  # the temp scope made for it is gone
+
+
+def test_a_failed_move_into_place_leaves_no_temp_scope(s, work, monkeypatch):
+    """The value is written, then storage cannot move it into place (Windows refuses to
+    replace a file another program holds open): the file in the scope stays as it was, and
+    the call's temp scope goes."""
+    ok(write(s, ORDERS, to_name="a.parquet"))
+    before = (work / "a.parquet").read_bytes()
+    real = os.replace
+
+    def replace(a, b, *args, **kw):
+        if Path(b) == work / "a.parquet":
+            exc = PermissionError(13, "The process cannot access the file")
+            exc.winerror = 32
+            raise exc
+        return real(a, b, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", replace)
+        e = error(write(s, pa.table({"id": [9]}), to_name="a.parquet", if_exists="overwrite"))
+    assert e.code == "RESOURCE_BUSY"
+    assert (work / "a.parquet").read_bytes() == before
+    assert sorted(p.name for p in work.iterdir()) == ["a.parquet"] and temp_scopes(s) == []

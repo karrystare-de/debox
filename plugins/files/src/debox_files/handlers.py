@@ -1,5 +1,6 @@
 """The files module's operations: `files.fetch_one`, `fetch_many` and `fetch_all` over files
-(light: each format's reader is imported when a call reads it).
+(light: each format's reader is imported when a call reads it), and `files.write`, which
+runs in main.
 
 Main plans a read: it checks the params, finds the file (the scope's level and kind come
 with `storage.path`) and refuses a lake's files or a missing file before a runtime starts.
@@ -11,16 +12,19 @@ from __future__ import annotations
 import dataclasses
 import importlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from debox.contracts import Issue
 from debox.core.checkout import feature_text
+from debox.core.classification import DEFAULT_LEVEL
 from debox.core.config import Classification, Config
-from debox.dispatch import FetchHandler, HandlerContext
-from debox.dispatch.files import check_outside
+from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
+from debox.dispatch.files import check_folder, check_outside, fill_dir_template
 from debox.dispatch.wire import to_json
-from debox_files import reading, sources
-from debox_files.params import SourceParams
+from debox_files import reading, sources, writing
+from debox_files.params import SourceParams, WriteParams
 from debox_files.sources import Ask, Found
 
 if TYPE_CHECKING:
@@ -160,4 +164,106 @@ def _default(f: dataclasses.Field[Any]) -> Any:
     return dataclasses.MISSING  # required: never equal to a value given
 
 
-HANDLERS = (*Read.verbs(),)
+class Write(Handler):
+    """Write the call's value, an Arrow table or stream, to a Parquet or CSV file in a scope.
+
+    From Python only: `s.files.write(table, to_scope="work", to_name="orders.parquet")`. The
+    value is a pyarrow Table or RecordBatchReader, or any Arrow stream (a polars DataFrame);
+    `format="csv"` writes CSV (`csv={"delimiter": ";", "encoding": "utf-8-sig"}`). `to_name`
+    may use {date}, {time} and {run_id}, as `to_dir` may; its extension, when it names a
+    format, must be `format`'s. Storage checks the target first (the scope, its level, and
+    `if_exists`), before a row is read: a refused write reads nothing, and a skipped one
+    neither. The file is made in a temp scope, then moved into place by
+    `storage.write_file`. The value counts as internal: `allow_classification` lets it into
+    a laxer scope, once. `dry_run=True` runs the checks and writes nothing.
+    """
+
+    name = "files.write"
+    module = "files"
+    params_cls = WriteParams
+    safety_tier = "S1"
+    takes_value = True
+    value_required = writing.WRITE_FROM_PYTHON
+    history_keys = (
+        "scope",
+        "path",
+        "format",
+        "rows",
+        "bytes",
+        "sha256",
+        "action",
+        "classification",
+        "dry_run",
+    )
+
+    def on_handle(self, request: Request) -> Outcome:
+        p: WriteParams = request.params
+        now = datetime.now().astimezone()
+        name = writing.file_name(p, run_id=request.run_id, now=now)
+        folder = fill_dir_template(p.to_dir, run_id=request.run_id, now=now)
+        check_folder(folder, "to_dir")
+        opts = writing.options(p)
+        stream = writing.arrow_stream(request.value)
+        writing.check_columns(stream.schema, opts)
+        target = {
+            "scope": p.to_scope,
+            "path": f"{folder}/{name}" if folder else name,
+            "if_exists": p.if_exists,
+            "allow_classification": p.allow_classification,
+        }
+        # storage's own checks first: a refused write reads no row of the value
+        checked = self.context.dispatch("storage.write_file", dry_run=True, **target).report
+        if p.dry_run:
+            return Outcome(report=_written(p, checked, None))
+        if checked["action"] == "would_skip":  # what is there stays: nothing to make
+            return Outcome(report=_written(p, {**checked, "action": "skipped"}, None))
+        temp = self.context.dispatch(
+            "storage.temp_create",
+            purpose=f"{request.operation} run {request.run_id}",
+            session=self.context.dispatcher.session_id,
+        ).report
+        try:
+            staged = Path(temp["path"]) / name
+            rows = writing.write(stream, staged, opts)
+            done = self.context.dispatch("storage.write_file", staged=str(staged), **target)
+        finally:
+            left = self._discard(temp["scope"])
+        return Outcome(report=_written(p, done.report, rows), warnings=left)
+
+    def _discard(self, scope: str) -> tuple[Issue, ...]:
+        """Remove the call's temp scope; one storage cannot remove (a file in it still open,
+        on Windows) is a warning, and the session's sweep removes it later."""
+        res = self.context.dispatch("storage.temp_discard", scope=scope, check=False)
+        problem = next(iter((*res.errors, *res.warnings)), None)
+        if problem is None:
+            return ()
+        return (
+            Issue(
+                "TEMP_NOT_REMOVED",
+                f"the call's temp scope {scope} was not removed ({problem.code})",
+                problem.hint or "The session's sweep removes it when it closes.",
+            ),
+        )
+
+
+def _written(p: WriteParams, done: Mapping[str, Any], rows: int | None) -> dict[str, Any]:
+    """files.write's report from storage.write_file's: where (`scope`, `path` in it), what
+    (`format`, `rows`), the file (`bytes`, `sha256`; a skip's are what is there, a dry run's
+    none unless it would skip), `action`, and the value's level with any override."""
+    report: dict[str, Any] = {"scope": done["scope"], "path": done["rel_path"], "format": p.format}
+    if rows is not None and done["action"] in ("written", "overwritten"):
+        report["rows"] = rows
+    if "size" in done:
+        report["bytes"] = done["size"]
+    if "sha256" in done:
+        report["sha256"] = done["sha256"]
+    report["action"] = done["action"]
+    report["classification"] = DEFAULT_LEVEL  # a value from Python is the user's own
+    if "classification_override" in done:
+        report["classification_override"] = done["classification_override"]
+    if p.dry_run:
+        report["dry_run"] = True
+    return report
+
+
+HANDLERS = (*Read.verbs(), Write)

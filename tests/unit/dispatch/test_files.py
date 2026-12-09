@@ -325,6 +325,16 @@ def test_name_template_unknown_placeholder_refused():
     assert "{name}" not in e.value.hint
 
 
+def test_a_name_with_no_source_has_only_the_folder_placeholders():
+    """files.write names a file it makes from a value: there is no source name to take."""
+    got = fill_name_template("orders_{date}_{run_id}.csv", source_name=None, run_id="R", now=NOW)
+    assert got == "orders_2026-12-07_R.csv"
+    with pytest.raises(DeboxError) as e:
+        fill_name_template("{stem}.csv", source_name=None, run_id="R", now=NOW)
+    assert e.value.code == "INVALID_PARAMS" and "{stem}" in e.value.message
+    assert "{run_id}" in e.value.hint and "{name}" not in e.value.hint
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [

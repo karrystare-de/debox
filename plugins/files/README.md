@@ -17,6 +17,7 @@ Plugin `debox-files` (import `debox_files`), module `files`.
 | `files.fetch_all` | runtime | S0 | Fetch every row as one table, up to `max_rows`; or write them all to a lake table. |
 | `files.fetch_many` | runtime | S0 | Open a cursor and fetch its first `size` rows; the cursor gives the rest. |
 | `files.fetch_one` | runtime | S0 | Fetch the first row as a one-row table, then close the source. |
+| `files.write` | main | S1 | Write the call's value, an Arrow table or stream, to a Parquet or CSV file in a scope. |
 
 ## Features
 

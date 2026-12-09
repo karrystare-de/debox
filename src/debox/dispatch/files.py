@@ -620,11 +620,14 @@ def fill_dir_template(to_dir: str, *, run_id: str, now: datetime) -> str:
     return _fill(to_dir, _when(now, run_id), "to_dir")
 
 
-def fill_name_template(to_name: str, *, source_name: str, run_id: str, now: datetime) -> str:
+def fill_name_template(to_name: str, *, source_name: str | None, run_id: str, now: datetime) -> str:
     """`to_name` with the folder placeholders and the source's `{name}`, `{stem}` and `{ext}`
-    (with its dot) filled in. The result still goes through `safe_name`."""
-    source = PurePosixPath(source_name)
-    values = {**_when(now, run_id), "name": source.name, "stem": source.stem, "ext": source.suffix}
+    (with its dot) filled in; a file with no source (`files.write` writes a value) has only
+    the folder ones. The result still goes through `safe_name`."""
+    values = _when(now, run_id)
+    if source_name is not None:
+        source = PurePosixPath(source_name)
+        values |= {"name": source.name, "stem": source.stem, "ext": source.suffix}
     return _fill(to_name, values, "to_name")
 
 

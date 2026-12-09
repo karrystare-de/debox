@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from debox.core.config import Classification
-from debox.dispatch import FileSource
+from debox.dispatch import CsvOptions, FileSource, FileTarget, ParquetOptions
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -20,4 +21,30 @@ class SourceParams(FileSource):
             "than the file's place (a shortcut reading its own download in its temp scope).",
             "internal": True,  # set by the calling operation, never a person
         },
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class WriteParams(FileTarget):
+    """Where files.write puts the call's value, and as what: a Parquet or CSV file."""
+
+    to_name: str = field(  # required: a value has no name of its own to take
+        metadata={"help": "The file's name, e.g. orders.parquet; may use {date}, {time}, {run_id}."}
+    )
+    format: Literal["parquet", "csv"] = field(
+        default="parquet", metadata={"help": "parquet or csv; to_name's extension must agree."}
+    )
+    csv: CsvOptions | dict[str, Any] = field(
+        default_factory=dict,
+        metadata={
+            "help": "CSV options: delimiter, header, null_values (the first is written for a "
+            "null) and encoding (utf-8, or utf-8-sig for a BOM) (JSON on the CLI)."
+        },
+    )
+    parquet: ParquetOptions | dict[str, Any] = field(
+        default_factory=dict,
+        metadata={"help": "Parquet options: compression (default zstd) (JSON on the CLI)."},
+    )
+    allow_classification: Classification | None = field(
+        default=None, metadata={"help": "Write data up to this level into a laxer scope, once."}
     )
