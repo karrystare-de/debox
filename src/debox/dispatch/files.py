@@ -728,13 +728,31 @@ def check_folder(folder: str, what: str) -> None:
             f"drive or leading `/`, e.g. {what}='orders/2026'.",
         )
     for segment in filter(None, folder.split("/")):
-        if safe_name(segment) != segment:
+        why = _folder_name_problem(segment)
+        if why is not None:
             raise _invalid(
-                f"the folder name {segment!r} has characters or an ending Windows does not allow",
-                'Rename the folder: no < > : " | ? * or control characters, and no dot or '
-                "space at the end.",
+                f"the folder name {segment!r} in {what} {why}",
+                'Rename the folder: no < > : " | ? * or control characters, no dot or space '
+                f"at the end, no `.` or `..` on its own, none of {RESERVED_TEXT}, and at most "
+                f"{MAX_NAME} bytes, e.g. {what}='orders/2026'.",
                 "INVALID_NAME",
             )
+
+
+def _folder_name_problem(segment: str) -> str | None:
+    """Why `safe_name` would change or refuse a folder's name, in folder words; its own
+    messages and hints speak of a file and `to_name`."""
+    try:
+        fixed = safe_name(segment)
+    except DeboxError:
+        if is_reserved(segment.rstrip(" .")):
+            return "is a reserved name on Windows"
+        if len(segment.encode("utf-8")) > MAX_NAME:
+            return f"is longer than {MAX_NAME} bytes"
+        return "names no folder"
+    if fixed != segment:
+        return "has characters or an ending Windows does not allow"
+    return None
 
 
 def plan_download_targets(

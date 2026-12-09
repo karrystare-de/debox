@@ -33,6 +33,7 @@ from debox.dispatch.files import (
     ParquetOptions,
     XmlOptions,
     arrow_type,
+    check_folder,
     download_report,
     fill_dir_template,
     fill_name_template,
@@ -862,6 +863,16 @@ def test_safe_name_s_hint_lists_every_reserved_name():
         safe_name("conout$.txt")
     for name in ("com0-9", "lpt0-9", "com¹-³", "lpt¹-³", "conin$", "conout$", "clock$"):
         assert name in e.value.hint
+
+
+@pytest.mark.parametrize("folder", ["./out", "out/./", "out/con", "out/x.", "a/" + "x" * 256])
+def test_check_folder_s_hint_is_about_the_folder(folder):
+    """A folder name check_folder refuses gets a folder's hint naming its own param, never
+    safe_name's about `to_name`."""
+    with pytest.raises(DeboxError) as e:
+        check_folder(folder, "to_dir")
+    assert e.value.code == "INVALID_NAME" and "folder" in e.value.message
+    assert "to_name" not in e.value.hint and "to_dir='orders/2026'" in e.value.hint
 
 
 def test_safe_name_limit_counts_utf8_bytes():
