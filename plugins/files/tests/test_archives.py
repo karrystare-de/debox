@@ -1085,6 +1085,22 @@ def test_pack_refuses_a_name_unpack_would_refuse(s, work, monkeypatch):
         assert e.message.startswith("in.zip: member '数数") and e.hint == PACK_HINT
 
 
+def raw_name(path: Path) -> Path:
+    """`path` as Windows takes it whole: a trailing dot or space and a device name kept."""
+    return Path("\\\\?\\" + str(path)) if sys.platform == "win32" else path
+
+
+@pytest.mark.parametrize("name", ["a.csv.", "b.csv ", "con.csv"])
+def test_pack_refuses_a_name_windows_keeps_only_whole(s, work, monkeypatch, name):
+    """A file Windows lists but can't open by its plain path (made through the long-path
+    prefix): the name unpack would refuse is refused first, not the read that would fail."""
+    put(s, "in/a.csv", SECRET)
+    raw_name(folder(s) / "in" / name).write_bytes(SECRET)
+    never_read(monkeypatch)
+    e = refused(s, pack(s, "in", "*"), "ARCHIVE_UNSAFE_NAME", work)
+    assert e.hint == PACK_HINT
+
+
 def test_pack_refuses_a_case_pair(s, work, monkeypatch):
     """Two files one name where case does not matter: only a case-sensitive file system holds
     both, and the zip could not be unpacked on Windows or macOS."""

@@ -38,12 +38,13 @@ FILE_HINT = "Check that the file can be read (open or copy it), then pack again.
 @dataclass(frozen=True)
 class Packed:
     """A file to pack: where it is, its name in the zip (its path under `dir`), its size,
-    and which file the walk saw there (`(st_dev, st_ino)` of its lstat)."""
+    and which file the walk saw there (`(st_dev, st_ino)` of its lstat; None when its path
+    could not be stat'ed, as Windows' for a name ending in a space)."""
 
     path: Path
     name: str
     size: int
-    key: tuple[int, int]
+    key: tuple[int, int] | None
 
 
 @dataclass
@@ -179,7 +180,7 @@ class _Walk:
             elif entry.is_file(follow_symlinks=False):
                 if name not in self.seen:
                     self.seen.add(name)
-                    got.files.append(_packed(entry, name, label))
+                    got.files.append(_packed(entry, name))
             else:  # a device, a FIFO or a socket: never read
                 self._skip(label)
 
@@ -201,14 +202,19 @@ class _Walk:
             )
 
 
-def _packed(entry: os.DirEntry[str], name: str, label: str) -> Packed:
+def _packed(entry: os.DirEntry[str], name: str) -> Packed:
     """The file `entry`, as the walk saw it: lstat, since a DirEntry's stat has no st_ino
-    on Windows."""
+    on Windows. A path Windows can't stat (a name ending in a space or a dot) keeps no key:
+    the name check refuses it before any read (and a read would fail anyway)."""
+    size = entry.stat(follow_symlinks=False).st_size
     try:
-        st = os.lstat(entry.path)
-    except OSError as exc:
-        raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
-    return Packed(Path(entry.path), name, st.st_size, (st.st_dev, st.st_ino))
+        return Packed(Path(entry.path), name, size, _identity(os.lstat(entry.path)))
+    except OSError:
+        return Packed(Path(entry.path), name, size, None)
+
+
+def _identity(st: os.stat_result) -> tuple[int, int]:
+    return (st.st_dev, st.st_ino)
 
 
 def real(path: str | Path) -> str:
@@ -305,19 +311,21 @@ def build(files: Sequence[Packed], path: Path, *, folder: str) -> list[Packed]:
 
 
 def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> bool:
-    """`item` added to `archive`, or False when the file open is not the one the walk saw.
-    Its entry is made from the open file's own stat, never from its path."""
+    """`item` added to `archive`, or False when the file open is not the one the walk saw
+    (one the walk could not stat is stat'ed now). Its entry is made from the open file's
+    own stat, never from its path."""
     # shortcut: a file swapped for a link (or another file) after the walk is caught once it
     # is open, by its (st_dev, st_ino); opening it still follows the link, so a FIFO swapped
     # in would block the open: open with O_NOFOLLOW | O_NONBLOCK if anything but the user
     # can change files under files/.
     try:
+        key = item.key or _identity(os.lstat(item.path))
         source = item.path.open("rb")
     except OSError as exc:
         raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
     with source:
         st = os.fstat(source.fileno())
-        if (st.st_dev, st.st_ino) != item.key:
+        if _identity(st) != key:
             return False
         info = zipfile.ZipInfo(item.name, _stamp(st.st_mtime))
         info.external_attr = (st.st_mode & 0xFFFF) << 16
