@@ -425,10 +425,10 @@ debox code a module or plugin may import.
     `Sequence`/`Mapping` of those, and nested `Config`.
   - Field help lives in `field(metadata={"help": ...})`. Other metadata keys used here:
     `secret` (never recorded), `unrecorded` (run history keeps how many items, as
-    `"<2 not recorded>"`, never the items: `storage.write_files`' `names`), `complete`
-    (`"profile"`, `"scope"`, `"operation"`: what the shell completes, and `"profile"` is also
-    planned automatically), `params_of` (a dict of another operation's params) and, in kits,
-    `file`.
+    `"<2 not recorded>"`, never the items: `storage.write_files`' `names`; None stays
+    None), `complete` (`"profile"`, `"scope"`, `"operation"`: what the shell completes, and
+    `"profile"` is also planned automatically), `params_of` (a dict of another operation's
+    params) and, in kits, `file`.
   - `parse(cls, raw: Mapping) -> Params` refuses unknown, missing and wrongly typed keys with
     `INVALID_PARAMS`. It coerces only CLI strings for `int`/`float`/`bool`
     (`parse(..., from_cli=True)`). From any caller, a list is taken for a tuple field
@@ -3862,8 +3862,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   `debox files pack raw in a.csv 2026 --to-scope work`; `dir` `.` is the scope's top
   folder) and `allow_classification`. Tab completes `dir` as a scope path and every word of
   `names` (a list positional takes all the words after it) as an entry of `dir`
-  (`complete="dir_entry"`: a folder without its `/`, never a path into it). A `scope_path`
-  field beside a typed `dir` completes under it, as each such name is a path under `dir`.
+  (`complete="dir_entry"`: a folder without its `/`, never a path into it, never a name
+  already typed). A `scope_path` field beside a typed `dir` completes under it, as each
+  such name is a path under `dir`.
   - `names` are entries of `dir`: a name holding `/` or `\`, `.`, `..`, an empty one or
     none is `INVALID_PARAMS`. A pattern takes the files and folders it matches, leaving out
     dotfiles and `*.part` (a name given whole is taken whatever it is); a folder is packed

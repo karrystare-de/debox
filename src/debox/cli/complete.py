@@ -147,6 +147,7 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
     # params given so far (and "--tenant"), for completions that depend on them
     typed: dict[str, str] = {k: v for k, v in given.items() if k == "--tenant"}
     used, skip, at = 0, None, {}
+    listed: list[str] = []  # the words a list positional took: not offered again
     for i, w in enumerate(rest[2:], 2):
         if skip:
             typed[skip.name], skip = w, None
@@ -156,6 +157,8 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
             typed[positional[used].name], at[positional[used].name] = w, i
             if list_type(positional[used].type) is None:  # a list takes every word after it
                 used += 1
+            else:
+                listed.append(w)
     of = next((f for f in fields if f.params_of), None)
     if of is not None and of.params_of in at:  # the words after OPERATION are its own
         group, _, name = typed[of.params_of].partition(".")
@@ -167,4 +170,6 @@ def _candidates(words: list[str], ops: list[OperationInfo]) -> list[str]:
         flags = [flag(f) for f in fields if not f.positional]
         flags += ["--no-" + flag(f)[2:] for f in fields if not f.positional and is_bool(f)]
         return [*flags, "--json", "--tenant", "--environment", "--help"]
-    return _completions(positional[used], typed, cur) if used < len(positional) else []
+    if used == len(positional):
+        return []
+    return [c for c in _completions(positional[used], typed, cur) if c not in listed]

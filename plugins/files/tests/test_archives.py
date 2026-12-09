@@ -471,19 +471,22 @@ def test_a_tar_that_does_not_end_as_a_tar_is_corrupt(s, work, shape, gz):
     assert e.message.startswith(f"{name} could not be read") and "part way" in e.hint
 
 
+@pytest.mark.parametrize(
+    ("suffix", "mode"), [(".tar", "w"), (".tgz", "w:gz"), (".tbz2", "w:bz2"), (".txz", "w:xz")]
+)
 @pytest.mark.parametrize("size", ["-100000000", "-1", "-512"])
-def test_a_negative_tar_size_is_corrupt(s, work, size):
+def test_a_negative_tar_size_is_corrupt(s, work, size, suffix, mode):
     """A pax header that says a member's size is negative: tarfile lists nothing at all."""
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz", format=tarfile.PAX_FORMAT) as t:
+    with tarfile.open(fileobj=buffer, mode=mode, format=tarfile.PAX_FORMAT) as t:
         neg = tarfile.TarInfo("neg.csv")
         neg.pax_headers = {"size": size}
         t.addfile(neg, io.BytesIO(b""))
         big = tarfile.TarInfo("big.csv")
         big.size = len(SECRET)
         t.addfile(big, io.BytesIO(SECRET))
-    put(s, "in/neg.tgz", buffer.getvalue())
-    refused(s, unpack(s, "in/neg.tgz"), "ARCHIVE_CORRUPT", work)
+    put(s, f"in/neg{suffix}", buffer.getvalue())
+    refused(s, unpack(s, f"in/neg{suffix}"), "ARCHIVE_CORRUPT", work)
 
 
 def test_one_zero_block_ends_a_tar(s, work):
@@ -849,8 +852,8 @@ def test_pack_dry_run_lists_members(s, work):
 
 def test_pack_completes_every_name_under_its_folder(s, capsys):
     """On the CLI `SCOPE DIR NAME...`: DIR from the scope's top, then each NAME (not only
-    the first) as an entry of DIR: a folder without the `/` pack would refuse, and never a
-    path into it."""
+    the first) as an entry of DIR: a folder without the `/` pack would refuse, never a path
+    into it, and never a name already typed."""
     from debox.cli import main
 
     for name in ("in/a.csv", "in/b.csv", "in/sub/c.csv", "top.csv"):
@@ -862,7 +865,8 @@ def test_pack_completes_every_name_under_its_folder(s, capsys):
 
     assert complete("") == ["in/", "top.csv"]
     assert complete("in", "") == ["a.csv", "b.csv", "sub"]
-    assert complete("in/", "a.csv", "") == ["a.csv", "b.csv", "sub"]
+    assert complete("in/", "a.csv", "") == ["b.csv", "sub"]
+    assert complete("in", "a.csv", "sub", "") == ["b.csv"]
     assert complete("in", "a.csv", "--to-scope", "raw", "s") == ["sub"]
     assert complete("in", "sub/") == []
     assert complete(".", "") == ["in", "top.csv"]
@@ -1193,8 +1197,9 @@ def never_read(monkeypatch) -> None:
 
 
 def test_pack_refuses_a_name_unpack_would_refuse(s, work, monkeypatch):
-    """A 90-character CJK name is 266 UTF-8 bytes, past the 255 a name may have elsewhere:
-    unpack would refuse the zip, so pack refuses it before any file is read."""
+    """An 86-character CJK name with `.csv` is 262 UTF-8 bytes, past the 255 a name may
+    have elsewhere: unpack would refuse the zip, so pack refuses it before any file is
+    read."""
     name = "数" * 86 + ".csv"
     try:
         put(s, f"in/{name}", SECRET)

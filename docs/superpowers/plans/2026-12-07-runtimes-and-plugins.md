@@ -529,8 +529,9 @@ fake `vault` and a fake `storage` module).
   - **`safe_name(raw: str) -> str`:**
     - keeps the last path segment;
     - replaces `<>:"/\|?*` and control characters with `_`;
-    - refuses with `INVALID_NAME` a name that is empty, reserved (`con prn aux nul com1-9
-      lpt1-9`, any case, any extension) or longer than 255.
+    - refuses with `INVALID_NAME` a name that is empty, reserved (Windows' device names,
+      any case, any extension: the one list, `debox.core.names.WINDOWS_RESERVED`) or longer
+      than 255.
   - **Planner helpers:**
     - `fetch_targets(params)`: when `to` is set, `child("dataset.write", table=to, mode=mode,
       keys=keys)`.
