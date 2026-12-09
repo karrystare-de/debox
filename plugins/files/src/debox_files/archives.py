@@ -36,9 +36,9 @@ library's message.
 from __future__ import annotations
 
 import errno
-import lzma
 import os
 import stat
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -67,7 +67,10 @@ TARS = (".tar", ".tgz", ".tar.gz", ".tbz", ".tbz2", ".tar.bz2", ".txz", ".tar.xz
 FORMATS = (".zip", *TARS)
 ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA)
 # what a broken archive raises: a bad header or end, a stream cut short, bad compression
-BROKEN = (OSError, EOFError, zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError)
+# (lzma's error too, once lzma is loaded: `broken_errors`)
+BROKEN = (OSError, EOFError, zipfile.BadZipFile, tarfile.TarError, zlib.error)
+XZ_MAGIC = (b"\xfd7zXZ\x00", b"\x5d\x00\x00\x80")  # an xz stream, and lzma's own (as tarfile)
+NO_LZMA_HINT = "Run debox on a Python built with lzma (python.org's and uv's are), or "
 SHOWN = 120  # a member's name in a message, at most (in characters)
 FROM_ELSEWHERE = (
     "unpack it with your system's tool or 7-Zip, then copy the files in with debox storage "
@@ -119,6 +122,35 @@ def not_an_archive(label: str) -> DeboxError:
     )
 
 
+def broken_errors() -> tuple[type[BaseException], ...]:
+    """What a broken archive raises: `BROKEN`, and lzma's error once lzma is loaded (it is
+    never imported here at load, so a Python built without it still loads the plugin;
+    zipfile loads it when it can, `_need_lzma` for an xz tar)."""
+    lzma = sys.modules.get("lzma")
+    return (*BROKEN, lzma.LZMAError) if lzma is not None else BROKEN
+
+
+def has_lzma() -> bool:
+    """Whether this Python reads lzma (xz): a build without its `_lzma` module does not."""
+    try:
+        import lzma  # noqa: F401 - imported only to know it loads
+    except ImportError:
+        return False
+    return True
+
+
+def _need_lzma(label: str) -> None:
+    """lzma, loaded for an xz archive: one this Python can't read (built without lzma) is
+    ARCHIVE_FORMAT_UNSUPPORTED, saying what to do."""
+    if not has_lzma():
+        raise _err(
+            "ARCHIVE_FORMAT_UNSUPPORTED",
+            f"{label} is compressed with xz, and this Python was built without lzma",
+            f"{NO_LZMA_HINT}{FROM_ELSEWHERE}.",
+            ErrorCategory.UNSUPPORTED,
+        )
+
+
 def _broken(label: str, exc: BaseException) -> DeboxError:
     """ARCHIVE_CORRUPT naming the error's type only; a file held open or not readable is the
     readers' ARCHIVE_UNREADABLE, with their hints."""
@@ -168,7 +200,8 @@ def _zip_entry(info: zipfile.ZipInfo) -> _Entry:
         info.file_size,
         info.compress_size,
         bool(info.flag_bits & 0x1),
-        info.compress_type in ZIP_METHODS,
+        info.compress_type in ZIP_METHODS
+        and (info.compress_type != zipfile.ZIP_LZMA or has_lzma()),
         info,
     )
 
@@ -203,7 +236,7 @@ class Archive:
                     listing.add(_tar_entry(tar_info))
                     last = tar_info.name
                 self._tar_end(self._handle, last)
-        except BROKEN as exc:
+        except broken_errors() as exc:
             raise _broken(self.label, exc) from None
         return listing.files
 
@@ -224,7 +257,7 @@ class Archive:
                     if not tar_info.isdir():
                         yield tar_info.name, tar_info.size
                 self._tar_end(self._handle, last)
-        except BROKEN as exc:
+        except broken_errors() as exc:
             raise _broken(self.label, exc) from None
 
     def _tar_end(self, tar: tarfile.TarFile, last: str | None) -> None:
@@ -291,7 +324,7 @@ class Archive:
             if isinstance(self._handle, zipfile.ZipFile):
                 return self._handle.open(member.entry)  # type: ignore[arg-type]
             source = self._handle.extractfile(member.entry)  # type: ignore[arg-type]
-        except BROKEN as exc:
+        except broken_errors() as exc:
             raise _broken(label, exc) from None
         if source is None:  # checked a file when listed: the archive changed since
             raise _broken(label, tarfile.ReadError())
@@ -300,7 +333,7 @@ class Archive:
     def _read(self, source: IO[bytes], member: Member) -> bytes:
         try:
             return source.read(CHUNK)
-        except BROKEN as exc:
+        except broken_errors() as exc:
             raise _broken(f"{self.label}: member {shown(member.name)}", exc) from None
 
 
@@ -319,8 +352,11 @@ def opened(path: Path, label: str) -> Iterator[Archive]:
             if kind_of(label) == "zip":
                 handle = zipfile.ZipFile(file)
             else:  # any compression tarfile reads, whatever the extension says
+                if file.read(len(XZ_MAGIC[0])).startswith(XZ_MAGIC):
+                    _need_lzma(label)  # tarfile would say only that no method opens it
+                file.seek(0)
                 handle = tarfile.open(fileobj=file, mode="r:*")  # noqa: SIM115 - with below
-        except BROKEN as exc:
+        except broken_errors() as exc:
             raise _broken(label, exc) from None
         with handle:
             yield Archive(handle, label, os.fstat(file.fileno()).st_size)

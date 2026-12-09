@@ -216,7 +216,7 @@ In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="wo
 | `ARCHIVE_CORRUPT` | not the archive its name says, cut short, or a member that fails its check; a tar whose last member is not followed by at least one block of zeros and nothing else (a bad header, junk, a copy cut short) | Check the file is complete and in the format its name says |
 | `ARCHIVE_UNREADABLE` | another program holds it open, or you may not read it | Close the program (Excel holds a file it shows), or make it readable to you |
 | `ARCHIVE_ENCRYPTED` | a zip member with a password | Unpack it with your system's tool or 7-Zip, then `debox storage copy-in` the files |
-| `ARCHIVE_FORMAT_UNSUPPORTED` | a zip member compressed in a way Python's zipfile does not read (Deflate64) | Make the archive again with deflate, or unpack it elsewhere and copy the files in |
+| `ARCHIVE_FORMAT_UNSUPPORTED` | a zip member compressed in a way Python's zipfile does not read (Deflate64); an xz tar, or a zip member compressed with lzma, on a Python built without lzma | Make the archive again with deflate (or run debox on a Python with lzma), or unpack it elsewhere and copy the files in |
 | `ARCHIVE_TOO_MANY_MEMBERS` | more than 10,000 members, folders counted | Split it, or unpack it elsewhere and copy the files in |
 | `ARCHIVE_UNSAFE_PATH` | a path that is absolute, names a drive, or holds `..`, a backslash or an empty name | Make the archive again from the folder that holds its files |
 | `ARCHIVE_UNSAFE_NAME` | a name Windows refuses: `con`, `aux/a.csv`, `com0.csv`, `conin$`, `a?.csv`, a trailing dot or space | Rename it in the archive: unpack never rewrites a name |

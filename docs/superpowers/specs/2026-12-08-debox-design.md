@@ -3853,7 +3853,11 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
      `safe_name(name) == name` (`ARCHIVE_UNSAFE_NAME`); a link, a device or a FIFO
      (`ARCHIVE_UNSAFE_MEMBER`); an encrypted zip member (`ARCHIVE_ENCRYPTED`) or one
      compressed with a method zipfile does not read (`ARCHIVE_FORMAT_UNSUPPORTED`, both
-     UNSUPPORTED); a tar member through `tarfile.data_filter`, after debox's own checks;
+     UNSUPPORTED; `lzma` is imported only where an xz archive is opened, never when the
+     plugin loads, so on a Python built without it an xz tar, found by its first bytes
+     whatever its name, and a zip member compressed with lzma are
+     `ARCHIVE_FORMAT_UNSUPPORTED` with what to do, final fix round); a tar member through
+     `tarfile.data_filter`, after debox's own checks;
      then, for files, no two that are one file where case does not matter, keyed by
      `casefold()` on every system (`same_name_key` is the identity on Linux, and the archive
      could not be unpacked on Windows or macOS), and no file another member needs as a

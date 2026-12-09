@@ -366,6 +366,55 @@ def test_unpack_a_compression_zipfile_does_not_read_is_unsupported(s, work):
     assert e.category == ErrorCategory.UNSUPPORTED and "'a.csv'" in e.message
 
 
+def no_lzma(monkeypatch) -> None:
+    """A Python built without lzma (its `_lzma` module): importing it fails."""
+    monkeypatch.setitem(sys.modules, "lzma", None)
+    monkeypatch.setitem(sys.modules, "_lzma", None)
+
+
+def test_the_plugin_loads_without_lzma(monkeypatch):
+    """lzma is imported only where an xz archive is opened: each module on the archives'
+    path loads on a Python without it (as its own copy, the real one left alone)."""
+    import importlib.util
+
+    no_lzma(monkeypatch)
+    with pytest.raises(ImportError):
+        import lzma  # noqa: F401 - the seam works
+    folder_ = Path(debox_files.__file__).parent
+    for name in ("archives", "showing", "packing", "handlers"):
+        spec = importlib.util.spec_from_file_location(f"nolzma_{name}", folder_ / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)  # dataclasses look it up
+        spec.loader.exec_module(module)  # raises if the module imports lzma
+
+
+@pytest.mark.parametrize("name", ["in/a.tar.xz", "in/a.txz", "in/a.tar"])  # xz inside .tar too
+def test_an_xz_tar_without_lzma_is_unsupported(s, work, monkeypatch, name):
+    """Without lzma an xz tar can't be read: ARCHIVE_FORMAT_UNSUPPORTED, saying why and
+    what to do, from unpack and show alike; nothing is written."""
+    put(s, name, tarred({"a.csv": SECRET}, "w:xz"))
+    put(s, "in/b.tgz", tarred({"b.csv": SECRET}))
+    no_lzma(monkeypatch)
+    for res in (
+        unpack(s, name),
+        unpack(s, name, dry_run=True),
+        s.dispatch("files.show", scope="raw", dir="in", name=name.rpartition("/")[2]),
+    ):
+        e = refused(s, res, "ARCHIVE_FORMAT_UNSUPPORTED", work)
+        assert e.category == ErrorCategory.UNSUPPORTED
+        assert e.message == f"{name} is compressed with xz, and this Python was built without lzma"
+        assert "with lzma" in e.hint and "7-Zip" in e.hint
+    assert ok(unpack(s, "in/b.tgz")).report["written"] == ["b.csv"]  # gzip needs no lzma
+
+
+def test_a_zip_member_compressed_with_lzma_without_lzma_is_unsupported(s, work, monkeypatch):
+    put(s, "in/x.zip", zipped({"a.csv": SECRET}, zipfile.ZIP_LZMA))
+    no_lzma(monkeypatch)
+    e = refused(s, unpack(s, "in/x.zip"), "ARCHIVE_FORMAT_UNSUPPORTED", work)
+    assert e.category == ErrorCategory.UNSUPPORTED and "'a.csv'" in e.message
+    assert "(method 14)" in e.message
+
+
 @pytest.mark.parametrize(
     "name",
     ["con.csv", "aux/a.csv", "a?.csv", "b.csv.", "x/lpt1"]
