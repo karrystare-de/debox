@@ -75,10 +75,20 @@ In Python: `s.files.fetch_all(scope="raw", dir="2026", name="orders.csv")`.
 The types come from each day's values, so two days of one export can differ: amounts of `5`
 and `7` are `int64`, of `1.5` `decimal128(38, 1)`, of `2.25` `decimal128(38, 2)`, and a
 column with no values is text. A lake table keeps one type per column, and an append never
-changes a value to fit it. A day of whole amounts appends to a decimal column, and a day of
-`1.5` to a `decimal128(38, 2)` one. A day of `1.5` into an `int64` column, or of `2.25` into a
-`decimal128(38, 1)` one, fails with `SCHEMA_MISMATCH` and writes nothing. For a recurring
-load, pin the number columns with `types` (decimals and whole numbers alike):
+changes a value to fit it:
+
+- A day of whole amounts appends to a decimal column, and a day of `1.5` to a
+  `decimal128(38, 2)` one.
+- A day of `1.5` into an `int64` column, or of `2.25` into a `decimal128(38, 1)` one, fails
+  with `SCHEMA_MISMATCH`. An amount too large for the column fails with
+  `VALUE_DOES_NOT_FIT`. Either way nothing is written.
+- The same file twice always appends, whatever types its writer chose (a pandas Parquet
+  file's ns timestamps, `uint8` and large strings).
+- Timestamps with more than six fraction digits lose the rest, with a `TIMESTAMP_TRUNCATED`
+  warning: Delta keeps microseconds.
+
+For a recurring load, pin the number columns with `types` (decimals and whole numbers
+alike):
 
 ```sh
 debox files fetch-all raw in/orders.csv --to sales.orders --csv '{"types": {"amount": "decimal128(18, 2)", "qty": "int64"}}'

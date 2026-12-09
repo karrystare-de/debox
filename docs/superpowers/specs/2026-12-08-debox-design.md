@@ -2838,10 +2838,11 @@ docs.
     least one column."), before Delta sees it *(PR 7a1 final review)*.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
     naming the columns, hint `--mode overwrite`. So is an append whose column does not fit the
-    table's type (`tables.fits`), naming the column and both types: deltalake casts an
-    appended column to the table's type, also when that changes the value (1.5 into int64
-    is 1). See "A lossless append" under the final review's settlements. Each commit carries
-    its run id (`debox.run_id`).
+    table's type (`columns.fits`), naming the column and both types. A value that does not fit
+    its column is `VALUE_DOES_NOT_FIT`, a null in a required column `NULL_IN_REQUIRED_COLUMN`,
+    and a timestamp's part below the microsecond is cut with `TIMESTAMP_TRUNCATED`. See "A
+    lossless append" under the final review's settlements. Each commit carries its run id
+    (`debox.run_id`).
   - The report is `table`, `version`, `rows`, `mode`, `created` and `dry_run`, all history
     keys, plus `classification_override` when `allow_classification` let the rows in.
     `created` means the write registered a new `lake_table` artifact (no active one had the
@@ -2856,13 +2857,16 @@ docs.
     commit. A table's first write has none to pass and reads the version again.
   - `dry_run=True` finds the table, checks the classification, checks that an append's
     columns fit the table's, then tries them on an empty copy of the table in the call's
-    temp folder (so it is `SCHEMA_MISMATCH` exactly when the write would be), counts the rows and reports the version a write would make. It
-    asks a read path, writes nothing and defers nothing.
+    temp folder (so it is `SCHEMA_MISMATCH` exactly when the write would be). It casts every
+    batch as the write would (so `VALUE_DOES_NOT_FIT`, `NULL_IN_REQUIRED_COLUMN` and
+    `TIMESTAMP_TRUNCATED` come exactly when the write's would), counts the rows and reports
+    the version a write would make. It asks a read path, writes nothing and defers nothing.
   - deltalake's messages can hold row values, so a failed write names the exception's type
     only: `VALUE_STREAM_FAILED` when the value's producer failed (a producer's own `DeboxError`
     passes through), `TABLE_NOT_WRITTEN` for deltalake's own failures (a `DeltaError`, an
-    Arrow error, or the bare `Exception` deltalake 1.7 raises for a value that does not cast).
-    Anything else is a bug: the Dispatcher's `UNEXPECTED_ERROR`, which names its type.
+    Arrow error, or the bare `Exception` deltalake 1.7 raises). Anything else is a bug: the
+    Dispatcher's `UNEXPECTED_ERROR`, which names its type. A value that does not cast never
+    reaches deltalake: the write's own cast refuses it first (`VALUE_DOES_NOT_FIT`).
 - **Reads.** `dataset.fetch_*(table)` are the built fetch verbs; their report is the `table`
   and the `version` read, and `source_classification` gives them the lake's level.
   `dataset.show(table)` reports `table`, `lake`, `scope`, `version`, `rows`, `files`, `bytes`,
@@ -3197,7 +3201,9 @@ Notes and contracts, and the contract every write checks. `dataset.doctor` came 
 - **Settled in the final review.**
   - *The schema first.* A checked write compares the value's schema with the table's
     (`SCHEMA_MISMATCH`) before it stages any row, for a Table and a reader alike, so a reader
-    of other columns is refused unread and waits for no lock. The check under the lock stays.
+    of other columns is refused unread and waits for no lock. Under the lock it checks again
+    only when the table changed meanwhile, or staging changed the rows' types
+    (`tables.unchanged`) *(PR 7a1 final fix)*.
   - *A rule that cannot run.* An `INVALID_RULES` the engine raises while it evaluates a
     contract (the column is gone, a type does not fit) says it is the table's contract's:
     `rule <label> of <table>'s contract: <why>`, and the hint says how to set the contract
@@ -3520,31 +3526,62 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   `reading.cast_text`; a cell that does not fit is `EXCEL_CAST_FAILED` (`reading.cast_failed`,
   naming the sheet and the row), a name the sheet lacks `COLUMN_NOT_FOUND`. Such a column is
   never widened, and the hints of `EXCEL_TYPE_WIDENED` and `SCHEMA_DRIFT` name `types`.
-- **A lossless append.** `dataset.write` checks an append's columns against the table's
-  before deltalake sees them (`tables.check_append`, in `write` and in `check_schema`, so
-  a dry run and a contract write give the same verdict). Each shared column's type must
-  equal the table's or widen it without loss (`tables.fits`):
-  - integers: a wider one of the same sign, or unsigned into strictly wider signed;
-  - floats: one as wide or wider;
-  - decimals: a decimal into one with at least its scale and its whole digits. An integer
-    counts as a decimal of its whole digits (int64: 19), so a day of whole amounts appends
-    to a decimal column.
-  - text and bytes: any size of the same kind;
-  - timestamps: the same unit, and the same zone, or any zone when both have one (the same
-    instant: Delta stores every zone as UTC, so the rows that made a table in Paris time
-    append again);
-  - dictionaries, lists, maps and structs: when their parts fit;
-  - null: an all-null column fits anything.
+- **A lossless append** *(PR 7a1 final fix, parts 2 and 3)*. deltalake casts an appended
+  column to the table's type, also when that changes the value (1.5 into int64 is 1, a
+  number into text is text), and on a first write it chooses Delta's types itself. So
+  `dataset.write` decides both, in `types/delta/columns.py`:
+  - *Types* (`stored`, `fits`). An append accepts exactly what Delta makes of the rows on a
+    first write, plus lossless widenings. Delta's type for an incoming one (`stored`):
+    - any timestamp is `timestamp[us]`: naive stays naive, and any zone becomes UTC;
+    - `uint8/16/32` become the signed integer one size wider, and `uint64` becomes int64;
+    - `string_view`, `large_string` and a dictionary of strings become string;
+      `binary_view`, `large_binary` and `fixed_size_binary` become binary;
+    - `date64` becomes date32;
+    - every kind of list (`large_list`, `fixed_size_list`, `list_view`) becomes a list;
+    - `decimal32/64`, and `decimal256` of at most 38 digits, become decimal128;
+    - the same applies inside structs, maps and lists.
 
-  A `decimal128(38, S)` column (decimal128's and Delta's most digits, `MAX_DIGITS`) cannot
-  widen, so it takes any smaller scale's decimal or an integer. A value too large for it fails
-  the write and nothing is written. That is how the readers' `decimal128(38, 1)` day appends
-  to a `decimal128(38, 2)` table. No integer fits a float. Anything else is `SCHEMA_MISMATCH`
-  through `schema_mismatch`, which now names missing columns, extra columns and every column
-  that does not fit, with both types. The empty-copy probe stays after the check. It catches
-  missing and extra columns, and whatever else deltalake refuses that the check does not
-  model. Merge is not built (`MERGE_NOT_YET`), so append is the only path that reaches a
-  table's rows with other types.
+    A first write uses that mapping for the table's types (uint8 values up to 255 make an
+    int16 column). An appended column fits when its mapped type equals the column's, or
+    widens it:
+    - integers: a wider one of the same sign;
+    - floats: one as wide or wider;
+    - decimals: one with at least the scale and the whole digits. An integer counts as a
+      decimal of its whole digits (int64: 19). A `decimal128(38, S)` column, which cannot
+      widen (`MAX_DIGITS`), takes any smaller scale or any integer.
+    - timestamps: aware into aware (the same instant);
+    - nested types: when their parts fit;
+    - null: an all-null column fits anything.
+
+    An unsigned integer also fits a signed column of its own width, which older tables
+    hold. No integer fits a float, number and text never mix, naive and aware never mix,
+    and a decimal256 of more than 38 digits fits nothing. Anything else is
+    `SCHEMA_MISMATCH` (`schema_mismatch` names missing columns, extra columns and every column
+    that does not fit, with both types). The empty-copy probe then tries the cast types and
+    catches missing and extra columns.
+  - *Values* (`Fit`). Every batch is cast to the types it is written as, with `safe=True`,
+    by `_Pieces` in the write and in the dry run's `count` alike. For an append those are
+    the table's own types; otherwise the mapped ones. An integer reaches a decimal through
+    `decimal128(38, 0)`, because pyarrow refuses int64 into `decimal128(38, 20)` even for 5.
+    List views are rebuilt as plain lists first, because pyarrow 26.0.1 casts them wrongly
+    (bad offsets, or `[[1]]` read back as `[[]]`). The outcomes:
+    - A value the cast would change is `VALUE_DOES_NOT_FIT` (INVALID_INPUT), "a value in
+      <column> (<type>) doesn't fit <table>'s <type> column; nothing was written", hint
+      "Write it as a wider type (for a file, its `types` option), or replace the table with
+      --mode overwrite.". The column is found by casting column by column. pyarrow's text,
+      which holds the value, is never used.
+    - A null in a column the table requires is `NULL_IN_REQUIRED_COLUMN` (INVALID_INPUT),
+      naming the column and how many rows have none. The count covers a whole Table, but
+      only "at least" for a reader, which is read a batch at a time. Hint "Fill or drop the
+      rows with no <column>, or replace the table with --mode overwrite.".
+    - A timestamp's part below the microsecond is the one change made: Delta keeps no less,
+      and a file (a SQL Server `datetime2(7)` export) has no other way in. It is cut and
+      counted, and the warning `TIMESTAMP_TRUNCATED` names each column and how many values,
+      on a first write and an append, and through `fetch_all(to=)`.
+
+  Merge is not built (`MERGE_NOT_YET`), so append is the only path that reaches a table's
+  rows with other types. A table's schema is read from its log (`pa.schema(table.schema()
+  .to_arrow())`), which lists no data file.
 
 ### db (`debox-db`)
 

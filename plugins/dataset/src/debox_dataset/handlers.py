@@ -155,9 +155,10 @@ class Write(DatasetHandler):
         """A write to a table with a contract, in this order: the data's columns checked (a
         quick refusal, before a reader's whole source is staged or a lock waited for), the new
         rows staged once, the table's write lock (held until the commit; a dry run takes
-        none), the schema check that counts (the table may have changed meanwhile), the
-        contract over the table as the write would leave it, then the write, once the table
-        is confirmed still there (TABLE_GONE: a drop moved it meanwhile)."""
+        none), the schema check again only if the table changed meanwhile (or staging changed
+        the rows' types), the contract over the table as the write would leave it, then the
+        write, once the table is confirmed still there (TABLE_GONE: a drop moved it
+        meanwhile)."""
         p: WriteParams = request.params
         delta = delta_engine()
         temp = self.context.tenant.temp
@@ -168,14 +169,15 @@ class Write(DatasetHandler):
             p.classification or VALUE_LEVEL,
             *(target.level for target in contract.targets.values()),
         )
-        delta.check_schema(found, data.schema, p.mode, temp)  # a reader's, before a row is read
+        first = delta.check_schema(found, data.schema, p.mode, temp)  # before a row is read
         with contextlib.ExitStack() as held:
             # staging reads only the producer, so a slow source holds no lock while it runs
             rows = held.enter_context(delta.staged(data, temp, batch_rows))
             if not p.dry_run:
                 held.enter_context(delta.write_lock(found))
             there = delta.exists(found)
-            checked = delta.check_schema(found, rows.schema, p.mode, temp)
+            same = rows.schema.equals(data.schema) and delta.unchanged(found, first)
+            checked = first if same else delta.check_schema(found, rows.schema, p.mode, temp)
             try:
                 current, verdicts = duckdb_engine().contract(
                     found,

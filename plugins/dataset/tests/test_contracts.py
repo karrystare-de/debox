@@ -3,6 +3,7 @@ and restore, check with no rules, and the contract every write keeps."""
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -724,6 +725,40 @@ def test_two_writers_serialised_by_the_table_lock(t, monkeypatch):
     finally:
         releases.join()
     assert res.report["version"] == 1 and not path.exists()
+
+
+def test_the_schema_is_checked_again_only_when_the_table_changed_meanwhile(t, monkeypatch):
+    """A contract write checks the schema before it stages a row and waits for the lock.
+    Under the lock it checks again only if the table changed in between: here another
+    writer replaces its columns, so the write is refused instead of making a mixed table."""
+    import deltalake
+
+    ok(contract(t, rules=UNIQUE))
+    checks = []
+    real_check = tables.check_schema
+
+    def counted(*args, **kwargs):
+        checks.append(args[2])
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(tables, "check_schema", counted)
+    ok(write(t, "sales.orders", with_ids(5)))
+    assert len(checks) == 1  # the table was as the first check saw it
+
+    real_lock = tables.write_lock
+
+    @contextlib.contextmanager
+    def replaced_then_locked(found):
+        other = pa.table({"code": ["a"]})
+        deltalake.write_deltalake(str(found.path), other, mode="overwrite", schema_mode="overwrite")
+        with real_lock(found):
+            yield
+
+    checks.clear()
+    monkeypatch.setattr(tables, "write_lock", replaced_then_locked)
+    e = error(write(t, "sales.orders", with_ids(6)))
+    assert e.code == "SCHEMA_MISMATCH" and len(checks) == 2
+    assert shown(t)["version"] == 2  # the other writer's, and nothing of this write
 
 
 def test_a_table_dropped_while_its_write_runs_is_table_gone(t, monkeypatch):

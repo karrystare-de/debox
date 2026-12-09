@@ -58,18 +58,36 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **The level is the strictest lake's.** A query can read every active lake, so its rows
   are as strict as the strictest one, even when it reads only a looser lake's tables. A
   table that cannot be read is left out of the views with a `TABLE_SKIPPED` warning.
-- **An append keeps every value.** deltalake casts an appended column to the table's type,
-  even when that changes the value (`1.5` into an `int64` column is `1`; a number into a
-  text column is text). So an append's columns must fit the table's: the same type, or one
-  that widens without loss. That means a wider integer of the same sign (an unsigned one
-  only into a strictly wider signed one), a wider float, or a decimal or integer into a
-  decimal with at least its scale and its whole digits (`int64` has 19). A `decimal128(38,
-  S)` column takes any smaller scale. Text and bytes fit whatever their size. A timestamp
-  fits one of the same unit and zone, or of any zone when both have one; dictionaries,
-  lists, maps and structs fit when their parts do, and an all-null column fits anything.
-  Anything else is `SCHEMA_MISMATCH`, which names each column with both types
-  (`amount (decimal128(38, 1) for int64)`); no integer fits a float. A dry run gives the
-  same verdict. `mode="overwrite"` replaces the columns, types too.
+- **No value changes on its way in.** Delta has fewer types than Arrow, so a first write
+  keeps some as others (`types/delta/columns.py`, `stored`):
+  - every timestamp in microseconds, an aware one in UTC;
+  - `uint8` as int16, `uint16` as int32, `uint32` and `uint64` as int64;
+  - views, large and fixed types as the plain ones;
+  - `date64` as date32;
+  - decimal32/64 (and decimal256 of at most 38 digits) as decimal128.
+
+  An append takes those same rows again, and widenings that keep every value:
+  - a wider integer or float;
+  - a decimal or integer into a decimal with at least its scale and whole digits (any
+    integer or smaller scale into a `decimal128(38, S)` column);
+  - aware timestamps into an aware column;
+  - nested types whose parts fit;
+  - an all-null column into any column.
+
+  Anything else is `SCHEMA_MISMATCH`, which names each column with both types, for example
+  `amount (decimal128(38, 1) for int64)`. That covers number and text, an integer and a
+  float, naive and aware times, and a narrower integer.
+
+  Then each batch is cast to the table's types with a safe cast:
+  - a value that does not fit its column is `VALUE_DOES_NOT_FIT`, which names the column and
+    both types, never the value;
+  - a null in a required column is `NULL_IN_REQUIRED_COLUMN`;
+  - the one change made is to a timestamp's part below the microsecond, which Delta cannot
+    keep: it is cut, with a `TIMESTAMP_TRUNCATED` warning naming each column and how many
+    values.
+
+  A dry run gives the same verdict on types and values. `mode="overwrite"` replaces the
+  columns, types too.
 - **A write needs columns.** A value with none (a file of no records read into a table)
   is `NO_COLUMNS`, before Delta sees it: pass a table with at least one column. A
   `fetch_all(to=)` whose source holds no records writes nothing and warns `NO_RECORDS`

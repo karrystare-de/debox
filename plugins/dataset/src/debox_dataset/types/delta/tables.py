@@ -169,7 +169,7 @@ def describe(found: Located) -> dict[str, Any]:
 
     table = open_table(found)
     files = pa.table(table.get_add_actions(flatten=True))
-    schema = table.to_pyarrow_dataset().schema
+    schema = _schema(table)
     return {
         "version": table.version(),
         "rows": int(pc.sum(files.column("num_records")).as_py() or 0),
@@ -241,7 +241,7 @@ def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) ->
     table = open_table(found)
     if mode != "append":
         return Checked(table.version() + 1, Fit(found.ref.name, schema, None))
-    current = table.to_pyarrow_dataset().schema
+    current = _schema(table)
     check_append(found, current, schema)
     fit = Fit(found.ref.name, schema, current)
     probe = Path(tempfile.mkdtemp(prefix="probe-", dir=scratch))
@@ -254,6 +254,14 @@ def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) ->
         # nothing to keep: the call's temp folder goes when the call ends, with any rest
         shutil.rmtree(probe, ignore_errors=True)
     return Checked(table.version() + 1, fit)
+
+
+def unchanged(found: Located, checked: Checked) -> bool:
+    """Whether the table is still as `checked` saw it (none, or at the version before the
+    one it would make), so its verdict holds; opening the table reads only its log."""
+    if not exists(found):
+        return checked.version == 0
+    return open_table(found).version() + 1 == checked.version
 
 
 def check_append(found: Located, current: pa.Schema, given: pa.Schema) -> None:
@@ -295,7 +303,7 @@ def write(
         table = _existing(found)  # in the try: a damaged log is TABLE_NOT_WRITTEN, as before
         current = None
         if table is not None and mode == "append":  # deltalake casts what does not fit
-            current = table.to_pyarrow_dataset().schema
+            current = _schema(table)
             check_append(found, current, data.schema)
         pieces.fit = Fit(found.ref.name, data.schema, current)
         reader = pa.RecordBatchReader.from_batches(pieces.fit.schema, iter(pieces))
@@ -314,7 +322,7 @@ def write(
         if not _from_the_writer(exc):
             raise  # a bug, not the table: the Dispatcher names its type (UNEXPECTED_ERROR)
         if isinstance(exc, dl.exceptions.SchemaMismatchError):
-            current = dl.DeltaTable(str(found.path)).to_pyarrow_dataset().schema
+            current = _schema(dl.DeltaTable(str(found.path)))
             raise schema_mismatch(found, current, data.schema) from None
         raise DeboxError(
             ErrorCategory.EXTERNAL,
@@ -454,6 +462,13 @@ def _spool(data: pa.RecordBatchReader, path: Path, batch_rows: int) -> None:
         if pieces.failed is None:  # not the producer: reported by its type
             raise
         raise _stream_failed(pieces.failed) from None
+
+
+def _schema(table: Any) -> pa.Schema:
+    """The table's columns, from its log: no data file is listed or read."""
+    import pyarrow as pa
+
+    return pa.schema(table.schema().to_arrow())
 
 
 def _existing(found: Located) -> Any | None:
