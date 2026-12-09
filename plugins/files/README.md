@@ -210,7 +210,7 @@ In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="wo
 | `ARCHIVE_FORMAT_UNSUPPORTED` | a zip member compressed in a way Python's zipfile does not read (Deflate64) | Make the archive again with deflate, or unpack it elsewhere and copy the files in |
 | `ARCHIVE_TOO_MANY_MEMBERS` | more than 10,000 members, folders counted | Split it, or unpack it elsewhere and copy the files in |
 | `ARCHIVE_UNSAFE_PATH` | a path that is absolute, names a drive, or holds `..`, a backslash or an empty name | Make the archive again from the folder that holds its files |
-| `ARCHIVE_UNSAFE_NAME` | a name Windows refuses: `con`, `aux/a.csv`, `a?.csv`, a trailing dot or space | Rename it in the archive: unpack never rewrites a name |
+| `ARCHIVE_UNSAFE_NAME` | a name Windows refuses: `con`, `aux/a.csv`, `com0.csv`, `conin$`, `a?.csv`, a trailing dot or space | Rename it in the archive: unpack never rewrites a name |
 | `ARCHIVE_UNSAFE_MEMBER` | a link, a device or a FIFO; two members that are one file where case does not matter (`A.csv` and `a.csv`, on every system); a file another member needs as a folder; a tar member `tarfile.data_filter` refuses | Make the archive again from regular files, or rename one of the two |
 | `ARCHIVE_BOMB` | a zip member over 1 MiB that unpacks to more than 100 times its packed size, or a zip or tar whose members declare more than 100 times its own size (over 1 MiB in all) | Check where the archive came from |
 | `ARCHIVE_TOO_LARGE` | the members declare more than `max_unpack_bytes` (10 GiB) in all; listing stops there | Raise it for a session (see [Limits](#limits-filesconfig)) |

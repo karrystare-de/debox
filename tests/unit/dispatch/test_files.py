@@ -349,6 +349,14 @@ def test_a_name_with_no_source_has_only_the_folder_placeholders():
         ("nul", "INVALID_NAME"),
         ("Com1.tar.gz", "INVALID_NAME"),
         ("dir/lpt9.csv", "INVALID_NAME"),
+        ("com0.csv", "INVALID_NAME"),
+        ("LPT0", "INVALID_NAME"),
+        ("com¹.txt", "INVALID_NAME"),
+        ("LPT³", "INVALID_NAME"),
+        ("conin$", "INVALID_NAME"),
+        ("CONOUT$.log", "INVALID_NAME"),
+        ("clock$.csv", "INVALID_NAME"),
+        ("com10.csv", "com10.csv"),
         ("", "INVALID_NAME"),
         ("..", "INVALID_NAME"),
         ("a/", "INVALID_NAME"),
@@ -847,6 +855,13 @@ def test_file_source_refuses_empty_names_and_dir_with_outside():
         with pytest.raises(DeboxError) as e:
             bad.check()
         assert e.value.code == "INVALID_PARAMS" and e.value.hint
+
+
+def test_safe_name_s_hint_lists_every_reserved_name():
+    with pytest.raises(DeboxError) as e:
+        safe_name("conout$.txt")
+    for name in ("com0-9", "lpt0-9", "com¹-³", "lpt¹-³", "conin$", "conout$", "clock$"):
+        assert name in e.value.hint
 
 
 def test_safe_name_limit_counts_utf8_bytes():

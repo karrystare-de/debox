@@ -361,7 +361,11 @@ def test_unpack_a_compression_zipfile_does_not_read_is_unsupported(s, work):
     assert e.category == ErrorCategory.UNSUPPORTED and "'a.csv'" in e.message
 
 
-@pytest.mark.parametrize("name", ["con.csv", "aux/a.csv", "a?.csv", "b.csv.", "x/lpt1"])
+@pytest.mark.parametrize(
+    "name",
+    ["con.csv", "aux/a.csv", "a?.csv", "b.csv.", "x/lpt1"]
+    + ["com0.csv", "LPT0/a.csv", "com¹.csv", "lpt³", "CONIN$", "d/conout$.csv", "clock$.txt"],
+)
 def test_unpack_windows_reserved_name_refused(s, work, name):
     """Names are refused, never rewritten: a reserved name, a character or an ending
     Windows does not allow, in the file's name or a folder's."""

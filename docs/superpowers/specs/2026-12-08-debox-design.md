@@ -644,7 +644,10 @@ runtime's environment). It never reads, converts or reshapes data *(owner)*.
   - `project_state`: scope, scaffold commit, approved secrets (name → vault profile), last
     snapshot.
 - **Scope names** are `/`-separated segments matching `^[a-z0-9][a-z0-9_.-]{0,99}$`, at most 8
-  deep. Windows reserved names are refused. Projects, lakes, runtimes and stores are sealed:
+  deep. Windows reserved names are refused (`core.names.WINDOWS_RESERVED`, the one list
+  `dispatch.files.safe_name` uses too: `con`, `prn`, `aux`, `nul`, `com0`-`com9`,
+  `com¹`-`com³`, `lpt0`-`lpt9`, `lpt¹`-`lpt³`, `conin$`, `conout$` and `clock$`, in any case
+  and with any extension). Projects, lakes, runtimes and stores are sealed:
   they hold no child scopes and can't be nested.
 - **Who creates each kind.** The owner creates `folder`, `project` and `lake` scopes. Only the
   `runtimes` module creates `runtime` and `store` scopes, and only storage creates `temp`

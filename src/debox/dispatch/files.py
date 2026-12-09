@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
 
 from debox.core.config import Classification, Config
 from debox.core.errors import DeboxError, ErrorCategory
+from debox.core.names import RESERVED_TEXT, is_reserved
 from debox.core.params import Params
 from debox.core.paths import tenant_area
 from debox.dispatch.wire import folder_grantable
@@ -61,14 +62,6 @@ _BLOCK_FORMATS: dict[str, tuple[str, ...]] = {  # option block -> formats it app
 _BLOCK_OF = {f: block for block, formats in _BLOCK_FORMATS.items() for f in formats}
 _DIR_PLACEHOLDERS = ("date", "time", "run_id")
 _NAME_PLACEHOLDERS = (*_DIR_PLACEHOLDERS, "name", "stem", "ext")
-_RESERVED = {
-    "con",
-    "prn",
-    "aux",
-    "nul",
-    *(f"com{i}" for i in range(1, 10)),
-    *(f"lpt{i}" for i in range(1, 10)),
-}
 _BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f\x7f]')
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 MAX_NAME = 255
@@ -580,11 +573,10 @@ def safe_name(raw: str) -> str:
             "Give a plain file name, e.g. to_name='orders.csv'.",
             "INVALID_NAME",
         )
-    if name.split(".")[0].rstrip().lower() in _RESERVED:
+    if is_reserved(name):
         raise _invalid(
             f"{name!r} is a reserved name on Windows",
-            "Pick another name: con, prn, aux, nul, com1-9 and lpt1-9 are refused in any case "
-            "and with any extension.",
+            f"Pick another name: {RESERVED_TEXT} are refused in any case and with any extension.",
             "INVALID_NAME",
         )
     size = len(name.encode("utf-8"))  # file systems limit bytes, not characters

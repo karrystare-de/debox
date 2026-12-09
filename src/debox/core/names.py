@@ -7,21 +7,31 @@ import re
 SEGMENT_RULE = "^[a-z0-9][a-z0-9_.-]{0,99}$"
 SEGMENT = re.compile(SEGMENT_RULE)
 
-# Device names Windows refuses as file or folder names, with or without an extension.
+# Device names Windows refuses as file or folder names, in any case and with any extension
+# (the one list: dispatch's safe_name uses it too). COM and LPT take 0-9 and the
+# superscripts 1-3 (Windows reads those as digits).
+_PORTS = (*"0123456789", "¹", "²", "³")
 WINDOWS_RESERVED = frozenset(
     {
         "con",
         "prn",
         "aux",
         "nul",
-        *(f"com{i}" for i in range(1, 10)),
-        *(f"lpt{i}" for i in range(1, 10)),
+        "conin$",
+        "conout$",
+        "clock$",
+        *(f"com{i}" for i in _PORTS),
+        *(f"lpt{i}" for i in _PORTS),
     }
 )
+# what a hint says the list is
+RESERVED_TEXT = "con, prn, aux, nul, com0-9, com¹-³, lpt0-9, lpt¹-³, conin$, conout$ and clock$"
 
 
 def is_reserved(segment: str) -> bool:
-    return re.split(r"[.]", segment.lower(), maxsplit=1)[0] in WINDOWS_RESERVED
+    """Whether Windows refuses `segment` as a name: a device name before its first dot
+    (spaces before the dot are dropped, so `con .txt` is `con`), in any case."""
+    return segment.split(".", 1)[0].rstrip().lower() in WINDOWS_RESERVED
 
 
 def slug(segment: str) -> str:
