@@ -139,7 +139,7 @@ reads), so nothing is lost on the way:
 
 | Values | Type |
 |---|---|
-| numbers with a leading zero (`007`) | text, as written |
+| numbers with a leading zero (`007`, `-007`) | text, as written |
 | whole numbers | `int64` (`decimal128(38, 0)` past it) |
 | numbers with a decimal point | `decimal128(38, widest scale)`: exact, never a double |
 | more than 38 digits, an exponent, `NaN`, `inf` | text, with a `CSV_KEPT_AS_TEXT` warning |

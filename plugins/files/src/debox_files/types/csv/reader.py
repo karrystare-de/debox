@@ -4,7 +4,8 @@ keeping what is in them.
 Every column is read as text, then cast by a plan made from all of its values, in every file
 a pattern reads (the old DuckDB reader's decisions, without a silent double):
 
-- a column of numbers with a leading zero (`001`) stays text: codes and ids keep their zeros;
+- a column of numbers with a leading zero (`001`, `-007`) stays text: codes and ids keep their
+  zeros;
 - whole numbers are int64 (decimal128(38, 0) past it); numbers with a decimal point are
   decimal128(38, the widest scale); numbers no exact type holds (more than 38 digits, an
   exponent, NaN, infinity) stay text with a CSV_KEPT_AS_TEXT warning;
@@ -310,7 +311,7 @@ class _Stats:
         self.seen = True
         self.kinds = {k for k in self.kinds if _all(values, PATTERNS[k])}
         if self.kinds & {"int", "decimal"}:
-            self.leading_zero = self.leading_zero or _any(values, r"^0\d")
+            self.leading_zero = self.leading_zero or _any(values, r"^[-+]?0\d")
             self.digits = max(self.digits, _widest(values, r"^-?0*(\d*).*$", r"\1"))
             self.scale = max(self.scale, _widest(values, r"^[^.]*\.?", ""))
         if "int" in self.kinds and self.fits_int64:

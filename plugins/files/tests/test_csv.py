@@ -34,11 +34,14 @@ def test_fetch_csv_with_options(s):
 
 
 def test_csv_keeps_leading_zeros(s):
-    put(s, "ids.csv", "id,zip,n\n001,02134,-01\n2,10001,5\n")
+    put(s, "ids.csv", "id,zip,n,code,up\n001,02134,-1,-007,+007\n2,10001,5,5,5\n")
     table = ok(fetch(s, "ids.csv")).value
     assert table.column("id").to_pylist() == ["001", "2"]
     assert table.column("zip").to_pylist() == ["02134", "10001"]
-    assert table.column("n").to_pylist() == [-1, 5]  # a sign is not a leading zero
+    assert table.column("n").to_pylist() == [-1, 5]  # a sign alone is not a leading zero
+    # a leading zero after a sign is one too: the code keeps its zeros
+    assert table.column("code").to_pylist() == ["-007", "5"]
+    assert table.column("up").to_pylist() == ["+007", "5"]
 
 
 def test_csv_infers_exact_types_as_the_old_reader_did(s):
