@@ -234,7 +234,8 @@ debox files fetch-all raw 'in/sales_*.xlsx' --excel '{"sheet": 0, "header_row": 
   entities is `XML_UNSAFE`.
 - A workbook is a zip of XML, and a small file can unpack to gigabytes. Before it is opened,
   a part over 1 MiB that unpacks to more than 100 times its zipped size is `WORKBOOK_UNSAFE`
-  (spreadsheet XML zips to about a tenth). Parts that unpack to more than
+  (spreadsheet XML zips to about a tenth), and so is a `[Content_Types].xml` over 16 MiB (a
+  workbook's is a few KiB). Parts that unpack to more than
   `max_unpack_bytes` (10 GiB) in all, or shared strings (the workbook's text, held in memory
   whole) over `max_shared_strings_bytes` (512 MiB), are `WORKBOOK_TOO_LARGE`; see
   [Limits](#limits-filesconfig). A row of more than 16,384 cells (past column XFD, which

@@ -86,6 +86,34 @@ def test_a_part_that_expands_far_more_than_a_spreadsheet_is_refused(s, monkeypat
     never_shown(s, res, "hunter2")
 
 
+def test_content_types_past_16_mib_are_refused_before_they_are_read(s, monkeypatch):
+    """[Content_Types].xml is parsed whole to find the shared strings, so a declared size
+    past what any workbook needs is WORKBOOK_UNSAFE before a byte of it is read (the cap
+    patched: a real one would need a 16 MiB part)."""
+    from debox_files.types.excel import package
+
+    assert package.MAX_CONTENT_TYPES == 16 * 2**20
+    path = book(s, "types.xlsx", [["id"], [1]])
+    with zipfile.ZipFile(path) as z:
+        size = z.getinfo("[Content_Types].xml").file_size
+    monkeypatch.setattr(package, "MAX_CONTENT_TYPES", size - 1)
+    refused_before_loading(monkeypatch)
+    read = []
+    real_read = zipfile.ZipFile.read
+    monkeypatch.setattr(
+        zipfile.ZipFile, "read", lambda z, name, *a: read.append(name) or real_read(z, name, *a)
+    )
+    e = error(fetch(s, "types.xlsx"))
+    assert (e.code, e.category) == ("WORKBOOK_UNSAFE", ErrorCategory.INVALID_INPUT)
+    assert e.message == (
+        f"types.xlsx: its part [Content_Types].xml unpacks to {size} B, more than the "
+        f"{size - 1} B a workbook's content types need"
+    )
+    assert "[Content_Types].xml" not in read
+    monkeypatch.setattr(package, "MAX_CONTENT_TYPES", size)
+    assert error(fetch(s, "types.xlsx")).code != "WORKBOOK_UNSAFE"  # load_workbook is patched
+
+
 def test_a_workbook_that_unpacks_past_the_limit_is_too_large(monkeypatch):
     with capped(max_unpack_bytes=2_000) as s:
         book(s, "big.xlsx", [["id", "secret"], [1, "hunter2"]])

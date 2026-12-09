@@ -3441,7 +3441,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   a part than its declared size, so `types/excel/package.py` checks the declared sizes
   before openpyxl opens the workbook:
   - a part over 1 MiB that unpacks to more than 100 times its zipped size is
-    `WORKBOOK_UNSAFE` (spreadsheet XML zips to about a tenth);
+    `WORKBOOK_UNSAFE` (spreadsheet XML zips to about a tenth), and so is a
+    `[Content_Types].xml` declaring more than 16 MiB, before it is read: it is parsed whole to
+    find the shared strings, and a workbook's is a few KiB *(PR 7a1 final review)*;
   - parts declaring more than `FilesConfig.max_unpack_bytes` in all, or shared strings over
     `max_shared_strings_bytes`, are `WORKBOOK_TOO_LARGE`, the hint naming the field. The
     shared strings are the part `[Content_Types].xml` gives their content type (where
