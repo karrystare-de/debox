@@ -16,7 +16,7 @@ is written, and refuses, never repairs, on the first problem:
   ARCHIVE_FORMAT_UNSUPPORTED;
 - at most `MAX_MEMBERS` members, folders counted (ARCHIVE_TOO_MANY_MEMBERS); a link, a device
   or a FIFO ARCHIVE_UNSAFE_MEMBER, as are two members that are one file where case does not
-  matter, and a file that another member needs as a folder;
+  matter (or an accent's form: NFC), and a file that another member needs as a folder;
 - a path that is absolute, names a drive, holds `..`, a backslash or an empty name
   ARCHIVE_UNSAFE_PATH (a `.` folder is dropped: `tar -czf x.tgz .` lists `./a.csv`); a
   folder or file name Windows refuses (`check_folder`, `safe_name`) ARCHIVE_UNSAFE_NAME; a
@@ -41,6 +41,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import zipfile
 import zlib
 from collections.abc import Iterable, Iterator
@@ -501,12 +502,18 @@ class _Listing:
         key = _key(path)
         other = self._files.get(key)
         if other is not None:
-            said = (
-                f"lists {shown(name)} twice"
-                if other == name
-                else f"has {shown(other)} and {shown(name)}, one file where case does not "
-                "matter (Windows, macOS)"
-            )
+            if other == name:
+                said = f"lists {shown(name)} twice"
+            elif other.casefold() == name.casefold():
+                said = (
+                    f"has {shown(other)} and {shown(name)}, one file where case does not "
+                    "matter (Windows, macOS)"
+                )
+            else:
+                said = (
+                    f"has {shown(other)} and {shown(name)}, one file where an accent written "
+                    "two ways is one name (macOS)"
+                )
             raise self._clash(said)
         inside = self._folders.get(key)
         if inside is not None:
@@ -568,8 +575,10 @@ def _unsafe(name: str, raw: str) -> str | None:
 def _key(path: str) -> str:
     """A member's path as Windows and macOS compare it (`core.paths.same_name_key` there),
     on every system: an archive whose members differ only in case could not be unpacked on
-    those, nor copied to them once unpacked elsewhere."""
-    return path.casefold()
+    those, nor copied to them once unpacked elsewhere. NFC first, so an accent written as
+    one character or as a letter and a combining mark is one name, as on macOS (APFS); and
+    again after `casefold`, which may leave a name in another form."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
 
 
 def _bomb(what: str) -> DeboxError:

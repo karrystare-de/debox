@@ -3862,7 +3862,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
      `tarfile.data_filter`, after debox's own checks;
      then, for files, no two that are one file where case does not matter, keyed by
      `casefold()` on every system (`same_name_key` is the identity on Linux, and the archive
-     could not be unpacked on Windows or macOS), and no file another member needs as a
+     could not be unpacked on Windows or macOS), after NFC, so `é` written as one character
+     and as `e` and a combining mark collide as on macOS (APFS; final fix round), and no
+     file another member needs as a
      folder (`ARCHIVE_UNSAFE_MEMBER`); then the sizes: a zip member past the ratio rule, and
      a tar's running declared total past it against the archive file's own size, is
      `ARCHIVE_BOMB` (every tar, compressed or not: a plain tar's sparse member declares

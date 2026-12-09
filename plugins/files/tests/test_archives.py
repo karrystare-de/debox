@@ -474,6 +474,28 @@ def test_unpack_case_duplicates_refused(s, work):
 
 
 @pytest.mark.parametrize(
+    "members",
+    [
+        ["café.csv", "café.csv"],  # é as one character (NFC) and as e and a mark (NFD)
+        ["CAFÉ.csv", "café.csv"],  # and in another case
+        ["résumé/a.csv", "x.csv", "résumé/a.csv"],  # in a folder's name
+    ],
+    ids=["nfc-nfd", "nfc-nfd-case", "folder"],
+)
+def test_unpack_names_alike_in_another_normal_form_are_refused(s, work, members):
+    """macOS (APFS) holds `é` written as one character and as `e` and a combining mark as
+    one name: two members that differ only so are one file there, and refused on every
+    system, as names that differ only in case are."""
+    put(s, "in/nf.zip", zipped(dict.fromkeys(members, SECRET)))
+    for res in (unpack(s, "in/nf.zip"), unpack(s, "in/nf.zip", dry_run=True)):
+        e = refused(s, res, "ARCHIVE_UNSAFE_MEMBER", work)
+        assert e.message == (
+            f"in/nf.zip has {members[0]!r} and {members[-1]!r}, one file where an accent "
+            "written two ways is one name (macOS)"
+        )
+
+
+@pytest.mark.parametrize(
     ("name", "mode"),
     [
         ("b.tar", "w"),
