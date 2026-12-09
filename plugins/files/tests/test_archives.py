@@ -11,6 +11,7 @@ import contextlib
 import errno
 import gzip
 import hashlib
+import inspect
 import io
 import os
 import sys
@@ -860,6 +861,46 @@ def test_pack_skips_links_with_a_warning(s, work):
         assert z.read("d/a.csv") == b"id\n1\n"
     e = refused(s, pack(s, "in", "k", to_name="k.zip"), "FILE_NOT_FOUND", work, tree(work))
     assert "nothing to pack" in e.message
+
+
+def test_pack_skips_a_file_swapped_after_the_walk(s, work, monkeypatch):
+    """A file replaced between the walk and its read (a link swapped in, here another file
+    moved over it) is not the file the walk saw: its (st_dev, st_ino) differ once it is
+    open, so it is left out, and LINK_SKIPPED names it."""
+    put(s, "in/a.csv", SECRET)
+    put(s, "in/b.csv", b"id\n2\n")
+    other = put(s, "elsewhere.csv", b"not walked")
+    real = Path.open
+
+    def open_(self, mode="r", *args, **kwargs):
+        if self.name == "b.csv" and mode == "rb" and other.exists():
+            os.replace(other, self)  # the swap, between the walk and the read
+        return real(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_)
+    res = ok(pack(s, "in", "a.csv", "b.csv"))
+    assert res.report["members"] == ["a.csv"] and res.report["member_count"] == 1
+    assert res.report["member_bytes"] == len(SECRET)
+    (w,) = res.warnings
+    assert (w.code, w.message) == ("LINK_SKIPPED", "skipped 1 link (or special files): in/b.csv")
+    assert listed(work / "in.zip") == ["a.csv"]
+
+
+def test_pack_walks_a_deep_tree_without_recursion(tmp_path):
+    """A folder deeper than Python's recursion limit allows: the walk keeps its own stack."""
+    deep = tmp_path / "d"
+    path = deep
+    for _ in range(40):
+        path = path / "x"
+    path.mkdir(parents=True)
+    (path / "a.csv").write_bytes(SECRET)
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(len(inspect.stack()) + 25)
+    try:
+        got = packing.gather(tmp_path, ["d"], scope="raw", folder="", lakes={})
+    finally:
+        sys.setrecursionlimit(limit)
+    assert [f.name for f in got.files] == ["d/" + "x/" * 40 + "a.csv"]
 
 
 def test_pack_takes_the_strictest_level(s, work):

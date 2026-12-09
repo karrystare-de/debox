@@ -572,22 +572,27 @@ class Pack(_Staging):
         # whatever pack writes, unpack accepts: its listing's rules, before a file is read
         cap = self.context.config.max_unpack_bytes
         archives.packable(((f.name, f.size) for f in files), checked["rel_path"], cap)
-        warnings = (packing.skipped(got.skipped),) if got.skipped else ()
         if p.dry_run or checked["action"] == "would_skip":
             done = checked if p.dry_run else {**checked, "action": "skipped"}
             return Outcome(
-                report=_packed(p, done, files, level), warnings=warnings, classification=level
+                report=_packed(p, done, files, level),
+                warnings=_skipped(got.skipped),
+                classification=level,
             )
         temp = self._temp(request)
         try:
             staged = Path(temp["path"]) / name
-            packing.build(files, staged, folder=folder)
+            swapped = packing.build(files, staged, folder=folder)
+            files = [f for f in files if f not in swapped]
+            if not files:
+                raise packing.nothing_to_pack(p.scope, folder, names)
             done = self.context.dispatch("storage.write_file", staged=str(staged), **target)
         finally:
             left = self._discard(temp["scope"])
+        skipped = [*got.skipped, *(packing.join(folder, f.name) for f in swapped)]
         return Outcome(
             report=_packed(p, done.report, files, level),
-            warnings=(*warnings, *left),
+            warnings=(*_skipped(skipped), *left),
             classification=level,
         )
 
@@ -617,6 +622,10 @@ class Pack(_Staging):
             path = self.context.dispatch("storage.path", scope=row["name"]).report["path"]
             lakes[packing.real(path)] = row["name"]
         return lakes
+
+
+def _skipped(labels: list[str]) -> tuple[Issue, ...]:
+    return (packing.skipped(labels),) if labels else ()
 
 
 def _packed(

@@ -3,8 +3,9 @@
 `names` are entries of one folder (`dir`): files, folders (packed with everything in them) or
 patterns. Each member keeps its path under `dir`. A link, or a Windows junction, is never
 followed: it is left out and named in a LINK_SKIPPED warning, so nothing outside what was
-named gets in. A lake inside a folder named is refused: its files are its tables' versions.
-Messages name the scope's files, never what is in them.
+named gets in; so is a file swapped for another (a link) between the walk and its read. A
+lake inside a folder named is refused: its files are its tables' versions. Messages name the
+scope's files, never what is in them.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import difflib
 import errno
 import fnmatch
 import os
+import time
 import zipfile
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
@@ -35,11 +37,13 @@ FILE_HINT = "Check that the file can be read (open or copy it), then pack again.
 
 @dataclass(frozen=True)
 class Packed:
-    """A file to pack: where it is, its name in the zip (its path under `dir`), its size."""
+    """A file to pack: where it is, its name in the zip (its path under `dir`), its size,
+    and which file the walk saw there (`(st_dev, st_ino)` of its lstat)."""
 
     path: Path
     name: str
     size: int
+    key: tuple[int, int]
 
 
 @dataclass
@@ -131,7 +135,7 @@ def gather(
         if not matched:
             raise _not_found(scope, join(folder, name), name, [e.name for e in entries])
         for entry in matched:
-            walk.add(entry, entry.name, folder)
+            walk.add(entry, folder)
     return walk.gathered
 
 
@@ -156,23 +160,28 @@ class _Walk:
         self.gathered = Gathered()
         self.seen: set[str] = set()  # the members so far: one named twice is packed once
 
-    def add(self, entry: os.DirEntry[str], name: str, folder: str, *, top: bool = True) -> None:
-        label, got = join(folder, name), self.gathered
-        if entry.is_symlink() or entry.is_junction():
-            self._skip(label)
-        elif entry.is_dir(follow_symlinks=False):
-            self._lake(entry, label)
-            if top and name not in got.folders:
-                got.folders.append(name)
-            for child in _entries(Path(entry.path), label):
-                self.add(child, f"{name}/{child.name}", folder, top=False)
-        elif entry.is_file(follow_symlinks=False):
-            if name not in self.seen:
-                self.seen.add(name)
-                size = entry.stat(follow_symlinks=False).st_size
-                got.files.append(Packed(Path(entry.path), name, size))
-        else:  # a device, a FIFO or a socket: never read
-            self._skip(label)
+    def add(self, top: os.DirEntry[str], folder: str) -> None:
+        """`top` (an entry of `dir`) and everything under it, depth first, each folder's
+        entries in name order. Its own stack, so no tree is too deep for it."""
+        got = self.gathered
+        stack = [(top, top.name)]
+        while stack:
+            entry, name = stack.pop()
+            label = join(folder, name)
+            if entry.is_symlink() or entry.is_junction():
+                self._skip(label)
+            elif entry.is_dir(follow_symlinks=False):
+                self._lake(entry, label)
+                if entry is top and name not in got.folders:
+                    got.folders.append(name)
+                children = _entries(Path(entry.path), label)
+                stack.extend((c, f"{name}/{c.name}") for c in reversed(children))
+            elif entry.is_file(follow_symlinks=False):
+                if name not in self.seen:
+                    self.seen.add(name)
+                    got.files.append(_packed(entry, name, label))
+            else:  # a device, a FIFO or a socket: never read
+                self._skip(label)
 
     def _skip(self, label: str) -> None:
         if label not in self.gathered.skipped:
@@ -190,6 +199,16 @@ class _Walk:
                 "holding it. Read a table with debox dataset fetch-all ALIAS.TABLE.",
                 "LAKE_FILES_REFUSED",
             )
+
+
+def _packed(entry: os.DirEntry[str], name: str, label: str) -> Packed:
+    """The file `entry`, as the walk saw it: lstat, since a DirEntry's stat has no st_ino
+    on Windows."""
+    try:
+        st = os.lstat(entry.path)
+    except OSError as exc:
+        raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
+    return Packed(Path(entry.path), name, st.st_size, (st.st_dev, st.st_ino))
 
 
 def real(path: str | Path) -> str:
@@ -266,33 +285,60 @@ def _not_found(scope: str, wanted: str, name: str, names: list[str]) -> DeboxErr
 # -- the zip -------------------------------------------------------------------------------
 
 
-def build(files: Sequence[Packed], path: Path, *, folder: str) -> None:
+def build(files: Sequence[Packed], path: Path, *, folder: str) -> list[Packed]:
     """Write `files` into a new zip at `path` (in the call's temp scope), deflated, or
-    stored where deflate shrinks a file past unpack's ratio rule. A file that cannot be read
-    is FILE_UNREADABLE with the readers' hints (`folder` is `dir`, to name it); the disk
+    stored where deflate shrinks a file past unpack's ratio rule; the files left out, since
+    each was swapped for another after the walk. A file that cannot be read is
+    FILE_UNREADABLE with the readers' hints (`folder` is `dir`, to name it); the disk
     filling up is DISK_FULL."""
+    swapped = []
     try:
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
             for item in files:
-                _add(archive, item, join(folder, item.name))
+                if not _add(archive, item, join(folder, item.name)):
+                    swapped.append(item)
     except OSError as exc:  # the zip's own side: reading a file raises DeboxError
         if exc.errno == errno.ENOSPC:
             raise disk_full(path.name) from None
         raise
+    return swapped
 
 
-def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> None:
+def _add(archive: zipfile.ZipFile, item: Packed, label: str) -> bool:
+    """`item` added to `archive`, or False when the file open is not the one the walk saw.
+    Its entry is made from the open file's own stat, never from its path."""
+    # shortcut: a file swapped for a link (or another file) after the walk is caught once it
+    # is open, by its (st_dev, st_ino); opening it still follows the link, so a FIFO swapped
+    # in would block the open: open with O_NOFOLLOW | O_NONBLOCK if anything but the user
+    # can change files under files/.
     try:
-        info = zipfile.ZipInfo.from_file(item.path, item.name, strict_timestamps=False)
         source = item.path.open("rb")
     except OSError as exc:
         raise unreadable("FILE_UNREADABLE", label, exc, FILE_HINT) from None
     with source:
-        info.compress_type = _method(source, item.size, label)
+        st = os.fstat(source.fileno())
+        if (st.st_dev, st.st_ino) != item.key:
+            return False
+        info = zipfile.ZipInfo(item.name, _stamp(st.st_mtime))
+        info.external_attr = (st.st_mode & 0xFFFF) << 16
+        info.file_size = st.st_size
+        info.compress_type = _method(source, st.st_size, label)
         _rewind(source, label)
         with archive.open(info, "w") as out:
             while chunk := _read(source, label):
                 out.write(chunk)
+    return True
+
+
+def _stamp(mtime: float) -> tuple[int, ...]:
+    """A zip entry's date and time, from 1980 to 2107 (all a zip holds), as
+    ZipInfo.from_file(strict_timestamps=False) makes it."""
+    when = time.localtime(mtime)[:6]
+    if when[0] < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    if when[0] > 2107:
+        return (2107, 12, 31, 23, 59, 59)
+    return tuple(when)
 
 
 def _method(source: IO[bytes], size: int, label: str) -> int:

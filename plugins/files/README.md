@@ -240,7 +240,9 @@ In Python: `s.files.pack(scope="raw", dir="in", names=["a.csv", "2026"], to_scop
   `dir`'s last folder, or the scope's last name, with `.zip`, and may use `{date}`,
   `{time}` and `{run_id}`.
 - A link, a Windows junction or a special file is never followed: it is left out, and a
-  `LINK_SKIPPED` warning names it. Copy what it points at into place to pack it.
+  `LINK_SKIPPED` warning names it. Copy what it points at into place to pack it. A file
+  swapped for a link (or another file) while pack runs is left out the same way: once
+  open, it is not the file pack found.
 - A lake is refused (`LAKE_FILES_REFUSED`), as `dir`'s scope and inside a folder named:
   its files are its tables' versions, deleted rows included.
 - The zip takes the strictest level of what it holds: a file's scope's, and for a folder

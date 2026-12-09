@@ -3855,7 +3855,14 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     (UNSUPPORTED). It is filled and checked as `files.write`'s (`writing.plain_name`), and
     defaults to `<dir's last folder, or the scope's last segment>.zip`.
   - A link, a Windows junction (which `DirEntry` calls a folder) or a special file is never
-    followed: it is left out, and one `LINK_SKIPPED` warning names them (the first 10).
+    followed: it is left out, and one `LINK_SKIPPED` warning names them (the first 10). The
+    walk keeps `(st_dev, st_ino)` of each file's `os.lstat` (a `DirEntry`'s stat has no
+    inode on Windows); once a file is open, `os.fstat` must match, or it was swapped (a link
+    swapped in) and is left out with the same warning (fix round 1). Its zip entry is made
+    from that `fstat`, never from the path. The walk keeps its own stack, so no tree is too
+    deep for it. Shortcut: opening still follows a link, so a FIFO swapped in would block
+    the open; `O_NOFOLLOW | O_NONBLOCK` opens if anything but the user can change files
+    under `files/`.
   - A lake is refused: as `dir`'s scope (the sources' `LAKE_FILES_REFUSED`), and inside a
     folder named (the lakes under `dir`'s scope, from `storage.list(kind="lake", under=)`,
     by their folders' real paths).
