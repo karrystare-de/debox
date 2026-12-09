@@ -19,11 +19,11 @@ from debox.contracts import Status as ResultStatus
 from debox.core import jupyter
 from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
-from debox.core.paths import LAKE_TOML
+from debox.core.paths import LAKE_TOML, other_tenant_error
 from debox.core.tenant import path_in_other_tenant
 from debox.dispatch import SESSION_CALLER, Handler, Outcome, Request
 from debox.dispatch.files import IfExists
-from debox.storage import envgc, envs, projects, reading, scopes, temp, trash
+from debox.storage import copying, envgc, envs, projects, reading, scopes, temp, trash
 from debox.storage.catalog import StorageCatalog
 from debox.storage.configs import Classification, LakeConfig, ProjectConfig
 from debox.storage.fsutil import tree_size
@@ -276,8 +276,30 @@ class CopyInParams(Params):
     allow_classification: Classification | None = field(
         default=None, metadata={"help": "Copy data up to this level into a laxer scope, once."}
     )
-    overwrite: bool = field(
-        default=False, metadata={"help": "Replace existing files (a folder is merged)."}
+    if_exists: IfExists = field(
+        default="fail",
+        metadata={
+            "help": "What to do with a file that exists: fail, overwrite (a folder is merged) "
+            "or skip (a folder's existing files are kept)."
+        },
+    )
+    mode: Literal["copy", "move"] = field(
+        default="copy",
+        metadata={
+            "help": "copy (the original stays), or move an outside file or folder: renamed "
+            "on the same disk, else copied, checked (SHA-256) and the original deleted."
+        },
+    )
+    confirm: bool = field(
+        default=False,
+        metadata={
+            "help": "Copy a large file without asking (a terminal asks above StorageConfig "
+            "copy_warn_bytes, 1 GiB)."
+        },
+    )
+    dry_run: bool = field(
+        default=False,
+        metadata={"help": "Only check, and show what would be copied, its size and the prompt."},
     )
 
 
@@ -312,9 +334,17 @@ class _Storage(Handler):
                 ResultStatus.FAILED, errors=(Issue.from_error(exc),), warnings=tuple(left)
             )
         warnings = tuple(report.pop(WARNINGS, ()))
+        partly = tuple(report.pop(PARTIAL, ()))
         value = report.pop(VALUE, None)
         touched = (report["artifact_id"],) if "artifact_id" in report else ()
-        return Outcome(report=report, warnings=warnings, artifacts=touched, value=value)
+        return Outcome(
+            ResultStatus.PARTIAL if partly else ResultStatus.SUCCESS,
+            report=report,
+            warnings=warnings,
+            errors=partly,
+            artifacts=touched,
+            value=value,
+        )
 
     # -- the artifact registry: a scope's artifact id is its scope id --------------------
 
@@ -598,7 +628,12 @@ class EnsureModuleScope(_Storage):
 
 
 class ResolvePath(_Storage):
-    """A path inside a scope; write=True: owners in their scope, users in user scopes."""
+    """A path inside a scope; write=True: owners in their scope, users in user scopes.
+
+    A read path also says the deepest scope holding it (`scope`), that scope's `kind`, the
+    `level` of what can be read there (the strictest of that scope and every child scope
+    under the path), and `scope_level`, the holding scope's own (what a read of one folder's
+    files, never its child scopes', holds)."""
 
     name = "storage.path"
     params_cls = PathParams
@@ -608,10 +643,21 @@ class ResolvePath(_Storage):
         t = self.context.tenant
         if p.write:
             path, _ = scopes.gate(cat, t, files, p.scope, p.relative, r.caller, write_path=True)
-        else:
-            root = scopes.root_of(t, files, scopes.get(cat, p.scope))
-            path, _ = scopes.resolve(t, root, p.scope, p.relative)
-        return {"path": str(path)}
+            return {"path": str(path)}
+        row = scopes.get(cat, p.scope)
+        path, name = scopes.resolve(t, scopes.root_of(t, files, row), p.scope, p.relative)
+        if row["kind"] == "temp":  # one flat folder of its own: no child scopes or levels
+            name = p.scope
+        holder = scopes.deepest_scope(cat, name)
+        if holder is None:  # e.g. a scope folder linked to files/ itself
+            raise scopes._outside(p.relative)
+        return {
+            "path": str(path),
+            "scope": holder,
+            "kind": scopes.get(cat, holder)["kind"],
+            "level": scopes.level_under(cat, name),
+            "scope_level": scopes.scope_level(cat, holder),
+        }
 
 
 class CompletePath(_Storage):
@@ -690,12 +736,7 @@ class WriteFile(_Write):
             src = Path(p.from_file).expanduser()
             t = self.context.tenant
             if path_in_other_tenant(t.root.parent.parent, t, src):
-                raise DeboxError(
-                    ErrorCategory.PERMISSION,
-                    "OTHER_TENANT_PATH",
-                    f"{p.from_file} is in another tenant's folder",
-                    f"Open a session for that tenant; this one is {t.name!r}.",
-                )
+                raise other_tenant_error(p.from_file, t.name)
             if not src.is_file():
                 raise DeboxError(
                     ErrorCategory.NOT_FOUND,
@@ -934,14 +975,14 @@ class Search(_Storage):
 
 
 class CopyIn(_Storage):
-    """Copy a file or folder from another scope or from outside into a scope."""
+    """Copy (or move) a file or folder from another scope or from outside into a scope."""
 
     name = "storage.copy_in"
-    history_keys = ("files", "bytes", "classification")
+    history_keys = ("files", "bytes", "classification", "mode")
     params_cls = CopyInParams
 
     def run(self, cat, files, p, r):
-        return reading.copy_in(
+        done = copying.copy_in(
             cat,
             self.context.tenant,
             files,
@@ -950,9 +991,19 @@ class CopyIn(_Storage):
             p.path,
             p.allow_classification,
             caller=r.caller,
-            max_bytes=self.context.config.max_unpack_bytes,
-            overwrite=p.overwrite,
+            max_bytes=self.context.config.max_copy_bytes,
+            warn_bytes=self.context.config.copy_warn_bytes,
+            if_exists=p.if_exists,
+            mode=p.mode,
+            confirm=p.confirm,
+            dry_run=p.dry_run,
         )
+        report = done.report
+        if done.kept is not None:  # the copy is in place, its original could not go
+            report[PARTIAL] = [done.kept]
+        if done.warnings:
+            report[WARNINGS] = list(done.warnings)
+        return report
 
 
 class _Temp(_Storage):
@@ -1549,6 +1600,7 @@ def _invalid(message: str, hint: str) -> DeboxError:
 
 WARNINGS = "_warnings"  # popped from the report (or a failed run's error) into warnings
 VALUE = "_value"  # popped from the report into the result's in-process value (env_spawn)
+PARTIAL = "_partial"  # issues popped from the report into errors: the run is PARTIAL
 
 
 def _left_behind(ids: list[str]) -> Issue:

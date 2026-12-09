@@ -17,15 +17,17 @@ DRIVERS = ("oracledb", "psycopg", "paramiko", "exchangelib", "keyring", "deltala
 IMPORT_NAMES: dict[str, str] = {}
 
 
+def _import_name(requirement: str) -> str:
+    """The import name of a requirement (`debox-files>=0.1,<1` -> debox_files)."""
+    dist = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower().replace("-", "_")
+    return IMPORT_NAMES.get(dist, dist)
+
+
 def _main_extra() -> tuple[str, ...]:
     """The import names of the root pyproject's `main` extra (what main needs and a runtime
     never has), read from it, so a package added there is blocked here too."""
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    names = []
-    for requirement in meta["project"]["optional-dependencies"]["main"]:
-        dist = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower().replace("-", "_")
-        names.append(IMPORT_NAMES.get(dist, dist))
-    return tuple(names)
+    return tuple(_import_name(r) for r in meta["project"]["optional-dependencies"]["main"])
 
 
 MAIN_EXTRA = _main_extra()
@@ -51,6 +53,18 @@ def _plugin_packages() -> list[str]:
     return names
 
 
+def _feature_packages(package: str) -> tuple[str, ...]:
+    """The import names in a plugin's extras other than `run`: its features (files[excel]),
+    which a runtime installs only for a call that uses one, so its light part must import
+    without them."""
+    toml = ROOT / "plugins" / package.removeprefix("debox_") / "pyproject.toml"
+    extras = tomllib.loads(toml.read_text(encoding="utf-8"))["project"].get(
+        "optional-dependencies", {}
+    )
+    names = {_import_name(r) for extra, reqs in extras.items() if extra != "run" for r in reqs}
+    return tuple(sorted(n for n in names if not n.startswith("debox")))
+
+
 @pytest.fixture
 def blocked_drivers():
     saved_modules = dict(sys.modules)
@@ -64,7 +78,7 @@ def blocked_drivers():
     finder = _Refuse()
     sys.meta_path.insert(0, finder)
     try:
-        yield
+        yield finder
     finally:
         sys.meta_path.remove(finder)
         # Drop whatever the test imported, so later tests see the normal modules again.
@@ -90,12 +104,24 @@ def _light_submodules(package: str) -> list[str]:
 
 
 def test_plugins_import_without_drivers(blocked_drivers, capsys):
+    """Each plugin's light part imports with no driver and none of its own features'
+    packages (main may not have files[excel]): a top-level `import openpyxl` fails here."""
     packages = _plugin_packages()
     assert "debox_echo" in packages  # internal plugins count too
+    assert {"openpyxl", "defusedxml"} <= set(_feature_packages("debox_files"))
     for package in packages:
+        features = _feature_packages(package)
+        blocked_drivers.blocked = (*DRIVERS, *features)
+        for name in list(sys.modules):  # main may have imported one: import it afresh
+            if name.split(".")[0] in features:
+                del sys.modules[name]
         assert importlib.import_module(package).MODULE.name
         for submodule in _light_submodules(package):
             importlib.import_module(submodule)
+        for feature in features:
+            with pytest.raises(ModuleNotFoundError):
+                importlib.import_module(feature)
+    blocked_drivers.blocked = DRIVERS
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("duckdb")
 
@@ -171,7 +197,8 @@ def test_main_lists_the_managing_modules_then_the_first_party_plugins():
     from debox import modules
 
     names = [m.name for m in modules.MODULES]
-    assert names == [*(m.name for m in modules.MANAGING), "dataset"]
+    assert names == [*(m.name for m in modules.MANAGING), *modules.FIRST_PARTY]
+    assert modules.FIRST_PARTY == ("dataset", "files")
     assert "runtimes" in names and "echo" not in names  # echo is a test fixture
 
 

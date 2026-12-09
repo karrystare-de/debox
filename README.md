@@ -140,7 +140,7 @@ uv run pytest -m "not integration and not e2e" -n logical --dist worksteal --sto
 
 Main's base dependencies are `pyarrow` (and `tzdata` on Windows). The `main` extra adds what
 main itself uses (duckdb, keyring, requests, cryptography, defusedxml) and the first-party
-plugins (`debox-dataset`), and `notebook` adds JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
+plugins (`debox-dataset`, `debox-files`), and `notebook` adds JupyterLab; `run.sh` and `run.bat` install both. Database drivers return as plugin extras
 (for example `debox-db[oracle]`), installed in a runtime. Disposable test databases run in Docker; tests that need them are marked `integration` and are skipped
 unless selected. See [`connections/oracle/`](connections/oracle/README.md) for the Oracle tools.
 
@@ -174,6 +174,56 @@ runtimes' environments and package store, under `runtimes/`; you can `list` and 
 only the runtimes operations change them, `ENV_MANAGED`) and `temp` (one runtime call's scratch
 files). `storage run`, `notebook` and `approve_secrets` work only on projects (`NOT_A_PROJECT`). In
 code, `scope.path("a/b.csv")` returns a plain `Path` checked to stay inside the scope.
+
+`debox storage copy-in SCOPE SOURCE [--path P]` brings a file or folder from outside debox (a
+local folder, a network share), or from another scope (`raw:2026/a.csv`), into a scope:
+
+```sh
+uv run debox storage copy-in inbox ~/drop/orders.csv --dry-run    # files, bytes, size, would_prompt
+uv run debox storage copy-in inbox ~/drop/orders.csv --path 2026/orders.csv
+uv run debox storage copy-in inbox ~/drop/2026-12 --mode move     # a drop folder: move it in
+```
+
+It streams, refuses paths inside `DEBOX_HOME` or another tenant, and copies at most
+`StorageConfig.max_copy_bytes` (10 GiB, `COPY_TOO_LARGE`). A source file another program holds
+open (Excel holds a CSV it shows) is `RESOURCE_BUSY`, and one you may not read
+`SOURCE_NOT_READABLE`; both name the file, and nothing is copied. A name that exists is `FILE_EXISTS`
+unless `--if-exists overwrite` (a folder is merged, and put back as it was if the merge fails) or
+`--if-exists skip` (what is there stays, listed under `skipped`, even a file that appears while
+the prompt below waits or the copy runs; `files` and `bytes` count only what was copied). A
+folder that appears at the destination meanwhile is refused as one there before would be
+(`FILE_EXISTS`), or merged under `overwrite` and `skip`. A merge is refused (`FILE_EXISTS`) before anything is asked or copied
+when a folder or link sits where the source has a file, or a file where it has a folder. Nothing
+in a scope is ever a link: a folder's links are copied as the files they point at when those are
+inside it, else skipped (`skipped_links`). In a terminal, a copy of more than
+`StorageConfig.copy_warn_bytes` (1 GiB) asks first, `Copy 3.4 GiB from ~/drop/big.csv into
+inbox:big.csv? [y/N]`, once every check has passed, so a yes is never followed by a refusal (no
+is `COPY_NOT_CONFIRMED`; when a run stages an outside file this way, it asks `Copy
+~/drop/big.csv (3.4 GiB) into this call's temp folder, to read it? [y/N]`, and its hint says to
+copy the file in first with `--confirm`); `--confirm` skips the question, and scripts, CI and
+notebooks are never asked. A copy of more than
+an eighth of it shows `copying 1.2 GiB of 3.4 GiB (35%)` on the terminal, at most once a second.
+`--dry-run` runs the same checks and reports `files`, `bytes`, `size`, `would_prompt` and `mode`,
+copying nothing.
+
+A copy leaves the original as it was. `--mode move` is for drop folders: it takes only an outside
+file or folder (`MOVE_NEEDS_OUTSIDE_SOURCE`; inside debox, copy, then `storage trash` the
+original), never into a temp scope (`MOVE_INTO_TEMP`), never a link, a junction or a folder
+holding one (`MOVE_SOURCE_HAS_LINKS`), and a folder only to a free name, whole: its empty
+folders too. On one disk it is a rename, so it is instant and keeps the file's permissions: on
+POSIX the group and other write bits are cleared (if that fails, the move still succeeds, with a
+`MODE_NOT_CHANGED` warning: run `chmod go-w` on it yourself), on Windows the file keeps its own
+ACL (a copy, the default, takes the scope folder's). Across disks, and for a file another name
+shares (a hard link) or, on POSIX, another user owns, it copies, checks the copy's SHA-256
+(`sha256` in the report, for one file) and that the original did not change meanwhile, nor a
+folder gain or lose a file, then deletes the original; a copy that does not match is removed and
+the original kept (`MOVE_VERIFY_FAILED`, `SOURCE_CHANGED`). Each file is looked at again just
+before it is deleted. An original that changed by then, or can't be deleted (open, read-only),
+stays, and the call is PARTIAL with `ORIGINAL_KEPT`: the copy is complete and checked, and
+`original_kept` says where the original is. A file another program holds open is
+`RESOURCE_BUSY`; a rename refused for permission, or a folder in the source you can't read, is
+`MOVE_NOT_PERMITTED`, before anything moves. On Windows a folder holding a file that is open
+is refused as access denied, so it is `MOVE_NOT_PERMITTED` too: close the program first.
 
 A temp scope lives in `tenants/<t>/temp/scopes/<id>/`, named by its id. Storage makes one for each
 runtime call and removes it when the call's value is released, its cursor closes or the call
@@ -781,8 +831,12 @@ with debox.session() as s:
 ```
 
 A write appends (or `mode="overwrite"` replaces the table, columns too; older versions stay
-readable), refuses other columns (`SCHEMA_MISMATCH`), and refuses rows whose level is above
-the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
+readable), refuses other columns, or a column whose values the table's type would change
+(`1.5` into `int64`: `SCHEMA_MISMATCH`; a value too large for its column:
+`VALUE_DOES_NOT_FIT`; a null in a required one: `NULL_IN_REQUIRED_COLUMN`), refuses a column
+of a type Delta has none for (a time of day, a duration, float16: `TYPE_NOT_IN_DELTA`), cuts a timestamp
+to the microsecond Delta keeps (warning `TIMESTAMP_TRUNCATED`), and refuses rows whose level
+is above the lake's (`CLASSIFICATION_BLOCKED`, unless `allow_classification`): a `fetch_all(to=...)`
 passes its source's level to the write, so a confidential lake's rows never land in an
 internal lake by accident. `dry_run=True` checks the table (and its contract) and counts the
 rows without writing; an operation that is a dry run passes it on to its own write
@@ -904,13 +958,10 @@ with debox.session() as s:
 Notebooks are saved without outputs while the `notebooks` scope is classified `internal` or
 above (its default); execution counts are always cleared.
 
-Data reaches a project only by copy: `storage copy-in SCOPE rates@3` (a dataset version) or
-`storage copy-in SCOPE downloads:bank/stmt.csv` (a file or folder in a folder scope) copies
-it to `inputs/<name>` (or `--to`), checks every file's sha256, adds the destination to
-`.git/info/exclude` so it is never committed, and keeps a receipt. Confidential or
-restricted data is refused into a project with a git remote unless `--allow-classification`.
-`storage status` lists inputs whose dataset has a newer version; `storage copy-in SCOPE
---refresh` re-copies them. Results go back with `file ingest SCOPE --glob 'outputs/*.parquet' --dataset NAME`.
+Data reaches a project only by copy, with `storage copy-in` (see `debox storage` above): an
+outside file, or a scope's file or folder (`storage copy-in proj downloads:bank/stmt.csv --path
+inputs/stmt.csv`) at that scope's level, so confidential or restricted data is refused into a
+laxer project (`CLASSIFICATION_BLOCKED`) unless `--allow-classification`.
 
 `debox storage notebook SCOPE [--port N] [--wait]` starts JupyterLab inside the project's own
 uv environment (`uv run --with jupyterlab`), with the same clean environment as `storage run`:
@@ -1035,6 +1086,7 @@ add uv, Python and the wheels for offline machines. See [toolkit/README.md](tool
 | `src/debox/` | Package source: core, runtime, contracts, cli, api and the managing modules |
 | `plugins/<name>/` | One plugin per folder (`debox-<name>`), a uv workspace member; see [plugins/README.md](plugins/README.md) |
 | `plugins/dataset/` | Lake tables: Delta tables in lake scopes, written, read and versioned (`debox-dataset`) |
+| `plugins/files/` | Files into Arrow: CSV, JSON, JSON Lines, Parquet, Excel and XML from a scope (a file or a pattern) or from outside debox (`debox-files`) |
 | `plugins/echo/` | Test fixture plugin that proves runtime routing; never installed for users |
 | `src/debox/contracts/` | Execution result and dataset manifest contracts, error categories and exit codes |
 | `src/debox/dispatch/` | Handler base class (lifecycle and state), the Dispatcher, and the ticket path to runtimes: planner, grants, stand-ins, effects, the inline executor, the worker channel (`channel`, framed messages over a worker's stdin and stdout) and value files (`values`, Arrow IPC in the call's temp folder) |

@@ -391,7 +391,7 @@ def test_archived_tenant_refuses_writes(d):
 
 def test_storage_config_defaults():
     c = StorageConfig()
-    assert (c.trash_days, c.open_warn_days, c.max_unpack_bytes) == (7, 14, 10 * 2**30)
+    assert (c.trash_days, c.open_warn_days, c.max_copy_bytes) == (7, 14, 10 * 2**30)
 
 
 def test_project_config_validation():

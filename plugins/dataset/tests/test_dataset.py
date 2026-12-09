@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import decimal
 import os
 import sys
 from collections.abc import Iterator
@@ -27,7 +28,7 @@ from plugins.dataset.tests.dataset_helpers import (
 import debox_dataset
 from debox.contracts import Status
 from debox.core.config import ModuleConfig
-from debox.core.errors import ErrorCategory
+from debox.core.errors import DeboxError, ErrorCategory
 from debox.core.params import Params
 from debox.dispatch import Dispatcher, Handler, ModuleSpec, NullRunStore, Outcome, Planner, Request
 from debox.testing import inline_session
@@ -554,6 +555,577 @@ def test_a_dry_run_and_the_write_agree_on_an_int32_column_into_an_int64_table(s)
     assert sorted(back.column("id").to_pylist()) == [0, 1, 7, 8, 9]
 
 
+def dec(text: str, scale: int) -> pa.Array:
+    return pa.array([decimal.Decimal(text)], pa.decimal128(38, scale))
+
+
+@pytest.mark.parametrize(
+    ("table", "given", "named"),
+    [
+        (pa.array([5], pa.int64()), dec("1.5", 1), "amount (decimal128(38, 1) for int64)"),
+        (pa.array(["a"]), dec("1.5", 1), "amount (decimal128(38, 1) for string)"),
+        (dec("1.5", 1), dec("1.25", 2), "amount (decimal128(38, 2) for decimal128(38, 1))"),
+        (pa.array([5], pa.int32()), pa.array([7], pa.int64()), "amount (int64 for int32)"),
+        (pa.array([5], pa.int64()), pa.array([1.5]), "amount (double for int64)"),
+        (pa.array([1.5]), pa.array([7], pa.int64()), "amount (int64 for double)"),
+        (pa.array([True]), pa.array([2], pa.int64()), "amount (int64 for bool)"),
+        (pa.array([5], pa.int64()), pa.array(["7"]), "amount (string for int64)"),
+        (
+            pa.array([1], pa.timestamp("us")),
+            pa.array([1], pa.timestamp("us", tz="UTC")),
+            "amount (timestamp[us, tz=UTC] for timestamp[us])",
+        ),
+        (
+            pa.array([1], pa.timestamp("us", tz="UTC")),
+            pa.array([1], pa.timestamp("ns")),
+            "amount (timestamp[ns] for timestamp[us, tz=UTC])",
+        ),
+        (
+            pa.array([decimal.Decimal("1.5")], pa.decimal128(10, 2)),
+            pa.array([7], pa.int64()),
+            "amount (int64 for decimal128(10, 2))",
+        ),
+        (
+            pa.array([[1]], pa.list_(pa.int64())),
+            pa.array([[1.5]], pa.list_(pa.float64())),
+            "amount (list<item: double> for list<element: int64>)",
+        ),
+        (
+            pa.array([[1]], pa.list_(pa.int32())),
+            pa.array([[2]], pa.list_(pa.int64())),
+            "amount (list<item: int64> for list<element: int32>)",
+        ),
+    ],
+    ids=[
+        "decimal-into-int64",
+        "decimal-into-string",
+        "wider-scale",
+        "int64-into-int32",
+        "double-into-int64",
+        "int64-into-double",
+        "int64-into-bool",
+        "string-into-int64",
+        "tz-into-naive",
+        "naive-into-tz",
+        "int64-into-few-digits",
+        "list-of-doubles-into-ints",
+        "list-of-int64-into-int32",
+    ],
+)
+def test_an_append_that_would_change_a_value_is_refused(s, table, given, named):
+    """deltalake casts an appended column to the table's type, also when that loses the
+    value (1.5 into int64 is 1, a decimal into text is text): an append whose column does not
+    fit the table's type without loss is SCHEMA_MISMATCH naming it and both types, the dry
+    run's verdict too, and the table keeps its rows."""
+    ok(write(s, "sales.t", pa.table({"id": pa.array([1], pa.int64()), "amount": table})))
+    rows = pa.table({"id": pa.array([2], pa.int64()), "amount": given})
+    for dry_run in (True, False):
+        e = error(write(s, "sales.t", rows, dry_run=dry_run))
+        assert (e.code, e.category) == ("SCHEMA_MISMATCH", ErrorCategory.INVALID_INPUT)
+        assert e.message == f"the data's columns do not match sales.t: types differ: {named}"
+    shown = ok(s.dispatch("dataset.show", table="sales.t")).report
+    assert (shown["version"], shown["rows"]) == (0, 1)
+    assert ok(read(s, "sales.t")).value.column("amount").to_pylist() == table.to_pylist()
+
+
+@pytest.mark.parametrize(
+    ("table", "given", "back"),
+    [
+        (pa.array([5], pa.int64()), pa.array([7], pa.int32()), [5, 7]),
+        (pa.array([5], pa.int64()), pa.array([7], pa.uint32()), [5, 7]),
+        (pa.array([5], pa.int16()), pa.array([7], pa.int8()), [5, 7]),
+        (dec("1.50", 2), dec("2.5", 1), [decimal.Decimal("1.50"), decimal.Decimal("2.50")]),
+        (
+            dec("1.5", 1),
+            pa.array([decimal.Decimal("2.5")], pa.decimal128(10, 1)),
+            [decimal.Decimal("1.5"), decimal.Decimal("2.5")],
+        ),
+        (pa.array([1.5]), pa.array([2.5], pa.float32()), [1.5, 2.5]),
+        (pa.array(["a"]), pa.array(["b"], pa.large_string()), ["a", "b"]),
+        (pa.array(["a"]), pa.array(["b"]).dictionary_encode(), ["a", "b"]),
+        (pa.array([5], pa.int64()), pa.array([None], pa.null()), [5, None]),
+        (
+            dec("1.5", 1),
+            pa.array([7], pa.int64()),
+            [decimal.Decimal("1.5"), decimal.Decimal("7.0")],
+        ),
+        (
+            pa.array([1], pa.timestamp("us", tz="UTC")),
+            pa.array([2], pa.timestamp("us", tz="Europe/Paris")),
+            [dt.datetime(1970, 1, 1, 0, 0, 0, us, tzinfo=dt.UTC) for us in (1, 2)],
+        ),
+        (
+            pa.array([[1]], pa.list_(pa.int64())),
+            pa.array([[2]], pa.large_list(pa.int32())),
+            [[1], [2]],
+        ),
+        (pa.array([5], pa.int8()), pa.array([100], pa.uint8()), [5, 100]),
+        (
+            dec("1.50", 2),
+            pa.array([decimal.Decimal("3.5")], pa.decimal64(10, 1)),
+            [decimal.Decimal("1.50"), decimal.Decimal("3.50")],
+        ),
+    ],
+    ids=[
+        "int32-into-int64",
+        "uint32-into-int64",
+        "int8-into-int16",
+        "narrower-scale",
+        "fewer-digits",
+        "float-into-double",
+        "large-string",
+        "dictionary",
+        "nulls",
+        "int64-into-decimal",
+        "zone-into-utc",
+        "large-list",
+        "uint8-into-an-older-int8-column",
+        "decimal64",
+    ],
+)
+def test_an_append_that_widens_without_loss_is_written(s, table, given, back):
+    ok(write(s, "sales.t", pa.table({"id": pa.array([1], pa.int64()), "amount": table})))
+    rows = pa.table({"id": pa.array([2], pa.int64()), "amount": given})
+    assert ok(write(s, "sales.t", rows, dry_run=True)).report["version"] == 1
+    assert ok(write(s, "sales.t", rows)).report["version"] == 1
+    got = ok(read(s, "sales.t")).value.sort_by("id")
+    assert got.schema.field("amount").type == table.type  # the table keeps its type
+    assert got.column("amount").to_pylist() == back
+
+
+NS = 1_765_022_400_000_000_000  # 2025-12-06 12:00 UTC, in nanoseconds
+
+
+@pytest.mark.parametrize(
+    ("given", "kept"),
+    [
+        (pa.array([NS, NS + 1_000], pa.timestamp("ns")), pa.timestamp("us")),
+        (pa.array([NS], pa.timestamp("ns", tz="UTC")), pa.timestamp("us", tz="UTC")),
+        (pa.array([NS // 10**6], pa.timestamp("ms")), pa.timestamp("us")),
+        (pa.array([NS // 10**9], pa.timestamp("s", tz="Europe/Paris")), pa.timestamp("us", "UTC")),
+        (pa.array([200, 255, 7], pa.uint8()), pa.int16()),
+        (pa.array([40_000], pa.uint16()), pa.int32()),
+        (pa.array([3_000_000_000], pa.uint32()), pa.int64()),
+        (pa.array([5, 1], pa.uint64()), pa.int64()),
+        (pa.array(["a", "b"], pa.string_view()), pa.string()),
+        (pa.array(["a"], pa.large_string()), pa.string()),
+        (pa.array([b"a"], pa.binary_view()), pa.binary()),
+        (pa.array([b"ab"], pa.binary(2)), pa.binary()),
+        (pa.array([dt.date(2026, 1, 1)], pa.date64()), pa.date32()),
+        (pa.array([[1, 2], []], pa.large_list(pa.int64())), pa.list_(pa.int64())),
+        (pa.array([[1]], pa.list_view(pa.int64())), pa.list_(pa.int64())),
+        (pa.array([[1, 2]], pa.list_(pa.int64(), 2)), pa.list_(pa.int64())),
+        (pa.array([decimal.Decimal("2.5")], pa.decimal64(10, 1)), pa.decimal128(10, 1)),
+        (pa.array([decimal.Decimal("2.5")], pa.decimal256(20, 1)), pa.decimal128(20, 1)),
+        (
+            pa.array(
+                [{"t": NS, "u": 200}], pa.struct([("t", pa.timestamp("ns")), ("u", pa.uint8())])
+            ),
+            pa.struct([("t", pa.timestamp("us")), ("u", pa.int16())]),
+        ),
+        (
+            pa.array([[("k", 200)]], pa.map_(pa.large_string(), pa.uint8())),
+            pa.map_(pa.string(), pa.int16()),
+        ),
+    ],
+    ids=[
+        "ns",
+        "ns-utc",
+        "ms",
+        "s-paris",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "string-view",
+        "large-string",
+        "binary-view",
+        "fixed-size-binary",
+        "date64",
+        "large-list",
+        "list-view",
+        "fixed-size-list",
+        "decimal64",
+        "decimal256",
+        "struct",
+        "map",
+    ],
+)
+def test_the_rows_a_first_write_took_append_again_unchanged(s, given, kept):
+    """A first write keeps each column as Delta stores it (ns timestamps in us, any zone in
+    UTC, uint8 as int16, views, large and fixed types as plain ones), and an append takes
+    those same rows again: the values read back are the rows' own, twice."""
+    rows = pa.table({"id": pa.array(range(len(given)), pa.int64()), "v": given})
+    assert ok(write(s, "sales.t", rows)).report["version"] == 0
+    assert ok(write(s, "sales.t", rows, dry_run=True)).report["version"] == 1
+    assert ok(write(s, "sales.t", rows)).report["version"] == 1
+    back = ok(read(s, "sales.t")).value.sort_by([("id", "ascending")])
+    assert back.schema.field("v").type.equals(kept)
+    # a safe cast refuses a changed value; pyarrow casts a list view wrong, so not one
+    view = pa.types.is_list_view(given.type)
+    exact = given.to_pylist() if view else given.cast(kept, safe=True).to_pylist()
+    assert back.column("v").to_pylist() == [value for value in exact for _ in (1, 2)]
+
+
+def test_a_contract_write_refuses_a_lossy_append_too(s):
+    """A table with a contract checks the schema itself (check_schema), before the rules."""
+    ok(write(s, "sales.t", pa.table({"id": pa.array([1], pa.int64())})))
+    rules = [{"type": "not_null", "column": "id"}]
+    ok(s.dispatch("dataset.contract", table="sales.t", rules=rules))
+    e = error(write(s, "sales.t", pa.table({"id": dec("1.5", 1)})))
+    assert e.message.endswith("types differ: id (decimal128(38, 1) for int64)")
+    assert ok(s.dispatch("dataset.show", table="sales.t")).report["version"] == 0
+
+
+def unchanged_and_unseen(s, table: str, res, value: str, rows: int | None) -> None:
+    """The write failed with nothing written (`rows` None: no table was made), and `value`
+    is in no result, no run history and no catalog."""
+    if rows is None:
+        assert error(s.dispatch("dataset.show", table=table)).code == "TABLE_NOT_FOUND"
+    else:
+        assert ok(s.dispatch("dataset.show", table=table)).report["rows"] == rows
+    assert value not in res.to_json() and value not in repr(res)
+    home = Path(os.environ["DEBOX_HOME"])
+    catalogs = [p for p in home.rglob("*.sqlite*") if p.is_file()]
+    assert catalogs and all(value.encode() not in p.read_bytes() for p in catalogs)
+
+
+VALUE_HINT = (
+    "Write it as a wider type (for a file, its `types` option), or replace the table with "
+    "--mode overwrite."
+)
+
+
+def test_a_value_too_large_for_its_column_is_refused_and_named_by_its_type(s):
+    """Each batch is cast to the table's types with a safe cast, so no value changes on its
+    way in: one that does not fit is VALUE_DOES_NOT_FIT, from the dry run and the write,
+    naming the column and both types, never the value."""
+    huge = 2**63 + 5
+    rows = pa.table({"v": pa.array([1, huge], pa.uint64())})
+    for dry_run in (True, False):
+        res = write(s, "sales.u", rows, dry_run=dry_run)
+        e = error(res)
+        assert (e.code, e.category) == ("VALUE_DOES_NOT_FIT", ErrorCategory.INVALID_INPUT)
+        assert e.message == (
+            "a value in v (uint64) doesn't fit sales.u's int64 column; nothing was written"
+        )
+        assert e.hint == VALUE_HINT
+        unchanged_and_unseen(s, "sales.u", res, str(huge), None)
+
+    most = 2**63 - 1
+    ok(write(s, "sales.d", pa.table({"v": pa.array([decimal.Decimal(1)], pa.decimal128(38, 20))})))
+    for dry_run in (True, False):
+        res = write(s, "sales.d", pa.table({"v": pa.array([most])}), dry_run=dry_run)
+        assert error(res).message == (
+            "a value in v (int64) doesn't fit sales.d's decimal128(38, 20) column; "
+            "nothing was written"
+        )
+        unchanged_and_unseen(s, "sales.d", res, str(most), 1)
+    ok(write(s, "sales.d", pa.table({"v": pa.array([5])})))  # through decimal128(38, 0)
+    back = ok(read(s, "sales.d")).value.column("v").to_pylist()
+    assert sorted(back) == [decimal.Decimal(1), decimal.Decimal("5." + "0" * 20)]
+
+    wide = "123456789012345678901234567890123456"  # 36 whole digits: the column holds 34
+    ok(write(s, "sales.w", pa.table({"v": pa.array([decimal.Decimal(1)], pa.decimal128(38, 4))})))
+    given = pa.table({"v": pa.array([decimal.Decimal(f"{wide}.5")], pa.decimal256(38, 2))})
+    res = write(s, "sales.w", given)
+    assert error(res).message == (
+        "a value in v (decimal256(38, 2)) doesn't fit sales.w's decimal128(38, 4) column; "
+        "nothing was written"
+    )
+    unchanged_and_unseen(s, "sales.w", res, wide, 1)
+
+
+def test_an_older_table_s_signed_column_takes_unsigned_values_that_fit(s):
+    """Before Delta's types were chosen here, deltalake made an int8 column of uint8 rows.
+    Such a column takes uint8 values up to 127, and refuses a larger one."""
+    import deltalake
+
+    folder = lake_folder(s) / "old"
+    deltalake.write_deltalake(str(folder), pa.table({"v": pa.array([7], pa.uint8())}))
+    made = pa.schema(deltalake.DeltaTable(str(folder)).schema().to_arrow())
+    assert made.field("v").type == pa.int8()
+    ok(write(s, "sales.old", pa.table({"v": pa.array([100], pa.uint8())})))
+    res = write(s, "sales.old", pa.table({"v": pa.array([200], pa.uint8())}))
+    assert error(res).message == (
+        "a value in v (uint8) doesn't fit sales.old's int8 column; nothing was written"
+    )
+    assert sorted(ok(read(s, "sales.old")).value.column("v").to_pylist()) == [7, 100]
+
+
+def test_a_null_in_a_required_column_is_refused_by_the_dry_run_and_the_write(s):
+    required = pa.schema([pa.field("id", pa.int64(), nullable=False), ("note", pa.string())])
+    ok(write(s, "sales.t", pa.table({"id": [1], "note": ["a"]}, schema=required)))
+    rows = pa.table({"id": pa.array([2, None, None]), "note": ["b", "c", "d"]})
+    for dry_run in (True, False):
+        e = error(write(s, "sales.t", rows, dry_run=dry_run))
+        assert (e.code, e.category) == ("NULL_IN_REQUIRED_COLUMN", ErrorCategory.INVALID_INPUT)
+        assert (
+            e.message
+            == "sales.t's id column is required, and 2 rows have none; nothing was written"
+        )
+        assert e.hint == (
+            "Fill or drop the rows with no id, or replace the table with --mode overwrite."
+        )
+    assert ok(s.dispatch("dataset.show", table="sales.t")).report["rows"] == 1
+    ok(write(s, "sales.t", rows.filter(pa.compute.is_valid(rows.column("id")))))
+
+
+def test_a_null_in_a_struct_s_required_field_is_refused_by_the_dry_run_and_the_write(s):
+    """A struct field the table requires is named by its path: an x of None under a t that
+    is there is missing; under a t or an s that is not (a null struct), it is not."""
+    inner = pa.struct([pa.field("x", pa.int64(), nullable=False), ("y", pa.string())])
+    schema = pa.schema([("id", pa.int64()), ("s", pa.struct([("t", inner)]))])
+    first = pa.table({"id": [0], "s": [{"t": {"x": 1, "y": "a"}}]}, schema=schema)
+    ok(write(s, "sales.t", first))
+
+    def given(x: list[int | None]) -> pa.Table:
+        t = pa.StructArray.from_arrays(
+            [pa.array(x, pa.int64()), pa.array(["b", "c", "d", "e", "f"])],
+            names=["x", "y"],
+            mask=pa.array([False, False, True, False, False]),  # row 2: no t, its x 7 unseen
+        )
+        mask = pa.array([False, False, False, False, True])  # row 4: no s at all
+        return pa.table({"id": range(1, 6), "s": pa.StructArray.from_arrays([t], ["t"], mask=mask)})
+
+    for dry_run in (True, False):
+        e = error(write(s, "sales.t", given([2, None, 7, None, None]), dry_run=dry_run))
+        assert (e.code, e.category) == ("NULL_IN_REQUIRED_COLUMN", ErrorCategory.INVALID_INPUT)
+        assert e.message == (
+            "sales.t's s.t.x field is required, and 2 rows have none; nothing was written"
+        )
+        assert e.hint == (
+            "Fill or drop the rows with no s.t.x, or replace the table with --mode overwrite."
+        )
+    assert ok(s.dispatch("dataset.show", table="sales.t")).report["rows"] == 1
+    ok(write(s, "sales.t", given([2, 3, 7, 5, None])))
+    back = ok(read(s, "sales.t")).value.sort_by("id").column("s").to_pylist()
+    assert [row and row["t"] and row["t"]["x"] for row in back] == [1, 2, 3, None, 5, None]
+
+
+REQUIRED_X = pa.struct([pa.field("x", pa.int64(), nullable=False), ("y", pa.int64())])
+
+
+@pytest.mark.parametrize(
+    ("rows", "path", "kind"),
+    [
+        (
+            pa.table({"s": pa.array([{"x": 1, "y": 1}, {"x": None, "y": 2}], REQUIRED_X)}),
+            "s.x",
+            "field",
+        ),
+        (
+            pa.table({"id": [1, None]}, schema=pa.schema([pa.field("id", pa.int64(), False)])),
+            "id",
+            "column",
+        ),
+    ],
+    ids=["struct-field", "column"],
+)
+def test_rows_missing_what_their_own_schema_requires_are_refused(s, rows, path, kind):
+    """A first write or an overwrite takes its columns from the rows, so a null where the
+    rows' own schema requires a value is refused, as an append's is. deltalake would keep
+    such a struct as a null struct, its other fields lost, or fail without a name."""
+    ok(write(s, "sales.kept", pa.table({"v": ["a"]})))
+    for table, mode in (("sales.new", "append"), ("sales.kept", "overwrite")):
+        for dry_run in (True, False):
+            e = error(write(s, table, rows, mode=mode, dry_run=dry_run))
+            assert (e.code, e.category) == ("NULL_IN_REQUIRED_COLUMN", ErrorCategory.INVALID_INPUT)
+            assert e.message == (
+                f"the rows' own schema requires their {path} {kind}, and 1 row has none; "
+                f"nothing was written to {table}"
+            )
+            assert e.hint == (
+                f"Fill or drop the rows with no {path}, or make {path} nullable in the "
+                "schema of the rows you write."
+            )
+    assert not (lake_folder(s) / "new").exists()
+    shown = ok(s.dispatch("dataset.show", table="sales.kept")).report
+    assert (shown["version"], shown["rows"]) == (0, 1)
+
+
+def test_a_timestamp_s_nanoseconds_are_cut_with_a_warning(s):
+    """Delta keeps microseconds: a timestamp's sub-microsecond part is the one change the
+    write makes, on a first write and on an append, with TIMESTAMP_TRUNCATED naming each
+    column and how many values lost it (the dry run's report says so too)."""
+    at = pa.array([NS + 1_001, NS + 2_000, None, NS + 3_999], pa.timestamp("ns"))
+    rows = pa.table({"id": pa.array([1, 2, 3, 4]), "at": at, "end": at})
+    for version in (0, 1):
+        for dry_run in (True, False):
+            res = ok(write(s, "sales.t", rows, dry_run=dry_run))
+            assert res.report["version"] == version
+            (w,) = res.warnings
+            assert (w.code, w.message) == (
+                "TIMESTAMP_TRUNCATED",
+                "sales.t keeps timestamps to the microsecond, so the sub-microsecond part was "
+                "cut from 2 values of at, 2 values of end",
+            )
+    back = ok(read(s, "sales.t")).value.sort_by("id").column("at").cast(pa.int64())
+    micros = [NS // 1000 + 1, NS // 1000 + 2, None, NS // 1000 + 3]
+    assert back.to_pylist() == [m for m in micros for _ in (1, 2)]
+
+
+NOT_IN_DELTA_HINT = (
+    "Cast them first: for a CSV, Excel, JSON or XML file, its `types` option (e.g. a time of "
+    "day as `string`); for a Parquet file or a table you pass, cast the columns before you "
+    "write them; or leave them out."
+)
+NOT_IN_DELTA = {
+    "float16": pa.array([None, None], pa.float16()),
+    "decimal256(76,2)": pa.array([decimal.Decimal("1.50"), None], pa.decimal256(76, 2)),
+    "time64": pa.array([1, None], pa.time64("us")),
+    "duration": pa.array([1, None], pa.duration("s")),
+    "interval": pa.array([(1, 2, 3), None], pa.month_day_nano_interval()),
+    "list<time32>": pa.array([[1], None], pa.list_(pa.time32("s"))),
+    "struct<float16>": pa.array([{"x": None}, None], pa.struct([("x", pa.float16())])),
+}
+
+
+@pytest.mark.parametrize("values", NOT_IN_DELTA.values(), ids=NOT_IN_DELTA.keys())
+def test_a_type_a_lake_table_cannot_hold_is_refused_by_the_dry_run_and_the_write(s, values):
+    """Delta has no type for these: refused by their type before deltalake sees a row, the
+    same by the dry run and the write, a first write, an append or an overwrite (before an
+    append's columns are compared: decimal256(76, 2) is this, not SCHEMA_MISMATCH)."""
+    ok(write(s, "sales.kept", pa.table({"id": [0], "v": ["a"]})))
+    rows = pa.table({"id": [1, 2], "v": values})
+    for table, mode in (
+        ("sales.new", "append"),
+        ("sales.kept", "append"),
+        ("sales.kept", "overwrite"),
+    ):
+        for dry_run in (True, False):
+            e = error(write(s, table, rows, mode=mode, dry_run=dry_run))
+            assert (e.code, e.category) == ("TYPE_NOT_IN_DELTA", ErrorCategory.UNSUPPORTED)
+            assert e.message == f"v is {values.type}, which a lake table can't hold"
+            assert e.hint == NOT_IN_DELTA_HINT
+    assert not (lake_folder(s) / "new").exists()
+    assert ok(s.dispatch("dataset.show", table="sales.kept")).report["rows"] == 1
+
+
+def test_every_column_a_lake_table_cannot_hold_is_named_in_one_refusal(s):
+    """An Excel sheet's time and duration columns are refused together, in their order,
+    the dry run as the write: one retry can cast them all."""
+    rows = pa.table(
+        {
+            "id": [1],
+            "t": pa.array([1], pa.time64("us")),
+            "d": pa.array([1], pa.duration("us")),
+            "f": pa.array([None], pa.float16()),
+        }
+    )
+    for dry_run in (True, False):
+        e = error(write(s, "sales.e", rows, dry_run=dry_run))
+        assert (e.code, e.hint) == ("TYPE_NOT_IN_DELTA", NOT_IN_DELTA_HINT)
+        assert e.message == (
+            "t is time64[us], d is duration[us] and f is halffloat, which a lake table can't hold"
+        )
+    two = rows.drop_columns(["f"])
+    assert error(write(s, "sales.e", two)).message == (
+        "t is time64[us] and d is duration[us], which a lake table can't hold"
+    )
+
+
+def test_a_cast_pyarrow_has_no_kernel_for_is_refused_by_its_type():
+    """No type found reaches it (each is refused first, or cast), so a stand-in array whose
+    cast has no kernel: the column is named by its type, never pyarrow's text."""
+    from debox_dataset.types.delta.columns import Fit
+
+    @dataclass
+    class NoKernel:
+        type: pa.DataType = field(default_factory=pa.int64)
+
+        def cast(self, to, safe=True):
+            raise pa.ArrowNotImplementedError(f"no kernel for {SENTINEL}")
+
+    fit = Fit("sales.t", pa.schema([("v", pa.int64())]), pa.schema([("v", pa.string())]))
+    with pytest.raises(DeboxError) as raised:
+        fit._column("v", NoKernel(), pa.string())
+    e = raised.value
+    assert (e.code, e.category) == ("TYPE_NOT_IN_DELTA", ErrorCategory.UNSUPPORTED)
+    assert (e.message, e.hint) == ("v is int64, which a lake table can't hold", NOT_IN_DELTA_HINT)
+    assert SENTINEL not in str(e) and e.__cause__ is None and e.__suppress_context__
+
+
+def test_a_dictionary_of_string_views_is_written_twice_exactly(s):
+    """A dictionary's values are cast before it is decoded: Delta keeps it as its values'
+    type, nulls (in the indices and in the dictionary) and a slice's offset kept."""
+    words = pa.array(["a", None, "ccc", "a", "dd"], pa.string_view())
+    indices = pa.array([0, 1, None, 2, 0, 4, 3], pa.int8())
+    column = pa.DictionaryArray.from_arrays(indices, words).slice(1)
+    rows = pa.table({"id": pa.array(range(6)), "v": column})
+    want = [None, None, "ccc", "a", "dd", "a"]
+    ok(write(s, "sales.words", rows))
+    ok(write(s, "sales.words", rows))
+    back = ok(read(s, "sales.words")).value.sort_by("id")
+    assert back.schema.field("v").type == pa.string()
+    assert back.column("v").to_pylist() == [v for v in want for _ in (1, 2)]
+
+
+def _pair(first: str, second: str) -> pa.Array:
+    """A struct column of two uint8 fields: the cast into the table's int16 reads each."""
+    fields = [pa.field(first, pa.uint8()), pa.field(second, pa.uint8())]
+    return pa.StructArray.from_arrays([pa.array([1], pa.uint8())] * 2, fields=fields)
+
+
+@pytest.mark.parametrize(
+    ("names", "repeated"),
+    [
+        (["id", "note", "id"], "id twice"),
+        (["id", "Note", "note", "NOTE"], "Note, note and NOTE"),
+        (["id", "id", "Id", "note", "note"], "id, id and Id; note twice"),
+        (["id", "s"], "s.a and s.A"),
+        (["id", "l"], "l.x twice"),
+        (["id", "m"], "m.a and m.A"),
+    ],
+    ids=["exact", "case-only", "both", "in-a-struct", "in-a-list", "in-a-map"],
+)
+@pytest.mark.parametrize("table", ["sales.new", "sales.kept"], ids=["first-write", "append"])
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "write"])
+def test_repeated_column_names_are_refused(s, names, repeated, table, dry_run):
+    """Delta takes `a` and `A` as one column, in a struct too: names repeated, exactly or in
+    another case, are refused before Delta sees the rows, named by their path, and nothing
+    is written."""
+    ok(write(s, "sales.kept", pa.table({"id": [0], "note": ["a"]})))
+    nested = {
+        "s": _pair("a", "A"),
+        "l": pa.ListArray.from_arrays(pa.array([0, 1], pa.int32()), _pair("x", "x")),
+        "m": pa.MapArray.from_arrays(pa.array([0, 1], pa.int32()), ["k"], _pair("a", "A")),
+    }
+    columns = [
+        nested.get(n, pa.array([1]) if n.casefold() == "id" else pa.array(["b"])) for n in names
+    ]
+    rows = pa.Table.from_arrays(columns, names=names)
+    e = error(write(s, table, rows, dry_run=dry_run))
+    assert (e.code, e.category) == ("DUPLICATE_COLUMNS", ErrorCategory.INVALID_INPUT)
+    assert e.message == (
+        f"the rows passed repeat column names, which Delta does not tell apart by case: "
+        f"{repeated}; {table} was not written"
+    )
+    assert e.hint == "Rename or drop one of each pair, then write again."
+    assert not (lake_folder(s) / "new").exists()
+    assert ok(s.dispatch("dataset.show", table="sales.kept")).report["rows"] == 1
+
+
+def test_a_refused_first_write_leaves_no_folder_and_a_refused_append_removes_nothing(s):
+    """deltalake makes a table's folder before it reads a row: a first write refused while
+    it reads (VALUE_DOES_NOT_FIT) removes the folder it made, so the doctor finds nothing
+    stray. A folder that was there before, and a table refused an append, keep all."""
+    lake = lake_folder(s)
+    too_big = pa.table({"v": pa.array([2**63 + 5], pa.uint64())})
+    assert error(write(s, "sales.u64", too_big)).code == "VALUE_DOES_NOT_FIT"
+    assert not (lake / "u64").exists()
+    assert [w.code for w in ok(s.dispatch("dataset.doctor")).warnings] == []
+
+    (lake / "kept").mkdir()  # made by hand: not this write's to remove
+    assert error(write(s, "sales.kept", too_big)).code == "VALUE_DOES_NOT_FIT"
+    assert (lake / "kept").is_dir()
+
+    ok(write(s, "sales.t", pa.table({"v": pa.array([1], pa.int64())})))
+    before = sorted(p.relative_to(lake) for p in (lake / "t").rglob("*"))
+    assert error(write(s, "sales.t", too_big)).code == "VALUE_DOES_NOT_FIT"
+    assert sorted(p.relative_to(lake) for p in (lake / "t").rglob("*")) == before
+
+
 def test_no_row_values_in_history(s, tmp_path):
     results = [
         ok(write(s, "sales.orders", orders(note=SENTINEL))),
@@ -562,18 +1134,22 @@ def test_no_row_values_in_history(s, tmp_path):
         ok(s.dispatch("dataset.history", table="sales.orders")),
         ok(write(s, "sales.orders", orders(note=SENTINEL), dry_run=True)),
     ]
-    # a value that cannot cast to the column's type: deltalake's message holds the value
-    bad = orders(1).set_column(0, "id", pa.array([SENTINEL], pa.string()))
-    failed = write(s, "sales.orders", bad)
-    e = error(failed)
-    assert (e.code, e.category) == ("TABLE_NOT_WRITTEN", ErrorCategory.EXTERNAL)
-    assert "debox dataset show sales.orders" in e.hint
-    for res in (*results, failed):
-        assert SENTINEL not in res.to_json() and SENTINEL not in repr(res)
+    # text for an int64 column: refused by its type, before deltalake sees the value
+    refused = write(s, "sales.orders", orders(1).set_column(0, "id", pa.array([SENTINEL])))
+    assert error(refused).code == "SCHEMA_MISMATCH"
+    # a value too large for its column, of a type that fits it: pyarrow's message holds it
+    big = "3141592653589793238462643383279502884"
+    ok(write(s, "sales.amounts", pa.table({"amount": dec("1.50", 2)})))
+    failed = write(s, "sales.amounts", pa.table({"amount": dec(f"{big}.1", 1)}))
+    assert error(failed).code == "VALUE_DOES_NOT_FIT"
+    for res in (*results, refused, failed):
+        for value in (SENTINEL, big):
+            assert value not in res.to_json() and value not in repr(res)
     home = Path(os.environ["DEBOX_HOME"])
     catalogs = [p for p in home.rglob("*.sqlite*") if p.is_file()]
     assert catalogs  # so the check below reads something
-    assert all(SENTINEL.encode() not in p.read_bytes() for p in catalogs)
+    for value in (SENTINEL, big):
+        assert all(value.encode() not in p.read_bytes() for p in catalogs)
 
 
 @pytest.mark.parametrize(
@@ -844,6 +1420,21 @@ def test_a_write_without_rows_is_refused_before_it_is_planned(s, monkeypatch):
     assert (e.code, e.category) == ("VALUE_REQUIRED", ErrorCategory.INVALID_INPUT)
     assert "s.dataset.write(table='sales.orders', value=table)" in e.hint
     assert "debox dataset fetch-all sales.raw --to sales.orders" in e.hint
+
+
+def test_a_write_of_rows_with_no_columns_is_refused_before_delta_sees_it(s):
+    """No table can hold rows with no columns: NO_COLUMNS, not Delta's TABLE_NOT_WRITTEN,
+    and nothing is written, into a new table or an existing one."""
+    nothing = pa.table({})
+    e = error(write(s, "sales.orders", nothing))
+    assert (e.code, e.category) == ("NO_COLUMNS", ErrorCategory.INVALID_INPUT)
+    assert e.hint == "Pass a table with at least one column."
+    assert not (lake_folder(s) / "orders").exists() and lake_table_artifacts(s) == []
+    ok(write(s, "sales.orders", orders()))
+    for mode in ("append", "overwrite"):
+        assert error(write(s, "sales.orders", nothing, mode=mode)).code == "NO_COLUMNS"
+    shown = ok(s.dispatch("dataset.show", table="sales.orders")).report
+    assert (shown["version"], shown["rows"]) == (0, 2)
 
 
 def test_write_keys_take_a_list_from_python(s):

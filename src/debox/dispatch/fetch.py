@@ -231,6 +231,11 @@ class FetchHandler(Handler):
         what was skipped and the error's type, never its message: it can hold values."""
         return ()
 
+    def source_label(self, params: Params) -> str:
+        """Optional: how a message names the source (a file, a pattern's files), asked once
+        it is closed, as `source_report`. Default: "the source"."""
+        return "the source"
+
     def source_classification(self, params: Params) -> Classification | None:
         """Optional: the level of the data the source gives (the scope's or the lake's, the
         profile's), set on what fetch_one and fetch_all return (`Outcome.classification`) and
@@ -259,6 +264,13 @@ class FetchHandler(Handler):
         return None
 
     @classmethod
+    def stage_source(cls, params: Params, planner: Planner) -> None:
+        """Optional: copy what the source reads into the call's temp scope (`planner.stage`,
+        which asks before a large copy). The verbs plan it last, once every other check of
+        the call has passed (`fetch_all`'s `to=` write's too), so a refused call asks
+        nothing and copies nothing; check the source in `plan()`."""
+
+    @classmethod
     def verbs(cls) -> tuple[type[Handler], type[Handler], type[Handler]]:
         """`<module>.fetch_one`, `fetch_many` and `fetch_all`, built from this source."""
         return (_verb(cls, FetchOne), _verb(cls, FetchMany), _verb(cls, FetchAll))
@@ -275,6 +287,18 @@ class _Verb(FetchHandler):
         """The verb's own params, made fresh for each module (a dataclass field is not
         shared between classes)."""
         return []
+
+    @classmethod
+    def plan(cls, params: Any, planner: Planner) -> None:
+        """The source's plan, then what the verb writes, then the source's copy: last, so
+        nothing is copied for a call a check refuses."""
+        super().plan(params, planner)
+        cls._plan_write(params, planner)
+        cls.stage_source(params, planner)
+
+    @classmethod
+    def _plan_write(cls, params: Any, planner: Planner) -> None:
+        """fetch_all's `to=` write; the other verbs write nothing."""
 
     def _config(self) -> FetchConfig:
         config = self.context.config
@@ -428,6 +452,9 @@ class FetchAll(_Verb):
                 f"rows with {cls.module}.fetch_many and write those with dataset.write.",
             )
         super().plan(params, planner)
+
+    @classmethod
+    def _plan_write(cls, params: Any, planner: Planner) -> None:
         if params.to is not None:
             level = cls.planned_classification(params, planner.ask)
             origin = cls.classification_origin(params, planner.ask)
@@ -475,6 +502,8 @@ class FetchAll(_Verb):
             rows = reader.stream()  # the first batch is read: the source knows its level
             named = self.source_classification(params)
             _check_planned(self.name, level, named)
+            if not rows.schema.names:  # no records, so no columns, which no table can take
+                return self._nothing_written(params, reader, level, named)
             # a failed write comes back as its result, so its report (a contract's verdicts)
             # is the call's too
             written = self.context.dispatch(
@@ -509,6 +538,45 @@ class FetchAll(_Verb):
             errors=written.errors,
             metrics={"rows": 0, **written.metrics},  # the write's: rows written, and so on
             classification=None if level is None and seen is None else strictest(level, seen),
+        )
+
+    def _nothing_written(
+        self,
+        params: Any,
+        reader: BatchReader,
+        level: Classification | None,
+        named: Classification | None,
+    ) -> Outcome:
+        """A source with no records has no columns: no write is dispatched, so the table is
+        left as it was (an overwrite would leave it with no columns), and the call succeeds
+        with NO_RECORDS. `written` has a write's shape: no rows, and no version made."""
+        problem = reader.close()
+        # worded to be true whether the table exists or not: nothing looks it up
+        message = (
+            f"{self.source_label(params)} holds no records: nothing was written to {params.to}"
+        )
+        if params.mode == "overwrite":
+            message += "; an overwrite with no records leaves any earlier rows in place"
+        empty = Issue(
+            "NO_RECORDS",
+            message,
+            "Nothing to do if the export was empty today; otherwise check the file and its "
+            "records option.",
+        )
+        written = {
+            "table": params.to,
+            "version": None,
+            "rows": 0,
+            "mode": params.mode,
+            "created": False,
+            "dry_run": False,
+        }
+        return Outcome(
+            Status.SUCCESS,
+            report={**self.source_report(), "written": written},
+            warnings=(empty, *((problem,) if problem else ()), *self.source_warnings()),
+            metrics={"rows": 0},
+            classification=None if level is None and named is None else strictest(level, named),
         )
 
 

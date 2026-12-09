@@ -45,8 +45,15 @@ help. Never import a driver there.
 - The README is generated above its notes markers. After you change `pyproject.toml` or an
   operation, run `uv run python scripts/gen_plugin_readmes.py`. CI runs it with `--check` and
   fails when a README differs.
+- The packages of a plugin's extras other than `run` (its features: `files[excel]` installs
+  openpyxl) are imported only in `types/`, lazily, like drivers: main may not have them.
+  `tests/unit/core/test_light_main.py` imports every plugin's light part with them blocked,
+  reading them from the plugin's `pyproject.toml`.
 - A plugin that exists only for tests sets `[tool.debox] internal = true`. Main does not
   depend on it and `debox.modules` does not list it; tests register it.
+- A first-party plugin (main installs it) is named in three places: the root
+  `pyproject.toml`'s `main` extra, its `[tool.uv.sources]` (`{ workspace = true }`), and
+  `debox.modules.FIRST_PARTY`, which imports `debox_<name>` when `MODULES` is first read.
 
 ## Features
 
@@ -269,6 +276,13 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   such as a part it skipped; each verb adds them to the call's warnings once the source is
   closed, like `source_report()`. The dataset plugin's SQL fetch names a lake table it could
   not read (`TABLE_SKIPPED`) and queries the rest.
+- **`stage_source(params, planner)`** (optional, a classmethod) copies what the source
+  reads into the call's temp scope (`planner.stage`). The verbs plan it last, after the
+  source's `plan()` and `fetch_all`'s `to=` write, so a call refused by any check asks and
+  copies nothing; keep the source's checks in `plan()`. The files plugin stages `outside=`.
+- **`source_label(params)`** (optional, default "the source") names the source in a
+  message, asked once it is closed: the files plugin names the file, or every file a
+  pattern matches.
 - **What a caller gets:** a `pyarrow.Table` from `fetch_one` and `fetch_all` (PARTIAL with
   `TRUNCATED` at `max_rows`), and a `Cursor` from `fetch_many` in a notebook
   (`cur.fetch_many()`, `cur.fetch_one()`, `cur.fetch_all()`, `cur.close()`). Through the
@@ -278,6 +292,9 @@ MODULE = ModuleSpec("db", DbConfig, (*Orders.verbs(), ...))  # DbConfig extends 
   them: it plans `dataset.write` as its child (whose plan checks the table), and in the
   runtime hands it the source as a `pyarrow.RecordBatchReader`, read as the write goes. The
   call returns the write's report (`written`), no table; `max_rows` is refused with `to`.
+  A source with no records (its first batch has no columns) writes nothing: the call
+  succeeds with `NO_RECORDS`, naming the source (`source_label`), and the table is left as
+  it was.
   Without the dataset plugin, planning refuses `to` with `NEEDS_DATASET` (main gets the
   plugin with its `main` extra).
 - **The data's level: two hooks.** A source that holds data above `internal` (a lake's, a

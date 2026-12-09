@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from debox.core.errors import DeboxError, ErrorCategory
+
 Area = Literal[
     "outside", "above", "home", "tenants", "tenant", "own", "catalogs", "files", "temp"
 ]  # fmt: skip
@@ -37,6 +39,38 @@ def path_too_long(exc: OSError, path: str | os.PathLike[str] | None = None) -> b
     if winerror == 206 or exc.errno == errno.ENAMETOOLONG:
         return True
     return winerror == 3 and path is not None and len(os.fspath(path)) >= MAX_PATH
+
+
+WIN_HELD_OPEN = (32, 33)  # Windows' sharing and lock violations; access denied (5) is not one
+
+
+def held_open(exc: BaseException) -> bool:
+    """Whether `exc` is Windows refusing a file another program holds open: a sharing or a
+    lock violation (Excel holds a file it shows with no sharing). Python's open() reports
+    those as errno 13 alone, as it reports access denied, so a PermissionError without its
+    Windows error that names a file asks Windows again, opening the file for reading."""
+    if not isinstance(exc, PermissionError):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror is None and sys.platform == "win32" and isinstance(exc.filename, str):
+        winerror = _open_error(exc.filename)
+    return winerror in WIN_HELD_OPEN
+
+
+def _open_error(path: str) -> int | None:
+    """The Windows error that opening `path` for reading, sharing it every way, gives now;
+    None when it opens."""
+    import _winapi  # Windows' own CreateFile, which keeps the Windows error
+
+    share_all = 1 | 2 | 4  # FILE_SHARE_READ, FILE_SHARE_WRITE and FILE_SHARE_DELETE
+    try:
+        handle = _winapi.CreateFile(
+            path, _winapi.GENERIC_READ, share_all, 0, _winapi.OPEN_EXISTING, 0, 0
+        )
+    except OSError as exc:
+        return getattr(exc, "winerror", None)
+    _winapi.CloseHandle(handle)
+    return None
 
 
 @dataclass(frozen=True)
@@ -117,6 +151,35 @@ def locate(home: Path, own: str, path: Path, cache: Listing | None = None) -> Pl
                 d = d / names[-1]
             return _interpret([*names, *tail], own, insensitive)
     return Place("outside")
+
+
+Reach = Literal["outside", "files", "state"]
+
+
+def other_tenant_error(label: str, own: str) -> DeboxError:
+    """OTHER_TENANT_PATH: `label` (the path as the caller gave it) is in another tenant's
+    folder; one text wherever a path is checked."""
+    return DeboxError(
+        ErrorCategory.PERMISSION,
+        "OTHER_TENANT_PATH",
+        f"{label} is in another tenant's folder",
+        f"Open a session for that tenant; this one is {own!r}.",
+    )
+
+
+def tenant_area(
+    home: Path, own: str, path: Path, label: str, cache: Listing | None = None
+) -> tuple[Reach, str]:
+    """Where `path` (links followed) lies for the tenant `own`, and the rest below that
+    area: `outside` DEBOX_HOME, this tenant's `files`, or debox's own `state` (catalogs,
+    temp, the home and tenants folders, anything holding them). Another tenant's folder is
+    refused (OTHER_TENANT_PATH, naming `label`). copy_in and `outside=` reads both ask it."""
+    place = locate(home, own, path, cache)
+    if place.area == "tenant":
+        raise other_tenant_error(label, own)
+    if place.area in ("outside", "files"):
+        return place.area, place.rest
+    return "state", place.rest
 
 
 def _interpret(names: list[str], own: str, insensitive: bool) -> Place:
