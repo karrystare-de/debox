@@ -10,7 +10,8 @@ An archive comes from outside debox, so `Archive.members` checks every member be
 is written, and refuses, never repairs, on the first problem:
 
 - formats `.zip`, `.tar`, `.tgz`, `.tar.gz`, `.tar.bz2`, `.tar.xz` (NOT_AN_ARCHIVE); a file
-  that is not the archive its name says, or is cut short, ARCHIVE_CORRUPT; an encrypted zip
+  that is not the archive its name says, or is cut short, ARCHIVE_CORRUPT, as is a tar whose
+  last member is not followed by its end (a block of zeros); an encrypted zip
   member ARCHIVE_ENCRYPTED, and one compressed in a way zipfile does not read
   ARCHIVE_FORMAT_UNSUPPORTED;
 - at most `MAX_MEMBERS` members, folders counted (ARCHIVE_TOO_MANY_MEMBERS); a link, a device
@@ -58,6 +59,8 @@ RATIO = 100  # how many times its packed size a member may unpack to
 SMALL = 2**20  # members up to this size are never a bomb, however well they compress
 MAX_MEMBERS = 10_000  # an archive's members, folders counted
 CHUNK = 2**20  # bytes copied at a time
+BLOCK = 512  # a tar's block: its end is at least one block of zeros
+END_READ = 2**20  # what is read of a tar past its last member, to check its end
 TARS = (".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tar.xz")
 FORMATS = (".zip", *TARS)
 ZIP_METHODS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA)
@@ -190,11 +193,30 @@ class Archive:
                     listing.add(_zip_entry(info))
             else:
                 listing = _Listing(self.label, cap, self.size)
+                last = None
                 for tar_info in self._handle:  # a header at a time: stops at the first refusal
                     listing.add(_tar_entry(tar_info))
+                    last = tar_info.name
+                self._tar_end(self._handle, last)
         except BROKEN as exc:
             raise _broken(self.label, exc) from None
         return listing.files
+
+    def _tar_end(self, tar: tarfile.TarFile, last: str | None) -> None:
+        """tarfile stops without a word at a header it can't read (a bad checksum, a copy
+        cut short, junk), so what follows the last member must be a tar's end: at least one
+        block of zeros (GNU tar accepts one), and nothing but zeros in the first MiB."""
+        assert tar.fileobj is not None  # an open tar always has one
+        tar.fileobj.seek(tar.offset)
+        rest = tar.fileobj.read(END_READ)
+        if len(rest) < BLOCK or rest.strip(b"\0"):
+            after = f"member {shown(last)}" if last is not None else "its start"
+            raise _err(
+                "ARCHIVE_CORRUPT",
+                f"{self.label} could not be read past {after}: a tar ends in blocks of zeros, "
+                "and this one stops or holds something else there",
+                BROKEN_HINT,
+            )
 
     def extract(self, files: list[Member], folder: Path) -> list[Path]:
         """Copy each of `files` into `folder` (the call's temp scope) as 0, 1, 2, ...: no

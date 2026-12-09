@@ -199,7 +199,7 @@ In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="wo
 | Code | When | Fix |
 |---|---|---|
 | `NOT_AN_ARCHIVE` | the name ends in none of the formats | Unpack one of them; read a data file with `debox files fetch-all` |
-| `ARCHIVE_CORRUPT` | not the archive its name says, cut short, or a member that fails its check | Check the file is complete and in the format its name says |
+| `ARCHIVE_CORRUPT` | not the archive its name says, cut short, or a member that fails its check; a tar whose last member is not followed by at least one block of zeros and nothing else (a bad header, junk, a copy cut short) | Check the file is complete and in the format its name says |
 | `ARCHIVE_UNREADABLE` | another program holds it open, or you may not read it | Close the program (Excel holds a file it shows), or make it readable to you |
 | `ARCHIVE_ENCRYPTED` | a zip member with a password | Unpack it with your system's tool or 7-Zip, then `debox storage copy-in` the files |
 | `ARCHIVE_FORMAT_UNSUPPORTED` | a zip member compressed in a way Python's zipfile does not read (Deflate64) | Make the archive again with deflate, or unpack it elsewhere and copy the files in |

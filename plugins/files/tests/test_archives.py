@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import gzip
 import hashlib
 import io
 import os
@@ -367,6 +368,69 @@ def test_unpack_tar_round_trip(s, work, name, mode):
     res = ok(unpack(s, f"in/{name}"))
     assert tree(work) == {"data/a.csv": SECRET, "data/sub/b.csv": b"b", "inner.zip": inner}
     assert res.report["members"] == 3 and not (work / "empty").exists()
+
+
+def three_tar() -> bytes:
+    """A plain tar of a.csv, b.csv and c.csv: each member a header block and a data block,
+    then the end's zero blocks from byte 3,072."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as t:
+        for name in ("a.csv", "b.csv", "c.csv"):
+            info = tarfile.TarInfo(name)
+            info.size = len(SECRET)
+            t.addfile(info, io.BytesIO(SECRET))
+    return buffer.getvalue()
+
+
+def bad_checksum(data: bytes) -> bytes:
+    broken = bytearray(data)
+    broken[1024 + 148] ^= 0x01  # b.csv's header checksum
+    return bytes(broken)
+
+
+@pytest.mark.parametrize("gz", [False, True], ids=["tar", "tar.gz"])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param(bad_checksum, id="bad-checksum-on-the-second-header"),
+        pytest.param(lambda d: d[: 1024 + 100], id="cut-in-a-header"),
+        pytest.param(lambda d: d[:1024], id="cut-on-a-block-boundary"),
+        pytest.param(lambda d: d[:1024] + b"\x01" * 2048, id="junk-after-the-first-member"),
+        pytest.param(lambda d: d[:3072], id="no-end-marker"),
+        pytest.param(lambda d: d[:3072] + b"\0" * 512 + b"\x01", id="junk-after-the-end"),
+    ],
+)
+def test_a_tar_that_does_not_end_as_a_tar_is_corrupt(s, work, shape, gz):
+    """tarfile stops without a word at a header it can't read: whatever follows the last
+    member must be the end's zero blocks (one is enough), or the tar is broken and nothing
+    is written."""
+    data = shape(three_tar())
+    name = "in/bad.tar.gz" if gz else "in/bad.tar"
+    put(s, name, gzip.compress(data) if gz else data)
+    e = refused(s, unpack(s, name), "ARCHIVE_CORRUPT", work)
+    assert e.message.startswith(f"{name} could not be read") and "part way" in e.hint
+
+
+@pytest.mark.parametrize("size", ["-100000000", "-1", "-512"])
+def test_a_negative_tar_size_is_corrupt(s, work, size):
+    """A pax header that says a member's size is negative: tarfile lists nothing at all."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz", format=tarfile.PAX_FORMAT) as t:
+        neg = tarfile.TarInfo("neg.csv")
+        neg.pax_headers = {"size": size}
+        t.addfile(neg, io.BytesIO(b""))
+        big = tarfile.TarInfo("big.csv")
+        big.size = len(SECRET)
+        t.addfile(big, io.BytesIO(SECRET))
+    put(s, "in/neg.tgz", buffer.getvalue())
+    refused(s, unpack(s, "in/neg.tgz"), "ARCHIVE_CORRUPT", work)
+
+
+def test_one_zero_block_ends_a_tar(s, work):
+    """GNU tar accepts a tar that ends in a single zero block, and so does unpack."""
+    put(s, "in/short-end.tar", three_tar()[:3072] + b"\0" * 512)
+    res = ok(unpack(s, "in/short-end.tar"))
+    assert res.report["written"] == ["a.csv", "b.csv", "c.csv"]
 
 
 def test_unpack_dry_run_writes_nothing(s, work):
