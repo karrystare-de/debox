@@ -547,7 +547,9 @@ def test_a_tar_that_does_not_end_as_a_tar_is_corrupt(s, work, shape, gz):
 )
 @pytest.mark.parametrize("size", ["-100000000", "-1", "-512"])
 def test_a_negative_tar_size_is_corrupt(s, work, size, suffix, mode):
-    """A pax header that says a member's size is negative: tarfile lists nothing at all."""
+    """A pax header that says a member's size is negative is ARCHIVE_CORRUPT, to unpack and
+    to show, whatever tarfile does with it: Python 3.12.10 follows it back (re-listing a
+    member, or reading the next one from the wrong place), later ones list nothing."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode=mode, format=tarfile.PAX_FORMAT) as t:
         neg = tarfile.TarInfo("neg.csv")
@@ -558,6 +560,9 @@ def test_a_negative_tar_size_is_corrupt(s, work, size, suffix, mode):
         t.addfile(big, io.BytesIO(SECRET))
     put(s, f"in/neg{suffix}", buffer.getvalue())
     refused(s, unpack(s, f"in/neg{suffix}"), "ARCHIVE_CORRUPT", work)
+    shown_ = ok(s.dispatch("files.show", scope="raw", dir="in", name=f"neg{suffix}"))
+    assert [w.code for w in shown_.warnings] == ["ARCHIVE_CORRUPT"]
+    assert "members_total" not in shown_.report
 
 
 def test_one_zero_block_ends_a_tar(s, work):

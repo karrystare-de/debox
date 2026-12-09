@@ -232,8 +232,9 @@ class Archive:
                 for info in self._handle.infolist():
                     listing.add(_zip_entry(info))
             else:
-                last = None
+                last, after = None, -1
                 for tar_info in self._handle:  # a header at a time: stops at the first refusal
+                    after = self._forward(tar_info, after)
                     listing.add(_tar_entry(tar_info))
                     last = tar_info.name
                 self._tar_end(self._handle, last)
@@ -252,14 +253,29 @@ class Archive:
                     if not info.is_dir():
                         yield info.filename, info.file_size
             else:
-                last = None
+                last, after = None, -1
                 for tar_info in self._handle:
+                    after = self._forward(tar_info, after)
                     last = tar_info.name
                     if not tar_info.isdir():
                         yield tar_info.name, tar_info.size
                 self._tar_end(self._handle, last)
         except broken_errors() as exc:
             raise _broken(self.label, exc) from None
+
+    def _forward(self, info: tarfile.TarInfo, after: int) -> int:
+        """`info`'s header offset, once it says a size of zero or more and starts past the
+        header before it (`after`). Pythons before 3.12.12 follow a negative size back
+        (CVE-2025-8194): the same member listed again, or the next read from inside this
+        one's data; later ones refuse it themselves. Either way it is ARCHIVE_CORRUPT."""
+        if info.size < 0 or info.offset <= after:
+            raise _err(
+                "ARCHIVE_CORRUPT",
+                f"{self.label} could not be read at member {shown(info.name)}: its header "
+                "says a negative size, which points back into the archive",
+                BROKEN_HINT,
+            )
+        return info.offset
 
     def _tar_end(self, tar: tarfile.TarFile, last: str | None) -> None:
         """tarfile stops without a word at a header it can't read (a bad checksum, a copy
