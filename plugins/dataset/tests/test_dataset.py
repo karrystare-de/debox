@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import decimal
 import os
 import sys
 from collections.abc import Iterator
@@ -554,6 +555,139 @@ def test_a_dry_run_and_the_write_agree_on_an_int32_column_into_an_int64_table(s)
     assert sorted(back.column("id").to_pylist()) == [0, 1, 7, 8, 9]
 
 
+def dec(text: str, scale: int) -> pa.Array:
+    return pa.array([decimal.Decimal(text)], pa.decimal128(38, scale))
+
+
+@pytest.mark.parametrize(
+    ("table", "given", "named"),
+    [
+        (pa.array([5], pa.int64()), dec("1.5", 1), "amount (decimal128(38, 1) for int64)"),
+        (pa.array(["a"]), dec("1.5", 1), "amount (decimal128(38, 1) for string)"),
+        (dec("1.5", 1), dec("1.25", 2), "amount (decimal128(38, 2) for decimal128(38, 1))"),
+        (pa.array([5], pa.int32()), pa.array([7], pa.int64()), "amount (int64 for int32)"),
+        (pa.array([5], pa.int64()), pa.array([1.5]), "amount (double for int64)"),
+        (pa.array([1.5]), pa.array([7], pa.int64()), "amount (int64 for double)"),
+        (pa.array([True]), pa.array([2], pa.int64()), "amount (int64 for bool)"),
+        (pa.array([5], pa.int64()), pa.array(["7"]), "amount (string for int64)"),
+        (pa.array([5], pa.int8()), pa.array([200], pa.uint8()), "amount (uint8 for int8)"),
+        (
+            pa.array([1], pa.timestamp("us")),
+            pa.array([1_000_000_001], pa.timestamp("ns")),
+            "amount (timestamp[ns] for timestamp[us])",
+        ),
+        (
+            pa.array([1], pa.timestamp("us")),
+            pa.array([1], pa.timestamp("us", tz="UTC")),
+            "amount (timestamp[us, tz=UTC] for timestamp[us])",
+        ),
+        (
+            pa.array([decimal.Decimal("1.5")], pa.decimal128(10, 2)),
+            pa.array([7], pa.int64()),
+            "amount (int64 for decimal128(10, 2))",
+        ),
+        (
+            pa.array([[1]], pa.list_(pa.int64())),
+            pa.array([[1.5]], pa.list_(pa.float64())),
+            "amount (list<item: double> for list<element: int64>)",
+        ),
+    ],
+    ids=[
+        "decimal-into-int64",
+        "decimal-into-string",
+        "wider-scale",
+        "int64-into-int32",
+        "double-into-int64",
+        "int64-into-double",
+        "int64-into-bool",
+        "string-into-int64",
+        "uint8-into-int8",
+        "ns-into-us",
+        "tz-into-naive",
+        "int64-into-few-digits",
+        "list-of-doubles-into-ints",
+    ],
+)
+def test_an_append_that_would_change_a_value_is_refused(s, table, given, named):
+    """deltalake casts an appended column to the table's type, also when that loses the
+    value (1.5 into int64 is 1, a decimal into text is text): an append whose column does not
+    fit the table's type without loss is SCHEMA_MISMATCH naming it and both types, the dry
+    run's verdict too, and the table keeps its rows."""
+    ok(write(s, "sales.t", pa.table({"id": pa.array([1], pa.int64()), "amount": table})))
+    rows = pa.table({"id": pa.array([2], pa.int64()), "amount": given})
+    for dry_run in (True, False):
+        e = error(write(s, "sales.t", rows, dry_run=dry_run))
+        assert (e.code, e.category) == ("SCHEMA_MISMATCH", ErrorCategory.INVALID_INPUT)
+        assert e.message == f"the data's columns do not match sales.t: types differ: {named}"
+    shown = ok(s.dispatch("dataset.show", table="sales.t")).report
+    assert (shown["version"], shown["rows"]) == (0, 1)
+    assert ok(read(s, "sales.t")).value.column("amount").to_pylist() == table.to_pylist()
+
+
+@pytest.mark.parametrize(
+    ("table", "given", "back"),
+    [
+        (pa.array([5], pa.int64()), pa.array([7], pa.int32()), [5, 7]),
+        (pa.array([5], pa.int64()), pa.array([7], pa.uint32()), [5, 7]),
+        (pa.array([5], pa.int16()), pa.array([7], pa.int8()), [5, 7]),
+        (dec("1.50", 2), dec("2.5", 1), [decimal.Decimal("1.50"), decimal.Decimal("2.50")]),
+        (dec("1.5", 1), pa.array([decimal.Decimal("2.5")], pa.decimal128(10, 1)), None),
+        (pa.array([1.5]), pa.array([2.5], pa.float32()), [1.5, 2.5]),
+        (pa.array(["a"]), pa.array(["b"], pa.large_string()), ["a", "b"]),
+        (pa.array(["a"]), pa.array(["b"]).dictionary_encode(), ["a", "b"]),
+        (pa.array([5], pa.int64()), pa.array([None], pa.null()), [5, None]),
+        (
+            dec("1.5", 1),
+            pa.array([7], pa.int64()),
+            [decimal.Decimal("1.5"), decimal.Decimal("7.0")],
+        ),
+        (
+            pa.array([1], pa.timestamp("us", tz="UTC")),
+            pa.array([2], pa.timestamp("us", tz="Europe/Paris")),
+            None,
+        ),
+        (
+            pa.array([[1]], pa.list_(pa.int64())),
+            pa.array([[2]], pa.large_list(pa.int32())),
+            [[1], [2]],
+        ),
+    ],
+    ids=[
+        "int32-into-int64",
+        "uint32-into-int64",
+        "int8-into-int16",
+        "narrower-scale",
+        "fewer-digits",
+        "float-into-double",
+        "large-string",
+        "dictionary",
+        "nulls",
+        "int64-into-decimal",
+        "zone-into-utc",
+        "large-list",
+    ],
+)
+def test_an_append_that_widens_without_loss_is_written(s, table, given, back):
+    ok(write(s, "sales.t", pa.table({"id": pa.array([1], pa.int64()), "amount": table})))
+    rows = pa.table({"id": pa.array([2], pa.int64()), "amount": given})
+    assert ok(write(s, "sales.t", rows, dry_run=True)).report["version"] == 1
+    assert ok(write(s, "sales.t", rows)).report["version"] == 1
+    got = ok(read(s, "sales.t")).value.sort_by("id")
+    assert got.schema.field("amount").type == table.type  # the table keeps its type
+    if back is not None:
+        assert got.column("amount").to_pylist() == back
+
+
+def test_a_contract_write_refuses_a_lossy_append_too(s):
+    """A table with a contract checks the schema itself (check_schema), before the rules."""
+    ok(write(s, "sales.t", pa.table({"id": pa.array([1], pa.int64())})))
+    rules = [{"type": "not_null", "column": "id"}]
+    ok(s.dispatch("dataset.contract", table="sales.t", rules=rules))
+    e = error(write(s, "sales.t", pa.table({"id": dec("1.5", 1)})))
+    assert e.message.endswith("types differ: id (decimal128(38, 1) for int64)")
+    assert ok(s.dispatch("dataset.show", table="sales.t")).report["version"] == 0
+
+
 def test_no_row_values_in_history(s, tmp_path):
     results = [
         ok(write(s, "sales.orders", orders(note=SENTINEL))),
@@ -562,18 +696,24 @@ def test_no_row_values_in_history(s, tmp_path):
         ok(s.dispatch("dataset.history", table="sales.orders")),
         ok(write(s, "sales.orders", orders(note=SENTINEL), dry_run=True)),
     ]
-    # a value that cannot cast to the column's type: deltalake's message holds the value
-    bad = orders(1).set_column(0, "id", pa.array([SENTINEL], pa.string()))
-    failed = write(s, "sales.orders", bad)
+    # text for an int64 column: refused by its type, before deltalake sees the value
+    refused = write(s, "sales.orders", orders(1).set_column(0, "id", pa.array([SENTINEL])))
+    assert error(refused).code == "SCHEMA_MISMATCH"
+    # a value too large for its column, of a type that fits it: deltalake's message holds it
+    big = "3141592653589793238462643383279502884"
+    ok(write(s, "sales.amounts", pa.table({"amount": dec("1.50", 2)})))
+    failed = write(s, "sales.amounts", pa.table({"amount": dec(f"{big}.1", 1)}))
     e = error(failed)
     assert (e.code, e.category) == ("TABLE_NOT_WRITTEN", ErrorCategory.EXTERNAL)
-    assert "debox dataset show sales.orders" in e.hint
-    for res in (*results, failed):
-        assert SENTINEL not in res.to_json() and SENTINEL not in repr(res)
+    assert "debox dataset show sales.amounts" in e.hint
+    for res in (*results, refused, failed):
+        for value in (SENTINEL, big):
+            assert value not in res.to_json() and value not in repr(res)
     home = Path(os.environ["DEBOX_HOME"])
     catalogs = [p for p in home.rglob("*.sqlite*") if p.is_file()]
     assert catalogs  # so the check below reads something
-    assert all(SENTINEL.encode() not in p.read_bytes() for p in catalogs)
+    for value in (SENTINEL, big):
+        assert all(value.encode() not in p.read_bytes() for p in catalogs)
 
 
 @pytest.mark.parametrize(

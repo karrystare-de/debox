@@ -28,6 +28,7 @@ RUN_ID_KEY = "debox.run_id"  # the commit's custom metadata: which debox run wro
 # every name that starts with `_` as it skips `_delta_log`, so it is never taken for data or
 # removed while held. The writer removes it when it is done.
 LOCK_WAIT_S = 60.0  # how long a write waits for another one's lock before TABLE_BUSY
+MAX_DIGITS = 38  # decimal128's most digits, and Delta's: such a column cannot widen
 
 
 @dataclass(frozen=True)
@@ -214,14 +215,17 @@ def count(data: pa.Table | pa.RecordBatchReader, batch_rows: int) -> tuple[int, 
 
 
 def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) -> int:
-    """SCHEMA_MISMATCH unless rows of `schema` can be written with `mode` (an append is tried
-    on an empty copy of the table in `scratch`); the version the write would make."""
+    """SCHEMA_MISMATCH unless rows of `schema` can be written with `mode`; the version the
+    write would make. An append's columns must fit the table's (`check_append`), then it is
+    tried on an empty copy of the table in `scratch`: deltalake refuses missing and extra
+    columns there."""
     if not exists(found):
         return 0
     dl = deltalake()
     table = open_table(found)
     if mode == "append":
         current = table.to_pyarrow_dataset().schema
+        check_append(found, current, schema)
         probe = Path(tempfile.mkdtemp(prefix="probe-", dir=scratch))
         try:
             dl.write_deltalake(str(probe), current.empty_table())
@@ -232,6 +236,93 @@ def check_schema(found: Located, schema: pa.Schema, mode: str, scratch: Path) ->
             # nothing to keep: the call's temp folder goes when the call ends, with any rest
             shutil.rmtree(probe, ignore_errors=True)
     return table.version() + 1
+
+
+def check_append(found: Located, current: pa.Schema, given: pa.Schema) -> None:
+    """SCHEMA_MISMATCH when a column of `given` does not `fit` the table's column of that
+    name: deltalake would cast it to the table's type, also when that changes its values."""
+    if any(not fits(field.type, type_) for field, type_ in _shared(current, given)):
+        raise schema_mismatch(found, current, given)
+
+
+def fits(given: pa.DataType, column: pa.DataType) -> bool:
+    """Whether every value of type `given` is kept as it is in a column of type `column`.
+
+    The same type fits, and an all-null column fits any. Otherwise only a widening does: an
+    integer into a wider one of its sign, or an unsigned one into a strictly wider signed
+    one; a float into a float as wide or wider; a decimal (an integer is a decimal of its
+    whole digits: int64 has 19) into one with at least its scale and its whole digits; text
+    into text and bytes into bytes, whatever their size; a timestamp into one of its unit
+    and zone, or of any zone when both have one (the same instant: Delta keeps UTC);
+    dictionaries, lists, maps and structs whose parts fit. No integer fits a float (a float
+    holds 24 or 53 bits of one).
+
+    A decimal column of `MAX_DIGITS` cannot be widened, so it takes a decimal of a smaller
+    scale or an integer even when its whole digits are fewer: a value too large for it fails
+    the write, which writes nothing, instead of being changed."""
+    import pyarrow as pa
+
+    t = pa.types
+    if given.equals(column) or t.is_null(given):
+        return True
+    if t.is_dictionary(given):
+        return fits(given.value_type, column)
+    if t.is_integer(given) and t.is_integer(column):
+        if t.is_signed_integer(given) == t.is_signed_integer(column):
+            return column.bit_width >= given.bit_width
+        return t.is_signed_integer(column) and column.bit_width > given.bit_width
+    if t.is_floating(given) and t.is_floating(column):
+        return column.bit_width >= given.bit_width
+    if t.is_decimal(column) and (t.is_decimal(given) or t.is_integer(given)):
+        whole, scale = _digits(given)
+        room = column.precision - column.scale >= whole or column.precision == MAX_DIGITS
+        return column.scale >= scale and room
+    if t.is_timestamp(given) and t.is_timestamp(column):
+        zones = given.tz == column.tz or bool(given.tz and column.tz)
+        return given.unit == column.unit and zones
+    return _fits_alike(given, column)
+
+
+def _fits_alike(given: pa.DataType, column: pa.DataType) -> bool:
+    """`fits` for text and bytes (the same kind, whatever its size) and for the nested
+    types (whose parts fit)."""
+    import pyarrow as pa
+
+    t = pa.types
+    text = (t.is_string, t.is_large_string)
+    data = (t.is_binary, t.is_large_binary)
+    for kind in (text, data):
+        if any(is_(given) for is_ in kind) and any(is_(column) for is_ in kind):
+            return True
+    if t.is_map(given) and t.is_map(column):
+        return fits(given.key_type, column.key_type) and fits(given.item_type, column.item_type)
+    lists = (t.is_list, t.is_large_list)
+    if any(is_(given) for is_ in lists) and any(is_(column) for is_ in lists):
+        return fits(given.value_type, column.value_type)
+    if t.is_struct(given) and t.is_struct(column):
+        theirs = {f.name: f.type for f in column}
+        return {f.name for f in given} == set(theirs) and all(
+            fits(f.type, theirs[f.name]) for f in given
+        )
+    return False
+
+
+def _digits(type_: pa.DataType) -> tuple[int, int]:
+    """A decimal's whole digits and scale; an integer's whole digits (the most its values
+    have) and 0."""
+    import pyarrow as pa
+
+    if pa.types.is_integer(type_):
+        signed = pa.types.is_signed_integer(type_)
+        return len(str(2 ** (type_.bit_width - signed))), 0
+    return type_.precision - type_.scale, type_.scale
+
+
+def _shared(current: pa.Schema, given: pa.Schema) -> list[tuple[pa.Field, pa.DataType]]:
+    """Each column of `given` that the table has too, with the table's type. By position:
+    `given` may hold a name twice (the table's names are unique)."""
+    names = set(current.names)
+    return [(field, current.field(field.name).type) for field in given if field.name in names]
 
 
 def write(
@@ -258,6 +349,8 @@ def write(
     table = None
     try:
         table = _existing(found)  # in the try: a damaged log is TABLE_NOT_WRITTEN, as before
+        if table is not None and mode == "append":  # deltalake casts what does not fit
+            check_append(found, table.to_pyarrow_dataset().schema, data.schema)
         dl.write_deltalake(
             str(found.path) if table is None else table,
             reader,
@@ -265,6 +358,8 @@ def write(
             commit_properties=dl.CommitProperties(custom_metadata={RUN_ID_KEY: run_id}),
             **extra,
         )
+    except DeboxError:
+        raise
     except Exception as exc:  # deltalake's text can hold values: report the type only
         if pieces.failed is not None:
             raise _stream_failed(pieces.failed) from None
@@ -457,22 +552,23 @@ def schema_mismatch(found: Located, current: pa.Schema, given: pa.Schema) -> Deb
 
 
 def _differences(current: pa.Schema, given: pa.Schema) -> str:
-    """Which columns differ, by name and type only."""
+    """Which columns differ, by name and type only: the missing and extra ones, and those
+    whose type does not `fit` the table's."""
     extra = [n for n in given.names if n not in current.names]
     missing = [n for n in current.names if n not in given.names]
+    changed = [
+        f"{field.name} ({field.type} for {type_})"
+        for field, type_ in _shared(current, given)
+        if not fits(field.type, type_)
+    ]
     parts = []
     if extra:
         parts.append(f"the table has no {', '.join(extra)}")
     if missing:
         parts.append(f"the data has no {', '.join(missing)}")
-    if parts:
-        return "; ".join(parts)
-    changed = [
-        f"{n} ({given.field(n).type} for {current.field(n).type})"
-        for n in given.names
-        if not given.field(n).type.equals(current.field(n).type)
-    ]
-    return "types differ: " + ", ".join(changed) if changed else "they differ"
+    if changed:
+        parts.append("types differ: " + ", ".join(changed))
+    return "; ".join(parts) or "they differ"
 
 
 class _Pieces:

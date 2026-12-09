@@ -2835,8 +2835,11 @@ docs.
   - A value with no columns is `NO_COLUMNS` (INVALID_INPUT, hint "Pass a table with at
     least one column."), before Delta sees it *(PR 7a1 final review)*.
   - `overwrite` replaces the columns too; an append whose columns differ is `SCHEMA_MISMATCH`,
-    naming the columns, hint `--mode overwrite`. Each commit carries its run id
-    (`debox.run_id`).
+    naming the columns, hint `--mode overwrite`. So is an append whose column does not fit the
+    table's type (`tables.fits`), naming the column and both types: deltalake casts an
+    appended column to the table's type, also when that changes the value (1.5 into int64
+    is 1). See "A lossless append" under the final review's settlements. Each commit carries
+    its run id (`debox.run_id`).
   - The report is `table`, `version`, `rows`, `mode`, `created` and `dry_run`, all history
     keys, plus `classification_override` when `allow_classification` let the rows in.
     `created` means the write registered a new `lake_table` artifact (no active one had the
@@ -2849,9 +2852,9 @@ docs.
     metrics are `rows` and `batches`. `version` is the one this write committed, also past
     another writer's commit: deltalake moves the `DeltaTable` it writes through to its own
     commit. A table's first write has none to pass and reads the version again.
-  - `dry_run=True` finds the table, checks the classification, tries an append's columns on
-    an empty copy of the table in the call's temp folder (so it is `SCHEMA_MISMATCH` exactly
-    when the write would be), counts the rows and reports the version a write would make. It
+  - `dry_run=True` finds the table, checks the classification, checks that an append's
+    columns fit the table's, then tries them on an empty copy of the table in the call's
+    temp folder (so it is `SCHEMA_MISMATCH` exactly when the write would be), counts the rows and reports the version a write would make. It
     asks a read path, writes nothing and defers nothing.
   - deltalake's messages can hold row values, so a failed write names the exception's type
     only: `VALUE_STREAM_FAILED` when the value's producer failed (a producer's own `DeboxError`
@@ -3514,6 +3517,31 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
   `reading.cast_text`; a cell that does not fit is `EXCEL_CAST_FAILED` (`reading.cast_failed`,
   naming the sheet and the row), a name the sheet lacks `COLUMN_NOT_FOUND`. Such a column is
   never widened, and the hints of `EXCEL_TYPE_WIDENED` and `SCHEMA_DRIFT` name `types`.
+- **A lossless append.** `dataset.write` checks an append's columns against the table's
+  before deltalake sees them (`tables.check_append`, in `write` and in `check_schema`, so
+  a dry run and a contract write give the same verdict). Each shared column's type must
+  equal the table's or widen it without loss (`tables.fits`):
+  - integers: a wider one of the same sign, or unsigned into strictly wider signed;
+  - floats: one as wide or wider;
+  - decimals: a decimal into one with at least its scale and its whole digits. An integer
+    counts as a decimal of its whole digits (int64: 19), so a day of whole amounts appends
+    to a decimal column.
+  - text and bytes: any size of the same kind;
+  - timestamps: the same unit, and the same zone, or any zone when both have one (the same
+    instant: Delta stores every zone as UTC, so the rows that made a table in Paris time
+    append again);
+  - dictionaries, lists, maps and structs: when their parts fit;
+  - null: an all-null column fits anything.
+
+  A `decimal128(38, S)` column (decimal128's and Delta's most digits, `MAX_DIGITS`) cannot
+  widen, so it takes any smaller scale's decimal or an integer. A value too large for it fails
+  the write and nothing is written. That is how the readers' `decimal128(38, 1)` day appends
+  to a `decimal128(38, 2)` table. No integer fits a float. Anything else is `SCHEMA_MISMATCH`
+  through `schema_mismatch`, which now names missing columns, extra columns and every column
+  that does not fit, with both types. The empty-copy probe stays after the check. It catches
+  missing and extra columns, and whatever else deltalake refuses that the check does not
+  model. Merge is not built (`MERGE_NOT_YET`), so append is the only path that reaches a
+  table's rows with other types.
 
 ### db (`debox-db`)
 

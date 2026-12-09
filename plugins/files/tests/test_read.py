@@ -3,6 +3,7 @@ the file column, and the refusals made while planning (a lake's files, a missing
 
 from __future__ import annotations
 
+import decimal
 import sys
 from typing import get_args
 
@@ -236,6 +237,26 @@ def test_fetch_all_writes_to_a_lake_table_at_the_file_s_level(s):
     assert res.classification == "confidential"
     back = ok(s.dispatch("dataset.fetch_all", table="sales.pay"))
     assert back.value.sort_by("id").select(["id", "note"]).equals(ORDERS)
+
+
+def test_a_day_s_file_whose_column_would_lose_its_values_is_refused(s):
+    """Monday's amounts are whole (int64), Tuesday's are not (decimal128(38, 1)): appending
+    Tuesday's would store 1.5 as 1, so it is SCHEMA_MISMATCH and the table keeps its rows.
+    A day of whole numbers after a day of decimals is written: a decimal holds them."""
+    ok(s.dispatch("storage.create", scope="work/sales", kind="lake"))
+    put(s, "in/mon.csv", "id,amount\n1,5\n")
+    put(s, "in/tue.csv", "id,amount\n2,1.5\n")
+    ok(fetch(s, "in/mon.csv", to="sales.t"))
+    e = error(fetch(s, "in/tue.csv", to="sales.t"))
+    assert (e.code, e.category) == ("SCHEMA_MISMATCH", ErrorCategory.INVALID_INPUT)
+    assert e.message.endswith("types differ: amount (decimal128(38, 1) for int64)")
+    back = ok(s.dispatch("dataset.fetch_all", table="sales.t")).value
+    assert back.select(["id", "amount"]).to_pylist() == [{"id": 1, "amount": 5}]
+
+    ok(fetch(s, "in/tue.csv", to="sales.d"))
+    ok(fetch(s, "in/mon.csv", to="sales.d"))
+    back = ok(s.dispatch("dataset.fetch_all", table="sales.d")).value.sort_by("id")
+    assert back.column("amount").to_pylist() == [decimal.Decimal("5.0"), decimal.Decimal("1.5")]
 
 
 def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):

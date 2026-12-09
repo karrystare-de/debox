@@ -58,6 +58,18 @@ Plugin `debox-dataset` (import `debox_dataset`), module `dataset`.
 - **The level is the strictest lake's.** A query can read every active lake, so its rows
   are as strict as the strictest one, even when it reads only a looser lake's tables. A
   table that cannot be read is left out of the views with a `TABLE_SKIPPED` warning.
+- **An append keeps every value.** deltalake casts an appended column to the table's type,
+  even when that changes the value (`1.5` into an `int64` column is `1`; a number into a
+  text column is text). So an append's columns must fit the table's: the same type, or one
+  that widens without loss. That means a wider integer of the same sign (an unsigned one
+  only into a strictly wider signed one), a wider float, or a decimal or integer into a
+  decimal with at least its scale and its whole digits (`int64` has 19). A `decimal128(38,
+  S)` column takes any smaller scale. Text and bytes fit whatever their size. A timestamp
+  fits one of the same unit and zone, or of any zone when both have one; dictionaries,
+  lists, maps and structs fit when their parts do, and an all-null column fits anything.
+  Anything else is `SCHEMA_MISMATCH`, which names each column with both types
+  (`amount (decimal128(38, 1) for int64)`); no integer fits a float. A dry run gives the
+  same verdict. `mode="overwrite"` replaces the columns, types too.
 - **A write needs columns.** A value with none (a file of no records read into a table)
   is `NO_COLUMNS`, before Delta sees it: pass a table with at least one column. A
   `fetch_all(to=)` whose source holds no records writes nothing and warns `NO_RECORDS`
