@@ -207,7 +207,7 @@ In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="wo
 | `ARCHIVE_UNSAFE_PATH` | a path that is absolute, names a drive, or holds `..`, a backslash or an empty name | Make the archive again from the folder that holds its files |
 | `ARCHIVE_UNSAFE_NAME` | a name Windows refuses: `con`, `aux/a.csv`, `a?.csv`, a trailing dot or space | Rename it in the archive: unpack never rewrites a name |
 | `ARCHIVE_UNSAFE_MEMBER` | a link, a device or a FIFO; two members that are one file where case does not matter (`A.csv` and `a.csv`, on every system); a file another member needs as a folder; a tar member `tarfile.data_filter` refuses | Make the archive again from regular files, or rename one of the two |
-| `ARCHIVE_BOMB` | a zip member over 1 MiB that unpacks to more than 100 times its packed size, or a tar whose members declare more than 100 times its own size | Check where the archive came from |
+| `ARCHIVE_BOMB` | a zip member over 1 MiB that unpacks to more than 100 times its packed size, or a zip or tar whose members declare more than 100 times its own size (over 1 MiB in all) | Check where the archive came from |
 | `ARCHIVE_TOO_LARGE` | the members declare more than `max_unpack_bytes` (10 GiB) in all; listing stops there | Raise it for a session (see [Limits](#limits-filesconfig)) |
 | `ARCHIVE_SIZE_MISMATCH` | a member holds more or less than its header declares | Make the archive again from the original files |
 | `DISK_FULL` | the disk filled up while a member was copied out | Free space on the disk that holds `DEBOX_HOME` |

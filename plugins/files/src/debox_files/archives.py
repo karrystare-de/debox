@@ -21,8 +21,8 @@ is written, and refuses, never repairs, on the first problem:
   ARCHIVE_UNSAFE_PATH (a `.` folder is dropped: `tar -czf x.tgz .` lists `./a.csv`); a
   folder or file name Windows refuses (`check_folder`, `safe_name`) ARCHIVE_UNSAFE_NAME; a
   tar's members pass `tarfile.data_filter` too;
-- declared sizes: a zip member past the ratio rule, or a tar whose declared total is past it
-  against the archive's own size, ARCHIVE_BOMB; a declared total past
+- declared sizes: a zip member past the ratio rule, or an archive whose declared total is
+  past it against the archive's own size, ARCHIVE_BOMB; a declared total past
   `FilesConfig.max_unpack_bytes` ARCHIVE_TOO_LARGE. A tar is listed a header at a time, so
   its listing stops as soon as a limit is passed.
 
@@ -186,13 +186,12 @@ class Archive:
     def members(self, cap: int) -> list[Member]:
         """The files to unpack, in the archive's order, once every entry passed the checks;
         folders are left out (an empty one is never made). `cap` is max_unpack_bytes."""
+        listing = _Listing(self.label, cap, self.size)
         try:
             if isinstance(self._handle, zipfile.ZipFile):
-                listing = _Listing(self.label, cap, None)
                 for info in self._handle.infolist():
                     listing.add(_zip_entry(info))
             else:
-                listing = _Listing(self.label, cap, self.size)
                 last = None
                 for tar_info in self._handle:  # a header at a time: stops at the first refusal
                     listing.add(_tar_entry(tar_info))
@@ -290,7 +289,8 @@ class _Listing:
 
     def __init__(self, label: str, cap: int, size: int | None) -> None:
         self.label, self.cap = label, cap
-        self.size = size  # a tar's own size, which its declared total is held to
+        # the archive file's size, which its declared total is held to (None: not made yet)
+        self.size = size
         self.count = self.total = 0
         self.files: list[Member] = []
         self._files: dict[str, str] = {}  # each file's key (`_key`): its name as listed

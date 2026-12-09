@@ -370,6 +370,16 @@ def test_unpack_tar_round_trip(s, work, name, mode):
     assert res.report["members"] == 3 and not (work / "empty").exists()
 
 
+def test_a_zip_s_total_is_held_to_the_ratio(s, work):
+    """Members of exactly 1 MiB of zeros each pass the per-member rule (a member over 1 MiB
+    is judged), but together they unpack to far more than 100 times the zip: a bomb."""
+    ones = {f"z{i}.bin": b"\0" * archives.SMALL for i in range(3)}
+    put(s, "in/many.zip", zipped(ones))
+    e = refused(s, unpack(s, "in/many.zip"), "ARCHIVE_BOMB", work)
+    assert e.message.startswith("in/many.zip unpacks to 2.0 MiB from ")  # stops at the 2nd
+    assert "more than 100 times" in e.message
+
+
 def three_tar() -> bytes:
     """A plain tar of a.csv, b.csv and c.csv: each member a header block and a data block,
     then the end's zero blocks from byte 3,072."""
