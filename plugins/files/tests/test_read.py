@@ -4,8 +4,8 @@ the file column, and the refusals made while planning (a lake's files, a missing
 from __future__ import annotations
 
 import decimal
-import os
 import sys
+from pathlib import Path
 from typing import get_args
 
 import pyarrow as pa
@@ -349,7 +349,7 @@ def test_a_csv_s_time_of_day_is_refused_by_its_type_before_a_table_is_made(s):
         assert (e.code, e.category) == ("TYPE_NOT_IN_DELTA", ErrorCategory.UNSUPPORTED)
         assert e.message == "at is time64[us], which a lake table can't hold"
     lake = ok(s.dispatch("storage.path", scope="work/sales")).report["path"]
-    assert not os.path.exists(os.path.join(lake, "at"))
+    assert not (Path(lake) / "at").exists()
 
 
 def test_a_file_with_no_records_writes_nothing_to_a_lake_table(s):
