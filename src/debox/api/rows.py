@@ -114,7 +114,7 @@ class Previewed(Item):
         super().__init__(data, result)
         self._preview = preview  # a pyarrow.Table, or None
 
-    def to_arrow(self):
+    def to_arrow(self) -> Any:
         """The preview as a `pyarrow.Table`, or None when there is none."""
         return self._preview
 

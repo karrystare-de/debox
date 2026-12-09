@@ -3590,7 +3590,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     `ArrowNotImplementedError`: an interval in a CSV) is `VALUE_NOT_WRITABLE` too, naming
     the first column refused when each is written alone to a scratch buffer ("a value in
     `gap` can't be written as csv; nothing was written"), else "the value"; pyarrow's text is
-    never used. A full disk (`ENOSPC`) is `DISK_FULL` (RESOURCE), hint "Free space on the
+    never used. Parquet refuses its types when the writer opens (`TYPE_NOT_WRITABLE`), so a
+    Parquet write meets this rarely; its hint is "Cast the column to a type Parquet holds
+    first.". A full disk (`ENOSPC`) is `DISK_FULL` (RESOURCE), hint "Free space on the
     disk that holds DEBOX_HOME, then write again.". The temp scope goes on each path. A
     `ChunkedArray` (an Arrow stream of arrays) is `INVALID_PARAMS`, as any non-table is.
   - The report: `scope`, `path` (in the scope), `format`, `rows` (not for a skip),

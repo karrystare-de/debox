@@ -200,6 +200,32 @@ def test_a_value_pyarrow_cannot_write_is_named_not_a_bug(s, work):
     assert list(work.iterdir()) == [] and temp_scopes(s) == []
 
 
+@pytest.mark.parametrize(
+    ("fails", "subject"), [("always", "a value in `id`"), ("once", "the value")]
+)
+def test_a_batch_parquet_refuses_is_named_without_its_text(s, work, monkeypatch, fails, subject):
+    """The writer refuses a batch, its text quoting a value: VALUE_NOT_WRITABLE with
+    Parquet's fix, naming the first column refused alone, or "the value" when each column
+    alone writes (`once`); never the writer's text."""
+    calls: list[int] = []
+    real = pq.ParquetWriter.write_batch
+
+    def refuse(self, batch, *args, **kw):
+        calls.append(1)
+        if fails == "always" or len(calls) == 1:
+            raise pa.ArrowInvalid("hunter2 is not a valid value")
+        return real(self, batch, *args, **kw)
+
+    monkeypatch.setattr(pq.ParquetWriter, "write_batch", refuse)
+    res = write(s, ORDERS, to_name="a.parquet")
+    e = error(res)
+    assert e.code == "VALUE_NOT_WRITABLE" and e.category == "INVALID_INPUT"
+    assert e.message == f"{subject} can't be written as parquet; nothing was written"
+    assert e.hint == "Cast the column to a type Parquet holds first."
+    never_shown(s, res, "hunter2")
+    assert list(work.iterdir()) == [] and temp_scopes(s) == []
+
+
 class _Full:
     """A file on a disk with no space left: every write fails with ENOSPC."""
 
