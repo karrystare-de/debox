@@ -323,8 +323,8 @@ json={"types": {"amount": "decimal128(18, 2)", "qty": "int64"}})`.
 ### Patterns
 
 A `NAME` with `*`, `?` or `[` reads every regular file it matches in one folder (never its
-subfolders), sorted by name, as one table. A file that has exactly that name is read instead
-(`'in/Invoice [2026-01].csv'` is that file):
+subfolders), sorted by name, as one table. A regular file that has exactly that name is read
+instead (`'in/Invoice [2026-01].csv'` is that file; a link with that name never is):
 
 ```sh
 debox files fetch-all raw 'in/orders_*.csv' --add-file-column _file

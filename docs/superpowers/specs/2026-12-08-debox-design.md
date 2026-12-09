@@ -3497,7 +3497,9 @@ Excel and XML came with Task 23b (below).
   `fnmatch` (case follows the platform), sorted by code point; dotfiles, `*.part`, folders and
   links are left out (`LINKS_SKIPPED` counts links). A file that has exactly that name wins
   (`Invoice [2026-01].csv`), in fetch, show, unpack and pack alike: the read asks for the
-  folder (main and the runtime ask the same), then looks for the file in it. A `[` name that
+  folder (main and the runtime ask the same), then looks for the file in it. Storage gated
+  the folder only, so the file wins only when it is a regular file, as a pattern reads: a
+  link with that name is never followed (show and unpack say it is a link). A `[` name that
   finds nothing says `[` starts a pattern and `[[]` matches a literal `[`; a close name is
   never the name given. The plan lists them, so explain fails as
   the run would. The format is `format`, the pattern's extension or the files' own

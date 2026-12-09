@@ -136,8 +136,12 @@ def patterned(name: str | None) -> bool:
 def is_pattern(params: SourceParams, answer: Mapping[str, Any]) -> bool:
     """Whether `name` is a pattern over the files of its folder (`answer`, storage.path's of
     the folder): it holds `*`, `?` or `[`, and no file there has exactly that name. A file
-    that has it is that file (`Invoice [2026-01].csv`)."""
-    return patterned(params.name) and not os.path.isfile(_file(params, answer))
+    that has it is that file (`Invoice [2026-01].csv`), when it is a regular file, as a
+    pattern reads: storage gated its folder only, so a link there is never followed."""
+    if not patterned(params.name):
+        return False
+    path = _file(params, answer)
+    return not (path.is_file() and not path.is_symlink())
 
 
 def _file(params: SourceParams, answer: Mapping[str, Any]) -> Path:
@@ -218,9 +222,11 @@ def one_file(params: SourceParams, ask: Ask, reads: str) -> tuple[Input, Classif
     refuse_lake(answer)
     if is_pattern(params, answer):
         name = str(params.name)
-        exact = (
-            f"No file is named exactly {name!r}, and `[` starts a pattern. " if "[" in name else ""
-        )
+        exact = ""
+        if _file(params, answer).is_symlink():
+            exact = f"{name!r} is a link, never followed for a name holding `*`, `?` or `[`. "
+        elif "[" in name:
+            exact = f"No file is named exactly {name!r}, and `[` starts a pattern. "
         raise _invalid(
             f"`name` {name!r} is a pattern, and {reads} one file",
             f"{exact}Name one file; to list the files it matches: debox storage search "
