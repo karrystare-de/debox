@@ -3947,7 +3947,9 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
     (`if_exists="overwrite"`, the target's path from that check) is left out of the members
     (`os.path.samefile`), so it is never packed into itself; then the members held to
     unpack's listing (fix round 1, below). A dry run stops there; a skip packs nothing. Otherwise the zip is built in the call's temp scope (deflate,
-    `ZipInfo.from_file(strict_timestamps=False)`, each file copied in chunks), moved into
+    each entry a `zipfile.ZipInfo` built from the open file's `fstat`: its name, its mode
+    bits, and its date from `_stamp`, which clamps it to 1980-2107 as
+    `ZipInfo.from_file(strict_timestamps=False)` would; each file copied in chunks), moved into
     place with `staged=`, and the temp scope discarded in a `finally`. A file that can't be
     read is `FILE_UNREADABLE` with the readers' hints; a full disk `DISK_FULL`.
   - Report: `scope`, `to_scope`, `path` (the zip in `to_scope`), `members` (their paths in

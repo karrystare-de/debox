@@ -96,6 +96,8 @@ is the preview as a `pyarrow.Table` (None for an archive or a kind with no previ
   their columns and first 20 rows. A CSV is typed from all of its values, so `show` reads
   the whole file. Parquet's columns and row count come from its footer.
 - An archive lists its members, folders left out: the first 1,000, and `members_total`.
+  A compressed tar (`.tar.gz`, `.tar.bz2`, `.tar.xz`) has no index, so `show` reads the
+  whole file to count its members.
 - Excel and XML files are not opened: their kind and size, and a `NO_PREVIEW` warning that
   says how to read them (`debox files fetch-many raw in/book.xlsx`).
 - The result is as strict as the file's place (`level`, and the result's classification).

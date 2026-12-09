@@ -1583,8 +1583,12 @@ Test: `plugins/files/tests/test_write.py`, `test_archives.py`.
   (S1):**
   - refuses zip-slip;
   - enforces `max_unpack_bytes`;
-  - writes each member through `storage.write_file`;
+  - writes its members through `storage.write_files`, one check of every target and one
+    write of them all;
   - lakes are refused.
+- **`storage.write_files(scope, names, dir="", staged, if_exists, allow_classification,
+  classification, dry_run)` (hidden; modules call it):** many staged files in one call,
+  every target checked before the first write; a failure once one is written is `PARTIAL`.
 
 - [ ] Step 1: Write the tests.
   - `test_write_parquet_via_storage`.
