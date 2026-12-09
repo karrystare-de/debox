@@ -515,6 +515,32 @@ def test_an_existing_target_fails_before_any_member_is_written(s, work, monkeypa
     assert (work / "b.csv").read_bytes() == SECRET
 
 
+@pytest.mark.parametrize("dry_run", [False, True], ids=["real", "dry"])
+def test_an_existing_target_says_how_to_unpack_anyway(s, work, dry_run):
+    """A member keeps its path, so it can't take a free name: FILE_EXISTS says
+    `--if-exists` or an empty folder, in unpack's own words. A folder in a member's place
+    takes no `--if-exists`: move it, or unpack elsewhere."""
+    put(s, "in/batch.zip", zipped({"a.csv": SECRET, "b.csv": SECRET}))
+    (work / "b.csv").write_bytes(b"mine")
+    e = refused(s, unpack(s, "in/batch.zip", dry_run=dry_run), "FILE_EXISTS", work, tree(work))
+    assert e.message == "b.csv already exists"
+    assert e.hint.startswith(
+        "Pass --if-exists overwrite or skip, or unpack into an empty folder with --to-dir. "
+        "(child run "
+    )
+    assert "free name" not in e.hint
+    (work / "b.csv").unlink()
+    (work / "b.csv").mkdir()
+    for if_exists in ("fail", "overwrite", "skip"):
+        res = unpack(s, "in/batch.zip", dry_run=dry_run, if_exists=if_exists)
+        e = refused(s, res, "FILE_EXISTS", work, tree(work))
+        assert e.message == "b.csv already exists as a folder"
+        assert e.hint.startswith(
+            "A member can't replace a folder: move the folder out of the way, or unpack into "
+            "an empty folder with --to-dir. (child run "
+        )
+
+
 @pytest.mark.parametrize("to_dir", ["out/", "out//"])
 def test_a_to_dir_ending_in_a_slash_is_the_same_folder(s, work, monkeypatch, to_dir):
     """`out/` and `out//` are `out`: a member storage skips is not counted, extracted or

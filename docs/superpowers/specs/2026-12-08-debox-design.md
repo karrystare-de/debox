@@ -778,7 +778,10 @@ facades leave it out.
   names (`INVALID_NAME`, `write_file`'s `check_names`), the gate (an owned scope
   `SCOPE_OWNED`, a lake `LAKE_READ_ONLY`, a link out of the scope `PATH_OUTSIDE_SCOPE`), the
   level (`CLASSIFICATION_BLOCKED`), `write_action` (`FILE_EXISTS`,
-  `NOT_A_FOLDER`, a skip). Two names for one file (`x/../a.csv`, or `A.CSV` where case does
+  `NOT_A_FOLDER`, a skip). Each file keeps its own path, so `FILE_EXISTS` offers no free
+  names (final fix round): its hint names `if_exists` ('overwrite' or 'skip') and writing
+  into an empty folder, or, for a folder in a file's place (which no `if_exists` passes),
+  moving the folder or writing into an empty one. Two names for one file (`x/../a.csv`, or `A.CSV` where case does
   not matter, by the gate's real name) and a name that is a file and a folder of another are
   `INVALID_PARAMS`. Then each staged file to write must be inside `staged` (`NOT_STAGED`;
   `staged` itself must be a folder of a temp scope of the session) and exist
@@ -3863,7 +3866,11 @@ fetched. Shared by the readers in `reading.py`: `chunks`, `column_names`, `INT64
      `ARCHIVE_EMPTY` "the archive holds no files; nothing was written", and success;
   4. `storage.write_files(dry_run=True)` of every member's path under `to_dir` (scope,
      level, `if_exists`: `FILE_EXISTS`, a skip; `NOT_A_FOLDER`; `LAKE_READ_ONLY` for a path
-     into a lake inside the target), before anything is copied out. A dry run stops here,
+     into a lake inside the target), before anything is copied out. `FILE_EXISTS`'s hint is
+     unpack's own (final fix round): "Pass --if-exists overwrite or skip, or unpack into an
+     empty folder with --to-dir.", or for a folder in a member's place "A member can't
+     replace a folder: move the folder out of the way, or unpack into an empty folder with
+     --to-dir.", the child run kept. A dry run stops here,
      with no temp scope; so does a call whose every member is skipped. Its `actions` say
      which members to write: storage's word on each path, with `to_dir` normalized once
      after `check_folder` (`out/` and `out//` are `out`; fix round 2);

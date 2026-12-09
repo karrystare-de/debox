@@ -20,6 +20,7 @@ from debox.contracts import Issue, Status
 from debox.core.checkout import feature_text
 from debox.core.classification import DEFAULT_LEVEL, strictest
 from debox.core.config import Classification, Config
+from debox.core.errors import DeboxError
 from debox.dispatch import FetchHandler, Handler, HandlerContext, Outcome, Request
 from debox.dispatch.files import check_folder, check_outside, fill_dir_template
 from debox.dispatch.wire import to_json
@@ -322,6 +323,25 @@ def _one_file(scope: str, folder: str, name: str) -> SourceParams:
     return source
 
 
+# storage.write_files' FILE_EXISTS in unpack's words: a member keeps its path, so it can't
+# take a free name, and a folder in its place takes no --if-exists
+EXISTS_HINT = "Pass --if-exists overwrite or skip, or unpack into an empty folder with --to-dir."
+FOLDER_HINT = (
+    "A member can't replace a folder: move the folder out of the way, or unpack into an empty "
+    "folder with --to-dir."
+)
+
+
+def _in_unpack_words(exc: DeboxError) -> DeboxError:
+    """`exc`, storage.write_files' error, with FILE_EXISTS's hint in unpack's flags (the
+    child run it came from kept)."""
+    if exc.code == "FILE_EXISTS":
+        hint = FOLDER_HINT if exc.message.endswith("as a folder") else EXISTS_HINT
+        child = getattr(exc, "child_run_id", None)
+        exc.hint = f"{hint} (child run {child})" if child else hint
+    return exc
+
+
 # why unpack refuses a lake as its target, and what to do instead
 INTO_LAKE = (
     "its files are the versions of its tables, which only dataset writes",
@@ -405,17 +425,20 @@ class Unpack(_Staging):
         **more: Any,
     ) -> dict[str, Any]:
         """storage.write_files of `members` into `to_scope`/`folder`: its report, or its
-        error raised (FAILED: nothing was written)."""
-        res = self.context.dispatch(
-            "storage.write_files",
-            scope=p.to_scope,
-            dir=folder,
-            names=[m.path for m in members],
-            if_exists=p.if_exists,
-            allow_classification=p.allow_classification,
-            classification=level,
-            **more,
-        )
+        error raised (FAILED: nothing was written), FILE_EXISTS in unpack's words."""
+        try:
+            res = self.context.dispatch(
+                "storage.write_files",
+                scope=p.to_scope,
+                dir=folder,
+                names=[m.path for m in members],
+                if_exists=p.if_exists,
+                allow_classification=p.allow_classification,
+                classification=level,
+                **more,
+            )
+        except DeboxError as exc:
+            raise _in_unpack_words(exc) from None
         if res.status is Status.PARTIAL:
             return {**res.report, "errors": res.errors}
         return dict(res.report)

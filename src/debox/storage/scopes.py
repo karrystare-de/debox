@@ -623,6 +623,8 @@ def write_atomic(
     if_exists: str,
     write: Callable[[Path], None],
     restore: Callable[[Path], None] | None = None,
+    *,
+    many: bool = False,
 ) -> Literal["written", "overwritten", "skipped"]:
     """Stage `write` in a temp file next to `path`, then os.replace it into place. An
     existing file is an error (`fail`), replaced (`overwrite`) or kept, with `write` never
@@ -631,8 +633,8 @@ def write_atomic(
     source in (a staged file), `restore(tmp)` gives it back if the final replace fails; if
     that fails too, the staged data stays in the temp file rather than be deleted. A path
     longer than the system allows (Windows' long paths off) is PATH_TOO_LONG, and no folder
-    made for it stays."""
-    action = write_action(path, if_exists)
+    made for it stays. `many`: one file of write_files' (`write_action`)."""
+    action = write_action(path, if_exists, many=many)
     if action == "skipped":
         return action
     # shortcut: exists-then-replace can overwrite a file created in between; use os.link
@@ -680,31 +682,51 @@ def too_long_error(exc: BaseException, name: str, *paths: Path) -> DeboxError | 
     )
 
 
-def write_action(path: Path, if_exists: str) -> Literal["written", "overwritten", "skipped"]:
+def write_action(
+    path: Path, if_exists: str, *, many: bool = False
+) -> Literal["written", "overwritten", "skipped"]:
     """What a write to `path` does with `if_exists`, as `write_atomic` (and a dry run) decide
-    it: FILE_EXISTS for a folder, and for a file with `fail` (with free names); a file is
-    `skipped` with `skip` and `overwritten` with `overwrite`. NOT_A_FOLDER when a folder of
-    the path is a file."""
+    it: FILE_EXISTS for a folder, and for a file with `fail`; a file is `skipped` with `skip`
+    and `overwritten` with `overwrite`. NOT_A_FOLDER when a folder of the path is a file.
+    One file's FILE_EXISTS offers free names; `many` files' (write_files: each at its own
+    path, so none can take another name) say `if_exists` or an empty folder instead."""
     _no_file_on_the_way(path)
     if path.is_dir() or (path.exists() and if_exists == "fail"):
-        stem, suffix = path.stem, path.suffix
-        free = _free(stem, lambda n: path.with_name(n + suffix).exists())
-        names = ", ".join(n + suffix for n in free)
+        folder = path.is_dir()
         raise _err(
             ErrorCategory.CONFLICT,
             "FILE_EXISTS",
-            f"{path.name} already exists" + (" as a folder" if path.is_dir() else ""),
-            (
-                ""
-                if path.is_dir()
-                else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
-                "--if-exists skip to keep it, or "
-            )
-            + f"use a free name: {names}.",
+            f"{path.name} already exists" + (" as a folder" if folder else ""),
+            _exists_hint(path, folder, many),
         )
     if not path.exists():
         return "written"
     return "skipped" if if_exists == "skip" else "overwritten"
+
+
+# what FILE_EXISTS tells write_files, whose files each keep their own path
+MANY_EXIST_HINT = (
+    "Pass if_exists='overwrite' to replace it or if_exists='skip' to keep it, or write into an "
+    "empty folder."
+)
+MANY_FOLDER_HINT = (
+    "A file can't replace a folder: move the folder out of the way, or write into an empty folder."
+)
+
+
+def _exists_hint(path: Path, folder: bool, many: bool) -> str:
+    if many:
+        return MANY_FOLDER_HINT if folder else MANY_EXIST_HINT
+    stem, suffix = path.stem, path.suffix
+    free = _free(stem, lambda n: path.with_name(n + suffix).exists())
+    names = ", ".join(n + suffix for n in free)
+    keep = (
+        ""
+        if folder
+        else "Pass --if-exists overwrite (if_exists='overwrite') to replace it, "
+        "--if-exists skip to keep it, or "
+    )
+    return f"{keep}use a free name: {names}."
 
 
 def _no_file_on_the_way(path: Path) -> None:

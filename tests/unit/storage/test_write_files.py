@@ -93,6 +93,37 @@ def test_every_target_is_checked_before_the_first_write(d, work, existing, code,
     assert tree(staged) == {"a.csv": b"aa", "d/b.csv": b"bbb"}
 
 
+@pytest.mark.parametrize("dry_run", [False, True], ids=["write", "dry"])
+def test_an_existing_target_says_if_exists_or_an_empty_folder(d, work, dry_run):
+    """Many files at their own paths can't take free names, as write_file's one file can:
+    FILE_EXISTS names `if_exists` and writing into an empty folder; a folder in a file's
+    place takes neither `if_exists`, so it says to move the folder or write elsewhere."""
+    (work / "in").mkdir()
+    (work / "in" / "a.csv").write_bytes(b"old")
+    staged = stage(d, {"a.csv": b"aa", "b.csv": b"bb"})
+    e = err(
+        write(d, ["a.csv", "b.csv"], dir="in", staged=str(staged), dry_run=dry_run), "FILE_EXISTS"
+    )
+    assert e.message == "in/a.csv: a.csv already exists"
+    assert e.hint == (
+        "Pass if_exists='overwrite' to replace it or if_exists='skip' to keep it, or write "
+        "into an empty folder."
+    )
+    (work / "in" / "b.csv").mkdir()
+    for if_exists in ("fail", "overwrite", "skip"):
+        res = write(
+            d, ["b.csv"], dir="in", staged=str(staged), dry_run=dry_run, if_exists=if_exists
+        )
+        e = err(res, "FILE_EXISTS")
+        assert e.message == "in/b.csv: b.csv already exists as a folder"
+        assert e.hint == (
+            "A file can't replace a folder: move the folder out of the way, or write into an "
+            "empty folder."
+        )
+    assert tree(work) == {"in/a.csv": b"old"}
+    assert tree(staged) == {"a.csv": b"aa", "b.csv": b"bb"}
+
+
 def test_a_level_too_high_for_one_target_writes_nothing(d, work):
     ok(d.dispatch("storage.create", scope="work/pub", classification="public"))
     staged = stage(d, {"a.csv": b"aa", "pub/b.csv": b"bbb"})

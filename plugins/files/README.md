@@ -183,6 +183,9 @@ In Python: `s.files.unpack(scope="raw", dir="in", name="batch.zip", to_scope="wo
   member is written: the listing is checked (it stops at the first problem, below), then
   storage checks every target (the scope, its level, `--if-exists`: `FILE_EXISTS`, and
   `NOT_A_FOLDER` for a member whose folder is a file there), before a member is copied out.
+  A member keeps its path, so `FILE_EXISTS` says to pass `--if-exists overwrite` or `skip`,
+  or unpack into an empty folder with `--to-dir` (a folder in a member's place: move it
+  out of the way).
   Then every member to write is copied into the call's temp scope at its path, its bytes
   counted against its header, and storage moves them into place. The temp scope goes on
   every path.

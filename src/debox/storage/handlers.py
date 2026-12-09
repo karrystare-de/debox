@@ -938,7 +938,7 @@ class WriteFiles(_Storage):
                         f"{rel!r} is the folder `dir` names, not a file in it",
                         "Give each file's path under `dir`, e.g. data/a.csv.",
                     )
-                action = scopes.write_action(path, p.if_exists)
+                action = scopes.write_action(path, p.if_exists, many=True)
             except DeboxError as exc:
                 raise _naming(exc, rel) from None
             if real in given:
@@ -979,7 +979,9 @@ class WriteFiles(_Storage):
         for t in (t for t in targets if t.action != "skipped"):
             mover = _MoveStaged(sources[t.rel], {}, digest=False)
             try:
-                action = scopes.write_atomic(files, t.path, p.if_exists, mover, mover.restore)
+                action = scopes.write_atomic(
+                    files, t.path, p.if_exists, mover, mover.restore, many=True
+                )
             except (DeboxError, OSError) as exc:
                 error = _write_error(exc, t.rel)
                 if not written:
